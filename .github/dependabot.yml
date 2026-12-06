@@ -23,7 +23,8 @@ updates:
       prefix: "build"
       include: "scope"
 
-  # Actions in .github/workflows, pinned by SHA: every update in one pull request.
+  # Actions in .github/workflows, pinned by SHA. Minor and patch updates share
+  # one pull request; majors arrive alone.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -33,6 +34,9 @@ updates:
       all-actions:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
     cooldown:
       default-days: 7
     commit-message:
