@@ -12,14 +12,14 @@ on:
 permissions: {}
 
 jobs:
-  lint:
-    name: actionlint and zizmor
+  actionlint:
+    name: actionlint
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read # actions/checkout reads the repository; gh and zizmor only read public repositories
+      contents: read # actions/checkout reads the repository; gh only downloads a public release
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
+      group: ${{ github.workflow }}-${{ github.ref }}-actionlint
       cancel-in-progress: true
     defaults:
       run:
@@ -29,9 +29,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Task
-        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
 
       # Latest release on purpose, not pinned. The archive must match the
       # checksums file published in the same release.
@@ -51,12 +48,33 @@ jobs:
           ./actionlint -version
           echo "$dir" >> "$GITHUB_PATH"
 
+      - name: Run actionlint
+        run: actionlint
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # actions/checkout reads the repository; zizmor's online audits only read public repositories
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-zizmor
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # Latest release on purpose, not pinned.
       - name: Install the latest zizmor
         run: pipx install zizmor
 
       # GH_TOKEN lets zizmor run its online audits.
-      - name: Run task lint:actions
+      - name: Run zizmor
         env:
           GH_TOKEN: ${{ github.token }}
-        run: task lint:actions
+        run: zizmor --pedantic .

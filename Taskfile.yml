@@ -66,8 +66,8 @@ tasks:
       - actionlint
       - zizmor --pedantic .
 
-  ci:
-    desc: 'Run everything the Windows build job runs, in order: fmt:check, lint, test, check, build (workflow linting is lint:actions, a separate job)'
+  verify:
+    desc: 'Run every local check before pushing, in order: fmt:check, lint, test, check, build (lint the workflows with lint:actions)'
     cmds:
       - task: fmt:check
       - task: lint

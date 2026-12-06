@@ -7,15 +7,62 @@ on:
 
 permissions: {}
 
+# One job per check, each with its own status. Rust comes from
+# rust-toolchain.toml: on the first cargo call the runner's rustup installs the
+# pinned toolchain with rustfmt, clippy and the Windows target.
 jobs:
-  build:
-    name: Build and test (Windows)
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # actions/checkout reads the repository
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-fmt
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # actions/checkout reads the repository
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-clippy
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Linux on purpose: Clippy only type-checks the Windows target, so it
+      # needs no Windows linker.
+      - name: Run Clippy on the Windows target
+        run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
+
+  test:
+    name: Tests (Windows)
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout reads the repository
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
+      group: ${{ github.workflow }}-${{ github.ref }}-test
       cancel-in-progress: true
     steps:
       - name: Check out the repository
@@ -23,13 +70,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Task
-        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+      - name: Run the tests
+        run: cargo test --locked
 
-      # Rust comes from rust-toolchain.toml: the runner's rustup installs the
-      # pinned toolchain on the first cargo call.
-      - name: Run task ci
-        run: task ci
+  build:
+    name: Build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # actions/checkout reads the repository
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-build
+      cancel-in-progress: true
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release wingspan.exe
+        run: cargo build --release --target x86_64-pc-windows-msvc --locked
 
       - name: Upload wingspan.exe
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
