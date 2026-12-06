@@ -2,7 +2,6 @@
 name = "wingspan"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100.1"
 license = "MIT"
 description = "Mac-style maximize-to-own-desktop for Windows 11"
 repository = "https://github.com/isarns/wingspan"
