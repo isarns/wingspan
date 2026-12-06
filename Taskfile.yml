@@ -1,0 +1,75 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+
+version: '3'
+
+set: [errexit, nounset, pipefail]
+
+vars:
+  TARGET: x86_64-pc-windows-msvc
+
+tasks:
+  default:
+    desc: List all tasks (same as task --list)
+    silent: true
+    cmd: '{{.TASK_EXE}} --list'
+
+  fmt:
+    desc: Format all Rust code in place
+    # Every cargo task reuses this precondition through the *cargo alias.
+    preconditions: &cargo
+      - sh: command -v cargo
+        msg: 'Rust is missing: see https://rustup.rs'
+    cmd: cargo fmt --all
+
+  fmt:check:
+    desc: Fail if any Rust code is not formatted (changes nothing)
+    preconditions: *cargo
+    cmd: cargo fmt --all --check
+
+  lint:
+    desc: Run Clippy on the Windows target; any warning fails
+    preconditions: *cargo
+    cmd: cargo clippy --target {{.TARGET}} --all-targets --locked -- -D warnings
+
+  test:
+    desc: Run the unit tests on this machine
+    preconditions: *cargo
+    cmd: cargo test --locked
+
+  check:
+    desc: Type-check the code and tests for the Windows target
+    preconditions: *cargo
+    cmd: cargo check --target {{.TARGET}} --all-targets --locked
+
+  build:
+    desc: Build the release wingspan.exe (Windows only, silently skipped on other systems)
+    platforms: [windows]
+    preconditions: *cargo
+    sources:
+      - 'src/**/*.rs'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+    generates:
+      - target/{{.TARGET}}/release/wingspan.exe
+    cmd: cargo build --release --target {{.TARGET}} --locked
+
+  lint:actions:
+    desc: Lint the GitHub Actions workflows with actionlint and zizmor
+    preconditions:
+      - sh: command -v actionlint
+        msg: 'Missing actionlint: brew install actionlint'
+      - sh: command -v zizmor
+        msg: 'Missing zizmor: brew install zizmor'
+    cmds:
+      - actionlint
+      - zizmor --pedantic .
+
+  ci:
+    desc: 'Run what CI runs, in order: fmt:check, lint, test, check, build'
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: test
+      - task: check
+      - task: build
