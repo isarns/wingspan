@@ -20,7 +20,8 @@ updates:
       default-days: 7
       semver-major-days: 14
     commit-message:
-      prefix: "cargo"
+      prefix: "build"
+      include: "scope"
 
   # Actions in .github/workflows, pinned by SHA: every update in one pull request.
   - package-ecosystem: "github-actions"
@@ -35,7 +36,8 @@ updates:
     cooldown:
       default-days: 7
     commit-message:
-      prefix: "actions"
+      prefix: "ci"
+      include: "scope"
 
   # The Rust version pinned in rust-toolchain.toml.
   - package-ecosystem: "rust-toolchain"
@@ -46,4 +48,5 @@ updates:
     cooldown:
       default-days: 7
     commit-message:
-      prefix: "rust"
+      prefix: "build"
+      include: "scope"
