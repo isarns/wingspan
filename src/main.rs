@@ -1,6 +1,7 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 /// One log line saying how many virtual desktops Windows reported, or why it could not.
+#[cfg(any(windows, test))]
 fn desktop_line<E: std::fmt::Debug>(count: Result<u32, E>) -> String {
     match count {
         Ok(n) => format!("desktops: {n}"),
