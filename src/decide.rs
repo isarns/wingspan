@@ -13,11 +13,15 @@ pub struct Facts {
     /// The window was destroyed or hidden.
     pub gone: bool,
     /// The window is tracked, but its own desktop no longer exists or the
-    /// window is no longer on it.
+    /// window is no longer on it. When `gone` is true, set `displaced` only
+    /// if the own desktop itself no longer exists.
     pub displaced: bool,
-    /// The window was maximized when last seen. On first sight of a window
-    /// the caller sets this to `maximized`, so a window that opens already
-    /// maximized never counts as maximized by hand.
+    /// The window was maximized the last time it was neither minimized nor
+    /// fullscreen. Un-minimizing an untracked maximized window, or an
+    /// untracked maximized window leaving fullscreen, must not look like a
+    /// maximize done by hand. On first sight of a window the caller sets
+    /// this to `maximized`, so a window that opens already maximized never
+    /// counts as maximized by hand.
     pub was_maximized: bool,
     /// The window is maximized now.
     pub maximized: bool,
@@ -35,6 +39,8 @@ pub enum Action {
     /// Rule 1 (Maximize): give the window its own desktop, go there, start tracking.
     Enter,
     /// Rules 2 (Restore) and 3 (Close): go home, remove its own desktop, stop tracking.
+    /// For a closed window (rule 3) there is no window to move, and wingspan
+    /// goes home only if the user was looking at its own desktop.
     Leave,
     /// Rule 6 (Reality disagrees): its own desktop is gone or it was moved off it; just stop tracking.
     Forget,
@@ -152,6 +158,10 @@ mod tests {
                 gone: true,
                 ..MAXIMIZE
             }, // hidden or destroyed
+            Facts {
+                minimized: true,
+                ..MAXIMIZE
+            }, // minimized
         ] {
             assert_eq!(decide(f), Action::Nothing, "{f:?}");
         }
@@ -202,6 +212,18 @@ mod tests {
                 foreground: false,
                 ..TRACKED
             }, // restored from the background
+            Facts {
+                gone: true,
+                maximized: false,
+                minimized: true,
+                ..TRACKED
+            }, // rule 3 beats rule 4: closed while minimized
+            Facts {
+                gone: true,
+                maximized: false,
+                fullscreen: true,
+                ..TRACKED
+            }, // rule 3 beats rule 5: closed while fullscreen
         ] {
             assert_eq!(decide(f), Action::Leave, "{f:?}");
         }
@@ -224,6 +246,12 @@ mod tests {
                 maximized: false,
                 ..TRACKED
             },
+            Facts {
+                displaced: true,
+                maximized: false,
+                minimized: true,
+                ..TRACKED
+            }, // rule 6 beats rule 4
         ] {
             assert_eq!(decide(f), Action::Forget, "{f:?}");
         }
@@ -252,6 +280,7 @@ mod tests {
                         && !f.excluded
                         && f.foreground
                         && f.maximized
+                        && !f.minimized
                         && !f.was_maximized
                         && !f.gone,
                     "{f:?}"
