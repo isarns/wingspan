@@ -1,15 +1,18 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-/// One log line saying how many virtual desktops Windows reported, or why it could not.
+/// One log line: the label, then the value Windows reported or why it could not.
 #[cfg(any(windows, test))]
-fn desktop_line<E: std::fmt::Debug>(count: Result<u32, E>) -> String {
-    match count {
-        Ok(n) => format!("desktops: {n}"),
-        Err(e) => format!("error: {e:?}"),
+fn report_line<T: std::fmt::Display, E: std::fmt::Debug>(
+    label: &str,
+    value: Result<T, E>,
+) -> String {
+    match value {
+        Ok(v) => format!("{label}: {v}"),
+        Err(e) => format!("{label}: error: {e:?}"),
     }
 }
 
-/// Smoke test: records whether the virtual-desktop interface answers on this PC.
+/// Smoke test: records whether the virtual-desktop interfaces answer on this PC.
 /// Failures are swallowed; with no console, the log is the only output.
 #[cfg(windows)]
 fn main() {
@@ -18,9 +21,17 @@ fn main() {
     let Ok(mut log) = std::fs::File::create(std::env::temp_dir().join("wingspan.log")) else {
         return;
     };
-    // Unbuffered on purpose: this line is on disk before winvd runs, even if winvd crashes.
+    // Unbuffered on purpose: each line is on disk before the next winvd call, even if winvd crashes.
     let _ = writeln!(log, "wingspan {} started", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(log, "{}", desktop_line(winvd::get_desktop_count()));
+    let count = winvd::get_desktop_count();
+    let _ = writeln!(log, "{}", report_line("desktops", count));
+    let current = winvd::get_current_desktop();
+    let index = current.clone().and_then(|desktop| desktop.get_index());
+    let _ = writeln!(log, "{}", report_line("current index", index));
+    let name = current.and_then(|desktop| desktop.get_name());
+    let _ = writeln!(log, "{}", report_line("current name", name));
+    let listed = winvd::get_desktops().map(|desktops| desktops.len());
+    let _ = writeln!(log, "{}", report_line("listed", listed));
 }
 
 #[cfg(not(windows))]
@@ -34,15 +45,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_line_reports_count() {
-        assert_eq!(desktop_line::<()>(Ok(3)), "desktops: 3");
+    fn report_line_reports_value() {
+        assert_eq!(report_line("desktops", Ok::<u32, ()>(3)), "desktops: 3");
     }
 
     #[test]
-    fn desktop_line_reports_errors() {
+    fn report_line_reports_errors() {
         assert_eq!(
-            desktop_line(Err::<u32, _>("ClassNotRegistered")),
-            "error: \"ClassNotRegistered\""
+            report_line("desktops", Err::<u32, _>("ClassNotRegistered")),
+            "desktops: error: \"ClassNotRegistered\""
         );
     }
 }
