@@ -1,0 +1,290 @@
+# wingspan — PRD
+
+2026-12-06 · ready for build · owner: `isarns`
+
+## 1. What and why
+
+**wingspan brings the Mac green-button habit to Windows 11.** Maximize any window the normal way and it gets its own virtual desktop, growing into it the way a Mac window grows into its own Space. Un-maximize or close it and everything goes back: the window returns to where it came from and the extra desktop disappears.
+
+The owner uses a Mac daily and wants the same habit on their Windows PC. They tried Scott Hanselman's MaximizeToVirtualDesktop and rejected it: it needs a special key combination to trigger and did not feel intuitive. wingspan is the version with **nothing to learn**: it works the moment it runs, with no hotkey and no setup. Settings exist, but nobody should need them.
+
+## 2. North star: copy the Mac
+
+**macOS is the reference.** Where this PRD is silent, do what the Mac does with the green button and Spaces, unless the row below says it cannot be matched. The owner has a Mac and can check or record any behaviour on request.
+
+| On the Mac | wingspan on Windows | Status |
+|---|---|---|
+| Green button gives the window its own Space | Any maximize gives the window its own virtual desktop | Match |
+| The new Space is right next to where you were | Own desktop is created right next to the one you were on | Match |
+| The Space is labelled with the app | The desktop is named after the app | Match |
+| Leave fullscreen or close: back where you were, Space gone | Restore or close: back home, desktop removed | Match |
+| One motion: the window grows into its Space, and shrinks back out | Custom-drawn animation that does the same | Target: match. The owner judges (M4) |
+| `Ctrl+←/→`, Mission Control, trackpad swipe | `Win+Ctrl+←/→`, Task View, touchpad swipe; the owner remaps keys with PowerToys | Match, through Windows and PowerToys (README tips) |
+| Dock and `Cmd+Tab` span all Spaces | Taskbar and `Alt+Tab` set to "On all desktops" | Match, through two Windows settings (README tips) |
+| Fullscreen hides the menu bar and Dock | Maximize keeps the title bar and taskbar | Cannot match. Taskbar auto-hide is the nearest thing (README tip) |
+| Each display has its own Spaces | All monitors switch together | Cannot match. Windows limitation |
+| A fullscreen Space holds only that app; opening another app takes you back to a desktop | A new window opens on top of the maximized one | Later, only if the owner asks |
+| Apps can reopen straight into their fullscreen Space | Only a maximize done by hand triggers | Owner's choice: by hand |
+
+## 3. Scope
+
+**In, all required before the first public version**
+
+- Every normal way to maximize triggers it: maximize button, double-click on the title bar, `Win+↑`, drag to the top edge.
+- Restore or close undoes it completely.
+- A custom-drawn, Mac-style animation in and out.
+- Tray icon.
+- Settings.
+- Exclusion list: apps that never get their own desktop.
+- Start at login.
+- Update from inside the app, installed only when the user says OK.
+- README and a GitHub Pages site.
+
+**Out**
+
+- Hotkeys for moving between desktops (PowerToys or built-in `Win+Ctrl+←/→`).
+- Windows 10, and Windows 11 older than 24H2 build 26100.2605.
+- Giving a window its own desktop because it went true fullscreen (F11, games, video).
+- Changing the user's Windows settings.
+- Telemetry of any kind.
+
+**Must never happen**
+
+- A trigger the user has to learn.
+- A lost or stranded window. On any failure the window stays where it is, simply maximized.
+- Leftover empty desktops piling up day after day.
+- An update installed without the user's click, or without its signature being verified.
+- The animation, tray, settings or updater breaking the core behaviour. Each of them fails quietly and the core carries on.
+
+## 4. Core behaviour
+
+Terms: **home** is the desktop a window was on when it was maximized. **Own desktop** is the temporary one made for it. A window is **tracked** from rule 1 until rule 2, 3 or 6 ends it.
+
+1. **Maximize.** wingspan is enabled, and a window that is the foreground window, top-level, not tracked and not excluded changes from not-maximized to maximized:
+   - create its own desktop, immediately to the right of home, named after the app plus a recognisable wingspan marker
+   - move the window there
+   - go to it, with the chosen animation
+   - start tracking: window → (home, own desktop)
+2. **Restore.** A tracked window stops being maximized, is not minimized, and is not fullscreen: put it back on home, go to home with the chosen animation, remove its own desktop, stop tracking.
+3. **Close.** A tracked window is destroyed or hidden (hide-to-tray apps hide instead of closing): go to home if we were looking at its own desktop, remove that desktop, stop tracking.
+4. **Minimize.** A tracked window is minimized: do nothing.
+5. **Fullscreen.** A tracked window that covers its whole monitor counts as still maximized: do nothing. This stops a browser being thrown home when a video goes fullscreen.
+6. **Reality disagrees.** Home was deleted: use the desktop to the left instead. Own desktop was deleted, or the window was moved off it by hand: just stop tracking.
+7. **Startup.** First remove every leftover desktop carrying the wingspan marker; Windows moves any windows on them to the neighbouring desktop. Then record the current state of existing windows without acting on them.
+8. **Leaving.**
+   - **Quit from the tray:** send every tracked window home and remove every own desktop, then exit.
+   - **Crash, shutdown, sign-out:** nothing is cleaned up. Windows keeps virtual desktops across reboots, so rule 7 handles leftovers at the next start.
+
+Notes:
+
+- **By hand only.** A window that opens already maximized (the app remembered its state) does not trigger rule 1. The owner decided this.
+- **Foreground only.** A maximize the user performs always happens on the foreground window, so background windows that maximize themselves can never drag the user to another desktop.
+- **Paused** (Enabled unticked): rule 1 never fires. Windows already tracked still follow rules 2 to 6.
+- **Windows refuses a step** (for example the window belongs to a program running as administrator): undo what was done so far, stop, leave the window maximized where it is.
+- **Hidden API unreachable** (typically after a Windows feature update): write one line to the log, show it in the tray tooltip, and sit idle. Maximize then behaves as stock Windows. No crash loop, no dialogs.
+
+## 5. Animation
+
+**Goal:** entering looks like the Mac. In one continuous motion the window grows from where it was until it fills the screen, and the user ends up on its own desktop. Leaving is the reverse: it shrinks back into its old place on home. No flash, no double image, no stutter. Duration and easing are copied from a screen recording of the Mac, which the owner supplies.
+
+**Three modes, chosen in settings:**
+
+- **Mac-style** (custom-drawn). The default once the owner approves it.
+- **Windows slide.** Windows' own desktop slide. Kept only if it proves reliable in M1.
+- **Off.** Instant.
+
+**Mac-style, starting point for the builder.** This is a candidate to evaluate, not a mandate:
+
+- A borderless, click-through, always-on-top overlay window covering the window's monitor, pinned to all desktops so it stays visible across the switch.
+- Live window thumbnails from the compositor (`DwmRegisterThumbnail`) drawn on the overlay and animated frame by frame from the window's restored rectangle to the full monitor, in step with the compositor.
+- Under the overlay, do the real work with instant calls: create the desktop, move the window, switch. Take the overlay away last.
+- If thumbnails cannot look right, the next candidate is window capture plus composition visuals.
+
+**Known hard part:** wingspan only learns about a maximize after Windows has started its own maximize animation. Stopping the two from showing together is the main problem to solve.
+
+**Hard rules:**
+
+- A failure anywhere in the animation skips it and does the instant path. The overlay is always removed within about a second, whatever happens.
+- Only the window's monitor is animated. Other monitors just switch.
+- **The owner judges, from the PC.** They send screen recordings of each test build; compare them with the Mac recording frame by frame.
+
+**Windows slide, how:** `winvd` only switches instantly. Put the two desktops next to each other, send a synthetic `Win+Ctrl+→` or `Win+Ctrl+←`, and let Windows switch. Risks: it passes through key remappers such as PowerToys and depends on which keys are physically held (for example `Win` after `Win+↑`). If the target desktop is not reached within about a second, switch instantly.
+
+## 6. Tray, settings, exclusions, start at login
+
+**Settings live in the tray menu. There is no separate settings window.**
+
+| Tray item | What it does |
+|---|---|
+| wingspan vX.Y.Z | Label only |
+| Enabled | Tick to run, untick to pause |
+| Animation ▸ | Mac-style / Windows slide / Off |
+| Excluded apps ▸ | Apps wingspan has seen recently, tick to exclude. Plus "Edit list…" |
+| Start at login | Tick or untick |
+| Check for updates automatically | Tick or untick |
+| Check for updates now | |
+| Update to vX.Y.Z… | Shown only when a newer version exists |
+| Open log | |
+| Quit | Rule 8 |
+
+- **Storage:** one small, human-readable file under `%APPDATA%\wingspan\`. Changes from the menu apply at once. Hand edits are picked up without a restart.
+- **Exclusions** match the program's file name (for example `game.exe`), ignoring case. An excluded app's windows are never given their own desktop.
+- **Start at login:** asked once, on first run, with a plain yes/no. After that it is the tray tick. When it is on, wingspan runs from a stable per-user folder (it copies itself there first) and is registered under the current user's `Run` registry key. No administrator rights.
+- **One copy only:** named mutex; a second launch exits quietly.
+- **Log:** `%TEMP%\wingspan.log`, cleared on each start.
+
+## 7. Updates
+
+- **Checking** is on by default and can be turned off. It happens at start and about once a day, and contacts only this project's GitHub Releases over HTTPS. Nothing about the user or the machine is sent.
+- **When a newer version exists:** one tray notification, and the "Update to vX.Y.Z…" menu item appears. Nothing is downloaded yet.
+- **Only when the user clicks it:** download, **verify the signature against a public key built into wingspan**, swap the exe, restart. If verification fails, refuse, keep the current version, and say so.
+- **Keep the previous exe** until the new one has started successfully, and roll back if it does not.
+- **Release side:** the release workflow signs the exe with the project's signing key and also publishes a SHA-256 and a build provenance attestation. The signing key is created once by the owner and stored as a protected secret. The builder picks the smallest sound signature scheme.
+- **Testing while the repo is private:** private release downloads need a login, so the update source must be overridable for tests.
+
+A downloaded program that runs itself is the most dangerous thing wingspan does. Do not simplify the verification away.
+
+## 8. Fixed decisions (do not reopen)
+
+- **Rust, one program, no console window.**
+- **`winvd` crate** (v0.0.49 today) for everything virtual-desktop: create, name, move window, switch, reorder, remove, pin. It wraps the undocumented Windows interface and already retries when Explorer restarts.
+- **`windows` crate** for Win32, including the tray and the overlay.
+- **Few dependencies.** Each one beyond those two needs a reason written next to it in `Cargo.toml`.
+- **As small as this feature list allows.** A handful of files, each with one job: core decisions, desktops, tray and settings, animation, updates.
+- **Detection by state, not by click:** a global `SetWinEventHook` for window location-change, hide and destroy events, plus a plain message loop. Keep the last known state of each top-level window and react to changes.
+- **A pure decision function** takes (enabled?, excluded?, tracked?, gone?, displaced?, was maximized?, maximized?, minimized?, fullscreen?, foreground?) and returns one of: enter, leave, forget, nothing. "Gone" means destroyed or hidden; "displaced" means its own desktop no longer exists or the window is no longer on it. It has unit tests and no Windows imports.
+- **Tracking state in memory only.** The marker in the desktop name is the one thing about tracking that outlives the process, and Windows stores it.
+- **MIT licence.**
+
+Rejected, with reasons: an AutoHotkey script (needs AutoHotkey or two files, antivirus flags, no tests); C#/.NET with our own copies of the hidden interface tables (we would fix every Windows-update break ourselves, far larger exe); forking MaximizeToVirtualDesktop (about 122 KB of C# built around a different trigger).
+
+## 9. Tooling (owner's instructions)
+
+**Taskfile**
+
+- A `Taskfile.yml` (go-task, schema `version: '3'`) is the single entry point. Every developer and CI action is a task, and **CI calls the same tasks**, so local and CI cannot drift.
+- Follow Task's current best practices and use its newest stable features. Read taskfile.dev and the latest release notes before writing it. At minimum: a `desc` on every public task, `task` with no arguments lists them, `sources` and `generates` so repeat runs skip finished work, `preconditions` and `requires` with helpful messages for missing tools or variables, `internal` helpers, `platforms` on OS-specific tasks.
+- Tasks to provide at least: `fmt`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `site`, and `ci` (everything CI runs).
+
+**GitHub Actions**
+
+- `actionlint` and `zizmor --pedantic` run on every push and pull request, once a week on a schedule, and locally through `task lint:actions`.
+- **Both are installed fresh at their latest release on every CI run, not pinned.** A new zizmor release can therefore turn CI red with no change on our side. That is intended: the bar is zero findings on the latest version.
+- **Zero findings from both.** zizmor covers workflows and `dependabot.yml`. No ignore comments and no ignore rules without the owner's approval for that specific finding.
+- Expect to need, from the first commit: every action pinned to a full commit SHA with a version comment, `permissions: {}` at workflow level and least privilege per job, `persist-credentials: false` on checkout, no `${{ }}` expressions inside `run:` blocks (pass them through `env:`), concurrency groups, job timeouts.
+- While the repo is private, code-scanning upload may be unavailable. Run zizmor so that any finding fails the job directly.
+
+**Dependabot (mandatory)**
+
+- `cargo` **and** `github-actions` ecosystems, plus `rust-toolchain` for the pinned Rust version.
+- Weekly schedule, grouped pull requests (minor and patch together, majors on their own), an explicit `cooldown`, a commit-message prefix per ecosystem, labels.
+- Dependabot alerts and security updates switched on for the repo.
+- CI must pass on Dependabot's pull requests, so the checks cannot depend on secrets.
+- Task comes from its official setup action and Rust from a pinned `rust-toolchain.toml`, so Dependabot bumps both.
+- Follow GitHub's current Dependabot guidance; read the options reference before writing the file.
+
+## 10. Working setup
+
+- **Code is written on the owner's Mac. The Mac cannot run wingspan**, and has no Rust toolchain yet. Ask before installing tools.
+- **Target machine:** the owner's PC, Windows 11 25H2.
+- **Local checks on the Mac:** unit tests, the lint gates, and a type-check against the Windows target. CI on a Windows runner is the source of truth.
+- **CI builds the exe** on every push and uploads it as an artifact. The owner downloads it, runs it on the PC, and sends back `%TEMP%\wingspan.log`, plus a screen recording when animation is involved.
+- **Each round trip costs the owner minutes, so make each one count:** a test build exposes every candidate behind a switch, logs every event and every decision, and comes with exact steps to try.
+- **Verify before you write:** library APIs, GitHub Actions syntax, and the exact names and paths of Windows settings on 25H2.
+
+## 11. Milestones
+
+Each one ends with the owner's sign-off. Do not start the next without it.
+
+- **M0. Foundation.** Git repo, Cargo project, Taskfile, the decision function with unit tests, CI green on a Windows runner (format, clippy with warnings as errors, tests, release build, exe artifact), `actionlint` and `zizmor --pedantic` at zero findings, Dependabot. Ends with a smoke-test exe the owner runs once on the PC, proving the hidden API is reachable there.
+- **M1. Feel test.** Rules 1 to 3 end to end with instant switching, plus switches to compare:
+  - Entering with the Windows slide: any flash of the old desktop, behaviour with `Win` still held after `Win+↑`, behaviour with PowerToys remaps active.
+  - Leaving with a single "remove own desktop, falling back to home" call versus "move window, go, then remove". If the single call makes Windows move the window home and switch by itself, rules 2 and 3 are one call each.
+- **M2. Core complete.** Rules 4 to 8 and the notes under them, the log.
+- **M3. Tray and settings.** Section 6.
+- **M4. Mac-style animation.** Section 5. Expect several rounds with recordings.
+- **M5. Releases and updates.** Section 7, and a `v*` tag publishing the signed exe, SHA-256 and attestation as a GitHub Release.
+- **M6. README and GitHub Pages.** The last milestone before the first public version.
+  - **README:** what it is with a demo recording, install, how it behaves, settings, Mac-like setup tips, what the update check contacts, known limits, building from source, credits, licence.
+  - **Site:** one static page, no site generator: demo recording, download button to the latest release, setup tips, limits. Deployed by a Pages workflow that passes the same lint gates.
+  - GitHub Pages on a private repo needs a paid GitHub plan. If that is not available, build and check the site in CI while private, and turn deployment on when the repo goes public.
+
+Then, on the owner's word: the repo goes public and the first public version is tagged.
+
+## 12. Needs the owner's go-ahead, every time
+
+- Creating the GitHub repo. It is `isarns/wingspan` and starts **private**.
+- Changing repo settings: Dependabot alerts, Pages, environments, secrets.
+- Creating the signing key.
+- Any zizmor or actionlint ignore.
+- Making the repo public.
+- Pushing a `v*` tag.
+- Anything that departs from this PRD.
+
+## 13. Done means
+
+On the owner's PC, with their PowerToys remaps active:
+
+- [ ] Maximize by button, by double-click on the title bar, by `Win+↑`, by drag to top: each gives the window its own desktop right next to home.
+- [ ] Restore: window back on home at its old size, own desktop gone.
+- [ ] Close while maximized: back on home, own desktop gone.
+- [ ] Hide-to-tray app while maximized: same as close.
+- [ ] Two maximized windows at once, restored in either order: both return correctly.
+- [ ] Minimize a tracked window: nothing changes.
+- [ ] Fullscreen video in a tracked browser: browser stays on its own desktop.
+- [ ] App that opens already maximized: stays where it is.
+- [ ] Excluded app: maximizes like stock Windows.
+- [ ] Paused: maximizes like stock Windows; windows tracked earlier still return home.
+- [ ] Explorer restart: wingspan keeps working.
+- [ ] Reboot with tracked windows: no leftover desktops after the next login.
+- [ ] Quit from the tray: every tracked window is home, no own desktops remain.
+- [ ] Window running as administrator: left alone, no errors.
+- [ ] Mac-style animation in and out: the owner says it feels right. Killing wingspan mid-animation leaves no overlay stuck on screen after restart.
+- [ ] Every setting survives a restart.
+- [ ] Start at login: on, sign out, sign in, wingspan is running. Off: it is not.
+- [ ] Update: declining changes nothing; accepting installs and restarts into the new version; a tampered download is refused.
+
+In the repo:
+
+- [ ] CI green, on Dependabot pull requests too.
+- [ ] `actionlint` and `zizmor --pedantic`: zero findings, zero ignores.
+- [ ] Dependabot pull requests arriving for both Cargo and Actions.
+- [ ] A tag produces a release with the signed exe, checksum and attestation.
+- [ ] README complete; site live.
+
+## 14. README must tell the user
+
+- **Mac-like setup** (optional): taskbar and `Alt+Tab` set to "On all desktops" under Settings → System → Multitasking → Desktops; taskbar auto-hide; PowerToys Keyboard Manager remaps for the desktop keys; touchpad gesture for switching desktops.
+- **The Windows slide mode needs** Settings → Accessibility → Visual effects → Animation effects turned on.
+- **Known limits:** all monitors switch together; it stops working when Microsoft changes the hidden interface (a few times a year) until an update is installed; the exe is not code-signed for Windows, so SmartScreen warns on first run; administrator windows are skipped; restarting wingspan after a crash sends tracked windows to a neighbouring desktop.
+- **Credits:** `winvd` / VirtualDesktopAccessor, MaximizeToVirtualDesktop, MScholtes/VirtualDesktop.
+
+## 15. Left to the builder
+
+- The exact form of the name marker, and how the app name is obtained.
+- Exact event filtering, and ignoring the events caused by wingspan's own moves.
+- The settings file format.
+- The signature scheme and how the exe is swapped while running.
+- Workflow layout, toolchain setup and caching.
+
+## 16. Owner's instructions
+
+Recorded on 2026-12-06 and built into the sections above:
+
+- Taskfile with all best practices and the newest features → section 9.
+- GitHub Actions: `actionlint` plus `zizmor` pedantic, latest versions, zero alerts → section 9.
+- Dependabot is a must, for workflows and code, with best practices → section 9.
+- README and GitHub Pages as the last milestone before the public version → M6.
+- Before the first public version: custom-drawn animation, settings, tray icon, exclusion lists, updates only when the user says OK, start at login → sections 3, 5, 6, 7.
+
+> _Owner: add anything else for the builder here._
+
+## References
+
+- winvd / VirtualDesktopAccessor: https://github.com/Ciantic/VirtualDesktopAccessor
+- MaximizeToVirtualDesktop: https://github.com/shanselman/MaximizeToVirtualDesktop
+- MScholtes/VirtualDesktop: https://github.com/MScholtes/VirtualDesktop
+- Task: https://taskfile.dev
+- zizmor: https://github.com/zizmorcore/zizmor
+- actionlint: https://github.com/rhysd/actionlint
+- Dependabot options: https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
