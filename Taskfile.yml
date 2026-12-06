@@ -11,7 +11,7 @@ tasks:
   default:
     desc: List all tasks (same as task --list)
     silent: true
-    cmd: '{{.TASK_EXE}} --list'
+    cmd: '"{{.TASK_EXE}}" --list'
 
   fmt:
     desc: Format all Rust code in place
@@ -56,7 +56,7 @@ tasks:
     cmd: cargo build --release --target {{.TARGET}} --locked
 
   lint:actions:
-    desc: Lint the GitHub Actions workflows with actionlint and zizmor
+    desc: 'Lint the GitHub Actions workflows with actionlint and zizmor; zizmor''s online audits need a token: GH_TOKEN="$(gh auth token)" task lint:actions'
     preconditions:
       - sh: command -v actionlint
         msg: 'Missing actionlint: brew install actionlint'
@@ -67,7 +67,7 @@ tasks:
       - zizmor --pedantic .
 
   ci:
-    desc: 'Run what CI runs, in order: fmt:check, lint, test, check, build'
+    desc: 'Run everything the Windows build job runs, in order: fmt:check, lint, test, check, build (workflow linting is lint:actions, a separate job)'
     cmds:
       - task: fmt:check
       - task: lint
