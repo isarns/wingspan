@@ -74,3 +74,10 @@ tasks:
       - task: test
       - task: check
       - task: build
+
+  hooks:
+    desc: Install the git hooks (pre-commit and pre-push)
+    preconditions:
+      - sh: command -v pre-commit
+        msg: 'Missing pre-commit: brew install pre-commit'
+    cmd: pre-commit install --install-hooks
