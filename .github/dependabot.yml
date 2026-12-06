@@ -31,7 +31,7 @@ updates:
       interval: "weekly"
       day: "monday"
     groups:
-      all-actions:
+      minor-and-patch:
         patterns:
           - "*"
         update-types:
@@ -45,6 +45,19 @@ updates:
 
   # The Rust version pinned in rust-toolchain.toml.
   - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "build"
+      include: "scope"
+
+  # Hook repos in .pre-commit-config.yaml, pinned by SHA. Each repo gets its
+  # own pull request. This ecosystem only supports default-days in cooldown.
+  - package-ecosystem: "pre-commit"
     directory: "/"
     schedule:
       interval: "weekly"
