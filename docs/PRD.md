@@ -147,8 +147,9 @@ A downloaded program that runs itself is the most dangerous thing wingspan does.
 ## 8. Fixed decisions (do not reopen)
 
 - **Rust, one program, no console window.**
-- **`winvd` crate** (v0.0.49 today) for everything virtual-desktop: create, name, move window, switch, reorder, remove, pin. It wraps the undocumented Windows interface and already retries when Explorer restarts.
-- **`windows` crate** for Win32, including the tray and the overlay.
+- **`winvd` crate** (v0.0.49 today) for everything virtual-desktop: create, name, move window, switch, reorder, remove, pin. It wraps the undocumented Windows interface and already retries when Explorer restarts. The released 0.0.49 has no reorder call (it exists only on upstream's unreleased branch); M1 decides how to get it.
+- **`windows` crate** for Win32, including the tray and the overlay. Its version must match the one `winvd` depends on (0.58 today), so both use the same window-handle type.
+- **Static C runtime** (`+crt-static`), so the exe runs on a clean Windows install with nothing else to download.
 - **Few dependencies.** Each one beyond those two needs a reason written next to it in `Cargo.toml`.
 - **As small as this feature list allows.** A handful of files, each with one job: core decisions, desktops, tray and settings, animation, updates.
 - **Detection by state, not by click:** a global `SetWinEventHook` for window location-change, hide and destroy events, plus a plain message loop. Keep the last known state of each top-level window and react to changes.
@@ -162,30 +163,39 @@ Rejected, with reasons: an AutoHotkey script (needs AutoHotkey or two files, ant
 
 **Taskfile**
 
-- A `Taskfile.yml` (go-task, schema `version: '3'`) is the single entry point. Every developer and CI action is a task, and **CI calls the same tasks**, so local and CI cannot drift.
-- Follow Task's current best practices and use its newest stable features. Read taskfile.dev and the latest release notes before writing it. At minimum: a `desc` on every public task, `task` with no arguments lists them, `sources` and `generates` so repeat runs skip finished work, `preconditions` and `requires` with helpful messages for missing tools or variables, `internal` helpers, `platforms` on OS-specific tasks.
-- Tasks to provide at least: `fmt`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `site`, and `ci` (everything CI runs).
+- A `Taskfile.yml` (go-task, schema `version: '3'`) is a **local convenience**: every developer action is a task. It does not have to run the same things as CI.
+- Follow Task's current best practices and use its newest stable features. Read taskfile.dev and the latest release notes before changing it. At minimum: a `desc` on every public task, `task` with no arguments lists them, `sources` and `generates` so repeat runs skip finished work, `preconditions` with helpful messages for missing tools, `platforms` on OS-specific tasks, and `requires` or `internal` helpers wherever a task needs them.
+- Tasks today: `fmt`, `fmt:check`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `verify` (every local check before pushing) and `hooks`. `site` arrives in M6.
 
 **GitHub Actions**
 
+- **Workflows run the tools directly and never call Task.** Each check is its own job with its own status: format, Clippy, tests (Windows), build (Windows, uploads the exe), actionlint, zizmor.
 - `actionlint` and `zizmor --pedantic` run on every push and pull request, once a week on a schedule, and locally through `task lint:actions`.
 - **Both are installed fresh at their latest release on every CI run, not pinned.** A new zizmor release can therefore turn CI red with no change on our side. That is intended: the bar is zero findings on the latest version.
 - **Zero findings from both.** zizmor covers workflows and `dependabot.yml`. No ignore comments and no ignore rules without the owner's approval for that specific finding.
 - Expect to need, from the first commit: every action pinned to a full commit SHA with a version comment, `permissions: {}` at workflow level and least privilege per job, `persist-credentials: false` on checkout, no `${{ }}` expressions inside `run:` blocks (pass them through `env:`), concurrency groups, job timeouts.
-- While the repo is private, code-scanning upload may be unavailable. Run zizmor so that any finding fails the job directly.
+- While the repo is private, code-scanning upload may be unavailable. Run zizmor so that any finding fails the job directly. When the repo goes public, consider also uploading zizmor's results to code scanning so findings show up as alerts.
 
 **Dependabot (mandatory)**
 
-- `cargo` **and** `github-actions` ecosystems, plus `rust-toolchain` for the pinned Rust version.
-- Weekly schedule, grouped pull requests (minor and patch together, majors on their own), an explicit `cooldown`, a commit-message prefix per ecosystem, labels.
+- `cargo` **and** `github-actions` ecosystems, plus `rust-toolchain` for the pinned Rust version and `pre-commit` for the hook versions.
+- Weekly schedule, grouped pull requests (minor and patch together, majors on their own), an explicit `cooldown`, a Conventional Commits prefix per ecosystem, Dependabot's default labels.
 - Dependabot alerts and security updates switched on for the repo.
 - CI must pass on Dependabot's pull requests, so the checks cannot depend on secrets.
-- Task comes from its official setup action and Rust from a pinned `rust-toolchain.toml`, so Dependabot bumps both.
-- Follow GitHub's current Dependabot guidance; read the options reference before writing the file.
+- Rust comes from a pinned `rust-toolchain.toml`, which Dependabot bumps.
+- Follow GitHub's current Dependabot guidance; read the options reference before changing the file.
+
+**Pre-commit hooks**
+
+- The `pre-commit` framework. `task hooks` installs them.
+- On every commit: whitespace and file hygiene, valid YAML and TOML, actionlint, zizmor pedantic, Rust format check.
+- On every push: Clippy and tests.
+- Remote hooks are pinned to a commit SHA and bumped by Dependabot. Hooks call the tools directly, not Task. Never bypass them.
 
 ## 10. Working setup
 
-- **Code is written on the owner's Mac. The Mac cannot run wingspan**, and has no Rust toolchain yet. Ask before installing tools.
+- **Code is written on the owner's Mac. The Mac cannot run wingspan.** Ask before installing tools.
+- **Commits are written as the owner:** Conventional Commits, the owner's GitHub no-reply address, no tool attribution and no co-author trailers. The same goes for pull requests, reviews and everything tracked in the repo.
 - **Target machine:** the owner's PC, Windows 11 25H2.
 - **Local checks on the Mac:** unit tests, the lint gates, and a type-check against the Windows target. CI on a Windows runner is the source of truth.
 - **CI builds the exe** on every push and uploads it as an artifact. The owner downloads it, runs it on the PC, and sends back `%TEMP%\wingspan.log`, plus a screen recording when animation is involved.
@@ -196,8 +206,8 @@ Rejected, with reasons: an AutoHotkey script (needs AutoHotkey or two files, ant
 
 Each one ends with the owner's sign-off. Do not start the next without it.
 
-- **M0. Foundation.** Git repo, Cargo project, Taskfile, the decision function with unit tests, CI green on a Windows runner (format, clippy with warnings as errors, tests, release build, exe artifact), `actionlint` and `zizmor --pedantic` at zero findings, Dependabot. Ends with a smoke-test exe the owner runs once on the PC, proving the hidden API is reachable there.
-- **M1. Feel test.** Rules 1 to 3 end to end with instant switching, plus switches to compare:
+- **M0. Foundation.** Git repo, Cargo project, Taskfile, pre-commit hooks, the decision function with unit tests, CI green (format, Clippy with warnings as errors, tests and release build on a Windows runner, exe artifact), `actionlint` and `zizmor --pedantic` at zero findings, Dependabot. Ends with a smoke-test exe the owner runs once on the PC, proving the hidden API is reachable there.
+- **M1. Feel test.** First decide how to get desktop reorder (missing from the released `winvd`; rule 1's "immediately to the right of home" and the Windows slide both need it), and add a panic hook that appends to the log, because the release profile aborts on panic. Then rules 1 to 3 end to end with instant switching, plus switches to compare:
   - Entering with the Windows slide: any flash of the old desktop, behaviour with `Win` still held after `Win+↑`, behaviour with PowerToys remaps active.
   - Leaving with a single "remove own desktop, falling back to home" call versus "move window, go, then remove". If the single call makes Windows move the window home and switch by itself, rules 2 and 3 are one call each.
 - **M2. Core complete.** Rules 4 to 8 and the notes under them, the log.
@@ -276,6 +286,12 @@ Recorded on 2026-12-06 and built into the sections above:
 - Dependabot is a must, for workflows and code, with best practices → section 9.
 - README and GitHub Pages as the last milestone before the public version → M6.
 - Before the first public version: custom-drawn animation, settings, tray icon, exclusion lists, updates only when the user says OK, start at login → sections 3, 5, 6, 7.
+
+Recorded on 2026-12-07:
+
+- Workflows do not use the Taskfile. Each check is its own job. The Taskfile does not have to run the same things as CI → section 9.
+- Pre-commit hooks → section 9.
+- Commits use the GitHub no-reply address, and nothing in the repo mentions the tools used to write it → section 10.
 
 > _Owner: add anything else for the builder here._
 
