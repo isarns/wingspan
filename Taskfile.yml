@@ -50,6 +50,7 @@ tasks:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - .cargo/config.toml
     generates:
       - target/{{.TARGET}}/release/wingspan.exe
     cmd: cargo build --release --target {{.TARGET}} --locked
