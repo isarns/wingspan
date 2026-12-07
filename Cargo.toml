@@ -8,7 +8,20 @@ repository = "https://github.com/isarns/wingspan"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
-winvd = "0.0.49" # the undocumented virtual-desktop API (PRD section 8)
+# The undocumented virtual-desktop API (PRD section 8).
+# unreleased upstream: adds move_desktop (reorder), needed for 'right next to home'
+winvd = { git = "https://github.com/Ciantic/VirtualDesktopAccessor", rev = "ceb648849dcc5760a7f4ed223308ffe3de0b51c6" }
+# Win32 calls; must stay on the version winvd uses so HWND and GUID are the same types.
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 lto = true
