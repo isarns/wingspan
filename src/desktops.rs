@@ -26,15 +26,49 @@ pub struct Pair {
     pub own: GUID,
 }
 
+/// Why [`enter`] gave up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnterFailed {
+    /// The step that failed and Windows' error: `"<step>: <error>"`.
+    pub error: String,
+    /// Why undoing the steps before it failed too, if it did.
+    pub undo: Option<String>,
+}
+
 /// Labels a failed `winvd` call with the step it belongs to.
 fn step<T>(name: &str, result: winvd::Result<T>) -> Result<T, String> {
     result.map_err(|e| format!("{name}: {e:?}"))
 }
 
-/// The desktop's position now. Asks Windows by GUID every time: a
-/// `winvd::Desktop` from a listing remembers the index it had back then.
+/// The desktop's position now. `winvd` looks a GUID up in the current
+/// list every time; a `winvd::Desktop` from a listing or from
+/// `create_desktop` would remember the index it had back then.
 fn index_of(desktop: GUID) -> winvd::Result<u32> {
     winvd::get_desktop(desktop).get_index()
+}
+
+/// Every desktop, left to right.
+fn all_desktops() -> Result<Vec<GUID>, String> {
+    step(
+        "list desktops",
+        winvd::get_desktops().and_then(|all| all.iter().map(|d| d.get_id()).collect()),
+    )
+}
+
+/// Whether the desktop still exists. When Windows cannot say, it is taken
+/// to exist, so nothing is given up on by mistake.
+pub fn exists(desktop: GUID) -> bool {
+    all_desktops().map_or(true, |ids| ids.contains(&desktop))
+}
+
+/// Removes `desktop`, with `fallback` taking anything on it. A desktop that
+/// is already gone (someone else removed it) counts as removed.
+fn remove(desktop: GUID, fallback: GUID) -> Result<(), String> {
+    match winvd::remove_desktop(desktop, fallback) {
+        Ok(()) => Ok(()),
+        Err(_) if all_desktops().is_ok_and(|ids| !ids.contains(&desktop)) => Ok(()),
+        Err(e) => Err(format!("remove: {e:?}")),
+    }
 }
 
 /// Gives `hwnd` its own desktop: creates it, moves it right of the window's
@@ -42,13 +76,24 @@ fn index_of(desktop: GUID) -> winvd::Result<u32> {
 /// the window there. Does not switch to it.
 ///
 /// If any step after the create fails, the new desktop is removed again
-/// (anything on it falls back to home) and the error names the step.
-pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, String> {
+/// (anything on it falls back to home), and the error names the step.
+pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
+    let failed = |error: String, undo: Option<String>| EnterFailed { error, undo };
     let home = step(
         "find home",
         winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id()),
-    )?;
-    let own = step("create", winvd::create_desktop().and_then(|d| d.get_id()))?;
+    )
+    .map_err(|e| failed(e, None))?;
+    let created = step("create", winvd::create_desktop()).map_err(|e| failed(e, None))?;
+    let own = match step("create", created.get_id()) {
+        Ok(own) => own,
+        Err(e) => {
+            // Without its GUID the new desktop can still be removed by the
+            // handle `create_desktop` gave back.
+            let undo = winvd::remove_desktop(created, winvd::get_desktop(home)).err();
+            return Err(failed(e, undo.map(|u| format!("remove: {u:?}"))));
+        }
+    };
 
     let placed = (|| {
         let target = step("reorder", index_of(home))? + 1;
@@ -62,12 +107,7 @@ pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, String> {
 
     match placed {
         Ok(()) => Ok(Pair { home, own }),
-        Err(e) => match winvd::remove_desktop(own, home) {
-            Ok(()) => Err(e),
-            Err(undo) => Err(format!(
-                "{e}; removing the new desktop failed too: {undo:?}"
-            )),
-        },
+        Err(e) => Err(failed(e, remove(own, home).err())),
     }
 }
 
@@ -76,15 +116,24 @@ pub fn switch_to(desktop: GUID) -> Result<(), String> {
     step("switch", winvd::switch_desktop(desktop))
 }
 
-/// Takes a window's own desktop away: puts the window (if it still exists)
-/// back on home, goes to home if its own desktop is on screen, and removes
-/// its own desktop, with home taking anything left on it. If home is gone,
-/// the desktop left of the own desktop stands in for it.
+/// Takes a window's own desktop away and stops there being anything to see
+/// on it:
+///
+/// - With `Some(hwnd)` (rule 2, the window was restored): puts the window
+///   back on home and goes to home.
+/// - With `None` (rule 3, the window was closed or hidden): goes to home
+///   only if its own desktop is on screen.
+///
+/// Then removes the own desktop, with home taking anything left on it. If
+/// home is gone, the desktop left of the own desktop stands in for it. An
+/// own desktop that is already gone counts as removed.
 ///
 /// Every step is tried even if an earlier one fails (removing the own
 /// desktop moves the window home anyway); the error lists all that failed.
 pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Result<(), String> {
-    let home = landing(pair)?;
+    let ids = all_desktops()?;
+    let home = landing(pair, &ids)?;
+    let own_exists = ids.contains(&pair.own);
     let mut failed = Vec::new();
 
     if let Some(hwnd) = hwnd
@@ -96,7 +145,7 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Result<(), String> {
         "find current",
         winvd::get_current_desktop().and_then(|d| d.get_id()),
     ) {
-        Ok(current) if current == pair.own => {
+        Ok(current) if current != home && (hwnd.is_some() || current == pair.own) => {
             if let Err(e) = switch_to(home) {
                 failed.push(e);
             }
@@ -104,7 +153,7 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Result<(), String> {
         Ok(_) => {}
         Err(e) => failed.push(e),
     }
-    if let Err(e) = step("remove", winvd::remove_desktop(pair.own, home)) {
+    if own_exists && let Err(e) = remove(pair.own, home) {
         failed.push(e);
     }
 
@@ -117,11 +166,7 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Result<(), String> {
 
 /// Where a leaving window goes: home if it still exists, else the desktop
 /// left of its own desktop (or right of it, if the own desktop is first).
-fn landing(pair: &Pair) -> Result<GUID, String> {
-    let ids: Vec<GUID> = step(
-        "list desktops",
-        winvd::get_desktops().and_then(|all| all.iter().map(|d| d.get_id()).collect()),
-    )?;
+fn landing(pair: &Pair, ids: &[GUID]) -> Result<GUID, String> {
     if ids.contains(&pair.home) {
         return Ok(pair.home);
     }
