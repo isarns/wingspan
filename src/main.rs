@@ -18,7 +18,7 @@ fn run() -> u32 {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
-    use wingspan::{desktops, log};
+    use wingspan::{desktops, log, watch};
 
     // One copy only (PRD section 6). The handle stays open until the process
     // ends. Any failure, typically access denied to a copy running as
@@ -33,9 +33,23 @@ fn run() -> u32 {
 
     log::init();
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
+    // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
+    // behaves as stock Windows.
     let code = match window::run(|| match desktops::api_ok() {
-        Ok(count) => log!("ready: {count} desktops"),
-        Err(e) => log!("idle: virtual desktop API unavailable: {e}"),
+        Ok(count) => match watch::install() {
+            Ok(hooks) => {
+                log!("ready: {count} desktops");
+                Some(hooks)
+            }
+            Err(e) => {
+                log!("idle: window events unavailable: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            log!("idle: virtual desktop API unavailable: {e}");
+            None
+        }
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -66,8 +80,8 @@ mod window {
     use windows::core::w;
 
     /// Creates the window, calls `ready`, then runs the message loop until
-    /// the window gets `WM_CLOSE`.
-    pub fn run(ready: impl FnOnce()) -> Result<(), String> {
+    /// the window gets `WM_CLOSE`. What `ready` returns is kept until then.
+    pub fn run<T>(ready: impl FnOnce() -> T) -> Result<(), String> {
         // SAFETY: the class and window name are static strings; `proc`
         // matches WNDPROC.
         unsafe {
@@ -101,22 +115,33 @@ mod window {
             .map_err(|e| format!("create window: {e}"))?;
         }
 
-        ready();
+        let _kept = ready();
 
         let mut msg = MSG::default();
-        // SAFETY: `msg` outlives each call. GetMessageW returns 0 on
-        // WM_QUIT and -1 on error; both end the loop.
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-            // SAFETY: dispatches the message GetMessageW just filled in.
-            unsafe { DispatchMessageW(&msg) };
+        loop {
+            // SAFETY: `msg` outlives the call.
+            match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+                0 => return Ok(()),
+                -1 => {
+                    return Err(format!(
+                        "message loop: {}",
+                        windows::core::Error::from_win32()
+                    ));
+                }
+                // SAFETY: dispatches the message GetMessageW just filled in.
+                _ => unsafe {
+                    DispatchMessageW(&msg);
+                },
+            }
         }
-        Ok(())
     }
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
-            // Shutting down: nothing is tracked yet, so this only ends the loop.
+            // Shutting down: stop watching (tracked windows stay where they
+            // are; quitting from the tray, rule 8, comes later), end the loop.
             WM_CLOSE => {
+                wingspan::watch::shutdown();
                 // SAFETY: our own window, on its own thread.
                 let _ = unsafe { DestroyWindow(hwnd) };
                 LRESULT(0)
