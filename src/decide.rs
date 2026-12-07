@@ -17,11 +17,12 @@ pub struct Facts {
     /// if the own desktop itself no longer exists.
     pub displaced: bool,
     /// The window was maximized the last time it was neither minimized nor
-    /// fullscreen. Un-minimizing an untracked maximized window, or an
-    /// untracked maximized window leaving fullscreen, must not look like a
-    /// maximize done by hand. On first sight of a window the caller sets
-    /// this to `maximized`, so a window that opens already maximized never
-    /// counts as maximized by hand.
+    /// fullscreen (see [`was_maximized_after`]). Un-minimizing an untracked
+    /// maximized window, or an untracked maximized window leaving
+    /// fullscreen, must not look like a maximize done by hand. On first
+    /// sight of a window the caller sets this to `maximized` (for a
+    /// minimized window: whether it will come back maximized), so a window
+    /// that opens already maximized never counts as maximized by hand.
     pub was_maximized: bool,
     /// The window is maximized now.
     pub maximized: bool,
@@ -100,6 +101,42 @@ pub fn decide(facts: Facts) -> Action {
     } else {
         Action::Nothing
     }
+}
+
+/// [`Facts::was_maximized`] to remember after looking at a window: it only
+/// changes while the window is neither minimized nor fullscreen.
+pub fn was_maximized_after(
+    before: bool,
+    maximized: bool,
+    minimized: bool,
+    fullscreen: bool,
+) -> bool {
+    if minimized || fullscreen {
+        before
+    } else {
+        maximized
+    }
+}
+
+/// A rectangle on screen, in pixels; `right` and `bottom` are exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// [`Facts::fullscreen`]: the window covers its whole monitor. A maximized
+/// window with a title bar does not count even when it does (with the
+/// taskbar hidden, its frame reaches past every edge): that is plain
+/// maximized.
+pub fn is_fullscreen(window: Bounds, monitor: Bounds, maximized: bool, has_caption: bool) -> bool {
+    let covers = window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom;
+    covers && !(maximized && has_caption)
 }
 
 /// Ends the name of every desktop wingspan makes, so a later start can find
@@ -287,6 +324,85 @@ mod tests {
         ] {
             assert_eq!(decide(f), Action::Forget, "{f:?}");
         }
+    }
+
+    #[test]
+    fn was_maximized_follows_the_window_while_it_is_plain() {
+        for before in [false, true] {
+            assert!(was_maximized_after(before, true, false, false));
+            assert!(!was_maximized_after(before, false, false, false));
+        }
+    }
+
+    #[test]
+    fn was_maximized_is_kept_while_minimized_or_fullscreen() {
+        for before in [false, true] {
+            for maximized in [false, true] {
+                for (minimized, fullscreen) in [(true, false), (false, true), (true, true)] {
+                    assert_eq!(
+                        was_maximized_after(before, maximized, minimized, fullscreen),
+                        before,
+                        "{before} {maximized} {minimized} {fullscreen}"
+                    );
+                }
+            }
+        }
+    }
+
+    const MONITOR: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1024,
+        bottom: 768,
+    };
+
+    #[test]
+    fn covering_the_monitor_is_fullscreen() {
+        // A borderless video window, exactly the monitor.
+        assert!(is_fullscreen(MONITOR, MONITOR, false, false));
+        // A browser that went fullscreen from maximized: still zoomed, no title bar.
+        assert!(is_fullscreen(MONITOR, MONITOR, true, false));
+        // Bigger than the monitor counts too.
+        let bigger = Bounds {
+            left: -1,
+            top: -1,
+            right: 1025,
+            bottom: 769,
+        };
+        assert!(is_fullscreen(bigger, MONITOR, false, false));
+    }
+
+    #[test]
+    fn maximized_with_a_title_bar_is_not_fullscreen() {
+        // With the taskbar hidden, the frame reaches past every edge.
+        let frame = Bounds {
+            left: -8,
+            top: -8,
+            right: 1032,
+            bottom: 776,
+        };
+        assert!(!is_fullscreen(frame, MONITOR, true, true));
+    }
+
+    #[test]
+    fn a_window_short_of_any_edge_is_not_fullscreen() {
+        let edges: [fn(&mut Bounds); 4] = [
+            |b| b.left += 1,
+            |b| b.top += 1,
+            |b| b.right -= 1,
+            |b| b.bottom -= 1,
+        ];
+        for shrink in edges {
+            let mut window = MONITOR;
+            shrink(&mut window);
+            assert!(!is_fullscreen(window, MONITOR, false, false), "{window:?}");
+        }
+        // A maximized window above the taskbar.
+        let work_area = Bounds {
+            bottom: 720,
+            ..MONITOR
+        };
+        assert!(!is_fullscreen(work_area, MONITOR, true, true));
     }
 
     #[test]
