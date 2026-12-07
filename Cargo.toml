@@ -23,6 +23,11 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The end-to-end driver: runs the real exe in the Windows VM (see tests/e2e.rs).
+[[test]]
+name = "e2e"
+harness = false
+
 [profile.release]
 lto = true
 codegen-units = 1
