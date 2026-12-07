@@ -102,6 +102,38 @@ pub fn decide(facts: Facts) -> Action {
     }
 }
 
+/// Ends the name of every desktop wingspan makes, so a later start can find
+/// and remove leftovers (rule 7). Invisible in Task View: word joiner,
+/// zero-width space, word joiner.
+pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
+
+/// The name for a window's own desktop: the app's name, then [`MARKER`].
+pub fn own_desktop_name(app: &str) -> String {
+    format!("{app}{MARKER}")
+}
+
+/// Whether a desktop name is one wingspan gave (see [`own_desktop_name`]).
+pub fn is_own_desktop_name(name: &str) -> bool {
+    name.ends_with(MARKER)
+}
+
+/// What to call a window's app: its exe's description (as Task Manager
+/// shows it), else the exe's file name without extension, else `"Window"`.
+pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
+    if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
+        return description.to_owned();
+    }
+    let file = exe_path
+        .and_then(|path| path.rsplit(['\\', '/']).next())
+        .unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem).trim();
+    if stem.is_empty() {
+        "Window".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +286,59 @@ mod tests {
             }, // rule 6 beats rule 4
         ] {
             assert_eq!(decide(f), Action::Forget, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn own_name_ends_with_marker() {
+        let name = own_desktop_name("Notepad");
+        assert!(name.starts_with("Notepad"), "{name:?}");
+        assert!(name.ends_with(MARKER), "{name:?}");
+    }
+
+    #[test]
+    fn own_name_is_recognised() {
+        assert!(is_own_desktop_name(&own_desktop_name("x")));
+    }
+
+    #[test]
+    fn plain_names_are_not_ours() {
+        for name in ["", "Notepad", "Desktop 2", "wingspan"] {
+            assert!(!is_own_desktop_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn empty_app_still_marked() {
+        let name = own_desktop_name("");
+        assert!(name.ends_with(MARKER), "{name:?}");
+        assert!(is_own_desktop_name(&name), "{name:?}");
+    }
+
+    #[test]
+    fn app_label_prefers_the_description() {
+        assert_eq!(
+            app_label(Some(" Notepad "), Some(r"C:\Windows\notepad.exe")),
+            "Notepad"
+        );
+    }
+
+    #[test]
+    fn app_label_falls_back_to_the_file_stem() {
+        for (description, path, want) in [
+            (None, r"C:\Windows\notepad.exe", "notepad"),
+            (Some("  "), r"C:\Program Files\My App\my.app.exe", "my.app"),
+            (None, r"C:\tools\runner", "runner"),
+            (None, "/usr/bin/tool.exe", "tool"),
+        ] {
+            assert_eq!(app_label(description, Some(path)), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn app_label_has_a_last_resort() {
+        for path in [None, Some(""), Some(r"C:\dir\"), Some(r"C:\dir\.exe")] {
+            assert_eq!(app_label(None, path), "Window", "{path:?}");
         }
     }
 
