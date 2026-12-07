@@ -1,37 +1,50 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-/// One log line: the label, then the value Windows reported or why it could not.
-#[cfg(any(windows, test))]
-fn report_line<T: std::fmt::Display, E: std::fmt::Debug>(
-    label: &str,
-    value: Result<T, E>,
-) -> String {
-    match value {
-        Ok(v) => format!("{label}: {v}"),
-        Err(e) => format!("{label}: error: {e:?}"),
-    }
+//! wingspan: a background program with no window of its own. It runs a
+//! plain message loop until its hidden `wingspan` window gets `WM_CLOSE`.
+
+/// A plain return is enough: measured in the test VM, the process is gone
+/// well within a second of its last log line (`ExitProcess` and
+/// `TerminateProcess` were not needed).
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    let code = run();
+    std::process::ExitCode::from(code as u8)
 }
 
-/// Smoke test: records whether the virtual-desktop interfaces answer on this PC.
-/// Failures are swallowed; with no console, the log is the only output.
+/// Everything up to the last log line; returns the exit code.
 #[cfg(windows)]
-fn main() {
-    use std::io::Write;
+fn run() -> u32 {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::w;
+    use wingspan::{desktops, log};
 
-    let Ok(mut log) = std::fs::File::create(std::env::temp_dir().join("wingspan.log")) else {
-        return;
+    // One copy only (PRD section 6). The handle stays open until the process
+    // ends. Any failure, typically access denied to a copy running as
+    // administrator, also means another copy exists. Checked before the log
+    // is opened, so a second copy leaves the first one's log alone.
+    // SAFETY: plain call with a static name.
+    let mutex = unsafe { CreateMutexW(None, false, w!(r"Local\wingspan-single-instance")) };
+    // SAFETY: reads this thread's last error, set by the call above.
+    if mutex.is_err() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return 0;
+    }
+
+    log::init();
+    log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
+    let code = match window::run(|| match desktops::api_ok() {
+        Ok(count) => log!("ready: {count} desktops"),
+        Err(e) => log!("idle: virtual desktop API unavailable: {e}"),
+    }) {
+        Ok(()) => 0,
+        Err(e) => {
+            log!("error: {e}");
+            1
+        }
     };
-    // Unbuffered on purpose: each line is on disk before the next winvd call, even if winvd crashes.
-    let _ = writeln!(log, "wingspan {} started", env!("CARGO_PKG_VERSION"));
-    let count = winvd::get_desktop_count();
-    let _ = writeln!(log, "{}", report_line("desktops", count));
-    let current = winvd::get_current_desktop();
-    let index = current.clone().and_then(|desktop| desktop.get_index());
-    let _ = writeln!(log, "{}", report_line("current index", index));
-    let name = current.and_then(|desktop| desktop.get_name());
-    let _ = writeln!(log, "{}", report_line("current name", name));
-    let listed = winvd::get_desktops().map(|desktops| desktops.len());
-    let _ = writeln!(log, "{}", report_line("listed", listed));
+    log!("quit");
+    code
 }
 
 #[cfg(not(windows))]
@@ -40,20 +53,81 @@ fn main() {
     std::process::exit(1);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The hidden message-only window and the message loop.
+#[cfg(windows)]
+mod window {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    };
+    use windows::core::w;
 
-    #[test]
-    fn report_line_reports_value() {
-        assert_eq!(report_line("desktops", Ok::<u32, ()>(3)), "desktops: 3");
+    /// Creates the window, calls `ready`, then runs the message loop until
+    /// the window gets `WM_CLOSE`.
+    pub fn run(ready: impl FnOnce()) -> Result<(), String> {
+        // SAFETY: the class and window name are static strings; `proc`
+        // matches WNDPROC.
+        unsafe {
+            let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("wingspan"),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(format!(
+                    "register window class: {}",
+                    windows::core::Error::from_win32()
+                ));
+            }
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("wingspan"),
+                w!("wingspan"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                instance,
+                None,
+            )
+            .map_err(|e| format!("create window: {e}"))?;
+        }
+
+        ready();
+
+        let mut msg = MSG::default();
+        // SAFETY: `msg` outlives each call. GetMessageW returns 0 on
+        // WM_QUIT and -1 on error; both end the loop.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            // SAFETY: dispatches the message GetMessageW just filled in.
+            unsafe { DispatchMessageW(&msg) };
+        }
+        Ok(())
     }
 
-    #[test]
-    fn report_line_reports_errors() {
-        assert_eq!(
-            report_line("desktops", Err::<u32, _>("ClassNotRegistered")),
-            "desktops: error: \"ClassNotRegistered\""
-        );
+    extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            // Shutting down: nothing is tracked yet, so this only ends the loop.
+            WM_CLOSE => {
+                // SAFETY: our own window, on its own thread.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: plain call on the window's thread.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: default handling for every other message.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
     }
 }
