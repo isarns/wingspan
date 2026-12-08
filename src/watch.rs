@@ -267,6 +267,8 @@ fn enter(hwnd: HWND) -> Option<Pair> {
             return None;
         }
     };
+    // The focus budget starts when Windows reports the switch: `switch_to`
+    // returns once the own desktop is on screen (or after its wait).
     let focused = desktops::switch_to(pair.own, slide).and_then(|()| focus(hwnd, Instant::now()));
     let focused = match focused {
         Ok(focused) => focused,
@@ -311,6 +313,7 @@ fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
     let switches = STATE.with_borrow(|s| s.switches);
     let slide = switches.switch == Switch::Slide;
     let mut focused = None;
+    // Runs once Windows reports home on screen; the focus budget starts then.
     let switched = || {
         if !gone {
             focused = Some(focus(hwnd, Instant::now()));

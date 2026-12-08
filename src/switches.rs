@@ -304,6 +304,18 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_is_not_text_is_ignored_and_said_so() {
+        // What the program passes on for a variable that is not valid
+        // text: the value with its bad parts replaced.
+        let (switches, ignored) = Switches::read(env(&[("WINGSPAN_SWITCH", "sl\u{FFFD}de")]));
+        assert_eq!(switches, Switches::default());
+        assert_eq!(
+            ignored,
+            ["ignored WINGSPAN_SWITCH=\"sl\u{FFFD}de\": want instant or slide"]
+        );
+    }
+
+    #[test]
     fn only_a_next_desktop_is_a_neighbour() {
         let order = ['a', 'b', 'c', 'd'];
         assert_eq!(neighbour(&order, &'b', &'c'), Some(Direction::Right));
