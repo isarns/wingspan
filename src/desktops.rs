@@ -12,7 +12,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 use windows::core::{GUID, HSTRING, PWSTR};
 
 use crate::decide;
@@ -116,51 +116,71 @@ pub fn switch_to(desktop: GUID) -> Result<(), String> {
     step("switch", winvd::switch_desktop(desktop))
 }
 
-/// Takes a window's own desktop away and stops there being anything to see
-/// on it:
-///
-/// - With `Some(hwnd)` (rule 2, the window was restored): puts the window
-///   back on home and goes to home.
-/// - With `None` (rule 3, the window was closed or hidden): goes to home
-///   only if its own desktop is on screen.
-///
-/// Then removes the own desktop, with home taking anything left on it. If
-/// home is gone, the desktop left of the own desktop stands in for it. An
-/// own desktop that is already gone counts as removed.
+/// What [`leave`] found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// The own desktop was on screen, so [`leave`] went home.
+    pub was_on_screen: bool,
+    /// Every step that failed, as `"<step>: <error>"`.
+    pub failed: Vec<String>,
+}
+
+/// Takes a window's own desktop away: puts the window (`Some`, when it
+/// still exists) back on home, goes to home only if the own desktop is on
+/// screen (a user looking at any other desktop stays there), and removes
+/// the own desktop, with home taking anything left on it. If home is gone,
+/// the desktop left of the own desktop stands in for it. An own desktop
+/// that is already gone counts as removed.
 ///
 /// Every step is tried even if an earlier one fails (removing the own
-/// desktop moves the window home anyway); the error lists all that failed.
-pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Result<(), String> {
-    let ids = all_desktops()?;
-    let home = landing(pair, &ids)?;
-    let own_exists = ids.contains(&pair.own);
+/// desktop moves the window home anyway). If the desktop list cannot be
+/// read, it goes on as if home and the own desktop both still exist.
+pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Left {
     let mut failed = Vec::new();
+    let (home, own_exists) = match all_desktops() {
+        Ok(ids) => match landing(pair, &ids) {
+            Ok(home) => (home, ids.contains(&pair.own)),
+            Err(e) => {
+                // Home and the own desktop are both gone: nothing to undo.
+                failed.push(e);
+                return Left {
+                    was_on_screen: false,
+                    failed,
+                };
+            }
+        },
+        Err(e) => {
+            failed.push(e);
+            (pair.home, true)
+        }
+    };
 
     if let Some(hwnd) = hwnd
         && let Err(e) = step("move window", winvd::move_window_to_desktop(home, &hwnd))
+        // SAFETY: plain query. A window that closed meanwhile needs no moving.
+        && unsafe { IsWindow(hwnd) }.as_bool()
     {
         failed.push(e);
     }
-    match step(
+    let was_on_screen = match step(
         "find current",
         winvd::get_current_desktop().and_then(|d| d.get_id()),
     ) {
-        Ok(current) if current != home && (hwnd.is_some() || current == pair.own) => {
-            if let Err(e) = switch_to(home) {
-                failed.push(e);
-            }
+        Ok(current) => current == pair.own,
+        Err(e) => {
+            failed.push(e);
+            false
         }
-        Ok(_) => {}
-        Err(e) => failed.push(e),
+    };
+    if was_on_screen && let Err(e) = switch_to(home) {
+        failed.push(e);
     }
     if own_exists && let Err(e) = remove(pair.own, home) {
         failed.push(e);
     }
-
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(failed.join("; "))
+    Left {
+        was_on_screen,
+        failed,
     }
 }
 
