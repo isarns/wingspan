@@ -26,7 +26,7 @@ use crate::windows::*;
 /// VM; a new exe's first start, and its first window, are slow.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after an enter the own desktop may take to reach its place
-/// (with `WINGSPAN_REORDER=late`, a second after the enter).
+/// (the late reorder runs a second after the enter).
 pub const REORDER_WAIT: Duration = Duration::from_secs(3);
 /// How long anything else may take before the driver gives up on it.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -107,10 +107,17 @@ pub fn settles(mut check: impl FnMut() -> Result<(), String>) -> Result<(), Stri
     holds(OBSERVE, check)
 }
 
+/// The log of the wingspan the current scenario started (see
+/// [`app_log`]) as it is now; empty if it started none.
+pub fn log_text() -> String {
+    app_log()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
 /// The app's log, one message per line, timestamps removed.
 pub fn log_lines() -> Vec<String> {
-    fs::read_to_string(wingspan::log::path())
-        .unwrap_or_default()
+    log_text()
         .lines()
         .map(|line| {
             let line = line.trim_start();
@@ -147,35 +154,18 @@ pub fn log_goes_quiet() -> Result<Duration, String> {
 /// When (ms after wingspan started, as its log says) it logged the first
 /// line starting with `verb` about the window logged as `id`.
 pub fn logged_at(verb: &str, id: &str) -> Option<u64> {
-    fs::read_to_string(wingspan::log::path())
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
-            let (ms, msg) = line.trim_start().split_once(' ')?;
-            let mut words = msg.split(' ');
-            (words.next() == Some(verb) && words.any(|w| w == id))
-                .then(|| ms.parse().ok())
-                .flatten()
-        })
-}
-
-/// How the running wingspan places a window's own desktop: the
-/// `reorder=` value of its `switches:` line (`now`, `late` or `off`).
-pub fn reorder_mode() -> String {
-    wait_for(TIMEOUT, || {
-        log_lines()
-            .iter()
-            .find_map(|l| l.strip_prefix("switches: "))
-            .and_then(|l| l.split(' ').find_map(|t| t.strip_prefix("reorder=")))
-            .map(str::to_owned)
-            .ok_or_else(|| "no reorder= in a switches: line".to_owned())
+    log_text().lines().find_map(|line| {
+        let (ms, msg) = line.trim_start().split_once(' ')?;
+        let mut words = msg.split(' ');
+        (words.next() == Some(verb) && words.any(|w| w == id))
+            .then(|| ms.parse().ok())
+            .flatten()
     })
-    .unwrap_or_else(|e| panic!("reorder mode: {e}"))
 }
 
 /// The last `n` lines of the app's log as written, timestamps included.
 pub fn log_tail(n: usize) -> Vec<String> {
-    let text = fs::read_to_string(wingspan::log::path()).unwrap_or_default();
+    let text = log_text();
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..]
         .iter()
@@ -183,8 +173,8 @@ pub fn log_tail(n: usize) -> Vec<String> {
         .collect()
 }
 
-/// What wingspan should call the test windows' app: this exe has no
-/// version resource, so its file name without the extension.
+/// What wingspan should call the app of the test windows this exe hosts:
+/// it has no version resource, so its file name without the extension.
 pub fn test_app_name() -> String {
     std::env::current_exe()
         .ok()
@@ -479,26 +469,26 @@ impl Start {
     }
 }
 
-/// Where the running wingspan puts a new own desktop, given the desktops
-/// just before the enter: right of `home` (reorder `now` or `late`), or at
-/// the end of the row, where Windows creates it (`off`).
+/// Where wingspan puts a new own desktop, given the desktops just before
+/// the enter: right of `home` (Windows makes it at the end of the row; the
+/// late reorder moves it a second later).
 pub fn own_desktop_place(before: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
     let mut want = before.to_vec();
     match want.iter().position(|&d| d == home) {
-        Some(home_at) if reorder_mode() != "off" => want.insert(home_at + 1, own),
-        _ => want.push(own),
+        Some(home_at) => want.insert(home_at + 1, own),
+        None => want.push(own),
     }
     want
 }
 
 /// Waits for `w` to have its own desktop: one new desktop, named after the
 /// app, on screen, holding `w` maximized and focused. Then waits (up to
-/// [`REORDER_WAIT`]) for that desktop to reach its place (see
-/// [`own_desktop_place`]; with the late reorder it moves there a second
-/// later) with the window and the user still on it, and checks the focus
-/// stays on `w`. `before` lists the desktops just before the maximize.
+/// [`REORDER_WAIT`]) for that desktop to reach its place right of home
+/// (see [`own_desktop_place`]) with the window and the user still on it,
+/// and checks the focus stays on `w`. `before` lists the desktops just
+/// before the maximize.
 pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, String> {
-    let name = own_desktop_name(&test_app_name());
+    let name = own_desktop_name(w.app());
     let own = wait_for(TIMEOUT, || {
         ensure!(w.is_maximized(), "the window is not maximized");
         let now = desktops();
@@ -533,11 +523,10 @@ pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, Stri
         let now = desktops();
         ensure!(
             now == want,
-            "desktops {}, want {} (home {:08X}, reorder={})",
+            "desktops {}, want {} (home {:08X})",
             order(&now),
             order(&want),
-            home.data1,
-            reorder_mode()
+            home.data1
         );
         ensure!(
             desktop_of(w.hwnd()) == Some(own),
