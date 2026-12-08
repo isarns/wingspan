@@ -1,10 +1,6 @@
-//! The scenarios for the switches M1 compares: Windows' own slide
-//! (`WINGSPAN_SWITCH=slide`), leaving with one call
-//! (`WINGSPAN_LEAVE=remove`) and when the own desktop is moved next to
-//! home (`WINGSPAN_REORDER`), plus what both leave modes must do alike.
-//!
-//! A scenario that checks which way a switch went sets every switch that
-//! decides it, so it holds whatever `--env` sets for the others.
+//! The scenarios for how wingspan switches desktops, with Windows' own
+//! slide (`animation = slide` in the settings file), and for where the late
+//! reorder puts a window's own desktop.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,13 +19,11 @@ use crate::input::*;
 use crate::scenarios_core::*;
 use crate::windows::*;
 
-const SLIDE: (&str, &str) = ("WINGSPAN_SWITCH", "slide");
-const STEPS: (&str, &str) = ("WINGSPAN_LEAVE", "steps");
-const REMOVE: (&str, &str) = ("WINGSPAN_LEAVE", "remove");
-const LATE: (&str, &str) = ("WINGSPAN_REORDER", "late");
+/// A settings file that turns Windows' slide on.
+pub const SLIDE: &str = "animation = slide\n";
 
 /// The last `switch` line wingspan logged for a switch to `to`.
-fn switch_line(to: GUID) -> Option<String> {
+pub fn switch_line(to: GUID) -> Option<String> {
     let start = format!("switch to={to:?} ");
     log_lines()
         .into_iter()
@@ -38,15 +32,15 @@ fn switch_line(to: GUID) -> Option<String> {
 }
 
 /// The value of `name=` in a log line.
-fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+pub fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let prefix = format!("{name}=");
     line.split(' ')
         .find_map(|t| t.strip_prefix(prefix.as_str()))
 }
 
 /// Waits for wingspan's line about its switch to `to`, and checks it went
-/// by `path` (`slide`, `instant` or `remove`). Returns the line.
-fn switched_by(to: GUID, path: &str) -> Result<String, String> {
+/// by `path` (`slide` or `instant`). Returns the line.
+pub fn switched_by(to: GUID, path: &str) -> Result<String, String> {
     let line = wait_for(TIMEOUT, || {
         switch_line(to).ok_or_else(|| format!("no switch line for {:08X}", to.data1))
     })?;
@@ -58,7 +52,7 @@ fn switched_by(to: GUID, path: &str) -> Result<String, String> {
 }
 
 /// How long the switch in `line` took, as wingspan logged it.
-fn took(line: &str) -> String {
+pub fn took(line: &str) -> String {
     field(line, "ms").map_or_else(|| "?".to_owned(), |ms| format!("{ms} ms"))
 }
 
@@ -66,13 +60,13 @@ fn took(line: &str) -> String {
 /// Windows reports the new desktop as current when its slide starts, and
 /// in the test VM the slide then plays for about 1.5 s (measured). A
 /// restore during it is `slide_leave_during_slide_stays_home`.
-const SLIDE_PLAYS: Duration = Duration::from_millis(2500);
+pub const SLIDE_PLAYS: Duration = Duration::from_millis(2500);
 
-/// With the slide on (and the leave by steps, which can slide), entering
-/// and leaving both slide (the own desktop is right of home), arrive, and
-/// end as with the instant switch.
+/// With the slide on, entering and leaving both slide (home is the only
+/// desktop, so the own desktop is made right of it), arrive, and end as
+/// with the instant switch.
 pub fn slide_enter_arrives(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[SLIDE, STEPS]);
+    let _app = App::start_with(&ctx.app, Some(SLIDE));
     let s = Start::now();
     let w = TestWindow::open("e2e slide");
     maximize_by_api(&w);
@@ -90,11 +84,11 @@ pub fn slide_enter_arrives(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// With the slide on (and the leave by steps), Win+Up with Win still held
-/// for half a second: the slide uses the held Win, arrives, and letting go
-/// of Win opens no Start menu.
+/// With the slide on, Win+Up with Win still held for half a second: the
+/// slide uses the held Win, arrives, and letting go of Win opens no Start
+/// menu.
 pub fn slide_with_win_held_arrives(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[SLIDE, STEPS]);
+    let _app = App::start_with(&ctx.app, Some(SLIDE));
     let s = Start::now();
     let w = TestWindow::open("e2e slide win held");
     let seen = ForegroundLog::start();
@@ -136,7 +130,7 @@ pub fn slide_with_modifiers_held_arrives(ctx: &Ctx) -> Result<(), String> {
         (VK_LSHIFT, "Shift"),
         (VK_LMENU, "Alt"),
     ];
-    let _app = App::start_with(&ctx.app, &[SLIDE]);
+    let _app = App::start_with(&ctx.app, Some(SLIDE));
     let s = Start::now();
     let mut notes = Vec::new();
     for (vk, name) in HELD {
@@ -165,8 +159,8 @@ pub fn slide_with_modifiers_held_arrives(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// With the slide on (and the leave by steps), the window is restored
-/// right after the enter is seen, about 0.3 to 0.6 s after Windows started
+/// With the slide on, the window is restored right after the enter is
+/// seen, about 0.3 to 0.6 s after Windows started
 /// the slide, which in this VM plays for about 1.5 s; there is a desktop
 /// left of home. Checked: the leave asked for the slide (it went by the
 /// slide, or instantly after the slide did not arrive in time, which the
@@ -175,7 +169,7 @@ pub fn slide_with_modifiers_held_arrives(ctx: &Ctx) -> Result<(), String> {
 /// home. Which of the two ways ran is noted; the scenario cannot force
 /// the late one.
 pub fn slide_leave_during_slide_stays_home(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[SLIDE, STEPS]);
+    let _app = App::start_with(&ctx.app, Some(SLIDE));
     let home = winvd::create_desktop()
         .and_then(|d| d.get_id())
         .map_err(|e| format!("create a desktop: {e:?}"))?;
@@ -201,14 +195,13 @@ pub fn slide_leave_during_slide_stays_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// With the slide on (and the leave by steps), a window whose home is not
-/// next to its own desktop (another window's own desktop is in between)
-/// goes home instantly. A and B are maximized from one home; which own
-/// desktop ends two away from home depends on the reorder mode ([home,
-/// B's, A's], or with the reorder off [home, A's, B's]), and that one's
-/// window is restored while the user looks at it.
+/// With the slide on, a window whose home is not next to its own desktop
+/// (another window's own desktop is in between) goes home instantly. A and
+/// B are maximized from one home, which ends [home, B's, A's]; the window
+/// of the own desktop two away from home is restored while the user looks
+/// at it.
 pub fn slide_falls_back_when_not_adjacent(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[SLIDE, STEPS]);
+    let _app = App::start_with(&ctx.app, Some(SLIDE));
     let s = Start::now();
     let home = s.home;
     let a = TestWindow::open("e2e A");
@@ -293,11 +286,10 @@ fn landed(
 /// its own desktop is there too: both end on home, home on screen, the own
 /// desktop gone. Which of the two has the focus afterwards is reported,
 /// not required: as it removes the own desktop, Windows may activate the
-/// other window it moves home (measured, in both leave modes), and
-/// wingspan does not ask for the focus again after its moment has passed.
-/// With `path`, the switch home must have gone that way.
-fn restore_with_a_guest(ctx: &Ctx, env: &[(&str, &str)], path: Option<&str>) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, env);
+/// other window it moves home (measured), and wingspan does not ask for
+/// the focus again after its moment has passed.
+pub fn other_window_on_own_desktop_goes_home(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let a = TestWindow::open("e2e A");
     let normal = a.rect();
@@ -317,66 +309,12 @@ fn restore_with_a_guest(ctx: &Ctx, env: &[(&str, &str)], path: Option<&str>) -> 
     } else {
         foreground_text()
     };
-    let line = match path {
-        Some(path) => switched_by(s.home, path)?,
-        None => switch_line(s.home).unwrap_or_default(),
-    };
+    let line = switch_line(s.home).unwrap_or_default();
     let left = logged("leave", &log_id(&a)).pop().unwrap_or_default();
     note(format!(
         "home in {} ms, focus on {focused}; {line}; {left}",
         took.as_millis()
     ));
-    finish(&s)
-}
-
-/// See [`restore_with_a_guest`]; with whatever switches `--env` sets.
-pub fn other_window_on_own_desktop_goes_home(ctx: &Ctx) -> Result<(), String> {
-    restore_with_a_guest(ctx, &[], None)
-}
-
-/// With the one-call leave: removing the own desktop takes the window
-/// (and another window the user put there) home, and the user along.
-pub fn leave_by_remove_returns_home(ctx: &Ctx) -> Result<(), String> {
-    restore_with_a_guest(ctx, &[REMOVE], Some("remove"))
-}
-
-/// With the one-call leave, the user put another desktop between home and
-/// the own desktop: the window still lands on home, not on the desktop
-/// next to its own, and the user is taken there.
-pub fn leave_by_remove_non_adjacent_home(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[REMOVE]);
-    let s = Start::now();
-    let w = TestWindow::open("e2e reordered");
-    maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
-    if reorder_mode() == "late" {
-        // The late reorder runs a second after the enter, and would put
-        // the own desktop back next to home. With nothing to move it logs
-        // nothing, so there is nothing to wait for but the time.
-        thread::sleep(REORDER_DELAY + Duration::from_millis(500));
-    }
-    let between = winvd::create_desktop()
-        .and_then(|d| d.get_id())
-        .map_err(|e| format!("create a desktop: {e:?}"))?;
-    let at = winvd::get_desktop(s.home)
-        .get_index()
-        .map_err(|e| format!("index of home: {e:?}"))?
-        + 1;
-    winvd::move_desktop(between, at).map_err(|e| format!("reorder: {e:?}"))?;
-    let reordered = inserted_after(&inserted_after(&s.desktops, s.home, own), s.home, between);
-    ensure!(
-        desktops() == reordered,
-        "set-up: desktops {}, want {}",
-        order(&desktops()),
-        order(&reordered)
-    );
-    ensure!(current() == own, "set-up: the own desktop is not on screen");
-
-    restore_by_api(&w);
-    let left = inserted_after(&s.desktops, s.home, between);
-    back_home(&w, s.home, &left, None)?;
-    note(switched_by(s.home, "remove")?);
-    winvd::remove_desktop(between, s.home).map_err(|e| format!("remove: {e:?}"))?;
     finish(&s)
 }
 
@@ -435,13 +373,13 @@ fn reorder_lines() -> Vec<String> {
         .collect()
 }
 
-/// With the late reorder, a window is restored as soon as its enter is
-/// logged, while its own desktop is still at the end of the row (home is
-/// not the last desktop, so it needed the reorder): it goes home before
-/// the reorder's moment, and the reorder never runs: no reorder line, no
-/// failure logged, nothing left over.
+/// A window is restored as soon as its enter is logged, while its own
+/// desktop is still at the end of the row (home is not the last desktop,
+/// so it needed the late reorder): it goes home before the reorder's
+/// moment, and the reorder never runs: no reorder line, no failure
+/// logged, nothing left over.
 pub fn reorder_is_skipped_after_quick_leave(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[LATE]);
+    let _app = App::start(&ctx.app);
     let home = current();
     let right = winvd::create_desktop()
         .and_then(|d| d.get_id())
@@ -492,12 +430,12 @@ pub fn reorder_is_skipped_after_quick_leave(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// With the late reorder, A then B are maximized from the same home: B's
-/// desktop is made at the end of the row ([home, A's, B's] when B's enter
-/// is logged), and within 3 s one logged move makes it [home, B's, A's],
-/// with the user still on B's desktop and B focused, and A untouched.
+/// A then B are maximized from the same home: B's desktop is made at the
+/// end of the row ([home, A's, B's] when B's enter is logged), and within
+/// 3 s the late reorder's one logged move makes it [home, B's, A's], with
+/// the user still on B's desktop and B focused, and A untouched.
 pub fn late_reorder_places_two_windows(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[LATE]);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let home = s.home;
     let a = TestWindow::open("e2e A");
@@ -550,7 +488,7 @@ pub fn late_reorder_places_two_windows(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// With the late reorder, an own desktop a pass placed is never moved
+/// An own desktop a pass of the late reorder placed is never moved
 /// again. With another desktop right of home, A is maximized and its pass
 /// moves A's desktop next to home: [home, A's, other]. The user (the
 /// driver) then moves A's desktop to the end, [home, other, A's], and B
@@ -558,7 +496,7 @@ pub fn late_reorder_places_two_windows(ctx: &Ctx) -> Result<(), String> {
 /// exactly [home, B's, other, A's], and the log has no move of A's
 /// desktop after the first pass.
 pub fn late_reorder_leaves_placed_desktops_alone(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[LATE]);
+    let _app = App::start(&ctx.app);
     let home = current();
     let other = winvd::create_desktop()
         .and_then(|d| d.get_id())

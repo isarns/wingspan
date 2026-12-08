@@ -1,0 +1,751 @@
+//! The scenarios for rules 4 to 6, for a window that opens maximized, and
+//! for the settings file: pause, exclusions, the animation, reloads.
+
+use std::fs::File;
+use std::thread;
+use std::time::Duration;
+
+use windows::core::GUID;
+use wingspan::decide::OPEN_GRACE;
+
+use crate::checks::*;
+use crate::driver::*;
+use crate::scenarios_core::*;
+use crate::scenarios_switches::*;
+use crate::windows::*;
+
+/// The file name the exclusion scenarios give a copy of the driver.
+const EXCLUDED_EXE: &str = "Excluded App.EXE";
+
+/// Checks, for [`OBSERVE`], that wingspan leaves `w` alone: the desktops
+/// as at the start, `w` on home, and no enter line for `w` beyond the
+/// `enters_before` it had before the maximize.
+fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
+    let id = log_id(w);
+    holds(OBSERVE, || {
+        at_start(s)?;
+        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        let enters = logged("enter", &id);
+        ensure!(
+            enters.len() == enters_before,
+            "wingspan entered: {:?}",
+            &enters[enters_before.min(enters.len())..]
+        );
+        Ok(())
+    })
+}
+
+/// `w` (on home) restored if it is maximized, then maximized in the
+/// foreground: it gets its own desktop, and restored it goes home. Shows
+/// that wingspan does look after `w`, so a "left alone" before it was not
+/// for some other reason.
+fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
+    if w.is_maximized() {
+        restore_by_api(w);
+        ensure!(
+            wait_until(TIMEOUT, || !w.is_maximized()),
+            "the window did not restore"
+        );
+        // wingspan logs nothing when it sees an untracked window restored.
+        thread::sleep(OPEN_WAIT);
+    }
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    maximize_by_api(w);
+    entered(w, s.home, &s.desktops).map_err(|e| format!("maximized by hand later: {e}"))?;
+    restore_by_api(w);
+    back_home(w, s.home, &s.desktops, None).map_err(|e| format!("restored later: {e}"))
+}
+
+/// `w` is still tracked on `own`: the desktops are those at the start
+/// plus `own` right of home, `w` and the user are on `own`, and wingspan
+/// has not let go of `w`.
+fn still_tracked(s: &Start, w: &TestWindow, own: GUID) -> Result<(), String> {
+    let want = inserted_after(&s.desktops, s.home, own);
+    let now = desktops();
+    ensure!(
+        now == want,
+        "desktops {}, want {}",
+        order(&now),
+        order(&want)
+    );
+    ensure!(
+        desktop_of(w.hwnd()) == Some(own),
+        "the window left its own desktop"
+    );
+    ensure!(current() == own, "its own desktop left the screen");
+    let id = log_id(w);
+    let let_go: Vec<String> = ["leave", "forget"]
+        .iter()
+        .flat_map(|verb| logged(verb, &id))
+        .collect();
+    ensure!(
+        let_go.is_empty(),
+        "wingspan let go of the window: {let_go:?}"
+    );
+    Ok(())
+}
+
+/// Creates a desktop (at the end of the row).
+fn new_desktop() -> Result<GUID, String> {
+    winvd::create_desktop()
+        .and_then(|d| d.get_id())
+        .map_err(|e| format!("create a desktop: {e:?}"))
+}
+
+/// Waits for a `forget` line for `w`.
+fn forgotten(w: &TestWindow) -> Result<String, String> {
+    let id = log_id(w);
+    wait_for(TIMEOUT, || {
+        logged("forget", &id)
+            .pop()
+            .ok_or_else(|| format!("no forget line for {id}"))
+    })
+}
+
+// ------------------------------------------------------------- rules 4-6
+
+/// Rule 4: a tracked window is minimized: wingspan does nothing while it
+/// stays minimized; back from minimized, it is still on its own desktop
+/// with the user there; restored, it goes home as usual.
+pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e minimize");
+    maximize_by_api(&w);
+    let own = entered(&w, s.home, &s.desktops)?;
+    w.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || w.is_minimized()),
+        "set-up: the window did not minimize"
+    );
+    holds(OBSERVE, || still_tracked(&s, &w, own)).map_err(|e| format!("while minimized: {e}"))?;
+    w.restore();
+    ensure!(
+        wait_until(TIMEOUT, || !w.is_minimized() && w.is_maximized()),
+        "set-up: the window did not come back maximized"
+    );
+    holds(OBSERVE, || still_tracked(&s, &w, own))
+        .map_err(|e| format!("back from minimized: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// Rule 5: a tracked window goes fullscreen (F11: no caption, exactly the
+/// monitor, still maximized) and back: it never leaves its own desktop;
+/// restored afterwards, it goes home.
+pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open_helper(
+        "e2e fullscreen",
+        &Helper {
+            flags: &["--fullscreen-toggle"],
+            ..Helper::default()
+        },
+    );
+    maximize_by_api(&w);
+    let own = entered(&w, s.home, &s.desktops)?;
+    w.press_f11();
+    ensure!(
+        wait_until(TIMEOUT, || w.is_fullscreen()),
+        "set-up: the window did not go fullscreen (at {:?}, monitor {:?})",
+        w.rect(),
+        w.monitor()
+    );
+    holds(OBSERVE, || still_tracked(&s, &w, own)).map_err(|e| format!("while fullscreen: {e}"))?;
+    w.press_f11();
+    ensure!(
+        wait_until(TIMEOUT, || !w.is_fullscreen() && w.is_maximized()),
+        "set-up: the window did not come back maximized"
+    );
+    holds(OBSERVE, || still_tracked(&s, &w, own))
+        .map_err(|e| format!("back from fullscreen: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// A window that is not tracked goes fullscreen, and Windows reports it
+/// maximized as well (a popup maximized over the whole monitor): it is left
+/// alone, as fullscreen is out of scope (PRD section 3). Back to normal
+/// and then maximized by hand, it enters as usual.
+pub fn fullscreen_alone_does_not_enter(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open_helper(
+        "e2e fullscreen alone",
+        &Helper {
+            flags: &["--fullscreen-toggle"],
+            ..Helper::default()
+        },
+    );
+    w.press_f11();
+    ensure!(
+        wait_until(TIMEOUT, || w.is_fullscreen() && w.is_maximized()),
+        "set-up: the window is not fullscreen and maximized (at {:?}, monitor {:?}, maximized {})",
+        w.rect(),
+        w.monitor(),
+        w.is_maximized()
+    );
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in the foreground (foreground: {})",
+        foreground_text()
+    );
+    left_alone(&s, &w, 0)?;
+    w.press_f11();
+    ensure!(
+        wait_until(TIMEOUT, || !w.is_fullscreen() && !w.is_maximized()),
+        "set-up: the window did not come back from fullscreen"
+    );
+    thread::sleep(OPEN_WAIT);
+    still_enters(&s, &w)?;
+    finish(&s)
+}
+
+/// Rule 6: the user deletes the own desktop while looking at it, with
+/// another desktop as the fallback (Windows takes the user and the window
+/// there): wingspan forgets the window. Its restore then moves nothing:
+/// no desktop switch, no desktop removed, and the log says `forget`.
+pub fn own_deleted_forgets(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let home = current();
+    let other = new_desktop()?;
+    let s = Start::now();
+    ensure!(
+        s.home == home && s.desktops == [home, other],
+        "set-up: desktops {}, home on screen: {}",
+        order(&s.desktops),
+        s.home == home
+    );
+    let w = TestWindow::open("e2e own deleted");
+    maximize_by_api(&w);
+    let own = entered(&w, home, &s.desktops)?;
+    winvd::remove_desktop(own, other).map_err(|e| format!("remove the own desktop: {e:?}"))?;
+    let on_other = || {
+        let now = desktops();
+        ensure!(
+            now == s.desktops,
+            "desktops {}, want {}",
+            order(&now),
+            order(&s.desktops)
+        );
+        ensure!(
+            current() == other,
+            "the user is not on the fallback desktop"
+        );
+        ensure!(
+            desktop_of(w.hwnd()) == Some(other),
+            "the window is not on the fallback desktop"
+        );
+        Ok(())
+    };
+    wait_for(TIMEOUT, on_other).map_err(|e| format!("set-up, after the removal: {e}"))?;
+    restore_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || !w.is_maximized()),
+        "the window did not restore"
+    );
+    let line = forgotten(&w)?;
+    let id = log_id(&w);
+    holds(OBSERVE, || {
+        on_other()?;
+        let leaves = logged("leave", &id);
+        ensure!(leaves.is_empty(), "wingspan left instead: {leaves:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("after the restore: {e}"))?;
+    note(line);
+    go_to(home);
+    finish(&s)
+}
+
+/// Rule 6: the window is moved off its own desktop by hand (the driver
+/// moves it home through the desktop API while the user looks at the own
+/// desktop): wingspan notices at once (Windows cloaks the window) and
+/// forgets it, before anything else happens to it. Its restore then moves
+/// nothing: the user stays on the abandoned own desktop, which keeps its
+/// marker (rule 7 removes such a desktop at the next start; here the
+/// driver removes it).
+pub fn moved_off_own_forgets(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e moved off");
+    maximize_by_api(&w);
+    let own = entered(&w, s.home, &s.desktops)?;
+    winvd::move_window_to_desktop(s.home, &w.hwnd())
+        .map_err(|e| format!("move the window home: {e:?}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || desktop_of(w.hwnd()) == Some(s.home)),
+        "set-up: the window did not move home"
+    );
+    let line = forgotten(&w).map_err(|e| format!("after the move, before the restore: {e}"))?;
+    restore_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || !w.is_maximized()),
+        "the window did not restore"
+    );
+    let with_own = inserted_after(&s.desktops, s.home, own);
+    let id = log_id(&w);
+    holds(OBSERVE, || {
+        let now = desktops();
+        ensure!(
+            now == with_own,
+            "desktops {}, want {}",
+            order(&now),
+            order(&with_own)
+        );
+        ensure!(current() == own, "the user was taken off the own desktop");
+        ensure!(
+            desktop_of(w.hwnd()) == Some(s.home),
+            "the window is not on home"
+        );
+        ensure!(
+            marked() == [own],
+            "marked desktops {}, want the abandoned own desktop",
+            order(&marked())
+        );
+        let leaves = logged("leave", &id);
+        ensure!(leaves.is_empty(), "wingspan left instead: {leaves:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("after the restore: {e}"))?;
+    note(line);
+    go_to(s.home);
+    winvd::remove_desktop(own, s.home)
+        .map_err(|e| format!("remove the abandoned own desktop: {e:?}"))?;
+    finish(&s)
+}
+
+/// Rule 6: home is deleted while its window is on its own desktop (three
+/// desktops, home in the middle; the driver removes home, with the first
+/// desktop as the fallback). On restore the window goes to the desktop
+/// left of its own desktop (the first), the user with it, and the own
+/// desktop is removed.
+pub fn home_deleted_leave_goes_left(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let first = current();
+    let (home, last) = (new_desktop()?, new_desktop()?);
+    go_to(home);
+    let s = Start::now();
+    ensure!(
+        s.desktops == [first, home, last],
+        "set-up: desktops {}",
+        order(&s.desktops)
+    );
+    let w = TestWindow::open("e2e home deleted");
+    ensure!(
+        desktop_of(w.hwnd()) == Some(home),
+        "set-up: the window did not open on home"
+    );
+    maximize_by_api(&w);
+    let own = entered(&w, home, &s.desktops)?;
+    winvd::remove_desktop(home, first).map_err(|e| format!("remove home: {e:?}"))?;
+    wait_for(TIMEOUT, || {
+        let now = desktops();
+        ensure!(
+            now == [first, own, last],
+            "desktops {}, want {}",
+            order(&now),
+            order(&[first, own, last])
+        );
+        ensure!(current() == own, "the own desktop left the screen");
+        ensure!(
+            desktop_of(w.hwnd()) == Some(own),
+            "the window left its own desktop"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("set-up, after removing home: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, first, &[first, last], None)
+        .map_err(|e| format!("after the restore (want the first desktop): {e}"))?;
+    let id = log_id(&w);
+    let leaves = logged("leave", &id);
+    ensure!(
+        leaves.len() == 1 && !leaves[0].contains("failed"),
+        "leave lines {leaves:?}, want one without a failure"
+    );
+    note(&leaves[0]);
+    finish(&Start {
+        home: first,
+        desktops: vec![first, last],
+    })
+}
+
+// ------------------------------------------------------ opened maximized
+
+/// A window that opens already maximized (the app remembered its state)
+/// is left alone; restored and then maximized by hand, it enters as usual.
+pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open_helper(
+        "e2e opens maximized",
+        &Helper {
+            flags: &["--show-maximized"],
+            ..Helper::default()
+        },
+    );
+    ensure!(
+        w.is_maximized(),
+        "set-up: the window did not open maximized"
+    );
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in the foreground"
+    );
+    left_alone(&s, &w, 0)?;
+    still_enters(&s, &w)?;
+    finish(&s)
+}
+
+/// How long before the end of wingspan's grace a window that is to
+/// maximize within it must have done so, as the driver sees it: the driver
+/// finds a new window a little after wingspan does.
+const GRACE_MARGIN: Duration = Duration::from_millis(200);
+
+/// A window shows itself and maximizes itself a moment later while it is
+/// the foreground window (an app putting back the state it remembered:
+/// here 100 ms after it first has the foreground). That is within
+/// wingspan's grace after it first saw the window, so it is left alone.
+/// Maximized by hand later, it enters as usual.
+pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open_helper(
+        "e2e maximize right after open",
+        &Helper {
+            flags: &["--maximize-after-ms", "100"],
+            no_wait: true,
+            ..Helper::default()
+        },
+    );
+    ensure!(
+        wait_until(TIMEOUT, || w.is_maximized()),
+        "set-up: the window did not maximize itself"
+    );
+    let after = w.appeared().elapsed();
+    ensure!(
+        after + GRACE_MARGIN < OPEN_GRACE,
+        "set-up: the window maximized {} ms after it appeared, not well within wingspan's grace of {} ms",
+        after.as_millis(),
+        OPEN_GRACE.as_millis()
+    );
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in the foreground"
+    );
+    note(format!(
+        "maximized itself at most {} ms after it appeared",
+        after.as_millis()
+    ));
+    left_alone(&s, &w, 0)?;
+    still_enters(&s, &w)?;
+    finish(&s)
+}
+
+/// The same window maximizing itself 2.5 s after it first has the
+/// foreground, well after wingspan's grace: that counts as a maximize by
+/// hand, and it enters.
+pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open_helper(
+        "e2e maximize later",
+        &Helper {
+            flags: &["--maximize-after-ms", "2500"],
+            no_wait: true,
+            ..Helper::default()
+        },
+    );
+    ensure!(
+        wait_until(TIMEOUT, || w.is_maximized()),
+        "set-up: the window did not maximize itself"
+    );
+    let after = w.appeared().elapsed();
+    ensure!(
+        after > OPEN_GRACE,
+        "set-up: the window maximized {} ms after it appeared, within wingspan's grace",
+        after.as_millis()
+    );
+    note(format!(
+        "maximized itself {} ms after it appeared",
+        after.as_millis()
+    ));
+    entered(&w, s.home, &s.desktops)?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+// -------------------------------------------------------------- settings
+
+/// Paused (`enabled = false`): a maximize by hand is left alone. Unpaused
+/// by editing the file while wingspan runs, the next maximize enters.
+pub fn paused_does_not_enter(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("enabled = false\n"));
+    let s = Start::now();
+    let w = TestWindow::open("e2e paused");
+    maximize_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || w.is_maximized()),
+        "set-up: the window did not maximize"
+    );
+    left_alone(&s, &w, 0).map_err(|e| format!("paused: {e}"))?;
+    let line = app.write_settings("enabled = true\n")?;
+    still_enters(&s, &w).map_err(|e| format!("unpaused: {e}"))?;
+    let want = "settings: enabled=false animation=off exclude=0";
+    ensure!(
+        log_lines().iter().any(|l| l == want),
+        "no {want:?} line at the start: {:?}",
+        log_lines()
+    );
+    note(line);
+    finish(&s)
+}
+
+/// Pausing does not let go of a window already tracked: paused while a
+/// window is on its own desktop, the window still goes home on restore
+/// (rule 2), and a maximize after that is left alone.
+pub fn paused_still_leaves(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e pause while tracked");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    app.write_settings("enabled = false\n")?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("restored while paused: {e}"))?;
+    maximize_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || w.is_maximized()),
+        "set-up: the window did not maximize again"
+    );
+    left_alone(&s, &w, 1).map_err(|e| format!("maximized again while paused: {e}"))?;
+    finish(&s)
+}
+
+/// A program on the exclusion list, named there in another letter case
+/// and among other names with spaces around the commas, is left alone when
+/// its window is maximized by hand, while another program's window still
+/// enters.
+pub fn excluded_app_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let exe = renamed_driver(EXCLUDED_EXE);
+    let _app = App::start_with(
+        &ctx.app,
+        Some("exclude = notepad.exe ,  excluded app.exe , game.exe\n"),
+    );
+    let s = Start::now();
+    let x = TestWindow::open_helper(
+        "e2e excluded",
+        &Helper {
+            exe: Some(&exe),
+            ..Helper::default()
+        },
+    );
+    maximize_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || x.is_maximized()),
+        "set-up: the excluded window did not maximize"
+    );
+    ensure!(
+        foreground() == x.hwnd(),
+        "set-up: the excluded window is not in the foreground"
+    );
+    left_alone(&s, &x, 0)?;
+    restore_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || !x.is_maximized()),
+        "the excluded window did not restore"
+    );
+    let w = TestWindow::open("e2e not excluded");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("a window not excluded: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None)
+        .map_err(|e| format!("a window not excluded, restored: {e}"))?;
+    finish(&s)
+}
+
+/// The exclusion list is edited while wingspan runs: a program's window
+/// enters; once the file lists the program, its next maximize is left
+/// alone; once the file no longer lists it, the maximize after that enters
+/// again. No restart.
+pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
+    let exe = renamed_driver(EXCLUDED_EXE);
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let x = TestWindow::open_helper(
+        "e2e exclusion",
+        &Helper {
+            exe: Some(&exe),
+            ..Helper::default()
+        },
+    );
+    maximize_by_api(&x);
+    entered(&x, s.home, &s.desktops).map_err(|e| format!("not excluded yet: {e}"))?;
+    restore_by_api(&x);
+    back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("not excluded yet: {e}"))?;
+
+    let line = app.write_settings("exclude = EXCLUDED APP.EXE\n")?;
+    maximize_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || x.is_maximized()),
+        "set-up: the window did not maximize"
+    );
+    left_alone(&s, &x, 1).map_err(|e| format!("once excluded: {e}"))?;
+    restore_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || !x.is_maximized()),
+        "the window did not restore"
+    );
+
+    app.write_settings("exclude =\n")?;
+    still_enters(&s, &x).map_err(|e| format!("no longer excluded: {e}"))?;
+    note(line);
+    finish(&s)
+}
+
+/// An editor saves the settings file by truncating it first, and wingspan
+/// looks at it in between (the driver empties the file and waits for
+/// wingspan's look): wingspan keeps the settings in force (here: paused)
+/// rather than falling back to the defaults, so a maximize meanwhile is
+/// left alone. The real content, written afterwards, is read. The log
+/// shows the empty file was skipped and no reload to the defaults.
+pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("enabled = false\n"));
+    let s = Start::now();
+    let w = TestWindow::open("e2e torn write");
+    let looks = || {
+        log_lines()
+            .iter()
+            .filter(|l| l.starts_with("settings reload"))
+            .count()
+    };
+    let (looks_before, lines_before) = (looks(), log_lines().len());
+    File::create(app.settings_file())
+        .unwrap_or_else(|e| panic!("empty {}: {e}", app.settings_file().display()));
+    wait_for(RELOAD_TIMEOUT, || {
+        ensure!(
+            looks() > looks_before,
+            "wingspan has not looked at the emptied file"
+        );
+        Ok(())
+    })?;
+    maximize_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || w.is_maximized()),
+        "set-up: the window did not maximize"
+    );
+    left_alone(&s, &w, 0).map_err(|e| format!("while the file is empty: {e}"))?;
+    restore_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || !w.is_maximized()),
+        "the window did not restore"
+    );
+
+    let reloaded = app.write_settings("enabled = false\nexclude = other.exe\n")?;
+    let since: Vec<String> = log_lines().into_iter().skip(lines_before).collect();
+    ensure!(
+        !since
+            .iter()
+            .any(|l| l.starts_with("settings: enabled=true")),
+        "wingspan fell back to the defaults: {since:?}"
+    );
+    ensure!(
+        since
+            .iter()
+            .any(|l| l.starts_with("settings reload skipped")),
+        "no skipped reload for the emptied file: {since:?}"
+    );
+    ensure!(
+        since
+            .iter()
+            .any(|l| l == "settings: enabled=false animation=off exclude=1"),
+        "the real content was not taken: {since:?}"
+    );
+    thread::sleep(OPEN_WAIT);
+    maximize_by_api(&w);
+    ensure!(
+        wait_until(TIMEOUT, || w.is_maximized()),
+        "set-up: the window did not maximize again"
+    );
+    left_alone(&s, &w, 0).map_err(|e| format!("after the real content: {e}"))?;
+    note(reloaded);
+    finish(&s)
+}
+
+/// The lines wingspan logged about switching to `to`, oldest first.
+fn switches_to(to: GUID) -> Vec<String> {
+    let start = format!("switch to={to:?} ");
+    log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with(&start))
+        .collect()
+}
+
+/// The `animation` setting chooses how wingspan switches, and a change
+/// applies without a restart: with no settings file (`off`) the enter and
+/// the leave switch instantly without trying the slide; with `animation =
+/// slide` both slide; with `animation = mac` (not built yet) both are
+/// instant again. Home is the only desktop, so the own desktop is made
+/// right next to it, where the slide reaches it.
+pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    ensure!(
+        s.desktops == [s.home],
+        "set-up: {} desktops, want only home",
+        s.desktops.len()
+    );
+    let w = TestWindow::open("e2e animation setting");
+    let mut notes = Vec::new();
+    for (settings, path) in [
+        (None, "instant"),
+        (Some("animation = slide\n"), "slide"),
+        (Some("animation = mac\n"), "instant"),
+    ] {
+        let what = settings.map_or("no settings file", str::trim);
+        if let Some(text) = settings {
+            app.write_settings(text)?;
+        }
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        maximize_by_api(&w);
+        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
+        let there = switched_by(own, path).map_err(|e| format!("{what}, entering: {e}"))?;
+        if path == "slide" {
+            thread::sleep(SLIDE_PLAYS);
+        }
+        let home_switches = switches_to(s.home).len();
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("{what}: {e}"))?;
+        let back = wait_for(TIMEOUT, || {
+            switches_to(s.home)
+                .get(home_switches)
+                .cloned()
+                .ok_or_else(|| "no switch line for the leave".to_owned())
+        })
+        .map_err(|e| format!("{what}, leaving: {e}"))?;
+        ensure!(
+            field(&back, "path") == Some(path),
+            "{what}, leaving: switched another way: {back:?}, want path={path}"
+        );
+        if path == "instant" {
+            for line in [&there, &back] {
+                ensure!(
+                    field(line, "slide").is_none(),
+                    "{what}: the slide was tried: {line:?}"
+                );
+            }
+        }
+        notes.push(format!("{what}: {} in, {} back", took(&there), took(&back)));
+    }
+    note(notes.join("; "));
+    finish(&s)
+}

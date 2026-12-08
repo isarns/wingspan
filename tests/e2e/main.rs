@@ -4,24 +4,28 @@
 //!
 //! ```text
 //! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
-//!         [--env KEY=VALUE]... [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
+//!         [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
 //! ```
 //!
 //! Prints `PASS <name>` or `FAIL <name>: <reason>` per scenario (indented
 //! notes may come before it), then `e2e: <passed> passed, <failed> failed`.
 //! `--repeat <n>` runs the chosen scenarios `n` times over, and the lines
-//! then name the round (`PASS <name> [3/300]`). `--env KEY=VALUE` (any
-//! number of times) sets a variable for every wingspan the driver starts,
-//! such as `WINGSPAN_SWITCH=slide`. `--poll-ms <ms>` sets how often the
-//! driver looks again while it waits for something (default 10).
+//! then name the round (`PASS <name> [3/300]`). `--poll-ms <ms>` sets how
+//! often the driver looks again while it waits for something (default 10).
 //! The exit code is the number of failures. Run with no arguments at all, as
 //! a plain `cargo test` does, it runs nothing and exits 0; any other run
 //! without a usable `--app` is an error (exit 1).
 //!
+//! Every wingspan the driver starts gets fresh private folders through
+//! `APPDATA` and `TEMP` (and `TMP`), under `%TEMP%\wingspan-e2e`: its
+//! settings file and its log live there (see [`driver::App`]).
+//!
 //! `--pause-in-task-view <secs>` holds Task View open for that long in
 //! `maximize_by_api_enters` while the window has its own desktop, for a
-//! screenshot. `--window <title>` is internal: the driver starts a copy of
-//! itself with it to host one test window in another process.
+//! screenshot. `--window <title> [--show-maximized] [--maximize-after-ms
+//! <n>] [--fullscreen-toggle]` is internal: the driver starts a copy of
+//! itself with it to host one test window in another process (see
+//! [`windows::host_window`]).
 //!
 //! Writing a scenario: a `fn(&Ctx) -> Result<(), String>` added to
 //! [`driver::SCENARIOS`]. `reset()` runs before and after each one. The one
@@ -60,6 +64,8 @@ mod input;
 #[cfg(windows)]
 mod scenarios_core;
 #[cfg(windows)]
+mod scenarios_rules;
+#[cfg(windows)]
 mod scenarios_switches;
 #[cfg(windows)]
 mod windows;
@@ -71,7 +77,7 @@ mod driver {
     use std::panic::{self, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -87,10 +93,11 @@ mod driver {
     use crate::checks::*;
     use crate::input::*;
     use crate::scenarios_core::*;
+    use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--env KEY=VALUE]... [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -176,11 +183,6 @@ mod driver {
             "slide_falls_back_when_not_adjacent",
             slide_falls_back_when_not_adjacent,
         ),
-        ("leave_by_remove_returns_home", leave_by_remove_returns_home),
-        (
-            "leave_by_remove_non_adjacent_home",
-            leave_by_remove_non_adjacent_home,
-        ),
         (
             "move_desktop_index_is_the_new_place",
             move_desktop_index_is_the_new_place,
@@ -197,6 +199,36 @@ mod driver {
             "late_reorder_leaves_placed_desktops_alone",
             late_reorder_leaves_placed_desktops_alone,
         ),
+        ("minimize_keeps_tracking", minimize_keeps_tracking),
+        ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
+        (
+            "fullscreen_alone_does_not_enter",
+            fullscreen_alone_does_not_enter,
+        ),
+        ("own_deleted_forgets", own_deleted_forgets),
+        ("moved_off_own_forgets", moved_off_own_forgets),
+        ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
+        (
+            "opens_maximized_is_left_alone",
+            opens_maximized_is_left_alone,
+        ),
+        (
+            "maximize_right_after_open_is_left_alone",
+            maximize_right_after_open_is_left_alone,
+        ),
+        ("maximize_later_enters", maximize_later_enters),
+        ("paused_does_not_enter", paused_does_not_enter),
+        ("paused_still_leaves", paused_still_leaves),
+        ("excluded_app_is_left_alone", excluded_app_is_left_alone),
+        (
+            "exclusion_applies_without_restart",
+            exclusion_applies_without_restart,
+        ),
+        (
+            "settings_torn_write_is_survived",
+            settings_torn_write_is_survived,
+        ),
+        ("slide_setting_selects_slide", slide_setting_selects_slide),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -208,10 +240,10 @@ mod driver {
         only: Option<String>,
         task_view: Option<Duration>,
         window: Option<String>,
+        helper: HelperFlags,
         list: bool,
         repeat: Option<u32>,
         poll: Option<Duration>,
-        env: Vec<(String, String)>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -249,6 +281,21 @@ mod driver {
                     options.task_view = Some(Duration::from_secs(secs));
                 }
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
+                "--show-maximized" => options.helper.show_maximized = true,
+                "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
+                "--maximize-after-ms" => {
+                    let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => {
+                            options.helper.maximize_after = Some(Duration::from_millis(ms));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "--maximize-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
                 "--list" => options.list = true,
                 "--repeat" => {
                     let n = value(&mut args, "--repeat", "a count")?;
@@ -266,15 +313,6 @@ mod driver {
                                 "--poll-ms needs milliseconds above 0, not {ms:?}"
                             ));
                         }
-                    }
-                }
-                "--env" => {
-                    let pair = value(&mut args, "--env", "KEY=VALUE")?;
-                    match pair.split_once('=') {
-                        Some((key, val)) if !key.is_empty() => {
-                            options.env.push((key.to_owned(), val.to_owned()));
-                        }
-                        _ => return Err(format!("--env needs KEY=VALUE, not {pair:?}")),
                     }
                 }
                 _ => options.other.push(arg),
@@ -299,7 +337,7 @@ mod driver {
             }
         };
         if let Some(title) = &options.window {
-            return host_window(title);
+            return host_window(title, &options.helper);
         }
         if options.list {
             for (name, _) in SCENARIOS {
@@ -312,7 +350,6 @@ mod driver {
                 || options.task_view.is_some()
                 || options.repeat.is_some()
                 || options.poll.is_some()
-                || !options.env.is_empty()
             {
                 println!("e2e: no --app given");
                 println!("{USAGE}");
@@ -339,7 +376,8 @@ mod driver {
         if let Some(poll) = options.poll {
             set_poll_interval(poll);
         }
-        *APP_ENV.lock().unwrap_or_else(PoisonError::into_inner) = options.env;
+        // What an earlier run left; a file still in use stays, harmlessly.
+        let _ = fs::remove_dir_all(scratch());
         let rounds = options.repeat.unwrap_or(1);
 
         let only = options.only;
@@ -392,6 +430,8 @@ mod driver {
     fn run_one(ctx: &Ctx, name: &str, scenario: Scenario) -> Ran {
         let shell = shell_at_start();
         SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
+        // From here on the log is that of the wingspan this scenario starts.
+        *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -584,53 +624,104 @@ mod driver {
 
     // ------------------------------------------------------------------ app
 
-    /// `--env`: variables set for every wingspan the driver starts.
-    static APP_ENV: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-
-    /// Starts wingspan.exe without handing it the driver's console handles:
-    /// a copy that outlived the driver would otherwise hold the VM job's
-    /// output file open and break every later job.
-    pub fn launch(path: &Path) -> std::io::Result<Child> {
-        launch_with(path, &[])
+    /// Where the driver keeps what it makes for a run (each wingspan's
+    /// folders, renamed copies of itself): `%TEMP%\wingspan-e2e`, emptied
+    /// when the driver starts.
+    pub fn scratch() -> PathBuf {
+        std::env::temp_dir().join("wingspan-e2e")
     }
 
-    /// [`launch`] with `env` set on top of `--env`'s variables.
-    fn launch_with(path: &Path, env: &[(&str, &str)]) -> std::io::Result<Child> {
-        let given = APP_ENV
+    /// The private folders of the wingspan the current scenario started.
+    struct Folders {
+        appdata: PathBuf,
+        temp: PathBuf,
+    }
+
+    /// The current scenario's wingspan folders; none until it starts one.
+    static FOLDERS: Mutex<Option<Folders>> = Mutex::new(None);
+
+    /// Wingspans started so far, for their folder names.
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+
+    /// The log of the wingspan the current scenario started, if any.
+    pub fn app_log() -> Option<PathBuf> {
+        FOLDERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        Command::new(path)
-            .envs(given)
-            .envs(env.iter().copied())
+            .as_ref()
+            .map(|f| wingspan::log::path_in(&f.temp))
+    }
+
+    /// Starts wingspan.exe with the current scenario's folders, without
+    /// handing it the driver's console handles: a copy that outlived the
+    /// driver would otherwise hold the VM job's output file open and break
+    /// every later job.
+    pub fn launch(path: &Path) -> std::io::Result<Child> {
+        let mut command = Command::new(path);
+        if let Some(f) = FOLDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            // TMP as well, so Windows' own temp folder agrees with TEMP.
+            command
+                .env("APPDATA", &f.appdata)
+                .env("TEMP", &f.temp)
+                .env("TMP", &f.temp);
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
     }
 
+    /// How long wingspan may take to pick up a settings file the driver
+    /// wrote: up to two looks (one may find the file half written, see
+    /// [`App::write_settings`]), plus time for the emulated exe.
+    pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(8);
+
     /// A running wingspan.exe. Killed on drop unless it already ended.
     pub struct App {
         child: Child,
+        /// Its settings file.
+        settings: PathBuf,
     }
 
     impl App {
-        /// Starts wingspan and waits for its `ready:` log line.
+        /// Starts wingspan with no settings file and waits for its `ready:`
+        /// log line.
         pub fn start(path: &Path) -> App {
-            App::start_with(path, &[])
+            App::start_with(path, None)
         }
 
-        /// [`App::start`] with `env` set for it, on top of (and over)
-        /// `--env`'s variables: for the scenarios of one switch.
-        pub fn start_with(path: &Path, env: &[(&str, &str)]) -> App {
-            match fs::remove_file(wingspan::log::path()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => panic!("clear the old log: {e}"),
+        /// Starts wingspan with fresh private folders (`APPDATA`, `TEMP`),
+        /// writing its settings file there first when `settings` is given,
+        /// and waits for its `ready:` log line.
+        pub fn start_with(path: &Path, settings: Option<&str>) -> App {
+            let run = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
+            let root = scratch().join(format!("app-{run}"));
+            let (appdata, temp) = (root.join("appdata"), root.join("temp"));
+            for folder in [&appdata, &temp] {
+                fs::create_dir_all(folder)
+                    .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
             }
-            let child =
-                launch_with(path, env).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
-            let mut app = App { child };
+            let settings_file = wingspan::settings::path_under(&appdata);
+            if let Some(text) = settings {
+                if let Some(folder) = settings_file.parent() {
+                    fs::create_dir_all(folder)
+                        .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
+                }
+                fs::write(&settings_file, text)
+                    .unwrap_or_else(|e| panic!("write {}: {e}", settings_file.display()));
+            }
+            *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Folders { appdata, temp });
+            let child = launch(path).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
+            let mut app = App {
+                child,
+                settings: settings_file,
+            };
             let settled = wait_until(READY_TIMEOUT, || {
                 !app.is_running()
                     || log_lines()
@@ -652,6 +743,36 @@ mod driver {
 
         pub fn pid(&self) -> u32 {
             self.child.id()
+        }
+
+        /// Its settings file.
+        pub fn settings_file(&self) -> &Path {
+            &self.settings
+        }
+
+        /// Writes its settings file as an editor that truncates and then
+        /// writes does, and waits for wingspan's next `settings reloaded`
+        /// line; returns it.
+        pub fn write_settings(&self, text: &str) -> Result<String, String> {
+            let reloaded = || {
+                log_lines()
+                    .into_iter()
+                    .filter(|l| l.starts_with("settings reloaded"))
+                    .collect::<Vec<_>>()
+            };
+            let before = reloaded().len();
+            if let Some(folder) = self.settings.parent() {
+                fs::create_dir_all(folder)
+                    .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
+            }
+            fs::write(&self.settings, text)
+                .unwrap_or_else(|e| panic!("write {}: {e}", self.settings.display()));
+            wait_for(RELOAD_TIMEOUT, || {
+                reloaded()
+                    .get(before)
+                    .cloned()
+                    .ok_or_else(|| format!("no `settings reloaded` line after writing {text:?}"))
+            })
         }
 
         pub fn is_running(&mut self) -> bool {

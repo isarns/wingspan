@@ -1,6 +1,5 @@
-//! The scenarios for rules 1 to 3 with the default switches.
+//! The scenarios for rules 1 to 3 with the default settings.
 
-use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,7 +58,7 @@ pub fn starts_and_quits(ctx: &Ctx) -> Result<(), String> {
 pub fn second_copy_exits(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let mut app = App::start(&ctx.app);
-    let before = fs::read_to_string(wingspan::log::path()).unwrap_or_default();
+    let before = log_text();
 
     let started = Instant::now();
     let mut second = launch(&ctx.app).map_err(|e| format!("start the second copy: {e}"))?;
@@ -75,7 +74,7 @@ pub fn second_copy_exits(ctx: &Ctx) -> Result<(), String> {
     ensure!(status.code() == Some(0), "second copy ended with {status}");
     ensure!(app.is_running(), "the first copy stopped");
 
-    let after = fs::read_to_string(wingspan::log::path()).unwrap_or_default();
+    let after = log_text();
     ensure!(
         after.starts_with(&before) && after.matches(" started").count() == 1,
         "the second copy wrote to the log: {after:?}"
@@ -336,8 +335,8 @@ pub fn hide_returns_home(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// Home in the middle of three desktops: the own desktop goes right after
-/// it (with the late reorder, a second after the enter; with the reorder
-/// off, it stays at the end), and the others keep their order throughout.
+/// it (the late reorder moves it there a second after the enter), and the
+/// others keep their order throughout.
 pub fn own_desktop_is_right_of_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let first = current();
@@ -361,21 +360,14 @@ pub fn own_desktop_is_right_of_home(ctx: &Ctx) -> Result<(), String> {
         "set-up: the window did not open on the middle desktop"
     );
     maximize_by_api(&w);
-    // `entered` checks the order: [first, middle, own, last], or with the
-    // reorder off [first, middle, last, own].
+    // `entered` checks the order: [first, middle, own, last].
     let own = entered(&w, middle, &s.desktops)?;
     let index = |d: GUID| winvd::get_desktop(d).get_index();
-    let (want_own, want_last) = if reorder_mode() == "off" {
-        (3, 2)
-    } else {
-        (2, 3)
-    };
     ensure!(
-        index(own) == Ok(want_own) && index(last) == Ok(want_last),
-        "indexes: own {:?}, last {:?}, want {want_own} and {want_last} (reorder={})",
+        index(own) == Ok(2) && index(last) == Ok(3),
+        "indexes: own {:?}, last {:?}, want 2 and 3",
         index(own),
-        index(last),
-        reorder_mode()
+        index(last)
     );
     restore_by_api(&w);
     back_home(&w, middle, &s.desktops, None)?;
@@ -766,12 +758,12 @@ const LATE_CLICK: Duration = Duration::from_millis(150);
 /// W keeps the focus from then on, and every focus request wingspan
 /// logged came within its budget after the switch.
 ///
-/// Always with the instant switch: with Windows' slide, Windows reports
-/// home on screen when the slide starts, and a click 150 ms later falls
-/// while the slide still plays and never reaches W (measured), whatever
-/// wingspan does.
+/// With the instant switch (no settings file: `animation = off`): with
+/// Windows' slide, Windows reports home on screen when the slide starts,
+/// and a click 150 ms later falls while the slide still plays and never
+/// reaches W (measured), whatever wingspan does.
 pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start_with(&ctx.app, &[("WINGSPAN_SWITCH", "instant")]);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let a = TestWindow::open("e2e A");
     let normal = a.rect();
