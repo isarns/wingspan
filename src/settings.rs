@@ -356,6 +356,54 @@ impl Reload {
     }
 }
 
+// ------------------------------------------------------ reload timer
+
+/// The id of the reload's timer on wingspan's window (the late reorder's
+/// is `watch`'s 1).
+pub const RELOAD_TIMER: usize = 2;
+
+#[cfg(windows)]
+thread_local! {
+    static RELOAD: std::cell::RefCell<Option<Reload>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads the settings file, logs the settings in force and the file's
+/// warnings, and starts looking at the file every [`RELOAD_EVERY`].
+/// `window` is a window of this thread whose procedure passes `WM_TIMER`
+/// for [`RELOAD_TIMER`] on to [`on_timer`]. Returns the settings.
+#[cfg(windows)]
+pub fn start_reload(window: windows::Win32::Foundation::HWND) -> Settings {
+    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+
+    let (reload, settings, warnings) = Reload::start(path());
+    log!("settings: {}", settings.describe());
+    for warning in warnings {
+        log!("settings: {warning}");
+    }
+    RELOAD.set(Some(reload));
+    let ms = RELOAD_EVERY.as_millis() as u32;
+    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives
+    // through its message loop.
+    if unsafe { SetTimer(window, RELOAD_TIMER, ms, None) } == 0 {
+        log!(
+            "settings: no reload timer: {}; hand edits apply at the next start",
+            windows::core::Error::from_win32()
+        );
+    }
+    settings
+}
+
+/// `WM_TIMER` for [`RELOAD_TIMER`]: looks at the file and, when it changed
+/// and was taken, hands the new settings to `watch`. Applying them moves
+/// no window: they only change what the next decision sees.
+#[cfg(windows)]
+pub fn on_timer() {
+    let changed = RELOAD.with_borrow_mut(|reload| reload.as_mut().and_then(Reload::poll));
+    if let Some(settings) = changed {
+        crate::watch::set_settings(&settings);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

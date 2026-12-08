@@ -21,10 +21,18 @@ macro_rules! log {
     };
 }
 
-/// Where the log lives: `%TEMP%\wingspan.log` (on other systems, the same
-/// name in their temp folder).
+/// Where the log lives: `%TEMP%\wingspan.log`, read from the `TEMP`
+/// variable (without it, the system's temp folder).
 pub fn path() -> PathBuf {
-    std::env::temp_dir().join("wingspan.log")
+    let temp = std::env::var_os("TEMP")
+        .filter(|value| !value.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    path_in(&temp)
+}
+
+/// The log file in the temp folder `temp`.
+pub fn path_in(temp: &Path) -> PathBuf {
+    temp.join("wingspan.log")
 }
 
 /// Clears the log and installs the panic hook. Call once, first thing.

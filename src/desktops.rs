@@ -25,6 +25,7 @@ use windows::core::{GUID, HSTRING, PWSTR};
 
 use crate::decide;
 use crate::log;
+use crate::settings;
 use crate::switches::{self, Key, Leave, Press};
 
 /// A tracked window's two desktops.
@@ -557,6 +558,13 @@ pub fn app_name(hwnd: HWND) -> String {
     let path = exe_path(hwnd);
     let description = path.as_deref().and_then(file_description);
     decide::app_label(description.as_deref(), path.as_deref())
+}
+
+/// The file name of the exe that owns the window (such as `game.exe`),
+/// for the exclusion list; `None` if Windows does not say (a protected or
+/// elevated process).
+pub fn exe_file_name(hwnd: HWND) -> Option<String> {
+    exe_path(hwnd).map(|path| settings::file_name(&path).to_owned())
 }
 
 /// Full path of the exe that owns the window.
