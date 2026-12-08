@@ -1,0 +1,590 @@
+//! The driver's test windows, on its own threads or (`--window`) in a
+//! copy of the driver, and small window queries.
+
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Once, mpsc};
+use std::thread::{self, JoinHandle};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, ClientToScreen, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_DOWN, VK_LWIN, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GA_ROOT, GetAncestor,
+    GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, HTCAPTION, HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed,
+    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursorPos, SetWindowPos, ShowWindow, TITLEBARINFOEX,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_NCHITTEST,
+    WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPEDWINDOW, WindowFromPoint,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::checks::*;
+use crate::input::*;
+
+pub fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: plain query; `pid` outlives the call.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer's length is passed along with it.
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
+}
+
+pub fn foreground() -> HWND {
+    // SAFETY: plain query.
+    unsafe { GetForegroundWindow() }
+}
+
+/// The foreground window, described for an error message.
+pub fn foreground_text() -> String {
+    let window = foreground();
+    if window.is_invalid() {
+        "none".to_owned()
+    } else {
+        format!("{:#x} {:?}", window.0 as usize, class_name(window))
+    }
+}
+
+// --------------------------------------------------------- test windows
+
+const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
+
+/// Every test window that exists, from this run or an earlier one, in
+/// this process or another.
+pub fn test_windows() -> Vec<HWND> {
+    let mut found = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain queries with a static class name.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, TEST_CLASS, PCWSTR::null()) }
+    {
+        found.push(next);
+        after = next;
+    }
+    found
+}
+
+/// Who runs a test window's message pump.
+enum Owner {
+    /// A thread of the driver.
+    Thread(JoinHandle<()>),
+    /// A copy of the driver started with `--window`.
+    Process(Child),
+}
+
+impl Owner {
+    fn finished(&mut self) -> bool {
+        match self {
+            Owner::Thread(pump) => pump.is_finished(),
+            Owner::Process(child) => !matches!(child.try_wait(), Ok(None)),
+        }
+    }
+
+    /// Waits for the pump to end after the window was asked to close.
+    fn wait(mut self) -> bool {
+        if !wait_until(TIMEOUT, || self.finished()) {
+            if let Owner::Process(child) = &mut self {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return false;
+        }
+        match self {
+            Owner::Thread(pump) => {
+                let _ = pump.join();
+            }
+            Owner::Process(mut child) => {
+                let _ = child.wait();
+            }
+        }
+        true
+    }
+}
+
+/// A plain resizable top-level window with a caption and maximize box,
+/// with its own message pump. Closed on drop.
+pub struct TestWindow {
+    hwnd: HWND,
+    title: String,
+    owner: Option<Owner>,
+}
+
+impl TestWindow {
+    /// Opens the window on a thread of the driver and brings it to the
+    /// foreground the way a user would: by clicking it.
+    pub fn open(title: &str) -> TestWindow {
+        let (sent, received) = mpsc::channel();
+        let owned = title.to_owned();
+        let pump = thread::spawn(move || {
+            let created = create_window(&owned);
+            let ok = created.is_ok();
+            let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
+            if ok {
+                pump_messages();
+            }
+        });
+        let hwnd = match received.recv_timeout(TIMEOUT) {
+            Ok(Ok(raw)) => HWND(raw as *mut _),
+            Ok(Err(e)) => panic!("open {title:?}: {e}"),
+            Err(e) => panic!("open {title:?}: {e}"),
+        };
+        let window = TestWindow {
+            hwnd,
+            title: title.to_owned(),
+            owner: Some(Owner::Thread(pump)),
+        };
+        window.activate();
+        window
+    }
+
+    /// Like [`TestWindow::open`], but the window lives in another
+    /// process, so this one no longer owns the foreground once it is
+    /// clicked.
+    pub fn open_in_process(title: &str) -> TestWindow {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("own exe: {e}"));
+        let mut child = Command::new(exe)
+            .args(["--window", title])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("open {title:?} in a process: {e}"));
+        let pid = child.id();
+        let mut hwnd = None;
+        if !wait_until(TIMEOUT, || {
+            hwnd = test_windows().into_iter().find(|&w| window_pid(w) == pid);
+            hwnd.is_some()
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("open {title:?} in a process: no window appeared");
+        }
+        let window = TestWindow {
+            hwnd: hwnd.unwrap_or_default(),
+            title: title.to_owned(),
+            owner: Some(Owner::Process(child)),
+        };
+        window.activate();
+        window
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// What the maximize button does.
+    pub fn maximize(&self) {
+        self.syscommand(SC_MAXIMIZE);
+    }
+
+    /// What the restore button (or a click on the taskbar button of a
+    /// minimized window) does.
+    pub fn restore(&self) {
+        self.syscommand(SC_RESTORE);
+    }
+
+    /// What the minimize button does.
+    pub fn minimize(&self) {
+        self.syscommand(SC_MINIMIZE);
+    }
+
+    /// `ShowWindow` from the driver's thread: a program changing its
+    /// own window.
+    pub fn show(&self, command: SHOW_WINDOW_CMD) {
+        // SAFETY: a window of this test; a stale handle just fails.
+        let _ = unsafe { ShowWindow(self.hwnd, command) };
+    }
+
+    /// What a hide-to-tray app does instead of closing.
+    pub fn hide(&self) {
+        self.show(SW_HIDE);
+    }
+
+    /// What the close button does; returns once the window is destroyed.
+    pub fn close(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            // SAFETY: posting to a window of this test.
+            let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            if !owner.wait() {
+                panic!("close {:?}: window still open", self.title);
+            }
+        }
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        // SAFETY: plain query.
+        unsafe { IsZoomed(self.hwnd) }.as_bool()
+    }
+
+    pub fn is_minimized(&self) -> bool {
+        // SAFETY: plain query.
+        unsafe { IsIconic(self.hwnd) }.as_bool()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        // SAFETY: plain query.
+        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// The window's rectangle on screen.
+    pub fn rect(&self) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: plain query; `rect` outlives the call.
+        unsafe { GetWindowRect(self.hwnd, &mut rect) }
+            .unwrap_or_else(|e| panic!("rect of {:?}: {e}", self.title));
+        rect
+    }
+
+    fn syscommand(&self, command: u32) {
+        // SAFETY: a window of this test; its thread is always pumping.
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_SYSCOMMAND,
+                WPARAM(command as usize),
+                LPARAM(0),
+            )
+        };
+    }
+
+    /// The title bar and its buttons, in screen coordinates.
+    fn title_bar(&self) -> TITLEBARINFOEX {
+        let mut info = TITLEBARINFOEX {
+            cbSize: size_of::<TITLEBARINFOEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a window of this test; `info` outlives the synchronous call.
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_GETTITLEBARINFOEX,
+                WPARAM(0),
+                LPARAM(&mut info as *mut TITLEBARINFOEX as isize),
+            )
+        };
+        info
+    }
+
+    /// A point on the caption, clear of the icon, the title's start and
+    /// the buttons.
+    pub fn caption_point(&self) -> POINT {
+        let bar = self.title_bar();
+        let minimize_button = bar.rgrect[2];
+        let point = POINT {
+            x: (bar.rcTitleBar.left + minimize_button.left) / 2,
+            y: (bar.rcTitleBar.top + bar.rcTitleBar.bottom) / 2,
+        };
+        self.expect_at(point, Some(HTCAPTION), "caption");
+        point
+    }
+
+    /// The middle of the maximize button.
+    pub fn maximize_button(&self) -> POINT {
+        let button = self.title_bar().rgrect[3];
+        let point = POINT {
+            x: (button.left + button.right) / 2,
+            y: (button.top + button.bottom) / 2,
+        };
+        // No hit-test check here: a `WM_NCHITTEST` sent from another
+        // thread answers with the classic, narrower button layout
+        // (measured: maximize at x 724..757 while Windows draws it, and a
+        // real click finds it, at 700..746, as reported above).
+        self.expect_at(point, None, "maximize button");
+        point
+    }
+
+    /// Panics unless `point` is on this window, uncovered, and (if
+    /// `part` is given) the window says it is that part of it (a
+    /// `WM_NCHITTEST` code).
+    fn expect_at(&self, point: POINT, part: Option<u32>, what: &str) {
+        // Screen x in the low word, y in the high word.
+        let lparam = ((point.y as isize) << 16) | (point.x as isize & 0xFFFF);
+        // SAFETY: a window of this test; plain queries.
+        let (hit, on_top) = unsafe {
+            (
+                SendMessageW(self.hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lparam)).0,
+                GetAncestor(WindowFromPoint(point), GA_ROOT) == self.hwnd,
+            )
+        };
+        if part.is_some_and(|part| hit != part as isize) || !on_top {
+            panic!(
+                "{:?}: {what} at ({}, {}) hit-tests as {hit}, want {part:?}; uncovered: {on_top}",
+                self.title, point.x, point.y
+            );
+        }
+    }
+
+    /// Moves and sizes the window, without activating it or changing
+    /// its place in front or behind others.
+    pub fn place(&self, x: i32, y: i32, width: i32, height: i32) {
+        // SAFETY: a window of this test.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND::default(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
+    }
+
+    /// The middle of the client area, on screen.
+    pub fn client_middle(&self) -> POINT {
+        let mut client = RECT::default();
+        // SAFETY: a window of this test; `client` and `point` outlive the calls.
+        unsafe {
+            GetClientRect(self.hwnd, &mut client)
+                .unwrap_or_else(|e| panic!("client rect of {:?}: {e}", self.title));
+            let mut point = POINT {
+                x: client.right / 2,
+                y: client.bottom / 2,
+            };
+            let _ = ClientToScreen(self.hwnd, &mut point);
+            point
+        }
+    }
+
+    /// The edge of the window's monitor.
+    pub fn monitor(&self) -> RECT {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries; `info` outlives the call.
+        let found = unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            )
+        };
+        if !found.as_bool() {
+            panic!("monitor of {:?}: not found", self.title);
+        }
+        info.rcMonitor
+    }
+
+    /// Panics unless this window has the keyboard focus, so keys sent
+    /// next reach it.
+    fn expect_focused(&self) {
+        if foreground() != self.hwnd {
+            panic!(
+                "{:?} is not the foreground window (foreground: {})",
+                self.title,
+                foreground_text()
+            );
+        }
+    }
+
+    /// Brings the window to the foreground the way a user does: a left
+    /// click on a part of its client area that nothing covers (the
+    /// middle if it is free, else near a corner). The driver does not
+    /// own the foreground, so `SetForegroundWindow` would be refused;
+    /// real input is what lets the window take it.
+    pub fn activate(&self) {
+        let mut client = RECT::default();
+        // SAFETY: a window of this test; `client` outlives the call.
+        unsafe { GetClientRect(self.hwnd, &mut client) }
+            .unwrap_or_else(|e| panic!("click {:?}: client rect: {e}", self.title));
+        let (width, height, inset) = (client.right, client.bottom, 12);
+        let spots = [
+            (width / 2, height / 2),
+            (inset, inset),
+            (width - inset, inset),
+            (inset, height - inset),
+            (width - inset, height - inset),
+        ];
+        let on_screen = |(x, y): (i32, i32)| {
+            let mut point = POINT { x, y };
+            // SAFETY: a window of this test; `point` outlives the call.
+            let _ = unsafe { ClientToScreen(self.hwnd, &mut point) };
+            point
+        };
+        let uncovered = |point: &POINT| {
+            // SAFETY: plain queries.
+            unsafe { GetAncestor(WindowFromPoint(*point), GA_ROOT) == self.hwnd }
+        };
+        for _ in 0..3 {
+            // SAFETY: z-order change of a window of this test, no activation.
+            let _ = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            let mut point = None;
+            wait_until(TIMEOUT, || {
+                point = spots.into_iter().map(on_screen).find(uncovered);
+                point.is_some()
+            });
+            let Some(point) = point else {
+                continue;
+            };
+            // SAFETY: plain input call.
+            unsafe { SetCursorPos(point.x, point.y) }
+                .unwrap_or_else(|e| panic!("click {:?}: move cursor: {e}", self.title));
+            send(
+                &[mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)],
+                "click",
+            );
+            if wait_until(TIMEOUT, || foreground() == self.hwnd) {
+                return;
+            }
+        }
+        // SAFETY: plain query.
+        let covering = unsafe { GetAncestor(WindowFromPoint(on_screen(spots[0])), GA_ROOT) };
+        panic!(
+            "click {:?} ({:#x}): not the foreground window after 3 clicks (foreground: {}, over its middle: {:#x} {:?})",
+            self.title,
+            self.hwnd.0 as usize,
+            foreground_text(),
+            covering.0 as usize,
+            class_name(covering)
+        );
+    }
+
+    // How a user maximizes and restores, with real input.
+
+    pub fn win_up(&self) {
+        self.expect_focused();
+        chord(&[VK_LWIN, VK_UP]);
+    }
+
+    pub fn win_down(&self) {
+        self.expect_focused();
+        chord(&[VK_LWIN, VK_DOWN]);
+    }
+
+    pub fn double_click_title(&self) {
+        double_click_at(self.caption_point());
+    }
+
+    pub fn click_maximize_button(&self) {
+        click_at(self.maximize_button());
+    }
+
+    /// Drags the caption to the very top edge of the monitor, well left
+    /// of the middle where Windows 11 offers its snap layouts.
+    pub fn drag_to_top(&self) {
+        let monitor = self.monitor();
+        let top = POINT {
+            x: monitor.left + (monitor.right - monitor.left) / 5,
+            y: monitor.top,
+        };
+        drag(self.caption_point(), top);
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        // Like `close`, but never panics: this may run while unwinding.
+        if let Some(owner) = self.owner.take() {
+            // SAFETY: posting to a window of this test.
+            let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            owner.wait();
+        }
+    }
+}
+
+/// `--window <title>`: hosts one test window until it is closed.
+pub fn host_window(title: &str) -> i32 {
+    match create_window(title) {
+        Ok(_) => {
+            pump_messages();
+            0
+        }
+        Err(e) => {
+            println!("e2e --window: {e}");
+            1
+        }
+    }
+}
+
+/// Creates and shows a test window on the calling thread. Each new one
+/// opens a little lower and to the right of the last, so they are told
+/// apart on screen.
+fn create_window(title: &str) -> Result<HWND, String> {
+    static REGISTER: Once = Once::new();
+    static OFFSET: AtomicI32 = AtomicI32::new(0);
+    // SAFETY: static class name; `test_window_proc` matches WNDPROC.
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
+        REGISTER.call_once(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_window_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+                lpszClassName: TEST_CLASS,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+        });
+        let step = OFFSET.fetch_add(1, Ordering::Relaxed) % 8;
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            TEST_CLASS,
+            &HSTRING::from(title),
+            WS_OVERLAPPEDWINDOW,
+            160 + 40 * step,
+            120 + 30 * step,
+            640,
+            420,
+            HWND::default(),
+            None,
+            instance,
+            None,
+        )
+        .map_err(|e| format!("create window: {e}"))?;
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        Ok(hwnd)
+    }
+}
+
+pub fn pump_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: `msg` outlives each call; 0 is WM_QUIT, -1 an error.
+    while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+extern "system" fn test_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DESTROY {
+        // SAFETY: plain call on the window's own thread.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    // SAFETY: default handling, including WM_CLOSE -> DestroyWindow.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
