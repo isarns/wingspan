@@ -903,10 +903,10 @@ pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e start");
     let seen = ForegroundLog::start();
     chord(&[VK_LWIN]);
-    let opened = wait_until(TIMEOUT, || is_start_menu(foreground()));
+    let opened = wait_until(TIMEOUT, start_menu_open);
     let was = foreground_text();
     chord(&[VK_ESCAPE]);
-    let closed = wait_until(TIMEOUT, || !is_start_menu(foreground()));
+    let closed = wait_until(TIMEOUT, || !start_menu_open());
     if !closed {
         w.activate();
     }

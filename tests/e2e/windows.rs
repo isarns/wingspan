@@ -10,6 +10,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, ClientToScreen, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow,
@@ -101,8 +102,33 @@ pub fn exe_name(pid: u32) -> String {
     path.rsplit('\\').next().unwrap_or_default().to_owned()
 }
 
+/// Whether the Start menu (or its search) is open now: the foreground
+/// window is one of its windows and is on screen. Once it has closed, its
+/// window can stay the foreground window, hidden (cloaked): seen in the
+/// test VM after a reboot, where Esc then "never closed" it.
+pub fn start_menu_open() -> bool {
+    let window = foreground();
+    is_start_menu(window) && !is_cloaked(window)
+}
+
+/// Whether DWM keeps `window` off screen (as Windows does with the Start
+/// menu's window while it is closed).
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: plain query into a u32 that outlives the call.
+    let asked = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    asked.is_ok() && cloaked != 0
+}
+
 /// Whether `window` belongs to the Start menu (or the search that the
-/// Start menu turns into when the user types).
+/// Start menu turns into when the user types), open or not.
 pub fn is_start_menu(window: HWND) -> bool {
     const START: [&str; 3] = [
         "StartMenuExperienceHost.exe",
