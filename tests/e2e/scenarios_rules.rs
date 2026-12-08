@@ -1,12 +1,13 @@
 //! The scenarios for rules 4 to 6, for a window that opens maximized, and
 //! for the settings file: pause, exclusions, the animation, reloads.
 
-use std::fs::File;
+use std::fs;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::GUID;
 use wingspan::decide::OPEN_GRACE;
+use wingspan::settings::RELOAD_EVERY;
 
 use crate::checks::*;
 use crate::driver::*;
@@ -21,8 +22,18 @@ const EXCLUDED_EXE: &str = "Excluded App.EXE";
 /// as at the start, `w` on home, and no enter line for `w` beyond the
 /// `enters_before` it had before the maximize.
 fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
+    left_alone_for(OBSERVE, s, w, enters_before)
+}
+
+/// [`left_alone`], checked for `period`.
+fn left_alone_for(
+    period: Duration,
+    s: &Start,
+    w: &TestWindow,
+    enters_before: usize,
+) -> Result<(), String> {
     let id = log_id(w);
-    holds(OBSERVE, || {
+    holds(period, || {
         at_start(s)?;
         ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
         let enters = logged("enter", &id);
@@ -612,72 +623,123 @@ pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// An editor saves the settings file by truncating it first, and wingspan
-/// looks at it in between (the driver empties the file and waits for
-/// wingspan's look): wingspan keeps the settings in force (here: paused)
-/// rather than falling back to the defaults, so a maximize meanwhile is
-/// left alone. The real content, written afterwards, is read. The log
-/// shows the empty file was skipped and no reload to the defaults.
+/// How long the excluded window stays maximized in each round of
+/// [`settings_torn_write_is_survived`].
+const ROUND: Duration = Duration::from_millis(300);
+
+/// Until `until`, rounds of: `x` maximized in the foreground, left alone
+/// for [`ROUND`], restored. Then waits for `until`. Returns the rounds.
+fn left_alone_until(s: &Start, x: &TestWindow, until: Instant) -> Result<usize, String> {
+    let mut rounds = 0;
+    while Instant::now() + ROUND < until {
+        maximize_by_api(x);
+        ensure!(
+            wait_until(TIMEOUT, || x.is_maximized()),
+            "set-up: the window did not maximize"
+        );
+        ensure!(
+            foreground() == x.hwnd(),
+            "set-up: the window is not in the foreground (foreground: {})",
+            foreground_text()
+        );
+        left_alone_for(ROUND, s, x, 0)?;
+        restore_by_api(x);
+        ensure!(
+            wait_until(TIMEOUT, || !x.is_maximized()),
+            "the window did not restore"
+        );
+        rounds += 1;
+    }
+    thread::sleep(until.saturating_duration_since(Instant::now()));
+    Ok(rounds)
+}
+
+/// An editor saves the settings file in steps, and wingspan looks at it in
+/// between: the driver empties the file, a second later writes half of the
+/// new content (`enabled = true` and the start of the `exclude` line, which
+/// on its own lists no program), and a second after that all of it.
+/// wingspan reads the file only once it has stopped changing: the log has
+/// no look at it (no reload, no skipped one) before the last write and
+/// exactly one reload after it, which takes the whole content. A program
+/// excluded before and after, maximized and restored by hand over and over
+/// all along, is left alone the whole time.
 pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start_with(&ctx.app, Some("enabled = false\n"));
+    const WHOLE: &str = "enabled = true\nexclude = excluded app.exe\n";
+    const HALF: &str = "enabled = true\nexcl";
+    const STEP: Duration = Duration::from_secs(1);
+    let exe = renamed_driver(EXCLUDED_EXE);
+    let app = App::start_with(&ctx.app, Some("exclude = excluded app.exe\n"));
     let s = Start::now();
-    let w = TestWindow::open("e2e torn write");
-    let looks = || {
-        log_lines()
+    let x = TestWindow::open_helper(
+        "e2e torn write",
+        &Helper {
+            exe: Some(&exe),
+            ..Helper::default()
+        },
+    );
+    let file = app.settings_file();
+    let write = |text: &str| {
+        fs::write(file, text).unwrap_or_else(|e| panic!("write {}: {e}", file.display()))
+    };
+    let looks = |lines: &[String]| -> Vec<String> {
+        lines
             .iter()
             .filter(|l| l.starts_with("settings reload"))
-            .count()
+            .cloned()
+            .collect()
     };
-    let (looks_before, lines_before) = (looks(), log_lines().len());
-    File::create(app.settings_file())
-        .unwrap_or_else(|e| panic!("empty {}: {e}", app.settings_file().display()));
-    wait_for(RELOAD_TIMEOUT, || {
-        ensure!(
-            looks() > looks_before,
-            "wingspan has not looked at the emptied file"
-        );
-        Ok(())
-    })?;
-    maximize_by_api(&w);
+    let lines_before = log_lines().len();
+
+    let started = Instant::now();
+    write("");
+    let mut rounds = left_alone_until(&s, &x, started + STEP)
+        .map_err(|e| format!("while the file is empty: {e}"))?;
+    write(HALF);
+    rounds += left_alone_until(&s, &x, started + 2 * STEP)
+        .map_err(|e| format!("while the file is half written: {e}"))?;
+    write(WHOLE);
+    let last_write = Instant::now();
+    let lines = log_lines();
+    let written = lines.len();
+    let early = looks(&lines[lines_before..]);
     ensure!(
-        wait_until(TIMEOUT, || w.is_maximized()),
-        "set-up: the window did not maximize"
-    );
-    left_alone(&s, &w, 0).map_err(|e| format!("while the file is empty: {e}"))?;
-    restore_by_api(&w);
-    ensure!(
-        wait_until(TIMEOUT, || !w.is_maximized()),
-        "the window did not restore"
+        early.is_empty(),
+        "wingspan looked at the file before it stopped changing: {early:?}"
     );
 
-    let reloaded = app.write_settings("enabled = false\nexclude = other.exe\n")?;
-    let since: Vec<String> = log_lines().into_iter().skip(lines_before).collect();
+    // Until the reload, and one more look after it.
+    let mut seen_at = None;
+    while seen_at.is_none_or(|at: Instant| at.elapsed() < RELOAD_EVERY + Duration::from_millis(500))
+    {
+        ensure!(
+            seen_at.is_some() || last_write.elapsed() < RELOAD_TIMEOUT,
+            "no `settings reloaded` line {RELOAD_TIMEOUT:?} after the last write"
+        );
+        rounds += left_alone_until(&s, &x, Instant::now() + 2 * ROUND)
+            .map_err(|e| format!("after the last write: {e}"))?;
+        if seen_at.is_none() && !looks(&log_lines()[written..]).is_empty() {
+            seen_at = Some(Instant::now());
+        }
+    }
+    let lines = log_lines();
+    let late = looks(&lines[written..]);
     ensure!(
-        !since
-            .iter()
-            .any(|l| l.starts_with("settings: enabled=true")),
-        "wingspan fell back to the defaults: {since:?}"
+        late.len() == 1 && late[0].starts_with("settings reloaded"),
+        "want exactly one reload after the last write: {late:?}"
     );
+    let since: Vec<&String> = lines[lines_before..]
+        .iter()
+        .filter(|l| l.starts_with("settings: "))
+        .collect();
     ensure!(
-        since
-            .iter()
-            .any(|l| l.starts_with("settings reload skipped")),
-        "no skipped reload for the emptied file: {since:?}"
+        since == ["settings: enabled=true animation=off exclude=1"],
+        "settings taken since the first write: {since:?}"
     );
-    ensure!(
-        since
-            .iter()
-            .any(|l| l == "settings: enabled=false animation=off exclude=1"),
-        "the real content was not taken: {since:?}"
-    );
-    thread::sleep(OPEN_WAIT);
-    maximize_by_api(&w);
-    ensure!(
-        wait_until(TIMEOUT, || w.is_maximized()),
-        "set-up: the window did not maximize again"
-    );
-    left_alone(&s, &w, 0).map_err(|e| format!("after the real content: {e}"))?;
-    note(reloaded);
+    note(format!(
+        "{}, seen {} ms after the last write; the excluded window maximized {rounds} times",
+        late[0],
+        seen_at.map_or(0, |at| at.duration_since(last_write).as_millis())
+    ));
     finish(&s)
 }
 

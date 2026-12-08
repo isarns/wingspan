@@ -677,8 +677,9 @@ mod driver {
     }
 
     /// How long wingspan may take to pick up a settings file the driver
-    /// wrote: up to two looks (one may find the file half written, see
-    /// [`App::write_settings`]), plus time for the emulated exe.
+    /// wrote: it reads the file at the second look that finds it as
+    /// written, two to four seconds after the write (see
+    /// `wingspan::settings::Reload`), plus time for the emulated exe.
     pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(8);
 
     /// A running wingspan.exe. Killed on drop unless it already ended.
@@ -752,7 +753,7 @@ mod driver {
 
         /// Writes its settings file as an editor that truncates and then
         /// writes does, and waits for wingspan's next `settings reloaded`
-        /// line; returns it.
+        /// line (two to four seconds later); returns it.
         pub fn write_settings(&self, text: &str) -> Result<String, String> {
             let reloaded = || {
                 log_lines()
