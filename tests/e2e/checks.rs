@@ -1,6 +1,7 @@
 //! Waiting, the desktops, the app's log, and the checks scenarios share.
 
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,6 +31,19 @@ pub const FOCUS_HOLD: Duration = Duration::from_millis(300);
 
 // --------------------------------------------------------------- helpers
 
+/// How often the driver looks again while it waits (`--poll-ms`), in ms.
+static POLL_MS: AtomicU64 = AtomicU64::new(10);
+
+/// Sets how often the driver looks again while it waits.
+pub fn set_poll_interval(interval: Duration) {
+    POLL_MS.store(interval.as_millis().max(1) as u64, Ordering::Relaxed);
+}
+
+/// The pause between two looks while the driver waits for something.
+pub fn poll_interval() -> Duration {
+    Duration::from_millis(POLL_MS.load(Ordering::Relaxed))
+}
+
 /// Polls `cond` until it holds (true) or `timeout` passes (false).
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + timeout;
@@ -40,7 +54,7 @@ pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
         if Instant::now() >= end {
             return false;
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(poll_interval());
     }
 }
 
@@ -57,7 +71,7 @@ pub fn wait_for<T>(
             Err(e) if Instant::now() >= end => {
                 return Err(format!("{e} (still, after {timeout:?})"));
             }
-            Err(_) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => thread::sleep(poll_interval()),
         }
     }
 }
@@ -70,7 +84,7 @@ pub fn holds(
     let started = Instant::now();
     while started.elapsed() < period {
         check().map_err(|e| format!("{e} (after {} ms)", started.elapsed().as_millis()))?;
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(poll_interval().max(Duration::from_millis(20)));
     }
     Ok(())
 }
@@ -90,6 +104,16 @@ pub fn log_lines() -> Vec<String> {
             let line = line.trim_start();
             line.split_once(' ').map_or(line, |(_, msg)| msg).to_owned()
         })
+        .collect()
+}
+
+/// The last `n` lines of the app's log as written, timestamps included.
+pub fn log_tail(n: usize) -> Vec<String> {
+    let text = fs::read_to_string(wingspan::log::path()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..]
+        .iter()
+        .map(|l| (*l).to_owned())
         .collect()
 }
 

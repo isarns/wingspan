@@ -3,11 +3,17 @@
 //! checks the outcome through the virtual-desktop API.
 //!
 //! ```text
-//! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--pause-in-task-view <secs>] [--list]
+//! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
+//!         [--env KEY=VALUE]... [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
 //! ```
 //!
 //! Prints `PASS <name>` or `FAIL <name>: <reason>` per scenario (indented
 //! notes may come before it), then `e2e: <passed> passed, <failed> failed`.
+//! `--repeat <n>` runs the chosen scenarios `n` times over, and the lines
+//! then name the round (`PASS <name> [3/300]`). `--env KEY=VALUE` (any
+//! number of times) sets a variable for every wingspan the driver starts,
+//! such as `WINGSPAN_SWITCH=slide`. `--poll-ms <ms>` sets how often the
+//! driver looks again while it waits for something (default 10).
 //! The exit code is the number of failures. Run with no arguments at all, as
 //! a plain `cargo test` does, it runs nothing and exits 0; any other run
 //! without a usable `--app` is an error (exit 1).
@@ -81,7 +87,7 @@ mod driver {
     use crate::scenarios_core::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--pause-in-task-view <secs>] [--list]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--env KEY=VALUE]... [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -161,6 +167,9 @@ mod driver {
         task_view: Option<Duration>,
         window: Option<String>,
         list: bool,
+        repeat: Option<u32>,
+        poll: Option<Duration>,
+        env: Vec<(String, String)>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -199,6 +208,33 @@ mod driver {
                 }
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
                 "--list" => options.list = true,
+                "--repeat" => {
+                    let n = value(&mut args, "--repeat", "a count")?;
+                    match n.parse() {
+                        Ok(n) if n > 0 => options.repeat = Some(n),
+                        _ => return Err(format!("--repeat needs a count above 0, not {n:?}")),
+                    }
+                }
+                "--poll-ms" => {
+                    let ms = value(&mut args, "--poll-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) if ms > 0 => options.poll = Some(Duration::from_millis(ms)),
+                        _ => {
+                            return Err(format!(
+                                "--poll-ms needs milliseconds above 0, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
+                "--env" => {
+                    let pair = value(&mut args, "--env", "KEY=VALUE")?;
+                    match pair.split_once('=') {
+                        Some((key, val)) if !key.is_empty() => {
+                            options.env.push((key.to_owned(), val.to_owned()));
+                        }
+                        _ => return Err(format!("--env needs KEY=VALUE, not {pair:?}")),
+                    }
+                }
                 _ => options.other.push(arg),
             }
         }
@@ -230,7 +266,12 @@ mod driver {
             return 0;
         }
         let Some(app) = options.app else {
-            if options.only.is_some() || options.task_view.is_some() {
+            if options.only.is_some()
+                || options.task_view.is_some()
+                || options.repeat.is_some()
+                || options.poll.is_some()
+                || !options.env.is_empty()
+            {
                 println!("e2e: no --app given");
                 println!("{USAGE}");
                 return 1;
@@ -253,6 +294,11 @@ mod driver {
             task_view: options.task_view,
         };
         record_panics();
+        if let Some(poll) = options.poll {
+            set_poll_interval(poll);
+        }
+        *APP_ENV.lock().unwrap_or_else(PoisonError::into_inner) = options.env;
+        let rounds = options.repeat.unwrap_or(1);
 
         let only = options.only;
         let chosen: Vec<_> = SCENARIOS
@@ -264,40 +310,62 @@ mod driver {
             return 1;
         }
         let (mut passed, mut failed) = (0, 0);
-        for (name, scenario) in chosen {
-            let shell = shell_at_start();
-            SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
-            let outcome = guarded(|| {
-                reset();
-                scenario(&ctx)
-            });
-            let held = release_held_input();
-            let restarted = shell_restarted(shell);
-            let cleanup = guarded(after_scenario);
-
-            let mut problems = Vec::new();
-            if let Err(reason) = outcome {
-                problems.push(reason);
-            }
-            if !held.is_empty() {
-                problems.push(format!("left held down: {}", held.join(", ")));
-            }
-            if let Some(restarted) = restarted {
-                problems.push(restarted);
-            }
-            if let Err(reason) = cleanup {
-                problems.push(format!("cleanup: {reason}"));
-            }
-            if problems.is_empty() {
-                passed += 1;
-                println!("PASS {name}");
-            } else {
-                failed += 1;
-                println!("FAIL {name}: {}", problems.join("; "));
+        for round in 1..=rounds {
+            for &&(name, scenario) in &chosen {
+                let name = if rounds > 1 {
+                    format!("{name} [{round}/{rounds}]")
+                } else {
+                    name.to_owned()
+                };
+                if run_one(&ctx, &name, scenario) {
+                    passed += 1;
+                } else {
+                    failed += 1;
+                }
             }
         }
         println!("e2e: {passed} passed, {failed} failed");
         failed
+    }
+
+    /// Runs one scenario between two resets and prints its line; true if
+    /// it passed.
+    fn run_one(ctx: &Ctx, name: &str, scenario: Scenario) -> bool {
+        let shell = shell_at_start();
+        SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
+        let outcome = guarded(|| {
+            reset();
+            scenario(ctx)
+        });
+        let held = release_held_input();
+        let restarted = shell_restarted(shell);
+        if restarted.is_some() {
+            // What wingspan did last, for finding out what Explorer choked on.
+            for line in log_tail(20) {
+                note(format!("log: {line}"));
+            }
+        }
+        let cleanup = guarded(after_scenario);
+
+        let mut problems = Vec::new();
+        if let Err(reason) = outcome {
+            problems.push(reason);
+        }
+        if !held.is_empty() {
+            problems.push(format!("left held down: {}", held.join(", ")));
+        }
+        if let Some(restarted) = restarted {
+            problems.push(restarted);
+        }
+        if let Err(reason) = cleanup {
+            problems.push(format!("cleanup: {reason}"));
+        }
+        if problems.is_empty() {
+            println!("PASS {name}");
+        } else {
+            println!("FAIL {name}: {}", problems.join("; "));
+        }
+        problems.is_empty()
     }
 
     /// The cleanup after a scenario: `reset`, failing on what a passing
@@ -447,11 +515,19 @@ mod driver {
 
     // ------------------------------------------------------------------ app
 
+    /// `--env`: variables set for every wingspan the driver starts.
+    static APP_ENV: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
     /// Starts wingspan.exe without handing it the driver's console handles:
     /// a copy that outlived the driver would otherwise hold the VM job's
     /// output file open and break every later job.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
+        let env = APP_ENV
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         Command::new(path)
+            .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
