@@ -34,6 +34,12 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub const OBSERVE: Duration = Duration::from_secs(2);
 /// How long a window wingspan just focused must keep the focus.
 pub const FOCUS_HOLD: Duration = Duration::from_millis(300);
+/// How long wingspan's log must go without a new line before the driver
+/// takes wingspan to have caught up with what it was given (see
+/// [`log_goes_quiet`]).
+pub const LOG_QUIET: Duration = Duration::from_millis(1500);
+/// How long the driver waits for that quiet before it gives up on it.
+pub const LOG_QUIET_TIMEOUT: Duration = Duration::from_secs(15);
 
 // --------------------------------------------------------------- helpers
 
@@ -111,6 +117,31 @@ pub fn log_lines() -> Vec<String> {
             line.split_once(' ').map_or(line, |(_, msg)| msg).to_owned()
         })
         .collect()
+}
+
+/// Waits until wingspan's log has had no new line for [`LOG_QUIET`];
+/// returns how long that took. An error if it still gets new lines after
+/// [`LOG_QUIET_TIMEOUT`].
+pub fn log_goes_quiet() -> Result<Duration, String> {
+    let started = Instant::now();
+    let mut lines = log_lines().len();
+    let mut last_new = started;
+    loop {
+        thread::sleep(poll_interval());
+        let now = log_lines().len();
+        if now != lines {
+            lines = now;
+            last_new = Instant::now();
+        } else if last_new.elapsed() >= LOG_QUIET {
+            return Ok(started.elapsed());
+        }
+        if started.elapsed() >= LOG_QUIET_TIMEOUT {
+            return Err(format!(
+                "wingspan's log still got new lines after {LOG_QUIET_TIMEOUT:?} (the last {} ms ago)",
+                last_new.elapsed().as_millis()
+            ));
+        }
+    }
 }
 
 /// When (ms after wingspan started, as its log says) it logged the first
