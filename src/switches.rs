@@ -1,129 +1,17 @@
-//! The run-time switches M1 compares (PRD section 11), read once at start
-//! from environment variables until they become settings, and the plan
-//! for the keys of Windows' own desktop slide. Pure, no Windows imports.
+//! How wingspan switches desktops with Windows' own slide (PRD section 5,
+//! "Windows slide, how": `animation = slide`): which way the target lies
+//! and the plan for the keys pressed for the user. Also the late reorder's
+//! delay. Pure, no Windows imports.
 
 use std::time::Duration;
 
-/// How wingspan goes from one desktop to another (`WINGSPAN_SWITCH`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Switch {
-    /// At once, through the desktop API (`instant`, the default).
-    Instant,
-    /// Windows' own slide, by pressing `Win+Ctrl+→` or `Win+Ctrl+←` for
-    /// the user, when the target is next to the current desktop (`slide`).
-    Slide,
-}
-
-/// How a window's own desktop is taken away by rules 2 and 3
-/// (`WINGSPAN_LEAVE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leave {
-    /// Move the window home, go home, then remove the own desktop (`steps`).
-    Steps,
-    /// Only remove the own desktop with home as the fallback, and let
-    /// Windows move the window and go home (`remove`).
-    Remove,
-}
-
-/// When a window's own desktop is moved right of home (`WINGSPAN_REORDER`).
-/// Windows always creates a desktop at the end of the row.
-///
-/// Explorer crashed (inside its virtual-desktop code) about once in 85
-/// two-window runs in the test VM, every crash with a log tail while an
-/// enter that moves the new desktop was under way, and never in 100 runs
-/// without the move: the move right after creating the desktop is the
-/// leading suspect. So it is made a moment later by default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reorder {
-    /// Inside the enter, right after the desktop is created (`now`): the
-    /// first M1 behaviour, kept for comparison runs.
-    Now,
-    /// [`REORDER_DELAY`] after the last enter, from a timer (`late`, the
-    /// default); a failure there is logged and changes nothing else.
-    Late,
-    /// Never: the own desktop stays where Windows creates it (`off`).
-    Off,
-}
-
-/// How long after the last enter the late reorder runs ([`Reorder::Late`]).
+/// How long after the last enter the late reorder moves the new own
+/// desktops right of home. Windows always creates a desktop at the end of
+/// the row; moving it right after creating it is the leading suspect for
+/// an Explorer crash seen in M1 (inside its virtual-desktop code, about
+/// once in 85 two-window runs, never in 100 runs without the move), so it
+/// is moved a moment later, from a timer.
 pub const REORDER_DELAY: Duration = Duration::from_millis(1000);
-
-/// All three switches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Switches {
-    pub switch: Switch,
-    pub leave: Leave,
-    pub reorder: Reorder,
-}
-
-impl Default for Switches {
-    fn default() -> Self {
-        Switches {
-            switch: Switch::Instant,
-            leave: Leave::Steps,
-            reorder: Reorder::Late,
-        }
-    }
-}
-
-impl Switches {
-    /// Reads `WINGSPAN_SWITCH`, `WINGSPAN_LEAVE` and `WINGSPAN_REORDER`
-    /// through `var` (the environment, in the program). A variable that is
-    /// not set keeps the default; one with an unknown value keeps it too,
-    /// and the second value returned says so, one message per variable, for
-    /// the log.
-    pub fn read(var: impl Fn(&str) -> Option<String>) -> (Switches, Vec<String>) {
-        let mut switches = Switches::default();
-        let mut ignored = Vec::new();
-        if let Some(value) = var("WINGSPAN_SWITCH") {
-            match value.trim().to_ascii_lowercase().as_str() {
-                "instant" => switches.switch = Switch::Instant,
-                "slide" => switches.switch = Switch::Slide,
-                _ => ignored.push(format!(
-                    "ignored WINGSPAN_SWITCH={value:?}: want instant or slide"
-                )),
-            }
-        }
-        if let Some(value) = var("WINGSPAN_LEAVE") {
-            match value.trim().to_ascii_lowercase().as_str() {
-                "steps" => switches.leave = Leave::Steps,
-                "remove" => switches.leave = Leave::Remove,
-                _ => ignored.push(format!(
-                    "ignored WINGSPAN_LEAVE={value:?}: want steps or remove"
-                )),
-            }
-        }
-        if let Some(value) = var("WINGSPAN_REORDER") {
-            match value.trim().to_ascii_lowercase().as_str() {
-                "now" => switches.reorder = Reorder::Now,
-                "late" => switches.reorder = Reorder::Late,
-                "off" => switches.reorder = Reorder::Off,
-                _ => ignored.push(format!(
-                    "ignored WINGSPAN_REORDER={value:?}: want now, late or off"
-                )),
-            }
-        }
-        (switches, ignored)
-    }
-
-    /// For the log: `switch=instant leave=steps reorder=late`.
-    pub fn describe(&self) -> String {
-        let switch = match self.switch {
-            Switch::Instant => "instant",
-            Switch::Slide => "slide",
-        };
-        let leave = match self.leave {
-            Leave::Steps => "steps",
-            Leave::Remove => "remove",
-        };
-        let reorder = match self.reorder {
-            Reorder::Now => "now",
-            Reorder::Late => "late",
-            Reorder::Off => "off",
-        };
-        format!("switch={switch} leave={leave} reorder={reorder}")
-    }
-}
 
 /// Which way a desktop lies from another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,84 +183,9 @@ mod tests {
     use Key::*;
     use Press::*;
 
-    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let pairs: Vec<(String, String)> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
-    }
-
     #[test]
-    fn switches_default_to_instant_steps_late() {
-        let (switches, ignored) = Switches::read(env(&[]));
-        assert_eq!(switches, Switches::default());
-        assert_eq!(switches.switch, Switch::Instant);
-        assert_eq!(switches.leave, Leave::Steps);
-        assert_eq!(switches.reorder, Reorder::Late);
-        assert!(ignored.is_empty());
-        assert_eq!(
-            switches.describe(),
-            "switch=instant leave=steps reorder=late"
-        );
+    fn the_late_reorder_waits_a_second() {
         assert_eq!(REORDER_DELAY, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn switches_are_read_from_their_variables() {
-        let (switches, ignored) = Switches::read(env(&[
-            ("WINGSPAN_SWITCH", "slide"),
-            ("WINGSPAN_LEAVE", "remove"),
-            ("WINGSPAN_REORDER", "now"),
-        ]));
-        assert_eq!(switches.switch, Switch::Slide);
-        assert_eq!(switches.leave, Leave::Remove);
-        assert_eq!(switches.reorder, Reorder::Now);
-        assert!(ignored.is_empty());
-        assert_eq!(switches.describe(), "switch=slide leave=remove reorder=now");
-
-        let (switches, _) = Switches::read(env(&[("WINGSPAN_SWITCH", " Slide ")]));
-        assert_eq!(
-            switches.switch,
-            Switch::Slide,
-            "case and spaces do not matter"
-        );
-        let (switches, _) = Switches::read(env(&[("WINGSPAN_REORDER", "OFF")]));
-        assert_eq!(switches.reorder, Reorder::Off);
-        assert_eq!(
-            switches.describe(),
-            "switch=instant leave=steps reorder=off"
-        );
-    }
-
-    #[test]
-    fn unknown_switch_values_keep_the_default_and_say_so() {
-        let (switches, ignored) = Switches::read(env(&[
-            ("WINGSPAN_SWITCH", "fade"),
-            ("WINGSPAN_LEAVE", ""),
-            ("WINGSPAN_REORDER", "later"),
-        ]));
-        assert_eq!(switches, Switches::default());
-        assert_eq!(
-            ignored,
-            [
-                "ignored WINGSPAN_SWITCH=\"fade\": want instant or slide",
-                "ignored WINGSPAN_LEAVE=\"\": want steps or remove",
-                "ignored WINGSPAN_REORDER=\"later\": want now, late or off",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_value_that_is_not_text_is_ignored_and_said_so() {
-        // What the program passes on for a variable that is not valid
-        // text: the value with its bad parts replaced.
-        let (switches, ignored) = Switches::read(env(&[("WINGSPAN_SWITCH", "sl\u{FFFD}de")]));
-        assert_eq!(switches, Switches::default());
-        assert_eq!(
-            ignored,
-            ["ignored WINGSPAN_SWITCH=\"sl\u{FFFD}de\": want instant or slide"]
-        );
     }
 
     #[test]

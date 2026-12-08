@@ -26,7 +26,7 @@ use windows::core::{GUID, HSTRING, PWSTR};
 use crate::decide;
 use crate::log;
 use crate::settings;
-use crate::switches::{self, Key, Leave, Press};
+use crate::switches::{self, Key, Press};
 
 /// A tracked window's two desktops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,13 +49,6 @@ pub struct EnterFailed {
 /// Labels a failed `winvd` call with the step it belongs to.
 fn step<T>(name: &str, result: winvd::Result<T>) -> Result<T, String> {
     result.map_err(|e| format!("{name}: {e:?}"))
-}
-
-/// The desktop's position now. `winvd` looks a GUID up in the current
-/// list every time; a `winvd::Desktop` from a listing or from
-/// `create_desktop` would remember the index it had back then.
-fn index_of(desktop: GUID) -> winvd::Result<u32> {
-    winvd::get_desktop(desktop).get_index()
 }
 
 /// Every desktop, left to right.
@@ -82,15 +75,15 @@ fn remove(desktop: GUID, fallback: GUID) -> Result<(), String> {
     }
 }
 
-/// Gives `hwnd` its own desktop: creates it, if `reorder_now` moves it
-/// right of the window's desktop (home) (otherwise it stays where Windows
-/// puts it, at the end of the row; see [`reorder`]), names it after `app`
-/// with the wingspan marker, and moves the window there. Does not switch
-/// to it.
+/// Gives `hwnd` its own desktop: creates it (Windows puts it at the end of
+/// the row; [`reorder`] moves it right of home a moment later), names it
+/// after `app` with the wingspan marker, and moves the window there. Does
+/// not switch to it.
 ///
 /// If any step after the create fails, the new desktop is removed again
-/// (anything on it falls back to home), and the error names the step.
-pub fn enter(hwnd: HWND, app: &str, reorder_now: bool) -> Result<Pair, EnterFailed> {
+/// (anything on it falls back to the window's desktop, home), and the
+/// error names the step.
+pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
     let failed = |error: String, undo: Option<String>| EnterFailed { error, undo };
     let home = step(
         "find home",
@@ -109,17 +102,6 @@ pub fn enter(hwnd: HWND, app: &str, reorder_now: bool) -> Result<Pair, EnterFail
     };
 
     let placed = (|| {
-        if reorder_now {
-            let target = step("reorder", index_of(home))? + 1;
-            if step("reorder", index_of(own))? != target {
-                let started = Instant::now();
-                step("reorder", winvd::move_desktop(own, target))?;
-                log!(
-                    "reorder own={own:?} to={target} ms={}",
-                    started.elapsed().as_millis()
-                );
-            }
-        }
         let name = decide::own_desktop_name(app);
         step("name", winvd::get_desktop(own).set_name(&name))?;
         step("move window", winvd::move_window_to_desktop(own, &hwnd))
@@ -131,8 +113,8 @@ pub fn enter(hwnd: HWND, app: &str, reorder_now: bool) -> Result<Pair, EnterFail
     }
 }
 
-/// The late reorder (`WINGSPAN_REORDER=late`): moves each given window's
-/// own desktop right of its home where it is not there already (see
+/// The late reorder: moves each given window's own desktop right of its
+/// home where it is not there already (see
 /// [`decide::reorder_moves`]); `pairs` are the desktops of the windows to
 /// place, in the order the windows were entered. Each move is logged. A
 /// failure is logged and ends the pass, as the moves after it were planned
@@ -216,8 +198,8 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), String> {
     // away from. It is not the cure for the Explorer crash seen in M1:
     // with this wait the crash still came once in 100 runs of the
     // two-window scenario. The leading suspect is the reorder
-    // (`move_desktop`) right after the create, which is why the default
-    // is the late reorder (see `switches::Reorder`).
+    // (`move_desktop`) right after the create, which is why the own
+    // desktop is moved a moment later (see `switches::REORDER_DELAY`).
     let late = switched.is_ok() && !arrives(desktop, ARRIVAL_TIMEOUT);
     log!(
         "switch to={desktop:?} path=instant ms={}{why_not}{}",
@@ -237,7 +219,7 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), String> {
 /// itself then still plays. If the keys are handled only after the timeout
 /// (after the instant switch), they move the user one desktop further:
 /// nothing here can take them back, which is one reason the slide is not
-/// the default.
+/// the default animation.
 fn slide_to(desktop: GUID) -> Result<(), &'static str> {
     let order = all_desktops().map_err(|_| "list_failed")?;
     let here = current().map_err(|_| "list_failed")?;
@@ -343,19 +325,13 @@ pub struct Left {
     pub failed: Vec<String>,
 }
 
-/// Takes a window's own desktop away: puts the window (`Some`, when it
-/// still exists) back on home, goes to home only if the own desktop is on
-/// screen (a user looking at any other desktop stays there), and removes
-/// the own desktop, with home taking anything left on it. If home is gone,
-/// the desktop left of the own desktop stands in for it. An own desktop
-/// that is already gone counts as removed.
-///
-/// With [`Leave::Steps`] it does that step by step, going home with the
-/// slide if `slide`. With [`Leave::Remove`] it only removes the own
-/// desktop, with home as the fallback, and Windows itself moves what is on
-/// it home and, if the own desktop was on screen, goes home; wingspan then
-/// checks both, and moves the window or goes home itself where Windows did
-/// not. If the removal fails, it goes on step by step.
+/// Takes a window's own desktop away, step by step: puts the window
+/// (`Some`, when it still exists) back on home, goes to home (with the
+/// slide if `slide`) only if the own desktop is on screen (a user looking
+/// at any other desktop stays there), and removes the own desktop, with
+/// home taking anything left on it. If home is gone, a neighbour of the
+/// own desktop stands in for it (see [`landing`]). An own desktop that is
+/// already gone counts as removed.
 ///
 /// `switched` runs right after the switch to home, before the removal, and
 /// only if that switch was made and succeeded: what has to happen in the
@@ -364,13 +340,7 @@ pub struct Left {
 /// Every step is tried even if an earlier one fails (removing the own
 /// desktop moves the window home anyway). If the desktop list cannot be
 /// read, it goes on as if home and the own desktop both still exist.
-pub fn leave(
-    hwnd: Option<HWND>,
-    pair: &Pair,
-    how: Leave,
-    slide: bool,
-    switched: impl FnOnce(),
-) -> Left {
+pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce()) -> Left {
     let mut failed = Vec::new();
     let (home, own_exists) = match all_desktops() {
         Ok(ids) => match landing(pair, &ids) {
@@ -389,119 +359,8 @@ pub fn leave(
             (pair.home, true)
         }
     };
+    let own = pair.own;
 
-    if how == Leave::Remove && own_exists {
-        match leave_by_removing(hwnd, pair.own, home, switched, &mut failed) {
-            Ok(was_on_screen) => {
-                return Left {
-                    was_on_screen,
-                    failed,
-                };
-            }
-            Err((e, switched_back)) => {
-                failed.push(e);
-                return leave_by_steps(
-                    hwnd,
-                    pair.own,
-                    home,
-                    own_exists,
-                    slide,
-                    switched_back,
-                    failed,
-                );
-            }
-        }
-    }
-    leave_by_steps(hwnd, pair.own, home, own_exists, slide, switched, failed)
-}
-
-/// [`Leave::Remove`]: removes `own` with `home` as the fallback, makes
-/// sure the window (if `Some`) is on home, and if `own` was on screen waits
-/// for Windows to bring home on screen (switching there itself if Windows
-/// does not in time), then runs `switched`. Returns whether `own` was on
-/// screen; a step after the removal that fails is added to `failed`. If
-/// the removal fails, `switched` is handed back, unused, for the steps
-/// that follow.
-fn leave_by_removing<F: FnOnce()>(
-    hwnd: Option<HWND>,
-    own: GUID,
-    home: GUID,
-    switched: F,
-    failed: &mut Vec<String>,
-) -> Result<bool, (String, F)> {
-    let was_on_screen = match current() {
-        Ok(current) => current == own,
-        Err(e) => return Err((e, switched)),
-    };
-    let started = Instant::now();
-    if let Err(e) = remove(own, home) {
-        return Err((e, switched));
-    }
-    // Windows moves what was on the own desktop to the fallback. Checked
-    // before the focus, which must find the window on home.
-    if let Some(hwnd) = hwnd
-        && let Err(e) = put_on(home, hwnd)
-    {
-        failed.push(e);
-    }
-    if was_on_screen {
-        // Windows takes the user to the fallback as part of the removal.
-        let arrived = arrives(home, ARRIVAL_TIMEOUT);
-        log!(
-            "switch to={home:?} path=remove ms={}{}",
-            started.elapsed().as_millis(),
-            if arrived { "" } else { " arrived=false" }
-        );
-        // If it does not, in time, wingspan goes home itself.
-        let at_home = if arrived {
-            Ok(())
-        } else {
-            switch_to(home, false)
-        };
-        match at_home {
-            Ok(()) => switched(),
-            Err(e) => failed.push(e),
-        }
-    }
-    Ok(was_on_screen)
-}
-
-/// Makes sure `hwnd` is on `desktop`, moving it there if it is not (and
-/// logging that). A window that closed meanwhile needs no moving.
-fn put_on(desktop: GUID, hwnd: HWND) -> Result<(), String> {
-    let on = winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id());
-    if on == Ok(desktop) {
-        return Ok(());
-    }
-    let moved = step("move window", winvd::move_window_to_desktop(desktop, &hwnd));
-    // SAFETY: plain query.
-    if moved.is_err() && !unsafe { IsWindow(hwnd) }.as_bool() {
-        return Ok(());
-    }
-    if moved.is_ok() {
-        log!(
-            "move window hwnd={:#x} to={desktop:?}: it was on {on:?}",
-            hwnd.0 as isize
-        );
-    }
-    moved
-}
-
-/// How long wingspan waits for Windows to report a desktop on screen after
-/// an instant switch, or after removing the own desktop that was on screen.
-const ARRIVAL_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// [`Leave::Steps`]: the window home, home on screen if `own` is, `own`
-/// removed; see [`leave`].
-fn leave_by_steps(
-    hwnd: Option<HWND>,
-    own: GUID,
-    home: GUID,
-    own_exists: bool,
-    slide: bool,
-    switched: impl FnOnce(),
-    mut failed: Vec<String>,
-) -> Left {
     if let Some(hwnd) = hwnd
         && let Err(e) = step("move window", winvd::move_window_to_desktop(home, &hwnd))
         // SAFETY: plain query. A window that closed meanwhile needs no moving.
@@ -531,8 +390,19 @@ fn leave_by_steps(
     }
 }
 
-/// Where a leaving window goes: home if it still exists, else the desktop
-/// left of its own desktop (or right of it, if the own desktop is first).
+/// How long wingspan waits for Windows to report a desktop on screen after
+/// an instant switch.
+const ARRIVAL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Where a leaving window goes (rule 6): home if it still exists, else
+/// the desktop left of its own desktop (or right of it, if the own desktop
+/// is first).
+///
+/// Ruling: "left of own" stands even though, for the first second after an
+/// enter (before the late reorder) or after a failed late reorder, the own
+/// desktop still sits at the end of the row, so its left neighbour is not
+/// the one home had: the window then lands on the row's last other
+/// desktop.
 fn landing(pair: &Pair, ids: &[GUID]) -> Result<GUID, String> {
     if ids.contains(&pair.home) {
         return Ok(pair.home);
