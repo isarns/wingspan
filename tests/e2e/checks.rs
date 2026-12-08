@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, PostMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_CLOSE,
     WM_QUIT,
@@ -17,6 +18,7 @@ use windows::core::GUID;
 use wingspan::decide::{FOCUS_BUDGET, FOCUS_REQUESTS, is_own_desktop_name, own_desktop_name};
 
 use crate::driver::*;
+use crate::input::*;
 use crate::windows::*;
 
 /// How long a freshly started wingspan may take to log `ready:`. The x64
@@ -182,11 +184,20 @@ pub struct Leftovers {
     pub wingspan: bool,
     /// Desktops carrying the wingspan marker.
     pub marked: usize,
+    /// The Start menu was open.
+    pub start_menu: bool,
 }
 
-/// Back to a known state: no wingspan running, no test windows, only the
-/// first desktop, and that desktop on screen.
+/// Back to a known state: no Start menu, no wingspan running, no test
+/// windows, only the first desktop, and that desktop on screen.
 pub fn reset() -> Leftovers {
+    let start_menu = is_start_menu(foreground());
+    if start_menu {
+        chord(&[VK_ESCAPE]);
+        if !wait_until(TIMEOUT, || !is_start_menu(foreground())) {
+            panic!("reset: the Start menu does not close");
+        }
+    }
     let running = app_window();
     if let Some(window) = running {
         let pid = window_pid(window);
@@ -226,6 +237,7 @@ pub fn reset() -> Leftovers {
     Leftovers {
         wingspan: running.is_some(),
         marked,
+        start_menu,
     }
 }
 
