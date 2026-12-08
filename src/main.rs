@@ -34,8 +34,12 @@ fn run() -> u32 {
 
     log::init();
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
-    // The switches M1 compares, read once; they become settings in M3.
-    let (switches, ignored) = Switches::read(|name| std::env::var(name).ok());
+    // The switches M1 compares, read once; they become settings in M3. A
+    // value that is not valid text is read with its bad parts replaced, so
+    // it matches no known value and is logged as ignored like any other.
+    let (switches, ignored) = Switches::read(|name| {
+        std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+    });
     // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
     // behaves as stock Windows.
     let code = match window::run(|| match desktops::api_ok() {
