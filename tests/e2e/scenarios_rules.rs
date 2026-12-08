@@ -495,6 +495,49 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// When (ms after wingspan started, as its log says) it logged the first
+/// line starting with `start`.
+fn logged_ms(start: &str) -> Option<u64> {
+    log_text().lines().find_map(|line| {
+        let (ms, msg) = line.trim_start().split_once(' ')?;
+        msg.starts_with(start).then(|| ms.parse().ok()).flatten()
+    })
+}
+
+/// A window that is open before wingspan starts is maximized by hand right
+/// after wingspan is ready, well within a second of wingspan first seeing
+/// it: it was not opening then, so it gets its own desktop at once.
+pub fn existing_window_can_be_entered_at_once(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let w = TestWindow::open("e2e existing");
+    let _app = App::start(&ctx.app);
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in the foreground (foreground: {})",
+        foreground_text()
+    );
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    let id = log_id(&w);
+    let (ready, enter) = (logged_ms("ready:"), logged_at("enter", &id));
+    let (Some(ready), Some(enter)) = (ready, enter) else {
+        return Err(format!(
+            "no ready or enter line: ready {ready:?}, enter {enter:?}"
+        ));
+    };
+    // The enter line comes after the maximize, so this bounds it.
+    ensure!(
+        enter.saturating_sub(ready) < OPEN_GRACE.as_millis() as u64,
+        "set-up: entered {} ms after the ready line, not within wingspan's first {} ms",
+        enter.saturating_sub(ready),
+        OPEN_GRACE.as_millis()
+    );
+    note(format!("entered {} ms after the ready line", enter - ready));
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
 // -------------------------------------------------------------- settings
 
 /// Paused (`enabled = false`): a maximize by hand is left alone. Unpaused
