@@ -159,19 +159,21 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
-/// The late reorder: the moves that put each tracked window's own desktop
+/// The late reorder: the moves that put each given window's own desktop
 /// right of its home, as moving it there during the enter would have.
 ///
-/// `order` is every desktop, left to right; `pairs` holds each tracked
-/// window's `(home, own desktop)` in the order the windows were entered. A
-/// pair whose home or own desktop no longer exists is left alone. Several
-/// own desktops of one home end newest first: home, the newest window's
-/// desktop, ..., the oldest's.
+/// `order` is every desktop, left to right; `pairs` holds the `(home, own
+/// desktop)` of each window to place (the late reorder hands in the
+/// windows entered since its last pass) in the order the windows were
+/// entered. No other desktop is moved, an own desktop an earlier pass
+/// placed included. A pair whose home or own desktop no longer exists is
+/// left alone. Several own desktops of one home end newest first: home,
+/// the newest window's desktop, ..., the oldest's.
 ///
 /// Returns `(own desktop, index)` moves to make one after the other, each
 /// to a 0-based place in the order as it stands after the moves before it
-/// (what `move_desktop` takes). Only own desktops move, and only those
-/// not already in place: other desktops keep their order.
+/// (what `move_desktop` takes). Only the own desktops in `pairs` move, and
+/// only those not already in place: other desktops keep their order.
 pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<(T, u32)> {
     let mut live: Vec<(T, T)> = Vec::new();
     for &(home, own) in pairs {
@@ -545,6 +547,36 @@ mod tests {
         let order = ["h", "b", "a", "c"];
         let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
         assert_eq!(reorder_moves(&order, &pairs), [("c", 1)]);
+        // An earlier pass placed p (not handed in again); then B and C
+        // entered before the next pass: newest first, then p.
+        let order = ["h", "p", "x", "b", "c"];
+        let moves = reorder_moves(&order, &[("h", "b"), ("h", "c")]);
+        assert_eq!(moved(&order, &moves), ["h", "c", "b", "p", "x"]);
+    }
+
+    #[test]
+    fn a_desktop_placed_by_an_earlier_pass_is_left_alone() {
+        // 1. A is maximized from h; its pass puts A's desktop right of h.
+        let order = ["h", "x", "a"];
+        let first = moved(&order, &reorder_moves(&order, &[("h", "a")]));
+        assert_eq!(first, ["h", "a", "x"]);
+        // 2. Later the user moves A's desktop away: to the end of the row
+        //    (the same order as putting x between h and it), or left of h.
+        for (by_user, placed) in [
+            (["h", "x", "a"], ["h", "b", "x", "a"]),
+            (["a", "h", "x"], ["a", "h", "b", "x"]),
+        ] {
+            // 3. B is maximized from h; Windows makes its desktop at the
+            //    end, and B's pass is handed B only.
+            let mut order = by_user.to_vec();
+            order.push("b");
+            let moves = reorder_moves(&order, &[("h", "b")]);
+            assert!(moves.iter().all(|&(d, _)| d != "a"), "{order:?}: {moves:?}");
+            assert_eq!(moved(&order, &moves), placed, "{order:?}: {moves:?}");
+            // Handed A again, the pass would take A's desktop back.
+            let again = reorder_moves(&order, &[("h", "a"), ("h", "b")]);
+            assert!(again.iter().any(|&(d, _)| d == "a"), "{order:?}: {again:?}");
+        }
     }
 
     #[test]
