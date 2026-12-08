@@ -170,9 +170,17 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), String> {
         }
     }
     let switched = step("switch", winvd::switch_desktop(desktop));
+    // Nothing that follows a switch (the focus, removing the own desktop)
+    // starts before Windows reports it, or a bounded while has passed: it
+    // closes the race of removing a desktop Windows is still switching
+    // away from. It is not the cure for the Explorer crash seen in M1
+    // (which comes with `move_desktop` in `enter`): with this wait the
+    // crash still came once in 100 runs of the two-window scenario.
+    let late = switched.is_ok() && !arrives(desktop, ARRIVAL_TIMEOUT);
     log!(
-        "switch to={desktop:?} path=instant ms={}{why_not}",
-        started.elapsed().as_millis()
+        "switch to={desktop:?} path=instant ms={}{why_not}{}",
+        started.elapsed().as_millis(),
+        if late { " arrived=false" } else { "" }
     );
     switched
 }
@@ -375,8 +383,8 @@ fn leave_by_removing<F: FnOnce()>(own: GUID, home: GUID, switched: F) -> Result<
     Ok(was_on_screen)
 }
 
-/// How long [`leave_by_removing`] waits for Windows to bring home on
-/// screen after removing the own desktop that was on screen.
+/// How long wingspan waits for Windows to report a desktop on screen after
+/// an instant switch, or after removing the own desktop that was on screen.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// [`Leave::Steps`]: the window home, home on screen if `own` is, `own`
