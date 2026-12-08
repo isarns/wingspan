@@ -33,7 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
     WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
+    WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -746,13 +747,18 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
 /// its rectangle, and whether it was maximized, before it went.
 static BEFORE_FULLSCREEN: Mutex<Option<(isize, RECT, bool)>> = Mutex::new(None);
 
-/// F11 in a `--fullscreen-toggle` helper: the window goes fullscreen as a
-/// browser does, dropping its caption and frame (it keeps its maximize
-/// box, so wingspan still looks after it: what is tested is the decision,
-/// not which windows count). A maximized window stays maximized and only
-/// grows to the monitor; a restored one is maximized as a popup, which
-/// Windows sizes to the whole monitor, so Windows reports it maximized
-/// too. F11 again puts style, size and state back.
+/// F11 in a `--fullscreen-toggle` helper: the window goes fullscreen and
+/// back, dropping its caption and frame while fullscreen (it keeps its
+/// maximize box, so wingspan still looks after it: what is tested is the
+/// decision, not which windows count). Two ways, by the window's state:
+///
+/// - Maximized, as a browser does it: restored, caption and frame dropped,
+///   sized to the whole monitor, so it is fullscreen and not maximized
+///   (rule 5 is then all that keeps a tracked window on its own desktop).
+///   F11 again puts style and restored rectangle back, then maximizes it.
+/// - Restored: maximized as a popup, which Windows sizes to the whole
+///   monitor, so Windows reports it maximized too. F11 again restores it
+///   and puts its style back.
 fn toggle_fullscreen(hwnd: HWND) {
     let saved = BEFORE_FULLSCREEN
         .lock()
@@ -762,39 +768,45 @@ fn toggle_fullscreen(hwnd: HWND) {
     unsafe {
         match saved {
             None => {
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                 let zoomed = IsZoomed(hwnd).as_bool();
-                let mut rect = RECT::default();
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
                     ..Default::default()
                 };
-                if GetWindowRect(hwnd, &mut rect).is_err()
-                    || !GetMonitorInfoW(
-                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                        &mut info,
-                    )
+                if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
                     .as_bool()
                 {
+                    return;
+                }
+                if zoomed {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                // The style and rectangle of the restored window.
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_err() {
                     return;
                 }
                 *BEFORE_FULLSCREEN
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some((style, rect, zoomed));
-                let full = (style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0 | WS_MAXIMIZEBOX.0;
-                SetWindowLongPtrW(hwnd, GWL_STYLE, full as isize);
                 if zoomed {
+                    let full = style as u32 & !(WS_CAPTION.0 | WS_THICKFRAME.0);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, full as isize);
                     let m = info.rcMonitor;
                     let _ = SetWindowPos(
                         hwnd,
-                        HWND_TOP,
+                        HWND::default(),
                         m.left,
                         m.top,
                         m.right - m.left,
                         m.bottom - m.top,
-                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
                     );
                 } else {
+                    let full =
+                        (style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0 | WS_MAXIMIZEBOX.0;
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, full as isize);
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 }
             }
@@ -810,6 +822,7 @@ fn toggle_fullscreen(hwnd: HWND) {
                         rect.bottom - rect.top,
                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
                     );
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
