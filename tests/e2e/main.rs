@@ -193,6 +193,10 @@ mod driver {
             "late_reorder_places_two_windows",
             late_reorder_places_two_windows,
         ),
+        (
+            "late_reorder_leaves_placed_desktops_alone",
+            late_reorder_leaves_placed_desktops_alone,
+        ),
     ];
 
     // ---------------------------------------------------------------- runner
