@@ -9,9 +9,9 @@
 //! and handled right after it, against the updated table, so the events
 //! wingspan's own moves cause decide [`Action::Nothing`].
 //!
-//! With the late reorder ([`Reorder::Late`]), a timer on wingspan's window
-//! moves the own desktops of the windows entered since its last pass right
-//! of home, a moment after the last enter ([`on_timer`]).
+//! The late reorder: a timer on wingspan's window moves the own desktops
+//! of the windows entered since its last pass right of home, a moment
+//! after the last enter ([`on_timer`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -41,8 +41,8 @@ use crate::decide::{
 };
 use crate::desktops::{self, Pair};
 use crate::log;
-use crate::settings::Settings;
-use crate::switches::{REORDER_DELAY, Reorder, Switch, Switches};
+use crate::settings::{Animation, Settings};
+use crate::switches::REORDER_DELAY;
 
 /// What wingspan remembers about one top-level window.
 #[derive(Debug, Clone)]
@@ -79,8 +79,6 @@ impl WindowState {
 struct State {
     /// What the settings file says (see [`set_settings`]).
     settings: Settings,
-    /// How to switch, leave and reorder, set once by [`install`].
-    switches: Switches,
     /// Every window seen, by handle.
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
@@ -116,19 +114,16 @@ impl Drop for Hooks {
     }
 }
 
-/// Starts watching with `switches`: hooks window show/hide/destroy and
-/// location changes for every process (except this one) on the calling
-/// thread, then records the windows that already exist, without acting on
-/// them. `timer_window` is a window of this thread whose procedure passes
-/// `WM_TIMER` on to [`on_timer`].
-pub fn install(switches: Switches, timer_window: HWND) -> Result<Hooks, String> {
+/// Starts watching: hooks window show/hide/destroy and location changes
+/// for every process (except this one) on the calling thread, then records
+/// the windows that already exist, without acting on them. `timer_window`
+/// is a window of this thread whose procedure passes `WM_TIMER` on to
+/// [`on_timer`].
+pub fn install(timer_window: HWND) -> Result<Hooks, String> {
     let hooks = Hooks {
         _thread_bound: PhantomData,
     };
-    STATE.with_borrow_mut(|s| {
-        s.switches = switches;
-        s.timer_window = timer_window;
-    });
+    STATE.with_borrow_mut(|s| s.timer_window = timer_window);
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
@@ -207,8 +202,8 @@ fn stop_reorder_timer() {
     }
 }
 
-/// `WM_TIMER` for the timer window: the late reorder ([`Reorder::Late`]),
-/// once, for the tracked windows entered since the last pass that ran, in
+/// `WM_TIMER` for the timer window: the late reorder, once, for the
+/// tracked windows entered since the last pass that ran, in
 /// the order they entered (see [`desktops::reorder`]). An own desktop a
 /// pass placed is never moved again, wherever the user puts it. If a
 /// window is being handled right then, the pass does not run now and is
@@ -363,7 +358,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
     };
     let entered = entered && tracked.is_some();
 
-    let (late, timer_unneeded) = STATE.with_borrow_mut(|s| {
+    let timer_unneeded = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
             s.enters += 1;
             s.enters
@@ -390,12 +385,9 @@ fn handle(hwnd: HWND, destroyed: bool) {
                 },
             );
         }
-        (
-            s.switches.reorder == Reorder::Late,
-            s.timer_set && !s.windows.values().any(|w| w.tracked.is_some()),
-        )
+        s.timer_set && !s.windows.values().any(|w| w.tracked.is_some())
     });
-    if late && entered {
+    if entered {
         // Counted from the last enter: restarted on every one.
         start_reorder_timer();
     } else if timer_unneeded {
@@ -404,14 +396,20 @@ fn handle(hwnd: HWND, destroyed: bool) {
     }
 }
 
+/// Whether the next switch uses Windows' slide: `animation = slide`. Any
+/// other animation switches instantly (the Mac-style one is not built
+/// yet).
+fn sliding() -> bool {
+    STATE.with_borrow(|s| s.settings.animation == Animation::Slide)
+}
+
 /// Rule 1: own desktop, go there, focus the window. Returns the desktops to
 /// track, or `None` if a step failed (and everything was undone).
 fn enter(hwnd: HWND) -> Option<Pair> {
     let key = hwnd.0 as isize;
-    let switches = STATE.with_borrow(|s| s.switches);
-    let slide = switches.switch == Switch::Slide;
+    let slide = sliding();
     let app = desktops::app_name(hwnd);
-    let pair = match desktops::enter(hwnd, &app, switches.reorder == Reorder::Now) {
+    let pair = match desktops::enter(hwnd, &app) {
         Ok(pair) => pair,
         Err(failed) => {
             log_enter_failed(key, &failed.error, failed.undo);
@@ -426,8 +424,7 @@ fn enter(hwnd: HWND) -> Option<Pair> {
         Err(error) => {
             // SAFETY: plain query.
             let alive = unsafe { IsWindow(hwnd) }.as_bool();
-            let undo =
-                desktops::leave(alive.then_some(hwnd), &pair, switches.leave, false, || {}).failed;
+            let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {}).failed;
             let undo = (!undo.is_empty()).then(|| undo.join("; "));
             log_enter_failed(key, &error, undo);
             return None;
@@ -461,8 +458,7 @@ fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
 fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
     let key = hwnd.0 as isize;
     let reason = if gone { "gone" } else { "restore" };
-    let switches = STATE.with_borrow(|s| s.switches);
-    let slide = switches.switch == Switch::Slide;
+    let slide = sliding();
     let mut focused = None;
     // Runs once Windows reports home on screen; the focus budget starts then.
     let switched = || {
@@ -470,13 +466,7 @@ fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
             focused = Some(focus(hwnd, Instant::now()));
         }
     };
-    let left = desktops::leave(
-        (!gone).then_some(hwnd),
-        pair,
-        switches.leave,
-        slide,
-        switched,
-    );
+    let left = desktops::leave((!gone).then_some(hwnd), pair, slide, switched);
     let mut failed = left.failed;
     let mut note = String::new();
     match focused {

@@ -18,7 +18,6 @@ fn run() -> u32 {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
-    use wingspan::switches::Switches;
     use wingspan::{desktops, log, settings, watch};
 
     // One copy only (PRD section 6). The handle stays open until the process
@@ -34,22 +33,12 @@ fn run() -> u32 {
 
     log::init();
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
-    // The switches M1 compares, read once; they become settings in M3. A
-    // value that is not valid text is read with its bad parts replaced, so
-    // it matches no known value and is logged as ignored like any other.
-    let (switches, ignored) = Switches::read(|name| {
-        std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
-    });
     // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
     // behaves as stock Windows.
     let code = match window::run(|window| match desktops::api_ok() {
-        Ok(count) => match watch::install(switches, window) {
+        Ok(count) => match watch::install(window) {
             Ok(hooks) => {
                 log!("ready: {count} desktops");
-                log!("switches: {}", switches.describe());
-                for message in &ignored {
-                    log!("{message}");
-                }
                 // No window event is handled before the message loop
                 // runs, so every decision sees these settings.
                 watch::set_settings(&settings::start_reload(window));
