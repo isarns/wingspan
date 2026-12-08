@@ -18,6 +18,7 @@ fn run() -> u32 {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
+    use wingspan::switches::Switches;
     use wingspan::{desktops, log, watch};
 
     // One copy only (PRD section 6). The handle stays open until the process
@@ -33,12 +34,18 @@ fn run() -> u32 {
 
     log::init();
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
+    // The switches M1 compares, read once; they become settings in M3.
+    let (switches, ignored) = Switches::read(|name| std::env::var(name).ok());
     // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
     // behaves as stock Windows.
     let code = match window::run(|| match desktops::api_ok() {
-        Ok(count) => match watch::install() {
+        Ok(count) => match watch::install(switches) {
             Ok(hooks) => {
                 log!("ready: {count} desktops");
+                log!("switches: {}", switches.describe());
+                for message in &ignored {
+                    log!("{message}");
+                }
                 Some(hooks)
             }
             Err(e) => {
