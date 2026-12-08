@@ -19,9 +19,12 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, INPUT, INPUT_MOUSE, LASTINPUTINFO, SendInput,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EnumWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
@@ -31,7 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
-use crate::decide::{Action, Bounds, Facts, decide, is_fullscreen, was_maximized_after};
+use crate::decide::{
+    Action, Bounds, Facts, decide, is_fullscreen, tick_after, was_maximized_after,
+};
 use crate::desktops::{self, Pair};
 use crate::log;
 
@@ -250,61 +255,69 @@ fn handle(hwnd: HWND, destroyed: bool) {
 /// track, or `None` if a step failed (and everything was undone).
 fn enter(hwnd: HWND) -> Option<Pair> {
     let key = hwnd.0 as isize;
+    let since = last_input();
     let app = desktops::app_name(hwnd);
     let pair = match desktops::enter(hwnd, &app) {
         Ok(pair) => pair,
         Err(failed) => {
-            log_enter_failed(&failed.error, failed.undo);
+            log_enter_failed(key, &failed.error, failed.undo);
             return None;
         }
     };
-    if let Err(error) = desktops::switch_to(pair.own).and_then(|()| focus(hwnd)) {
-        // SAFETY: plain query.
-        let alive = unsafe { IsWindow(hwnd) }.as_bool();
-        let undo = desktops::leave(alive.then_some(hwnd), &pair).err();
-        log_enter_failed(&error, undo);
-        return None;
-    }
+    let focused = match desktops::switch_to(pair.own).and_then(|()| focus(hwnd, since)) {
+        Ok(focused) => focused,
+        Err(error) => {
+            // SAFETY: plain query.
+            let alive = unsafe { IsWindow(hwnd) }.as_bool();
+            let undo = desktops::leave(alive.then_some(hwnd), &pair).failed;
+            let undo = (!undo.is_empty()).then(|| undo.join("; "));
+            log_enter_failed(key, &error, undo);
+            return None;
+        }
+    };
     log!(
-        "enter hwnd={key:#x} app={app} home={:?} own={:?}",
+        "enter hwnd={key:#x} app={app} home={:?} own={:?}{}",
         pair.home,
-        pair.own
+        pair.own,
+        focused.note()
     );
     Some(pair)
 }
 
-fn log_enter_failed(error: &str, undo: Option<String>) {
+fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
     match undo {
-        None => log!("enter failed at {error}; rolled back"),
-        Some(undo) => log!("enter failed at {error}; rolling back failed too: {undo}"),
+        None => log!("enter failed hwnd={key:#x} at {error}; rolled back"),
+        Some(undo) => {
+            log!("enter failed hwnd={key:#x} at {error}; rolling back failed too: {undo}");
+        }
     }
 }
 
-/// Rules 2 and 3: back home, own desktop removed, the window (if it is
-/// still there to see) focused, even if a step before failed.
+/// Rules 2 and 3: the window (if it is still there) back on home, the own
+/// desktop removed. Only a user who was looking at the own desktop is
+/// taken home, and only then is a restored window focused; a user looking
+/// at another desktop stays where they are (`visible=false`).
 fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
     let key = hwnd.0 as isize;
-    let (reason, done) = if gone {
-        ("gone", desktops::leave(None, pair))
+    let since = last_input();
+    let reason = if gone { "gone" } else { "restore" };
+    let left = desktops::leave((!gone).then_some(hwnd), pair);
+    let mut failed = left.failed;
+    let mut note = "";
+    if !gone && left.was_on_screen {
+        match focus(hwnd, since) {
+            Ok(focused) => note = focused.note(),
+            Err(e) => failed.push(e),
+        }
+    }
+    let visible = left.was_on_screen;
+    if failed.is_empty() {
+        log!("leave hwnd={key:#x} reason={reason} visible={visible}{note}");
     } else {
-        let left = desktops::leave(Some(hwnd), pair);
-        let focused = focus(hwnd);
-        let failed: Vec<String> = [left, focused]
-            .into_iter()
-            .filter_map(Result::err)
-            .collect();
-        (
-            "restore",
-            if failed.is_empty() {
-                Ok(())
-            } else {
-                Err(failed.join("; "))
-            },
-        )
-    };
-    match done {
-        Ok(()) => log!("leave hwnd={key:#x} reason={reason}"),
-        Err(e) => log!("leave hwnd={key:#x} reason={reason} failed: {e}"),
+        log!(
+            "leave hwnd={key:#x} reason={reason} visible={visible}{note} failed: {}",
+            failed.join("; ")
+        );
     }
 }
 
@@ -328,16 +341,24 @@ const FOCUS_TIMEOUT: Duration = Duration::from_millis(1000);
 ///
 /// Windows refuses the foreground to a background program unless it sent
 /// the last input, so every try after a refused one first sends an empty
-/// mouse event (no movement, no button). Measured in the test VM: after
-/// the window switch of an enter the window already has the foreground;
-/// restoring a window while another tracked window's desktop is on screen
-/// needs the empty event (plain retries failed for a whole second, 3 runs
-/// out of 3).
+/// mouse event (no movement, no button). Measured in the test VM: after a
+/// desktop switch the window usually has the foreground already; when it
+/// does not, the first request is refused and the next one, after the
+/// empty event, is granted (plain retries failed for a whole second, 3
+/// runs out of 3). The empty event also lifts a foreground lock another
+/// program set with `LockSetForegroundWindow`.
 ///
-/// It stops at the first success: a click the user makes on another
-/// window right after must win, not be undone by a later try.
-fn focus(hwnd: HWND) -> Result<(), String> {
+/// It never fights the user: it stops at the first success, and it does
+/// not ask at all, or stops asking (without counting that as a failure),
+/// once the user has typed or used the mouse since wingspan began the
+/// action (`since`, a tick count from [`last_input`]): whatever they are
+/// doing then wins. Asking is not harmless: even a refused request shows
+/// up as a foreground change of the window (measured).
+fn focus(hwnd: HWND, since: u32) -> Result<Focused, String> {
     let started = Instant::now();
+    // Anything newer than `seen` is the user's: input up to `since` made
+    // wingspan act, and its own empty events are no newer than `seen`.
+    let mut seen = since;
     let mut tries = 0;
     loop {
         // SAFETY: plain queries.
@@ -348,10 +369,13 @@ fn focus(hwnd: HWND) -> Result<(), String> {
             )
         };
         if foreground == hwnd {
-            return Ok(());
+            return Ok(Focused::Yes);
         }
         if !there {
             return Err("focus: the window is gone".to_owned());
+        }
+        if user_input_since(seen) {
+            return Ok(Focused::LeftToUser);
         }
         if started.elapsed() >= FOCUS_TIMEOUT {
             return Err(format!(
@@ -367,15 +391,61 @@ fn focus(hwnd: HWND) -> Result<(), String> {
                     ..Default::default()
                 };
                 SendInput(&[empty], size_of::<INPUT>() as i32);
+                // The event is stamped when it is sent, so it is no newer than this.
+                seen = GetTickCount();
             }
             SetForegroundWindow(hwnd).as_bool()
         };
         if done {
-            return Ok(());
+            return Ok(Focused::Asked);
         }
         tries += 1;
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// What [`focus`] ended with, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focused {
+    /// The window already had the foreground (Windows gives it to the
+    /// window on screen after a desktop switch).
+    Yes,
+    /// The window got the foreground because wingspan asked for it.
+    Asked,
+    /// The user typed or used the mouse since wingspan began, so wingspan
+    /// did not ask, or stopped asking.
+    LeftToUser,
+}
+
+impl Focused {
+    /// The end of the log line for the action.
+    fn note(self) -> &'static str {
+        match self {
+            Focused::Yes => "",
+            Focused::Asked => " focus=asked",
+            Focused::LeftToUser => " focus=yielded",
+        }
+    }
+}
+
+/// When the last keyboard or mouse input happened (a tick count), if
+/// Windows can say.
+fn last_input() -> u32 {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: plain query; `info` outlives the call.
+    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        info.dwTime
+    } else {
+        0
+    }
+}
+
+/// Whether keyboard or mouse input happened after tick `seen`.
+fn user_input_since(seen: u32) -> bool {
+    tick_after(last_input(), seen)
 }
 
 /// Which windows wingspan looks after: visible top-level windows with a

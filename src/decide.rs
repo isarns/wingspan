@@ -139,6 +139,13 @@ pub fn is_fullscreen(window: Bounds, monitor: Bounds, maximized: bool, has_capti
     covers && !(maximized && has_caption)
 }
 
+/// Whether tick count `tick` (milliseconds since boot, as Windows stamps
+/// input) is later than `than`. Tick counts wrap after about 49.7 days,
+/// so the difference decides, not the plain values.
+pub fn tick_after(tick: u32, than: u32) -> bool {
+    tick.wrapping_sub(than) as i32 > 0
+}
+
 /// Ends the name of every desktop wingspan makes, so a later start can find
 /// and remove leftovers (rule 7). Invisible in Task View: word joiner,
 /// zero-width space, word joiner.
@@ -403,6 +410,15 @@ mod tests {
             ..MONITOR
         };
         assert!(!is_fullscreen(work_area, MONITOR, true, true));
+    }
+
+    #[test]
+    fn ticks_compare_across_the_wrap() {
+        assert!(tick_after(2, 1));
+        assert!(!tick_after(1, 1));
+        assert!(!tick_after(1, 2));
+        assert!(tick_after(5, u32::MAX - 5)); // after the wrap
+        assert!(!tick_after(u32::MAX - 5, 5));
     }
 
     #[test]
