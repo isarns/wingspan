@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,10 +41,11 @@ use crate::decide::{
 };
 use crate::desktops::{self, Pair};
 use crate::log;
+use crate::settings::Settings;
 use crate::switches::{REORDER_DELAY, Reorder, Switch, Switches};
 
 /// What wingspan remembers about one top-level window.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WindowState {
     /// See [`Facts::was_maximized`].
     was_maximized: bool,
@@ -53,10 +55,30 @@ struct WindowState {
     /// which places the windows entered since its last pass, in the order
     /// they entered).
     entered: u64,
+    /// The file name of its program's exe, read once on first sight, for
+    /// the exclusion list. `None` if Windows does not say (a protected or
+    /// elevated process): such a window is never excluded by name, so a
+    /// maximize by hand tries the enter, and if Windows refuses a step the
+    /// enter is rolled back (a later task hardens that path).
+    exe: Option<Rc<str>>,
+}
+
+impl WindowState {
+    /// A window seen for the first time, now.
+    fn first_sight(hwnd: HWND) -> WindowState {
+        WindowState {
+            was_maximized: maximized_at_first_sight(hwnd),
+            tracked: None,
+            entered: 0,
+            exe: desktops::exe_file_name(hwnd).map(Rc::from),
+        }
+    }
 }
 
 #[derive(Default)]
 struct State {
+    /// What the settings file says (see [`set_settings`]).
+    settings: Settings,
     /// How to switch, leave and reorder, set once by [`install`].
     switches: Switches,
     /// Every window seen, by handle.
@@ -135,6 +157,14 @@ pub fn install(switches: Switches, timer_window: HWND) -> Result<Hooks, String> 
     }
     record_existing();
     Ok(hooks)
+}
+
+/// The settings that the next decisions see: `enabled` and `exclude` go
+/// into [`Facts`], `animation` chooses how the next switch is made.
+/// Applying them moves no window: a window already tracked keeps following
+/// rules 2 to 6.
+pub fn set_settings(settings: &Settings) {
+    STATE.with_borrow_mut(|s| s.settings = settings.clone());
 }
 
 /// Stops watching. Safe to call more than once.
@@ -289,22 +319,25 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
 /// One window: record it on first sight, otherwise decide and act.
 fn handle(hwnd: HWND, destroyed: bool) {
     let key = hwnd.0 as isize;
-    let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).copied()) else {
+    let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
-            let first = WindowState {
-                was_maximized: maximized_at_first_sight(hwnd),
-                tracked: None,
-                entered: 0,
-            };
+            let first = WindowState::first_sight(hwnd);
             STATE.with_borrow_mut(|s| s.windows.insert(key, first));
         }
         return;
     };
 
     let now = read(hwnd, destroyed);
+    let (enabled, excluded) = STATE.with_borrow(|s| {
+        let excluded = known
+            .exe
+            .as_deref()
+            .is_some_and(|exe| s.settings.is_excluded(exe));
+        (s.settings.enabled, excluded)
+    });
     let facts = Facts {
-        enabled: true,
-        excluded: false,
+        enabled,
+        excluded,
         tracked: known.tracked.is_some(),
         gone: now.gone,
         displaced: known
@@ -353,6 +386,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
                     was_maximized,
                     tracked,
                     entered: entered_at,
+                    exe: known.exe,
                 },
             );
         }
@@ -644,11 +678,7 @@ fn record_existing() {
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
     for hwnd in found {
         if counts(hwnd) {
-            let state = WindowState {
-                was_maximized: maximized_at_first_sight(hwnd),
-                tracked: None,
-                entered: 0,
-            };
+            let state = WindowState::first_sight(hwnd);
             STATE.with_borrow_mut(|s| {
                 s.windows.entry(hwnd.0 as isize).or_insert(state);
             });

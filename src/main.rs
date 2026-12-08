@@ -19,7 +19,7 @@ fn run() -> u32 {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
     use wingspan::switches::Switches;
-    use wingspan::{desktops, log, watch};
+    use wingspan::{desktops, log, settings, watch};
 
     // One copy only (PRD section 6). The handle stays open until the process
     // ends. Any failure, typically access denied to a copy running as
@@ -50,6 +50,9 @@ fn run() -> u32 {
                 for message in &ignored {
                     log!("{message}");
                 }
+                // No window event is handled before the message loop
+                // runs, so every decision sees these settings.
+                watch::set_settings(&settings::start_reload(window));
                 Some(hooks)
             }
             Err(e) => {
@@ -163,7 +166,11 @@ mod window {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            // The late reorder's timer (see `watch::on_timer`).
+            // The settings file's reload, and the late reorder.
+            WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
+                wingspan::settings::on_timer();
+                LRESULT(0)
+            }
             WM_TIMER => {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
