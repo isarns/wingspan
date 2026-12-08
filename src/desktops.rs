@@ -211,9 +211,11 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), String> {
     // Nothing that follows a switch (the focus, removing the own desktop)
     // starts before Windows reports it, or a bounded while has passed: it
     // closes the race of removing a desktop Windows is still switching
-    // away from. It is not the cure for the Explorer crash seen in M1
-    // (which comes with `move_desktop` in `enter`): with this wait the
-    // crash still came once in 100 runs of the two-window scenario.
+    // away from. It is not the cure for the Explorer crash seen in M1:
+    // with this wait the crash still came once in 100 runs of the
+    // two-window scenario. The leading suspect is the reorder
+    // (`move_desktop`) right after the create, which is why the default
+    // is the late reorder (see `switches::Reorder`).
     let late = switched.is_ok() && !arrives(desktop, ARRIVAL_TIMEOUT);
     log!(
         "switch to={desktop:?} path=instant ms={}{why_not}{}",

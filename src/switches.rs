@@ -29,10 +29,10 @@ pub enum Leave {
 /// Windows always creates a desktop at the end of the row.
 ///
 /// Explorer crashed (inside its virtual-desktop code) about once in 85
-/// two-window runs in the test VM, every time while an enter that moves the
-/// new desktop was under way, and never in 100 runs without the move: the
-/// move right after creating the desktop is the leading suspect. So it is
-/// made a moment later by default.
+/// two-window runs in the test VM, every crash with a log tail while an
+/// enter that moves the new desktop was under way, and never in 100 runs
+/// without the move: the move right after creating the desktop is the
+/// leading suspect. So it is made a moment later by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reorder {
     /// Inside the enter, right after the desktop is created (`now`): the
