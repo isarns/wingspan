@@ -463,6 +463,12 @@ pub fn already_tracked_is_not_entered_twice(ctx: &Ctx) -> Result<(), String> {
 /// delays, a restore while wingspan is still giving the window its own
 /// desktop (the own desktop has appeared). Every time it ends at home
 /// with no extra desktop, and the log shows the enter was under way.
+///
+/// wingspan is still working through the ten toggles when the driver is
+/// done with them: its last enter can start after the window already
+/// looks settled, and the leave right after it removes that desktop
+/// again. So the check after the ten starts once wingspan's log has gone
+/// quiet ([`LOG_QUIET`]).
 pub fn quick_toggle_settles_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -481,6 +487,12 @@ pub fn quick_toggle_settles_home(ctx: &Ctx) -> Result<(), String> {
         w.maximize();
         w.restore();
     }
+    let quiet = log_goes_quiet().map_err(|e| format!("after 10 toggles: {e}"))?;
+    note(format!(
+        "log quiet for {} ms, {} ms after the toggles",
+        LOG_QUIET.as_millis(),
+        quiet.as_millis()
+    ));
     settles(|| at_home(&w)).map_err(|e| format!("after 10 toggles: {e}"))?;
 
     for delay in [0, 10, 30, 60, 120, 250] {
