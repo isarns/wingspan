@@ -60,6 +60,8 @@ mod input;
 #[cfg(windows)]
 mod scenarios_core;
 #[cfg(windows)]
+mod scenarios_switches;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
@@ -85,6 +87,7 @@ mod driver {
     use crate::checks::*;
     use crate::input::*;
     use crate::scenarios_core::*;
+    use crate::scenarios_switches::*;
     use crate::windows::*;
 
     const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--env KEY=VALUE]... [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]";
@@ -155,6 +158,29 @@ mod driver {
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("restore_by_title_drag", restore_by_title_drag),
+        (
+            "other_window_on_own_desktop_goes_home",
+            other_window_on_own_desktop_goes_home,
+        ),
+        ("slide_enter_arrives", slide_enter_arrives),
+        ("slide_with_win_held_arrives", slide_with_win_held_arrives),
+        (
+            "slide_with_modifiers_held_arrives",
+            slide_with_modifiers_held_arrives,
+        ),
+        (
+            "slide_leave_during_slide_stays_home",
+            slide_leave_during_slide_stays_home,
+        ),
+        (
+            "slide_falls_back_when_not_adjacent",
+            slide_falls_back_when_not_adjacent,
+        ),
+        ("leave_by_remove_returns_home", leave_by_remove_returns_home),
+        (
+            "leave_by_remove_non_adjacent_home",
+            leave_by_remove_non_adjacent_home,
+        ),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -309,28 +335,45 @@ mod driver {
             println!("e2e: no scenario name contains {only:?}");
             return 1;
         }
-        let (mut passed, mut failed) = (0, 0);
-        for round in 1..=rounds {
+        let (mut passed, mut failed) = (0usize, 0usize);
+        let total = rounds as usize * chosen.len();
+        'rounds: for round in 1..=rounds {
             for &&(name, scenario) in &chosen {
                 let name = if rounds > 1 {
                     format!("{name} [{round}/{rounds}]")
                 } else {
                     name.to_owned()
                 };
-                if run_one(&ctx, &name, scenario) {
-                    passed += 1;
-                } else {
-                    failed += 1;
+                match run_one(&ctx, &name, scenario) {
+                    Ran::Passed => passed += 1,
+                    Ran::Failed => failed += 1,
+                    Ran::ShellRestarted => {
+                        failed += 1;
+                        // Every later scenario would only fail on the
+                        // broken shell and hide what happened here.
+                        println!(
+                            "e2e: stopping: explorer.exe restarted; {} scenarios not run",
+                            total - passed - failed
+                        );
+                        break 'rounds;
+                    }
                 }
             }
         }
         println!("e2e: {passed} passed, {failed} failed");
-        failed
+        failed as i32
     }
 
-    /// Runs one scenario between two resets and prints its line; true if
-    /// it passed.
-    fn run_one(ctx: &Ctx, name: &str, scenario: Scenario) -> bool {
+    /// How one scenario went.
+    enum Ran {
+        Passed,
+        Failed,
+        /// It failed, and Explorer restarted while it ran.
+        ShellRestarted,
+    }
+
+    /// Runs one scenario between two resets and prints its line.
+    fn run_one(ctx: &Ctx, name: &str, scenario: Scenario) -> Ran {
         let shell = shell_at_start();
         SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
         let outcome = guarded(|| {
@@ -339,7 +382,8 @@ mod driver {
         });
         let held = release_held_input();
         let restarted = shell_restarted(shell);
-        if restarted.is_some() {
+        let shell_restarted = restarted.is_some();
+        if shell_restarted {
             // What wingspan did last, for finding out what Explorer choked on.
             for line in log_tail(20) {
                 note(format!("log: {line}"));
@@ -362,10 +406,15 @@ mod driver {
         }
         if problems.is_empty() {
             println!("PASS {name}");
+            Ran::Passed
         } else {
             println!("FAIL {name}: {}", problems.join("; "));
+            if shell_restarted {
+                Ran::ShellRestarted
+            } else {
+                Ran::Failed
+            }
         }
-        problems.is_empty()
     }
 
     /// The cleanup after a scenario: `reset`, failing on what a passing
@@ -522,12 +571,18 @@ mod driver {
     /// a copy that outlived the driver would otherwise hold the VM job's
     /// output file open and break every later job.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
-        let env = APP_ENV
+        launch_with(path, &[])
+    }
+
+    /// [`launch`] with `env` set on top of `--env`'s variables.
+    fn launch_with(path: &Path, env: &[(&str, &str)]) -> std::io::Result<Child> {
+        let given = APP_ENV
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         Command::new(path)
-            .envs(env)
+            .envs(given)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -542,12 +597,19 @@ mod driver {
     impl App {
         /// Starts wingspan and waits for its `ready:` log line.
         pub fn start(path: &Path) -> App {
+            App::start_with(path, &[])
+        }
+
+        /// [`App::start`] with `env` set for it, on top of (and over)
+        /// `--env`'s variables: for the scenarios of one switch.
+        pub fn start_with(path: &Path, env: &[(&str, &str)]) -> App {
             match fs::remove_file(wingspan::log::path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => panic!("clear the old log: {e}"),
             }
-            let child = launch(path).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
+            let child =
+                launch_with(path, env).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
             let mut app = App { child };
             let settled = wait_until(READY_TIMEOUT, || {
                 !app.is_running()
