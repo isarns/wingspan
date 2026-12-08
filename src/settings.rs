@@ -299,18 +299,24 @@ pub struct Reload {
 impl Reload {
     /// Reads the file at `path` as it is now: returns the reload, the
     /// settings in the file (the defaults when there is none, or when it
-    /// cannot be read, which is logged) and the warnings for its lines.
+    /// cannot be read, which is logged and tried again at the next look)
+    /// and the warnings for its lines.
     pub fn start(path: PathBuf) -> (Reload, Settings, Vec<String>) {
         // The stamp comes first, so a change made during the read is seen
         // at the next look.
         let stamp = stamp(&path);
-        let text = read_text(&path).unwrap_or_else(|e| {
-            log!(
-                "settings: cannot read {}: {e}; using the defaults",
-                path.display()
-            );
-            String::new()
-        });
+        let (stamp, text) = match read_text(&path) {
+            Ok(text) => (stamp, text),
+            Err(e) => {
+                log!(
+                    "settings: cannot read {}: {e}; using the defaults until it can be read",
+                    path.display()
+                );
+                // As if there were no file: the file there now is read at
+                // the next look.
+                (None, String::new())
+            }
+        };
         let (settings, warnings) = parse(&text);
         (Reload { path, stamp, text }, settings, warnings)
     }
@@ -318,28 +324,31 @@ impl Reload {
     /// Looks at the file: the new settings when it changed and was taken.
     /// Logs `settings reloaded: …` with the warnings and the settings now
     /// in force; or, when it keeps the settings in force, why. A file that
-    /// is empty (see [`accept_reload`]), gone (an editor may delete it
-    /// before putting the new one in place) or unreadable keeps them; the
-    /// next change of the file is read again.
+    /// is empty (see [`accept_reload`]) or gone (an editor may delete it
+    /// before putting the new one in place) keeps them until its next
+    /// change; one that cannot be read keeps them, and the next look reads
+    /// it again.
     pub fn poll(&mut self) -> Option<Settings> {
         let now = stamp(&self.path);
         if now == self.stamp {
             return None;
         }
-        self.stamp = now;
         if now.is_none() {
+            self.stamp = now;
             log!("settings reload skipped: the file is gone; keeping the settings in force");
             return None;
         }
         let text = match read_text(&self.path) {
             Ok(text) => text,
             Err(e) => {
+                // The stamp stays as it was, so the next look tries again.
                 log!(
-                    "settings reload skipped: cannot read the file: {e}; keeping the settings in force"
+                    "settings reload skipped: cannot read the file: {e}; keeping the settings in force, trying again"
                 );
                 return None;
             }
         };
+        self.stamp = now;
         if !accept_reload(&self.text, &text) {
             log!("settings reload skipped: the file is empty; keeping the settings in force");
             return None;
