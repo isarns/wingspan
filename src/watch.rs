@@ -1,6 +1,7 @@
-//! Watches every top-level window and carries out rules 1 to 3: a window
+//! Watches every top-level window and carries out rules 1 to 6: a window
 //! maximized by hand gets its own desktop; restored, closed or hidden, it
-//! goes back home.
+//! goes back home; minimized or fullscreen, it stays; when its own desktop
+//! is gone or it was moved off it, it is forgotten.
 //!
 //! A global WinEvent hook reports window events to this thread through its
 //! message loop. Each event makes [`observe`] read that window's state now,
@@ -28,12 +29,12 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EnumWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, SetForegroundWindow, SetTimer,
-    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WPF_RESTORETOMAXIMIZED,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EnumWindows, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, OBJID_WINDOW, SetForegroundWindow, SetTimer, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 use crate::decide::{
@@ -114,11 +115,16 @@ impl Drop for Hooks {
     }
 }
 
-/// Starts watching: hooks window show/hide/destroy and location changes
-/// for every process (except this one) on the calling thread, then records
-/// the windows that already exist, without acting on them. `timer_window`
-/// is a window of this thread whose procedure passes `WM_TIMER` on to
-/// [`on_timer`].
+/// Starts watching: hooks window show/hide/destroy, location changes and
+/// cloaking for every process (except this one) on the calling thread,
+/// then records the windows that already exist, without acting on them.
+/// `timer_window` is a window of this thread whose procedure passes
+/// `WM_TIMER` on to [`on_timer`].
+///
+/// Windows cloaks a window when it leaves the desktop on screen and
+/// uncloaks it when it arrives there, so a tracked window that is moved to
+/// another desktop by hand (or whose desktop goes away) is seen at once
+/// (rule 6), not only at its next move or restore.
 pub fn install(timer_window: HWND) -> Result<Hooks, String> {
     let hooks = Hooks {
         _thread_bound: PhantomData,
@@ -127,6 +133,7 @@ pub fn install(timer_window: HWND) -> Result<Hooks, String> {
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ] {
         // SAFETY: `on_event` matches WINEVENTPROC; out-of-context events
         // arrive on this thread through its message loop.
@@ -287,7 +294,8 @@ fn exclusive(f: impl FnOnce()) -> bool {
     true
 }
 
-/// The window's state now, as far as rules 1 to 5 care.
+/// The window's state now, as far as rules 1 to 5 care (a cloaked window,
+/// one on another desktop, still counts as shown).
 struct Now {
     gone: bool,
     maximized: bool,
@@ -486,7 +494,7 @@ fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
 }
 
 /// Rule 6: the own desktop is gone, or (for a window still there) the
-/// window is no longer on it.
+/// window is no longer on it. Asked at decision time, every time.
 fn displaced(hwnd: HWND, pair: &Pair, gone: bool) -> bool {
     if !desktops::exists(pair.own) {
         return true;
