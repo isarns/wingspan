@@ -181,6 +181,18 @@ mod driver {
             "leave_by_remove_non_adjacent_home",
             leave_by_remove_non_adjacent_home,
         ),
+        (
+            "move_desktop_index_is_the_new_place",
+            move_desktop_index_is_the_new_place,
+        ),
+        (
+            "reorder_is_skipped_after_quick_leave",
+            reorder_is_skipped_after_quick_leave,
+        ),
+        (
+            "late_reorder_places_two_windows",
+            late_reorder_places_two_windows,
+        ),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -383,8 +395,9 @@ mod driver {
         let held = release_held_input();
         let restarted = shell_restarted(shell);
         let shell_restarted = restarted.is_some();
-        if shell_restarted {
-            // What wingspan did last, for finding out what Explorer choked on.
+        if shell_restarted || outcome.is_err() {
+            // What wingspan did last, for finding out what went wrong (or
+            // what Explorer choked on).
             for line in log_tail(20) {
                 note(format!("log: {line}"));
             }
