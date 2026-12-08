@@ -54,8 +54,8 @@ mod driver {
     use std::panic::{self, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicI32, Ordering};
-    use std::sync::{Mutex, Once, PoisonError, mpsc};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex, Once, PoisonError, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -68,8 +68,10 @@ mod driver {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+        WaitForSingleObject,
     };
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetDoubleClickTime, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
         KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS,
@@ -79,16 +81,17 @@ mod driver {
         VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GA_ROOT, GetAncestor,
-        GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-        GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_MESSAGE, HWND_TOP, IDC_ARROW,
-        IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-        SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos,
-        SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
-        WM_DESTROY, WM_GETTITLEBARINFOEX, WM_NCHITTEST, WM_SYSCOMMAND, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW, WindowFromPoint,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowExW,
+        FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+        GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
+        HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, MSG,
+        PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MAXIMIZE,
+        SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+        SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+        SetCursorPos, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+        WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_NCHITTEST, WM_QUIT,
+        WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPEDWINDOW, WindowFromPoint,
     };
     use windows::core::{GUID, HSTRING, PCWSTR, w};
     use wingspan::decide::{is_own_desktop_name, own_desktop_name};
@@ -153,11 +156,16 @@ mod driver {
             "own_desktop_removed_during_enter",
             own_desktop_removed_during_enter,
         ),
+        (
+            "forget_when_own_desktop_removed",
+            forget_when_own_desktop_removed,
+        ),
         ("two_windows_either_order", two_windows_either_order),
         (
-            "click_after_focus_is_not_undone",
-            click_after_focus_is_not_undone,
+            "background_restore_does_not_pull_user",
+            background_restore_does_not_pull_user,
         ),
+        ("user_click_during_leave_wins", user_click_during_leave_wins),
         ("log_tells_the_story", log_tells_the_story),
     ];
 
@@ -275,11 +283,14 @@ mod driver {
         }
         let (mut passed, mut failed) = (0, 0);
         for (name, scenario) in chosen {
+            let shell = shell_at_start();
+            SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
             let outcome = guarded(|| {
                 reset();
                 scenario(&ctx)
             });
             let held = release_held_input();
+            let restarted = shell_restarted(shell);
             let cleanup = guarded(after_scenario);
 
             let mut problems = Vec::new();
@@ -288,6 +299,9 @@ mod driver {
             }
             if !held.is_empty() {
                 problems.push(format!("left held down: {}", held.join(", ")));
+            }
+            if let Some(restarted) = restarted {
+                problems.push(restarted);
             }
             if let Err(reason) = cleanup {
                 problems.push(format!("cleanup: {reason}"));
@@ -326,6 +340,45 @@ mod driver {
         } else {
             Err(problems.join("; "))
         }
+    }
+
+    /// The shell's explorer.exe: the process that owns the taskbar.
+    fn shell_pid() -> Option<u32> {
+        // SAFETY: plain query with a static class name.
+        unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            .ok()
+            .map(window_pid)
+    }
+
+    /// The shell when a scenario starts, after waiting a while for a shell
+    /// that is just restarting.
+    fn shell_at_start() -> Option<u32> {
+        let mut shell = None;
+        wait_until(READY_TIMEOUT, || {
+            shell = shell_pid();
+            shell.is_some()
+        });
+        shell
+    }
+
+    /// Set by a scenario that restarts Explorer on purpose.
+    static SHELL_RESTART_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+    /// Tells the watchdog that this scenario restarts Explorer on purpose.
+    #[allow(dead_code)] // for the stress scenarios of later tasks
+    pub fn expect_shell_restart() {
+        SHELL_RESTART_EXPECTED.store(true, Ordering::Relaxed);
+    }
+
+    /// The watchdog: a complaint if the shell's explorer.exe is not the one
+    /// the scenario started with (it crashed and Windows restarted it), or
+    /// there is no taskbar.
+    fn shell_restarted(at_start: Option<u32>) -> Option<String> {
+        let now = shell_pid();
+        (!SHELL_RESTART_EXPECTED.load(Ordering::Relaxed) && (now.is_none() || now != at_start))
+            .then(|| {
+                format!("explorer.exe restarted during this scenario (shell pid {at_start:?}, now {now:?})")
+            })
     }
 
     static PANIC: Mutex<Option<String>> = Mutex::new(None);
@@ -968,6 +1021,40 @@ mod driver {
             }
         }
 
+        /// Moves and sizes the window, without activating it or changing
+        /// its place in front or behind others.
+        pub fn place(&self, x: i32, y: i32, width: i32, height: i32) {
+            // SAFETY: a window of this test.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
+        }
+
+        /// The middle of the client area, on screen.
+        pub fn client_middle(&self) -> POINT {
+            let mut client = RECT::default();
+            // SAFETY: a window of this test; `client` and `point` outlive the calls.
+            unsafe {
+                GetClientRect(self.hwnd, &mut client)
+                    .unwrap_or_else(|e| panic!("client rect of {:?}: {e}", self.title));
+                let mut point = POINT {
+                    x: client.right / 2,
+                    y: client.bottom / 2,
+                };
+                let _ = ClientToScreen(self.hwnd, &mut point);
+                point
+            }
+        }
+
         /// The edge of the window's monitor.
         pub fn monitor(&self) -> RECT {
             let mut info = MONITORINFO {
@@ -1362,7 +1449,144 @@ mod driver {
         held
     }
 
+    /// A user busy in another window: a click at `point` every few
+    /// milliseconds, on a thread of its own, until dropped.
+    struct BusyUser {
+        stop: Arc<AtomicBool>,
+        clicker: Option<JoinHandle<()>>,
+    }
+
+    impl BusyUser {
+        fn start(point: POINT) -> BusyUser {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let clicker = thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let _ = try_send(&[
+                        mouse_at(point, MOUSEEVENTF_LEFTDOWN),
+                        mouse_at(point, MOUSEEVENTF_LEFTUP),
+                    ]);
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            BusyUser {
+                stop,
+                clicker: Some(clicker),
+            }
+        }
+    }
+
+    impl Drop for BusyUser {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(clicker) = self.clicker.take() {
+                let _ = clicker.join();
+            }
+        }
+    }
+
+    /// Every window that became the foreground window while it ran, in
+    /// order: an `EVENT_SYSTEM_FOREGROUND` hook on a thread of its own, so
+    /// even a moment in the foreground is seen. One at a time.
+    struct ForegroundLog {
+        thread: u32,
+        pump: Option<JoinHandle<()>>,
+    }
+
+    static FOREGROUNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn on_foreground(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        FOREGROUNDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hwnd.0 as isize);
+    }
+
+    impl ForegroundLog {
+        fn start() -> ForegroundLog {
+            FOREGROUNDS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            let (sent, received) = mpsc::channel();
+            let pump = thread::spawn(move || {
+                // SAFETY: `on_foreground` matches WINEVENTPROC; this thread
+                // pumps messages until it is told to quit.
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(on_foreground),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                // SAFETY: plain query.
+                let _ = sent.send((unsafe { GetCurrentThreadId() }, !hook.is_invalid()));
+                pump_messages();
+                // SAFETY: the hook this thread set.
+                let _ = unsafe { UnhookWinEvent(hook) };
+            });
+            match received.recv_timeout(TIMEOUT) {
+                Ok((thread, true)) => ForegroundLog {
+                    thread,
+                    pump: Some(pump),
+                },
+                Ok((_, false)) => panic!("foreground log: SetWinEventHook failed"),
+                Err(e) => panic!("foreground log: {e}"),
+            }
+        }
+
+        /// Stops recording and returns what it saw.
+        fn stop(mut self) -> Vec<HWND> {
+            self.end();
+            std::mem::take(&mut *FOREGROUNDS.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_iter()
+                .map(|h| HWND(h as *mut _))
+                .collect()
+        }
+
+        fn end(&mut self) {
+            if let Some(pump) = self.pump.take() {
+                // SAFETY: posting to a thread of this driver.
+                let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                let _ = pump.join();
+            }
+        }
+    }
+
+    impl Drop for ForegroundLog {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
     // ----------------------------------------------------- scenario checks
+
+    /// How the log names a window: `hwnd=0x…`.
+    fn log_id(w: &TestWindow) -> String {
+        format!("hwnd={:#x}", w.hwnd().0 as usize)
+    }
+
+    /// The log lines starting with `verb` (`enter`, `leave`, `forget`)
+    /// about the window logged as `id` (`enter failed …` lines count as
+    /// `enter`).
+    fn logged(verb: &str, id: &str) -> Vec<String> {
+        log_lines()
+            .into_iter()
+            .filter(|l| l.split(' ').next() == Some(verb) && l.split(' ').any(|t| t == id))
+            .collect()
+    }
 
     /// Where a scenario begins: the desktop on screen (home for the windows
     /// it opens) and every desktop, in order.
@@ -1504,6 +1728,7 @@ mod driver {
     /// wingspan starts, says it is ready, and quits within a second of being
     /// asked, leaving no process behind.
     fn starts_and_quits(ctx: &Ctx) -> Result<(), String> {
+        let s = Start::now();
         let app = App::start(&ctx.app);
         let lines = log_lines();
         let started = format!("wingspan {} started", env!("CARGO_PKG_VERSION"));
@@ -1534,12 +1759,13 @@ mod driver {
             "last log line {:?}, want \"quit\"",
             lines.last()
         );
-        Ok(())
+        finish(&s)
     }
 
     /// A second wingspan exits 0 at once and leaves the first one (and its
     /// log) alone.
     fn second_copy_exits(ctx: &Ctx) -> Result<(), String> {
+        let s = Start::now();
         let mut app = App::start(&ctx.app);
         let before = fs::read_to_string(wingspan::log::path()).unwrap_or_default();
 
@@ -1563,7 +1789,7 @@ mod driver {
             "the second copy wrote to the log: {after:?}"
         );
         app.quit();
-        Ok(())
+        finish(&s)
     }
 
     /// Windows keeps the invisible marker in a desktop name exactly.
@@ -1923,17 +2149,14 @@ mod driver {
         finish(&s)
     }
 
-    /// Maximize and restore back to back, ten times: it ends at home with
-    /// no extra desktop.
+    /// Maximize and restore back to back, ten times; then, for a run of
+    /// delays, a restore while wingspan is still giving the window its own
+    /// desktop (the own desktop has appeared). Every time it ends at home
+    /// with no extra desktop, and the log shows the enter was under way.
     fn quick_toggle_settles_home(ctx: &Ctx) -> Result<(), String> {
         let _app = App::start(&ctx.app);
         let s = Start::now();
-        let w = TestWindow::open("e2e toggle");
-        for _ in 0..10 {
-            w.maximize();
-            w.restore();
-        }
-        settles(|| {
+        let at_home = |w: &TestWindow| {
             at_start(&s)?;
             ensure!(!w.is_maximized(), "the window is maximized");
             ensure!(
@@ -1941,7 +2164,33 @@ mod driver {
                 "the window is not on home"
             );
             Ok(())
-        })?;
+        };
+
+        let w = TestWindow::open("e2e toggle");
+        for _ in 0..10 {
+            w.maximize();
+            w.restore();
+        }
+        settles(|| at_home(&w)).map_err(|e| format!("after 10 toggles: {e}"))?;
+
+        for delay in [0, 10, 30, 60, 120, 250] {
+            let w = TestWindow::open(&format!("e2e toggle {delay}"));
+            maximize_by_api(&w);
+            ensure!(
+                wait_until(TIMEOUT, || desktops().len() > s.desktops.len()),
+                "delay {delay}: no own desktop appeared"
+            );
+            thread::sleep(Duration::from_millis(delay));
+            restore_by_api(&w);
+            settles(|| at_home(&w))
+                .map_err(|e| format!("restored {delay} ms after the own desktop appeared: {e}"))?;
+            let id = log_id(&w);
+            ensure!(
+                !logged("enter", &id).is_empty(),
+                "delay {delay}: no enter line for {id}; log: {:?}",
+                log_lines()
+            );
+        }
         finish(&s)
     }
 
@@ -1958,6 +2207,12 @@ mod driver {
             settles(|| at_start(&s))
                 .map_err(|e| format!("closed {delay} ms after the maximize: {e}"))?;
         }
+        let enters = log_lines()
+            .into_iter()
+            .filter(|l| l.split(' ').next() == Some("enter"))
+            .count();
+        note(format!("enter lines (done or failed): {enters}"));
+        ensure!(enters > 0, "no enter was ever under way: {:?}", log_lines());
         ensure!(app.is_running(), "wingspan stopped");
         finish(&s)
     }
@@ -2008,8 +2263,84 @@ mod driver {
         finish(&s)
     }
 
+    /// Someone else removes the own desktop after the enter has finished
+    /// (Windows takes the window and the user home): wingspan forgets the
+    /// window (rule 6) instead of leaving, so its restore moves nothing.
+    fn forget_when_own_desktop_removed(ctx: &Ctx) -> Result<(), String> {
+        let _app = App::start(&ctx.app);
+        let s = Start::now();
+        let w = TestWindow::open("e2e forget");
+        maximize_by_api(&w);
+        let own = entered(&w, s.home, &s.desktops)?;
+        winvd::remove_desktop(own, s.home).map_err(|e| format!("remove the own desktop: {e:?}"))?;
+        let on_home = || {
+            at_start(&s)?;
+            ensure!(
+                desktop_of(w.hwnd()) == Some(s.home),
+                "the window is not on home"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, on_home).map_err(|e| format!("after the removal: {e}"))?;
+
+        restore_by_api(&w);
+        ensure!(
+            wait_until(TIMEOUT, || !w.is_maximized()),
+            "the window did not restore"
+        );
+        let id = log_id(&w);
+        wait_for(TIMEOUT, || {
+            ensure!(!logged("forget", &id).is_empty(), "no forget line for {id}");
+            Ok(())
+        })?;
+        holds(OBSERVE, || {
+            on_home()?;
+            let leaves = logged("leave", &id);
+            ensure!(leaves.is_empty(), "wingspan left instead: {leaves:?}");
+            Ok(())
+        })?;
+        finish(&s)
+    }
+
+    /// Waits for `w` to be restored on `home`, with the desktops exactly
+    /// `want`, while the user is left alone: `on_screen` stays on screen
+    /// and `focused` keeps the focus, then and for a while after.
+    fn sent_home_quietly(
+        w: &TestWindow,
+        home: GUID,
+        want: &[GUID],
+        on_screen: GUID,
+        focused: HWND,
+    ) -> Result<(), String> {
+        settles(|| {
+            ensure!(!w.is_maximized(), "the window is still maximized");
+            let now = desktops();
+            ensure!(
+                now == want,
+                "desktops {}, want {}",
+                order(&now),
+                order(want)
+            );
+            ensure!(
+                desktop_of(w.hwnd()) == Some(home),
+                "the window is not on home"
+            );
+            ensure!(
+                current() == on_screen,
+                "the user was taken to another desktop"
+            );
+            ensure!(
+                foreground() == focused,
+                "the focus moved (foreground: {})",
+                foreground_text()
+            );
+            Ok(())
+        })
+    }
+
     /// Two windows with their own desktops at once, restored in either
-    /// order: both end on home with no extra desktop.
+    /// order: both end on home with no extra desktop. A window restored
+    /// while the user looks at the other one's desktop goes home quietly.
     fn two_windows_either_order(ctx: &Ctx) -> Result<(), String> {
         let _app = App::start(&ctx.app);
         let s = Start::now();
@@ -2025,9 +2356,10 @@ mod driver {
         let with_a = desktops();
         maximize_by_api(&b);
         let own_b = entered(&b, home, &with_a).map_err(|e| format!("B: {e}"))?;
-        restore_by_api(&a);
+        a.show(SW_SHOWNOACTIVATE);
         let only_b = inserted_after(&s.desktops, home, own_b);
-        back_home(&a, home, &only_b, None).map_err(|e| format!("A restored first: {e}"))?;
+        sent_home_quietly(&a, home, &only_b, own_b, b.hwnd())
+            .map_err(|e| format!("A restored first: {e}"))?;
         ensure!(
             desktop_of(b.hwnd()) == Some(own_b) && b.is_maximized(),
             "B left its own desktop when A was restored"
@@ -2052,43 +2384,117 @@ mod driver {
             desktop_of(a.hwnd()) == Some(own_a) && a.is_maximized(),
             "A left its own desktop when B was restored"
         );
-        restore_by_api(&a);
-        back_home(&a, home, &s.desktops, None).map_err(|e| format!("A restored second: {e}"))?;
+        a.show(SW_SHOWNOACTIVATE);
+        sent_home_quietly(&a, home, &s.desktops, home, b.hwnd())
+            .map_err(|e| format!("A restored second: {e}"))?;
         ensure!(desktop_of(b.hwnd()) == Some(home), "B is not on home");
         finish(&s)
     }
 
-    /// wingspan has to work to focus a window it brought home (another
-    /// desktop was on screen); the user clicks another window the moment it
-    /// has: that click wins, wingspan does not take the focus back.
-    fn click_after_focus_is_not_undone(ctx: &Ctx) -> Result<(), String> {
+    /// A tracked window restores itself while the user works in another
+    /// window on a third desktop: it goes home and its own desktop goes
+    /// away, but the user stays where they are, with their focus.
+    fn background_restore_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
         let _app = App::start(&ctx.app);
         let s = Start::now();
         let a = TestWindow::open("e2e A");
         maximize_by_api(&a);
-        entered(&a, s.home, &s.desktops)?;
-        go_to(s.home);
-        let b = TestWindow::open("e2e B");
-
-        restore_by_api(&a);
-        let started = Instant::now();
-        while foreground() != a.hwnd() && started.elapsed() < TIMEOUT {
-            thread::sleep(Duration::from_millis(1));
-        }
+        let own = entered(&a, s.home, &s.desktops)?;
+        let third = winvd::create_desktop()
+            .and_then(|d| d.get_id())
+            .map_err(|e| format!("create the third desktop: {e:?}"))?;
+        go_to(third);
+        let c = TestWindow::open_in_process("e2e C");
         ensure!(
-            foreground() == a.hwnd(),
-            "A did not get the focus back (foreground: {})",
-            foreground_text()
+            foreground() == c.hwnd() && desktop_of(c.hwnd()) == Some(third),
+            "set-up: C is not focused on the third desktop"
         );
-        b.activate();
+
+        let seen = ForegroundLog::start();
+        a.show(SW_SHOWNOACTIVATE);
+        let want: Vec<GUID> = desktops().into_iter().filter(|&d| d != own).collect();
+        sent_home_quietly(&a, s.home, &want, third, c.hwnd())?;
+        let foregrounds = seen.stop();
+        ensure!(
+            !foregrounds.contains(&a.hwnd()),
+            "A was in the foreground for a moment: {foregrounds:?}"
+        );
+        let id = log_id(&a);
+        let leaves = logged("leave", &id);
+        let want_line = format!("leave {id} reason=restore visible=false");
+        ensure!(
+            leaves == [want_line.clone()],
+            "leave lines {leaves:?}, want [{want_line:?}]"
+        );
+
+        go_to(s.home);
+        winvd::remove_desktop(third, s.home)
+            .map_err(|e| format!("remove the third desktop: {e:?}"))?;
+        finish(&s)
+    }
+
+    /// A tracked window restores itself while the user looks at its own
+    /// desktop and keeps clicking in W, another program's window pinned to
+    /// all desktops. wingspan brings the window home and takes the user
+    /// along, but since the user is busy it does not ask for the focus
+    /// (even a refused request flashes the window into the foreground): W
+    /// keeps it, and wingspan logs that it left the focus to the user.
+    fn user_click_during_leave_wins(ctx: &Ctx) -> Result<(), String> {
+        let _app = App::start(&ctx.app);
+        let s = Start::now();
+        let a = TestWindow::open("e2e A");
+        let normal = a.rect();
+        maximize_by_api(&a);
+        entered(&a, s.home, &s.desktops)?;
+
+        let w = TestWindow::open_in_process("e2e W");
+        let monitor = w.monitor();
+        w.place(monitor.left, monitor.bottom - 400, 150, 300);
+        let spot = w.client_middle();
+        ensure!(
+            spot.x < normal.left,
+            "set-up: W's middle ({}, {}) is inside A's restored place {normal:?}",
+            spot.x,
+            spot.y
+        );
+        winvd::pin_window(w.hwnd()).map_err(|e| format!("pin W: {e:?}"))?;
+        ensure!(
+            foreground() == w.hwnd(),
+            "set-up: W is not in the foreground"
+        );
+
+        a.show(SW_SHOWNOACTIVATE);
+        let user = BusyUser::start(spot);
+        let id = log_id(&a);
+        let left = wait_for(TIMEOUT, || {
+            logged("leave", &id)
+                .pop()
+                .ok_or_else(|| format!("no leave line for {id}"))
+        });
+        drop(user);
+        let left = left?;
         holds(OBSERVE, || {
             ensure!(
-                foreground() == b.hwnd(),
-                "B lost the focus (foreground: {})",
+                foreground() == w.hwnd(),
+                "W lost the focus (foreground: {})",
                 foreground_text()
             );
             Ok(())
         })?;
+        // Windows itself may put A in front for a moment as it switches
+        // desktops (then wingspan finds A already in front); what must
+        // never happen is wingspan getting the focus by asking for it.
+        let yielded = format!("leave {id} reason=restore visible=true focus=yielded");
+        let windows_did = format!("leave {id} reason=restore visible=true");
+        ensure!(
+            left == yielded || left == windows_did,
+            "leave line {left:?}, want {yielded:?} (or, if Windows put A in front itself, {windows_did:?})"
+        );
+        if left == windows_did {
+            note("Windows put A in front during the switch this time");
+        }
+
+        winvd::unpin_window(w.hwnd()).map_err(|e| format!("unpin W: {e:?}"))?;
         finish(&s)
     }
 
@@ -2117,14 +2523,8 @@ mod driver {
         ensure!(app.is_running(), "wingspan stopped");
 
         let lines = log_lines();
-        let id = format!("hwnd={:#x}", w.hwnd().0 as usize);
-        let about = |verb: &str| -> Vec<&String> {
-            lines
-                .iter()
-                .filter(|l| l.split(' ').next() == Some(verb) && l.split(' ').any(|t| t == id))
-                .collect()
-        };
-        let (enters, leaves) = (about("enter"), about("leave"));
+        let id = log_id(&w);
+        let (enters, leaves) = (logged("enter", &id), logged("leave", &id));
         ensure!(
             enters.len() == 1 && leaves.len() == 1,
             "{} enter and {} leave lines for {id}; log: {lines:?}",
@@ -2137,18 +2537,18 @@ mod driver {
             s.home
         );
         ensure!(
-            *enters[0] == want,
+            enters[0] == want,
             "enter line {:?}, want {want:?}",
             enters[0]
         );
-        let want = format!("leave {id} reason=restore");
+        let want = format!("leave {id} reason=restore visible=true");
         ensure!(
-            *leaves[0] == want,
+            leaves[0] == want,
             "leave line {:?}, want {want:?}",
             leaves[0]
         );
-        let enter_at = lines.iter().position(|l| l == enters[0]);
-        let leave_at = lines.iter().position(|l| l == leaves[0]);
+        let enter_at = lines.iter().position(|l| *l == enters[0]);
+        let leave_at = lines.iter().position(|l| *l == leaves[0]);
         ensure!(
             enter_at < leave_at,
             "the leave line comes before the enter line"
