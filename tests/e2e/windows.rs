@@ -145,6 +145,13 @@ pub fn is_start_menu(window: HWND) -> bool {
 
 const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 
+/// How long a new window is left alone before a scenario uses it. wingspan
+/// hears of a window a moment after it shows, and a window it first sees
+/// already maximized counts as opened maximized (never rule 1). Under
+/// load that moment grew past the driver's own pace: about half the runs
+/// of a scenario that maximizes right after opening then saw no enter.
+const SEEN_MARGIN: Duration = Duration::from_millis(300);
+
 /// Every test window that exists, from this run or an earlier one, in
 /// this process or another.
 pub fn test_windows() -> Vec<HWND> {
@@ -232,6 +239,7 @@ impl TestWindow {
             owner: Some(Owner::Thread(pump)),
         };
         window.activate();
+        thread::sleep(SEEN_MARGIN);
         window
     }
 
@@ -263,6 +271,7 @@ impl TestWindow {
             owner: Some(Owner::Process(child)),
         };
         window.activate();
+        thread::sleep(SEEN_MARGIN);
         window
     }
 
