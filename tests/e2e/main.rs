@@ -49,6 +49,17 @@ macro_rules! ensure {
 
 #[cfg(windows)]
 fn main() {
+    use ::windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // The same real-pixel rectangles wingspan sees (it makes this call
+    // first thing too), for the driver and its helper windows alike.
+    // SAFETY: plain call with a constant, before any window exists.
+    if let Err(e) =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+    {
+        println!("e2e: not per-monitor DPI aware: {e}");
+    }
     std::process::exit(driver::main());
 }
 
