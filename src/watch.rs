@@ -183,8 +183,12 @@ fn stop_reorder_timer() {
 /// pass placed is never moved again, wherever the user puts it. If a
 /// window is being handled right then, the pass does not run now and is
 /// tried again after another [`REORDER_DELAY`].
+///
+/// `KillTimer` does not take back a `WM_TIMER` already posted, so one can
+/// still come after the timer was stopped: it belongs to no pending pass
+/// and does nothing.
 pub fn on_timer(id: usize) {
-    if id != REORDER_TIMER {
+    if id != REORDER_TIMER || !STATE.with_borrow(|s| s.timer_set) {
         return;
     }
     stop_reorder_timer();
