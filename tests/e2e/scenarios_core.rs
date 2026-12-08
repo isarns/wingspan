@@ -193,11 +193,11 @@ pub fn driver_controls_windows(_: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-fn maximize_by_api(w: &TestWindow) {
+pub fn maximize_by_api(w: &TestWindow) {
     w.show(SW_MAXIMIZE);
 }
 
-fn restore_by_api(w: &TestWindow) {
+pub fn restore_by_api(w: &TestWindow) {
     w.show(SW_RESTORE);
 }
 
@@ -215,11 +215,21 @@ fn round_trip(
     let s = Start::now();
     let w = TestWindow::open(title);
     let rect = w.rect();
+    let maximizing = Instant::now();
     maximize(&w);
     entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize: {e}"))?;
+    let there = maximizing.elapsed().saturating_sub(FOCUS_HOLD);
+    let restoring = Instant::now();
     restore(&w);
     back_home(&w, s.home, &s.desktops, same_rect.then_some(rect))
         .map_err(|e| format!("after the restore: {e}"))?;
+    let back = restoring.elapsed().saturating_sub(FOCUS_HOLD);
+    // Both include the driver's input and its polling (10 ms by default).
+    note(format!(
+        "own desktop in {} ms, home in {} ms",
+        there.as_millis(),
+        back.as_millis()
+    ));
     finish(&s)
 }
 
@@ -597,7 +607,7 @@ pub fn forget_when_own_desktop_removed(ctx: &Ctx) -> Result<(), String> {
 /// Waits for `w` to be restored on `home`, with the desktops exactly
 /// `want`, while the user is left alone: `on_screen` stays on screen
 /// and `focused` keeps the focus, then and for a while after.
-fn sent_home_quietly(
+pub fn sent_home_quietly(
     w: &TestWindow,
     home: GUID,
     want: &[GUID],
@@ -820,7 +830,7 @@ pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// `list` with `own` inserted right after `home`.
-fn inserted_after(list: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
+pub fn inserted_after(list: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
     let mut out = list.to_vec();
     let at = out
         .iter()
