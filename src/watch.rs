@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::decide::{
-    Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, was_maximized_after,
+    Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, opening, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::log;
@@ -62,6 +62,8 @@ struct WindowState {
     /// maximize by hand tries the enter, and if Windows refuses a step the
     /// enter is rolled back (a later task hardens that path).
     exe: Option<Rc<str>>,
+    /// When wingspan first saw it (see [`opening`]).
+    first_seen: Instant,
 }
 
 impl WindowState {
@@ -72,6 +74,7 @@ impl WindowState {
             tracked: None,
             entered: 0,
             exe: desktops::exe_file_name(hwnd).map(Rc::from),
+            first_seen: Instant::now(),
         }
     }
 }
@@ -319,7 +322,8 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
     }
 }
 
-/// One window: record it on first sight, otherwise decide and act.
+/// One window: record it on first sight, or while it is still opening;
+/// otherwise decide and act.
 fn handle(hwnd: HWND, destroyed: bool) {
     let key = hwnd.0 as isize;
     let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
@@ -331,28 +335,22 @@ fn handle(hwnd: HWND, destroyed: bool) {
     };
 
     let now = read(hwnd, destroyed);
-    let (enabled, excluded) = STATE.with_borrow(|s| {
-        let excluded = known
-            .exe
-            .as_deref()
-            .is_some_and(|exe| s.settings.is_excluded(exe));
-        (s.settings.enabled, excluded)
-    });
-    let facts = Facts {
-        enabled,
-        excluded,
-        tracked: known.tracked.is_some(),
-        gone: now.gone,
-        displaced: known
-            .tracked
-            .is_some_and(|pair| displaced(hwnd, &pair, now.gone)),
-        was_maximized: known.was_maximized,
-        maximized: now.maximized,
-        minimized: now.minimized,
-        fullscreen: now.fullscreen,
-        foreground: now.foreground,
+    let since_seen = known.first_seen.elapsed();
+    let action = if known.tracked.is_none() && opening(since_seen) {
+        // Still opening (the note "By hand only"): an app that shows its
+        // window and then puts back the maximized state it remembered.
+        // The maximize is recorded below; nothing is decided.
+        if now.maximized && !known.was_maximized && !now.gone {
+            log!(
+                "opened maximized hwnd={key:#x} ms={}",
+                since_seen.as_millis()
+            );
+        }
+        Action::Nothing
+    } else {
+        decide(facts(hwnd, &known, &now))
     };
-    let (tracked, entered) = match (decide(facts), known.tracked) {
+    let (tracked, entered) = match (action, known.tracked) {
         (Action::Enter, _) if counts(hwnd) => (enter(hwnd), true),
         (Action::Leave, Some(pair)) => {
             leave(hwnd, &pair, now.gone);
@@ -390,6 +388,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
                     tracked,
                     entered: entered_at,
                     exe: known.exe,
+                    first_seen: known.first_seen,
                 },
             );
         }
@@ -401,6 +400,32 @@ fn handle(hwnd: HWND, destroyed: bool) {
     } else if timer_unneeded {
         // Nothing is tracked any more, so there is nothing to put in place.
         stop_reorder_timer();
+    }
+}
+
+/// What [`decide`] is told about `hwnd`, known as `known` and found as
+/// `now`, with the settings in force.
+fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
+    let (enabled, excluded) = STATE.with_borrow(|s| {
+        let excluded = known
+            .exe
+            .as_deref()
+            .is_some_and(|exe| s.settings.is_excluded(exe));
+        (s.settings.enabled, excluded)
+    });
+    Facts {
+        enabled,
+        excluded,
+        tracked: known.tracked.is_some(),
+        gone: now.gone,
+        displaced: known
+            .tracked
+            .is_some_and(|pair| displaced(hwnd, &pair, now.gone)),
+        was_maximized: known.was_maximized,
+        maximized: now.maximized,
+        minimized: now.minimized,
+        fullscreen: now.fullscreen,
+        foreground: now.foreground,
     }
 }
 
@@ -669,7 +694,8 @@ fn maximized_at_first_sight(hwnd: HWND) -> bool {
 
 /// Records every window that exists now, acting on none (rule 7's second
 /// half), so a window the user maximizes later is not seen for the first
-/// time already maximized.
+/// time already maximized. They count as just seen: a maximize in
+/// wingspan's first second is only recorded.
 fn record_existing() {
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: `collect` only runs during this call, while `found` lives.
