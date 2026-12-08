@@ -159,6 +159,71 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
+/// The late reorder: the moves that put each tracked window's own desktop
+/// right of its home, as moving it there during the enter would have.
+///
+/// `order` is every desktop, left to right; `pairs` holds each tracked
+/// window's `(home, own desktop)` in the order the windows were entered. A
+/// pair whose home or own desktop no longer exists is left alone. Several
+/// own desktops of one home end newest first: home, the newest window's
+/// desktop, ..., the oldest's.
+///
+/// Returns `(own desktop, index)` moves to make one after the other, each
+/// to a 0-based place in the order as it stands after the moves before it
+/// (what `move_desktop` takes). Only own desktops move, and only those
+/// not already in place: other desktops keep their order.
+pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<(T, u32)> {
+    let mut live: Vec<(T, T)> = Vec::new();
+    for &(home, own) in pairs {
+        let exists = |d: T| order.contains(&d);
+        if home != own && exists(home) && exists(own) && !live.iter().any(|&(_, o)| o == own) {
+            live.push((home, own));
+        }
+    }
+    let is_own = |d: T| live.iter().any(|&(_, own)| own == d);
+
+    // Where everything belongs: the other desktops as they are, then each
+    // own desktop put right of its home, in the order the windows entered
+    // (so the newest ends nearest home). A home that is itself an own
+    // desktop was entered earlier, so it is already in place.
+    let mut want: Vec<T> = order.iter().copied().filter(|&d| !is_own(d)).collect();
+    for &(home, own) in &live {
+        let at = want
+            .iter()
+            .position(|&d| d == home)
+            .map_or(want.len(), |i| i + 1);
+        want.insert(at, own);
+    }
+
+    // Left to right, each own desktop goes right after what comes before
+    // it in `want` (already in place), unless it is there.
+    let mut now = order.to_vec();
+    let mut moves = Vec::new();
+    for (i, &desktop) in want.iter().enumerate() {
+        if !is_own(desktop) {
+            continue;
+        }
+        let Some(from) = now.iter().position(|&d| d == desktop) else {
+            continue;
+        };
+        let before = i
+            .checked_sub(1)
+            .and_then(|b| now.iter().position(|&d| d == want[b]));
+        let to = match before {
+            Some(before) if from > before => before + 1,
+            // Left of it: taking the desktop out shifts it one place left.
+            Some(before) => before,
+            None => 0,
+        };
+        if to != from {
+            now.remove(from);
+            now.insert(to, desktop);
+            moves.push((desktop, to as u32));
+        }
+    }
+    moves
+}
+
 /// Ends the name of every desktop wingspan makes, so a later start can find
 /// and remove leftovers (rule 7). Invisible in Task View: word joiner,
 /// zero-width space, word joiner.
@@ -438,6 +503,119 @@ mod tests {
         assert!(!may_request_focus(3, ms(0)), "three requests are the most");
         assert_eq!(FOCUS_REQUESTS, 3);
         assert_eq!(FOCUS_BUDGET, ms(60));
+    }
+
+    /// `order` after `moves`, each to its index as `move_desktop` does.
+    fn moved<T: Copy + PartialEq>(order: &[T], moves: &[(T, u32)]) -> Vec<T> {
+        let mut now = order.to_vec();
+        for &(desktop, to) in moves {
+            let from = now.iter().position(|&d| d == desktop).unwrap();
+            now.remove(from);
+            now.insert(to as usize, desktop);
+        }
+        now
+    }
+
+    #[test]
+    fn nothing_moves_when_every_own_desktop_is_right_of_home() {
+        assert!(reorder_moves(&["h", "a"], &[("h", "a")]).is_empty());
+        assert!(reorder_moves(&["x", "h", "b", "a", "y"], &[("h", "a"), ("h", "b")]).is_empty());
+        assert!(reorder_moves::<&str>(&["h", "x"], &[]).is_empty());
+    }
+
+    #[test]
+    fn an_own_desktop_at_the_end_moves_right_of_home() {
+        // Home was not the last desktop: Windows put the new one at the end.
+        assert_eq!(reorder_moves(&["h", "x", "a"], &[("h", "a")]), [("a", 1)]);
+        assert_eq!(
+            reorder_moves(&["x", "h", "y", "z", "a"], &[("h", "a")]),
+            [("a", 2)]
+        );
+    }
+
+    #[test]
+    fn two_windows_from_one_home_end_newest_first() {
+        // A, then B, entered from h: one move, B's desktop next to home.
+        let order = ["h", "a", "b"];
+        let pairs = [("h", "a"), ("h", "b")];
+        let moves = reorder_moves(&order, &pairs);
+        assert_eq!(moves, [("b", 1)]);
+        assert_eq!(moved(&order, &moves), ["h", "b", "a"]);
+        // A third, C: still one move.
+        let order = ["h", "b", "a", "c"];
+        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+        assert_eq!(reorder_moves(&order, &pairs), [("c", 1)]);
+    }
+
+    #[test]
+    fn each_home_keeps_its_own_desktops() {
+        let order = ["h1", "h2", "a", "b"];
+        let pairs = [("h1", "a"), ("h2", "b")];
+        let moves = reorder_moves(&order, &pairs);
+        assert_eq!(moves, [("a", 1)]);
+        assert_eq!(moved(&order, &moves), ["h1", "a", "h2", "b"]);
+    }
+
+    #[test]
+    fn an_own_desktop_left_of_home_moves_right_of_it() {
+        let order = ["a", "h", "x"];
+        let moves = reorder_moves(&order, &[("h", "a")]);
+        assert_eq!(moves, [("a", 1)]);
+        assert_eq!(moved(&order, &moves), ["h", "a", "x"]);
+    }
+
+    #[test]
+    fn a_window_maximized_on_another_ones_desktop_follows_it() {
+        // B was maximized while on A's own desktop: B's home is A's desktop.
+        let order = ["h", "x", "a", "b"];
+        let pairs = [("h", "a"), ("a", "b")];
+        let moves = reorder_moves(&order, &pairs);
+        assert_eq!(moved(&order, &moves), ["h", "a", "b", "x"]);
+    }
+
+    #[test]
+    fn pairs_whose_desktops_are_gone_are_left_alone() {
+        assert!(reorder_moves(&["h", "x", "a"], &[("gone", "a")]).is_empty());
+        assert!(reorder_moves(&["h", "x"], &[("h", "gone")]).is_empty());
+        // The pair that is still whole is still put in place.
+        assert_eq!(
+            reorder_moves(&["h", "x", "a"], &[("h", "gone"), ("h", "a")]),
+            [("a", 1)]
+        );
+    }
+
+    #[test]
+    fn every_order_ends_in_place_and_stays_there() {
+        // Every order of home, another desktop and three own desktops of
+        // home (entered a, b, c): afterwards home is followed by c, b, a,
+        // the other desktop keeps its side of home, and a second look
+        // finds nothing to move.
+        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+        let mut orders = vec![vec![]];
+        for d in ["h", "x", "a", "b", "c"] {
+            orders = orders
+                .into_iter()
+                .flat_map(|o: Vec<&str>| {
+                    (0..=o.len()).map(move |i| {
+                        let mut o = o.clone();
+                        o.insert(i, d);
+                        o
+                    })
+                })
+                .collect();
+        }
+        assert_eq!(orders.len(), 120);
+        for order in orders {
+            let moves = reorder_moves(&order, &pairs);
+            let after = moved(&order, &moves);
+            let h = after.iter().position(|&d| d == "h").unwrap();
+            assert_eq!(after[h + 1..h + 4], ["c", "b", "a"], "{order:?}: {moves:?}");
+            let x_left =
+                |o: &[&str]| o.iter().position(|&d| d == "x") < o.iter().position(|&d| d == "h");
+            assert_eq!(x_left(&after), x_left(&order), "{order:?}: {moves:?}");
+            assert!(moves.len() <= 3, "{order:?}: {moves:?}");
+            assert!(reorder_moves(&after, &pairs).is_empty(), "{order:?}");
+        }
     }
 
     #[test]

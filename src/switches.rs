@@ -2,6 +2,8 @@
 //! from environment variables until they become settings, and the plan
 //! for the keys of Windows' own desktop slide. Pure, no Windows imports.
 
+use std::time::Duration;
+
 /// How wingspan goes from one desktop to another (`WINGSPAN_SWITCH`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Switch {
@@ -23,11 +25,35 @@ pub enum Leave {
     Remove,
 }
 
-/// Both switches.
+/// When a window's own desktop is moved right of home (`WINGSPAN_REORDER`).
+/// Windows always creates a desktop at the end of the row.
+///
+/// Explorer crashed (inside its virtual-desktop code) about once in 85
+/// two-window runs in the test VM, every time while an enter that moves the
+/// new desktop was under way, and never in 100 runs without the move: the
+/// move right after creating the desktop is the leading suspect. So it is
+/// made a moment later by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reorder {
+    /// Inside the enter, right after the desktop is created (`now`): the
+    /// first M1 behaviour, kept for comparison runs.
+    Now,
+    /// [`REORDER_DELAY`] after the last enter, from a timer (`late`, the
+    /// default); a failure there is logged and changes nothing else.
+    Late,
+    /// Never: the own desktop stays where Windows creates it (`off`).
+    Off,
+}
+
+/// How long after the last enter the late reorder runs ([`Reorder::Late`]).
+pub const REORDER_DELAY: Duration = Duration::from_millis(1000);
+
+/// All three switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switches {
     pub switch: Switch,
     pub leave: Leave,
+    pub reorder: Reorder,
 }
 
 impl Default for Switches {
@@ -35,15 +61,17 @@ impl Default for Switches {
         Switches {
             switch: Switch::Instant,
             leave: Leave::Steps,
+            reorder: Reorder::Late,
         }
     }
 }
 
 impl Switches {
-    /// Reads `WINGSPAN_SWITCH` and `WINGSPAN_LEAVE` through `var` (the
-    /// environment, in the program). A variable that is not set keeps the
-    /// default; one with an unknown value keeps it too, and the second
-    /// value returned says so, one message per variable, for the log.
+    /// Reads `WINGSPAN_SWITCH`, `WINGSPAN_LEAVE` and `WINGSPAN_REORDER`
+    /// through `var` (the environment, in the program). A variable that is
+    /// not set keeps the default; one with an unknown value keeps it too,
+    /// and the second value returned says so, one message per variable, for
+    /// the log.
     pub fn read(var: impl Fn(&str) -> Option<String>) -> (Switches, Vec<String>) {
         let mut switches = Switches::default();
         let mut ignored = Vec::new();
@@ -65,10 +93,20 @@ impl Switches {
                 )),
             }
         }
+        if let Some(value) = var("WINGSPAN_REORDER") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "now" => switches.reorder = Reorder::Now,
+                "late" => switches.reorder = Reorder::Late,
+                "off" => switches.reorder = Reorder::Off,
+                _ => ignored.push(format!(
+                    "ignored WINGSPAN_REORDER={value:?}: want now, late or off"
+                )),
+            }
+        }
         (switches, ignored)
     }
 
-    /// For the log: `switch=instant leave=steps`.
+    /// For the log: `switch=instant leave=steps reorder=late`.
     pub fn describe(&self) -> String {
         let switch = match self.switch {
             Switch::Instant => "instant",
@@ -78,7 +116,12 @@ impl Switches {
             Leave::Steps => "steps",
             Leave::Remove => "remove",
         };
-        format!("switch={switch} leave={leave}")
+        let reorder = match self.reorder {
+            Reorder::Now => "now",
+            Reorder::Late => "late",
+            Reorder::Off => "off",
+        };
+        format!("switch={switch} leave={leave} reorder={reorder}")
     }
 }
 
@@ -261,13 +304,18 @@ mod tests {
     }
 
     #[test]
-    fn switches_default_to_instant_steps() {
+    fn switches_default_to_instant_steps_late() {
         let (switches, ignored) = Switches::read(env(&[]));
         assert_eq!(switches, Switches::default());
         assert_eq!(switches.switch, Switch::Instant);
         assert_eq!(switches.leave, Leave::Steps);
+        assert_eq!(switches.reorder, Reorder::Late);
         assert!(ignored.is_empty());
-        assert_eq!(switches.describe(), "switch=instant leave=steps");
+        assert_eq!(
+            switches.describe(),
+            "switch=instant leave=steps reorder=late"
+        );
+        assert_eq!(REORDER_DELAY, Duration::from_millis(1000));
     }
 
     #[test]
@@ -275,11 +323,13 @@ mod tests {
         let (switches, ignored) = Switches::read(env(&[
             ("WINGSPAN_SWITCH", "slide"),
             ("WINGSPAN_LEAVE", "remove"),
+            ("WINGSPAN_REORDER", "now"),
         ]));
         assert_eq!(switches.switch, Switch::Slide);
         assert_eq!(switches.leave, Leave::Remove);
+        assert_eq!(switches.reorder, Reorder::Now);
         assert!(ignored.is_empty());
-        assert_eq!(switches.describe(), "switch=slide leave=remove");
+        assert_eq!(switches.describe(), "switch=slide leave=remove reorder=now");
 
         let (switches, _) = Switches::read(env(&[("WINGSPAN_SWITCH", " Slide ")]));
         assert_eq!(
@@ -287,18 +337,28 @@ mod tests {
             Switch::Slide,
             "case and spaces do not matter"
         );
+        let (switches, _) = Switches::read(env(&[("WINGSPAN_REORDER", "OFF")]));
+        assert_eq!(switches.reorder, Reorder::Off);
+        assert_eq!(
+            switches.describe(),
+            "switch=instant leave=steps reorder=off"
+        );
     }
 
     #[test]
     fn unknown_switch_values_keep_the_default_and_say_so() {
-        let (switches, ignored) =
-            Switches::read(env(&[("WINGSPAN_SWITCH", "fade"), ("WINGSPAN_LEAVE", "")]));
+        let (switches, ignored) = Switches::read(env(&[
+            ("WINGSPAN_SWITCH", "fade"),
+            ("WINGSPAN_LEAVE", ""),
+            ("WINGSPAN_REORDER", "later"),
+        ]));
         assert_eq!(switches, Switches::default());
         assert_eq!(
             ignored,
             [
                 "ignored WINGSPAN_SWITCH=\"fade\": want instant or slide",
                 "ignored WINGSPAN_LEAVE=\"\": want steps or remove",
+                "ignored WINGSPAN_REORDER=\"later\": want now, late or off",
             ]
         );
     }
