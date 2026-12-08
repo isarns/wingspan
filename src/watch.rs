@@ -38,7 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::decide::{
-    Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, opening, was_maximized_after,
+    Action, Bounds, Facts, OPEN_GRACE, decide, is_fullscreen, may_request_focus, opening,
+    was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::log;
@@ -62,19 +63,21 @@ struct WindowState {
     /// maximize by hand tries the enter, and if Windows refuses a step the
     /// enter is rolled back (a later task hardens that path).
     exe: Option<Rc<str>>,
-    /// When wingspan first saw it (see [`opening`]).
-    first_seen: Instant,
+    /// When wingspan first saw it (see [`opening`]); `None` when that is
+    /// unknown and its opening is over (see [`record_existing`]).
+    first_seen: Option<Instant>,
 }
 
 impl WindowState {
-    /// A window seen for the first time, now.
-    fn first_sight(hwnd: HWND) -> WindowState {
+    /// A window seen for the first time, now, recorded as first seen at
+    /// `first_seen`.
+    fn first_sight(hwnd: HWND, first_seen: Option<Instant>) -> WindowState {
         WindowState {
             was_maximized: maximized_at_first_sight(hwnd),
             tracked: None,
             entered: 0,
             exe: desktops::exe_file_name(hwnd).map(Rc::from),
-            first_seen: Instant::now(),
+            first_seen,
         }
     }
 }
@@ -328,15 +331,18 @@ fn handle(hwnd: HWND, destroyed: bool) {
     let key = hwnd.0 as isize;
     let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
-            let first = WindowState::first_sight(hwnd);
+            let first = WindowState::first_sight(hwnd, Some(Instant::now()));
             STATE.with_borrow_mut(|s| s.windows.insert(key, first));
         }
         return;
     };
 
     let now = read(hwnd, destroyed);
-    let since_seen = known.first_seen.elapsed();
-    let action = if known.tracked.is_none() && opening(since_seen) {
+    let opening_since = known
+        .first_seen
+        .map(|seen| seen.elapsed())
+        .filter(|&since| known.tracked.is_none() && opening(since));
+    let action = if let Some(since_seen) = opening_since {
         // Still opening (the note "By hand only"): an app that shows its
         // window and then puts back the maximized state it remembered.
         // The maximize is recorded below; nothing is decided.
@@ -694,15 +700,17 @@ fn maximized_at_first_sight(hwnd: HWND) -> bool {
 
 /// Records every window that exists now, acting on none (rule 7's second
 /// half), so a window the user maximizes later is not seen for the first
-/// time already maximized. They count as just seen: a maximize in
-/// wingspan's first second is only recorded.
+/// time already maximized. They are not opening: each counts as first seen
+/// [`OPEN_GRACE`] ago (or, if the clock cannot go back that far, as seen
+/// too long ago to be opening), so a maximize by hand right after wingspan
+/// starts gets its own desktop.
 fn record_existing() {
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: `collect` only runs during this call, while `found` lives.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
     for hwnd in found {
         if counts(hwnd) {
-            let state = WindowState::first_sight(hwnd);
+            let state = WindowState::first_sight(hwnd, Instant::now().checked_sub(OPEN_GRACE));
             STATE.with_borrow_mut(|s| {
                 s.windows.entry(hwnd.0 as isize).or_insert(state);
             });
