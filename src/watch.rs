@@ -8,6 +8,10 @@
 //! handled at a time: an event that arrives while an action runs is queued
 //! and handled right after it, against the updated table, so the events
 //! wingspan's own moves cause decide [`Action::Nothing`].
+//!
+//! With the late reorder ([`Reorder::Late`]), a timer on wingspan's window
+//! moves the own desktops right of home a moment after the last enter
+//! ([`on_timer`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -26,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EnumWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, OBJID_WINDOW, SetForegroundWindow, WINDOWPLACEMENT,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, SetForegroundWindow, SetTimer,
+    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WPF_RESTORETOMAXIMIZED,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 use crate::decide::{
@@ -36,7 +40,7 @@ use crate::decide::{
 };
 use crate::desktops::{self, Pair};
 use crate::log;
-use crate::switches::{Switch, Switches};
+use crate::switches::{REORDER_DELAY, Reorder, Switch, Switches};
 
 /// What wingspan remembers about one top-level window.
 #[derive(Debug, Clone, Copy)]
@@ -45,20 +49,29 @@ struct WindowState {
     was_maximized: bool,
     /// Its desktops, while it is tracked.
     tracked: Option<Pair>,
+    /// When it was entered, as a count of enters (for the late reorder,
+    /// which goes through the tracked windows in the order they entered).
+    entered: u64,
 }
 
 #[derive(Default)]
 struct State {
-    /// How to switch and how to leave, set once by [`install`].
+    /// How to switch, leave and reorder, set once by [`install`].
     switches: Switches,
     /// Every window seen, by handle.
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
-    /// A window is being handled.
+    /// A window (or the late reorder) is being handled.
     busy: bool,
     /// Windows whose events arrived while busy, and whether one of those
     /// events said the window was destroyed.
     queue: VecDeque<(isize, bool)>,
+    /// The window whose message loop gets the late reorder's timer.
+    timer_window: HWND,
+    /// The late reorder's timer is running.
+    timer_set: bool,
+    /// Enters so far.
+    enters: u64,
 }
 
 thread_local! {
@@ -80,12 +93,16 @@ impl Drop for Hooks {
 /// Starts watching with `switches`: hooks window show/hide/destroy and
 /// location changes for every process (except this one) on the calling
 /// thread, then records the windows that already exist, without acting on
-/// them.
-pub fn install(switches: Switches) -> Result<Hooks, String> {
+/// them. `timer_window` is a window of this thread whose procedure passes
+/// `WM_TIMER` on to [`on_timer`].
+pub fn install(switches: Switches, timer_window: HWND) -> Result<Hooks, String> {
     let hooks = Hooks {
         _thread_bound: PhantomData,
     };
-    STATE.with_borrow_mut(|s| s.switches = switches);
+    STATE.with_borrow_mut(|s| {
+        s.switches = switches;
+        s.timer_window = timer_window;
+    });
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
@@ -123,6 +140,70 @@ pub fn shutdown() {
         // SAFETY: a hook this thread set.
         let _ = unsafe { UnhookWinEvent(hook) };
     }
+    stop_reorder_timer();
+}
+
+/// The id of the late reorder's timer on the timer window.
+const REORDER_TIMER: usize = 1;
+
+/// (Re)starts the late reorder's one-shot timer: it fires
+/// [`REORDER_DELAY`] from now, whatever was set before.
+fn start_reorder_timer() {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let ms = REORDER_DELAY.as_millis() as u32;
+    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives
+    // through its message loop.
+    let set = unsafe { SetTimer(window, REORDER_TIMER, ms, None) } != 0;
+    if !set {
+        log!(
+            "reorder failed: no timer: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+    STATE.with_borrow_mut(|s| s.timer_set = set);
+}
+
+/// Stops the late reorder's timer, if it runs.
+fn stop_reorder_timer() {
+    let (window, set) =
+        STATE.with_borrow_mut(|s| (s.timer_window, std::mem::take(&mut s.timer_set)));
+    if set {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, REORDER_TIMER) };
+    }
+}
+
+/// `WM_TIMER` for the timer window: the late reorder ([`Reorder::Late`]),
+/// once, for the windows tracked now, in the order they entered (see
+/// [`desktops::reorder`]). If a window is being handled right then, it is
+/// tried again after another [`REORDER_DELAY`].
+pub fn on_timer(id: usize) {
+    if id != REORDER_TIMER {
+        return;
+    }
+    stop_reorder_timer();
+    let ran = exclusive(|| {
+        let pairs = tracked_in_entry_order();
+        if !pairs.is_empty() {
+            desktops::reorder(&pairs);
+        }
+    });
+    if !ran {
+        start_reorder_timer();
+    }
+}
+
+/// The desktops of every tracked window, in the order the windows entered.
+fn tracked_in_entry_order() -> Vec<Pair> {
+    STATE.with_borrow(|s| {
+        let mut tracked: Vec<(u64, Pair)> = s
+            .windows
+            .values()
+            .filter_map(|w| w.tracked.map(|pair| (w.entered, pair)))
+            .collect();
+        tracked.sort_by_key(|&(entered, _)| entered);
+        tracked.into_iter().map(|(_, pair)| pair).collect()
+    })
 }
 
 unsafe extern "system" fn on_event(
@@ -143,26 +224,28 @@ unsafe extern "system" fn on_event(
 /// Handles an event about `hwnd` (`destroyed`: the event said so), or
 /// queues it if another window is being handled.
 fn observe(hwnd: HWND, destroyed: bool) {
-    let key = hwnd.0 as isize;
-    let queued = STATE.with_borrow_mut(|s| {
-        if !s.busy {
-            s.busy = true;
-            return false;
-        }
-        match s.queue.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 |= destroyed,
-            None => s.queue.push_back((key, destroyed)),
-        }
-        true
-    });
-    if queued {
+    if exclusive(|| handle(hwnd, destroyed)) {
         return;
     }
-    handle(hwnd, destroyed);
+    let key = hwnd.0 as isize;
+    STATE.with_borrow_mut(|s| match s.queue.iter_mut().find(|(k, _)| *k == key) {
+        Some(entry) => entry.1 |= destroyed,
+        None => s.queue.push_back((key, destroyed)),
+    });
+}
+
+/// Runs `f` unless a window is being handled already (then returns false),
+/// and then handles the window events that were queued meanwhile.
+fn exclusive(f: impl FnOnce()) -> bool {
+    if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.busy, true)) {
+        return false;
+    }
+    f();
     while let Some((key, destroyed)) = STATE.with_borrow_mut(|s| s.queue.pop_front()) {
         handle(HWND(key as *mut _), destroyed);
     }
     STATE.with_borrow_mut(|s| s.busy = false);
+    true
 }
 
 /// The window's state now, as far as rules 1 to 5 care.
@@ -197,6 +280,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
             let first = WindowState {
                 was_maximized: maximized_at_first_sight(hwnd),
                 tracked: None,
+                entered: 0,
             };
             STATE.with_borrow_mut(|s| s.windows.insert(key, first));
         }
@@ -218,39 +302,58 @@ fn handle(hwnd: HWND, destroyed: bool) {
         fullscreen: now.fullscreen,
         foreground: now.foreground,
     };
-    let tracked = match (decide(facts), known.tracked) {
-        (Action::Enter, _) if counts(hwnd) => enter(hwnd),
+    let (tracked, entered) = match (decide(facts), known.tracked) {
+        (Action::Enter, _) if counts(hwnd) => (enter(hwnd), true),
         (Action::Leave, Some(pair)) => {
             leave(hwnd, &pair, now.gone);
-            None
+            (None, false)
         }
         (Action::Forget, Some(_)) => {
             log!("forget hwnd={key:#x}");
-            None
+            (None, false)
         }
-        (_, tracked) => tracked,
+        (_, tracked) => (tracked, false),
     };
+    let entered = entered && tracked.is_some();
 
-    STATE.with_borrow_mut(|s| {
+    let (late, timer_unneeded) = STATE.with_borrow_mut(|s| {
+        let entered_at = if entered {
+            s.enters += 1;
+            s.enters
+        } else {
+            known.entered
+        };
         if now.gone {
             // Shown again later, it counts as seen for the first time.
             s.windows.remove(&key);
-            return;
+        } else {
+            let was_maximized = was_maximized_after(
+                known.was_maximized,
+                now.maximized,
+                now.minimized,
+                now.fullscreen,
+            );
+            s.windows.insert(
+                key,
+                WindowState {
+                    was_maximized,
+                    tracked,
+                    entered: entered_at,
+                },
+            );
         }
-        let was_maximized = was_maximized_after(
-            known.was_maximized,
-            now.maximized,
-            now.minimized,
-            now.fullscreen,
-        );
-        s.windows.insert(
-            key,
-            WindowState {
-                was_maximized,
-                tracked,
-            },
-        );
+        (
+            s.switches.reorder == Reorder::Late,
+            s.timer_set && !s.windows.values().any(|w| w.tracked.is_some()),
+        )
     });
+    if late && entered {
+        // Counted from the last enter: restarted on every one.
+        start_reorder_timer();
+    } else if timer_unneeded {
+        // Nothing is tracked any more, so there is nothing to put in place.
+        stop_reorder_timer();
+    }
 }
 
 /// Rule 1: own desktop, go there, focus the window. Returns the desktops to
@@ -260,7 +363,7 @@ fn enter(hwnd: HWND) -> Option<Pair> {
     let switches = STATE.with_borrow(|s| s.switches);
     let slide = switches.switch == Switch::Slide;
     let app = desktops::app_name(hwnd);
-    let pair = match desktops::enter(hwnd, &app) {
+    let pair = match desktops::enter(hwnd, &app, switches.reorder == Reorder::Now) {
         Ok(pair) => pair,
         Err(failed) => {
             log_enter_failed(key, &failed.error, failed.undo);
@@ -535,6 +638,7 @@ fn record_existing() {
             let state = WindowState {
                 was_maximized: maximized_at_first_sight(hwnd),
                 tracked: None,
+                entered: 0,
             };
             STATE.with_borrow_mut(|s| {
                 s.windows.entry(hwnd.0 as isize).or_insert(state);

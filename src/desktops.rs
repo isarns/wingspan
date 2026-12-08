@@ -81,13 +81,15 @@ fn remove(desktop: GUID, fallback: GUID) -> Result<(), String> {
     }
 }
 
-/// Gives `hwnd` its own desktop: creates it, moves it right of the window's
-/// desktop (home), names it after `app` with the wingspan marker, and moves
-/// the window there. Does not switch to it.
+/// Gives `hwnd` its own desktop: creates it, if `reorder_now` moves it
+/// right of the window's desktop (home) (otherwise it stays where Windows
+/// puts it, at the end of the row; see [`reorder`]), names it after `app`
+/// with the wingspan marker, and moves the window there. Does not switch
+/// to it.
 ///
 /// If any step after the create fails, the new desktop is removed again
 /// (anything on it falls back to home), and the error names the step.
-pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
+pub fn enter(hwnd: HWND, app: &str, reorder_now: bool) -> Result<Pair, EnterFailed> {
     let failed = |error: String, undo: Option<String>| EnterFailed { error, undo };
     let home = step(
         "find home",
@@ -106,9 +108,16 @@ pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
     };
 
     let placed = (|| {
-        let target = step("reorder", index_of(home))? + 1;
-        if step("reorder", index_of(own))? != target {
-            step("reorder", winvd::move_desktop(own, target))?;
+        if reorder_now {
+            let target = step("reorder", index_of(home))? + 1;
+            if step("reorder", index_of(own))? != target {
+                let started = Instant::now();
+                step("reorder", winvd::move_desktop(own, target))?;
+                log!(
+                    "reorder own={own:?} to={target} ms={}",
+                    started.elapsed().as_millis()
+                );
+            }
         }
         let name = decide::own_desktop_name(app);
         step("name", winvd::get_desktop(own).set_name(&name))?;
@@ -118,6 +127,35 @@ pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
     match placed {
         Ok(()) => Ok(Pair { home, own }),
         Err(e) => Err(failed(e, remove(own, home).err())),
+    }
+}
+
+/// The late reorder (`WINGSPAN_REORDER=late`): moves each tracked window's
+/// own desktop right of its home where it is not there already (see
+/// [`decide::reorder_moves`]); `pairs` are the tracked windows' desktops in
+/// the order the windows were entered. Each move is logged. A failure is
+/// logged and ends the pass, as the moves after it were planned on the
+/// order it would have made; nothing else depends on the order, so the
+/// windows stay tracked and nothing is undone.
+pub fn reorder(pairs: &[Pair]) {
+    let order = match all_desktops() {
+        Ok(order) => order,
+        Err(e) => {
+            log!("reorder failed: {e}");
+            return;
+        }
+    };
+    let pairs: Vec<(GUID, GUID)> = pairs.iter().map(|p| (p.home, p.own)).collect();
+    for (own, to) in decide::reorder_moves(&order, &pairs) {
+        let started = Instant::now();
+        if let Err(e) = winvd::move_desktop(own, to) {
+            log!("reorder failed own={own:?} to={to}: {e:?}");
+            return;
+        }
+        log!(
+            "reorder own={own:?} to={to} ms={}",
+            started.elapsed().as_millis()
+        );
     }
 }
 

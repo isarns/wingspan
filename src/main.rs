@@ -42,8 +42,8 @@ fn run() -> u32 {
     });
     // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
     // behaves as stock Windows.
-    let code = match window::run(|| match desktops::api_ok() {
-        Ok(count) => match watch::install(switches) {
+    let code = match window::run(|window| match desktops::api_ok() {
+        Ok(count) => match watch::install(switches, window) {
             Ok(hooks) => {
                 log!("ready: {count} desktops");
                 log!("switches: {}", switches.describe());
@@ -86,16 +86,17 @@ mod window {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DESTROY, WNDCLASSW,
+        WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW,
     };
     use windows::core::w;
 
-    /// Creates the window, calls `ready`, then runs the message loop until
-    /// the window gets `WM_CLOSE`. What `ready` returns is kept until then.
-    pub fn run<T>(ready: impl FnOnce() -> T) -> Result<(), String> {
+    /// Creates the window, calls `ready` with it, then runs the message
+    /// loop until the window gets `WM_CLOSE`. What `ready` returns is kept
+    /// until then.
+    pub fn run<T>(ready: impl FnOnce(HWND) -> T) -> Result<(), String> {
         // SAFETY: the class and window name are static strings; `proc`
         // matches WNDPROC.
-        unsafe {
+        let window = unsafe {
             let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
             let class = WNDCLASSW {
                 lpfnWndProc: Some(proc),
@@ -123,10 +124,10 @@ mod window {
                 instance,
                 None,
             )
-            .map_err(|e| format!("create window: {e}"))?;
-        }
+            .map_err(|e| format!("create window: {e}"))?
+        };
 
-        let _kept = ready();
+        let _kept = ready(window);
 
         let mut msg = MSG::default();
         loop {
@@ -160,6 +161,11 @@ mod window {
             WM_DESTROY => {
                 // SAFETY: plain call on the window's thread.
                 unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // The late reorder's timer (see `watch::on_timer`).
+            WM_TIMER => {
+                wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
             }
             // SAFETY: default handling for every other message.
