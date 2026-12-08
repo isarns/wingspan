@@ -193,7 +193,9 @@ impl TestWindow {
                 pump_messages();
             }
         });
-        let hwnd = match received.recv_timeout(TIMEOUT) {
+        // The first window after a fresh exe can take longer than TIMEOUT
+        // under emulation.
+        let hwnd = match received.recv_timeout(READY_TIMEOUT) {
             Ok(Ok(raw)) => HWND(raw as *mut _),
             Ok(Err(e)) => panic!("open {title:?}: {e}"),
             Err(e) => panic!("open {title:?}: {e}"),

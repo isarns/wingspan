@@ -21,9 +21,13 @@ use crate::driver::*;
 use crate::input::*;
 use crate::windows::*;
 
-/// How long a freshly started wingspan may take to log `ready:`. The x64
-/// exe runs emulated on the ARM64 VM; a new exe's first start is slow.
+/// How long a freshly started wingspan may take to log `ready:`, and the
+/// driver to create a test window. The x64 exes run emulated on the ARM64
+/// VM; a new exe's first start, and its first window, are slow.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long after an enter the own desktop may take to reach its place
+/// (with `WINGSPAN_REORDER=late`, a second after the enter).
+pub const REORDER_WAIT: Duration = Duration::from_secs(3);
 /// How long anything else may take before the driver gives up on it.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the driver watches for something that must not happen.
@@ -107,6 +111,35 @@ pub fn log_lines() -> Vec<String> {
             line.split_once(' ').map_or(line, |(_, msg)| msg).to_owned()
         })
         .collect()
+}
+
+/// When (ms after wingspan started, as its log says) it logged the first
+/// line starting with `verb` about the window logged as `id`.
+pub fn logged_at(verb: &str, id: &str) -> Option<u64> {
+    fs::read_to_string(wingspan::log::path())
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| {
+            let (ms, msg) = line.trim_start().split_once(' ')?;
+            let mut words = msg.split(' ');
+            (words.next() == Some(verb) && words.any(|w| w == id))
+                .then(|| ms.parse().ok())
+                .flatten()
+        })
+}
+
+/// How the running wingspan places a window's own desktop: the
+/// `reorder=` value of its `switches:` line (`now`, `late` or `off`).
+pub fn reorder_mode() -> String {
+    wait_for(TIMEOUT, || {
+        log_lines()
+            .iter()
+            .find_map(|l| l.strip_prefix("switches: "))
+            .and_then(|l| l.split(' ').find_map(|t| t.strip_prefix("reorder=")))
+            .map(str::to_owned)
+            .ok_or_else(|| "no reorder= in a switches: line".to_owned())
+    })
+    .unwrap_or_else(|e| panic!("reorder mode: {e}"))
 }
 
 /// The last `n` lines of the app's log as written, timestamps included.
@@ -352,28 +385,45 @@ pub fn logged(verb: &str, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The focus requests a log line reports (`requests_ms=0,21`: ms after
-/// the switch), or `None` if it reports none (the window was in front
-/// without asking).
-pub fn focus_requests(line: &str) -> Option<Vec<u64>> {
-    let list = line
-        .split(' ')
-        .find_map(|t| t.strip_prefix("requests_ms="))?;
-    Some(
-        list.split(',')
-            .filter(|ms| !ms.is_empty())
-            .map(|ms| {
-                ms.parse()
-                    .unwrap_or_else(|_| panic!("bad requests_ms in {line:?}"))
-            })
-            .collect(),
-    )
+/// The focus requests an enter or leave line reports (`focus=asked
+/// requests_ms=0,21`: ms after the switch), or `None` if it reports none
+/// (the window was in front without asking). Anything else is an error:
+/// not a finished enter or leave line, `focus=` and `requests_ms=` not
+/// together, a value that does not parse, or `focus=asked` with no
+/// request.
+pub fn focus_requests(line: &str) -> Result<Option<Vec<u64>>, String> {
+    ensure!(
+        (line.starts_with("enter ") && !line.starts_with("enter failed"))
+            || line.starts_with("leave "),
+        "not an enter or leave line: {line:?}"
+    );
+    let field = |name: &str| line.split(' ').find_map(|t| t.strip_prefix(name));
+    let (outcome, list) = match (field("focus="), field("requests_ms=")) {
+        (None, None) => return Ok(None),
+        (Some(outcome), Some(list)) => (outcome, list),
+        _ => return Err(format!("focus= without requests_ms= or back: {line:?}")),
+    };
+    let requests = list
+        .split(',')
+        .filter(|ms| !ms.is_empty())
+        .map(|ms| {
+            ms.parse()
+                .map_err(|_| format!("bad requests_ms in {line:?}"))
+        })
+        .collect::<Result<Vec<u64>, String>>()?;
+    match outcome {
+        "asked" => ensure!(!requests.is_empty(), "focus=asked but no request: {line:?}"),
+        "not_granted" => {}
+        _ => return Err(format!("unknown focus= value in {line:?}")),
+    }
+    Ok(Some(requests))
 }
 
 /// Fails unless every focus request `line` reports came within wingspan's
-/// budget after the switch, and there were not too many.
+/// budget after the switch, and there were not too many; or if the line's
+/// focus note does not parse (see [`focus_requests`]).
 pub fn requests_within_budget(line: &str) -> Result<(), String> {
-    let requests = focus_requests(line).unwrap_or_default();
+    let requests = focus_requests(line)?.unwrap_or_default();
     let budget = FOCUS_BUDGET.as_millis() as u64;
     ensure!(
         requests.len() <= FOCUS_REQUESTS as usize && requests.iter().all(|&ms| ms < budget),
@@ -398,12 +448,27 @@ impl Start {
     }
 }
 
-/// Waits for `w` to have its own desktop: one new desktop, right of
-/// `home`, named after the app, on screen, holding `w` maximized and
-/// focused. `before` lists the desktops just before the maximize.
+/// Where the running wingspan puts a new own desktop, given the desktops
+/// just before the enter: right of `home` (reorder `now` or `late`), or at
+/// the end of the row, where Windows creates it (`off`).
+pub fn own_desktop_place(before: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
+    let mut want = before.to_vec();
+    match want.iter().position(|&d| d == home) {
+        Some(home_at) if reorder_mode() != "off" => want.insert(home_at + 1, own),
+        _ => want.push(own),
+    }
+    want
+}
+
+/// Waits for `w` to have its own desktop: one new desktop, named after the
+/// app, on screen, holding `w` maximized and focused. Then waits (up to
+/// [`REORDER_WAIT`]) for that desktop to reach its place (see
+/// [`own_desktop_place`]; with the late reorder it moves there a second
+/// later) with the window and the user still on it, and checks the focus
+/// stays on `w`. `before` lists the desktops just before the maximize.
 pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, String> {
     let name = own_desktop_name(&test_app_name());
-    wait_for(TIMEOUT, || {
+    let own = wait_for(TIMEOUT, || {
         ensure!(w.is_maximized(), "the window is not maximized");
         let now = desktops();
         let new: Vec<GUID> = now
@@ -414,16 +479,7 @@ pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, Stri
         let [own] = new[..] else {
             return Err(format!("{} new desktops, want 1", new.len()));
         };
-        let mut want = before.to_vec();
-        let home_at = want.iter().position(|&d| d == home).ok_or("home is gone")?;
-        want.insert(home_at + 1, own);
-        ensure!(
-            now == want,
-            "desktops {}, want {} (home {:08X})",
-            order(&now),
-            order(&want),
-            home.data1
-        );
+        ensure!(before.contains(&home), "home is gone");
         ensure!(
             desktop_of(w.hwnd()) == Some(own),
             "the window is not on its own desktop"
@@ -440,8 +496,27 @@ pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, Stri
             foreground_text()
         );
         Ok(own)
-    })
-    .and_then(|own| keeps_focus(w).map(|()| own))
+    })?;
+    let want = own_desktop_place(before, home, own);
+    wait_for(REORDER_WAIT, || {
+        let now = desktops();
+        ensure!(
+            now == want,
+            "desktops {}, want {} (home {:08X}, reorder={})",
+            order(&now),
+            order(&want),
+            home.data1,
+            reorder_mode()
+        );
+        ensure!(
+            desktop_of(w.hwnd()) == Some(own),
+            "the window left its own desktop"
+        );
+        ensure!(current() == own, "its own desktop left the screen");
+        Ok(())
+    })?;
+    keeps_focus(w)?;
+    Ok(own)
 }
 
 /// The focus stays on `w` for a moment: nothing (the shell after a
