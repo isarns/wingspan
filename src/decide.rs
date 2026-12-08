@@ -24,8 +24,9 @@ pub struct Facts {
     /// window, or an untracked maximized window leaving fullscreen, must
     /// not look like a maximize done by hand. On first sight of a window
     /// the caller sets this to `maximized` (for a minimized window: whether
-    /// it will come back maximized), so a window that opens already
-    /// maximized never counts as maximized by hand.
+    /// it will come back maximized), and while the window is still
+    /// [`opening`] it records a maximize here without asking [`decide`],
+    /// so a window that opens maximized never counts as maximized by hand.
     pub was_maximized: bool,
     /// The window is maximized now.
     pub maximized: bool,
@@ -147,6 +148,18 @@ pub struct Bounds {
 /// player or a borderless game drops it.
 pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool {
     window == monitor && !has_caption
+}
+
+/// How long after wingspan first sees a window a maximize of it is only
+/// recorded (see [`opening`]).
+pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
+
+/// Whether a window wingspan first saw `since_first_seen` ago is still
+/// opening: an app that shows its window and then puts back the maximized
+/// state it remembered does so within [`OPEN_GRACE`]. Such a maximize is
+/// the note "By hand only": recorded, never acted on.
+pub fn opening(since_first_seen: Duration) -> bool {
+    since_first_seen < OPEN_GRACE
 }
 
 /// The most times wingspan asks Windows to give a window the foreground
@@ -536,6 +549,16 @@ mod tests {
             ..MONITOR
         };
         assert!(!is_fullscreen(work_area, MONITOR, false));
+    }
+
+    #[test]
+    fn a_new_window_is_left_alone_for_a_second() {
+        let ms = Duration::from_millis;
+        assert_eq!(OPEN_GRACE, ms(1000));
+        assert!(opening(ms(0)));
+        assert!(opening(ms(999)));
+        assert!(!opening(ms(1000)));
+        assert!(!opening(ms(60_000)));
     }
 
     #[test]
