@@ -10,8 +10,8 @@
 //! wingspan's own moves cause decide [`Action::Nothing`].
 //!
 //! With the late reorder ([`Reorder::Late`]), a timer on wingspan's window
-//! moves the own desktops right of home a moment after the last enter
-//! ([`on_timer`]).
+//! moves the own desktops of the windows entered since its last pass right
+//! of home, a moment after the last enter ([`on_timer`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -50,7 +50,8 @@ struct WindowState {
     /// Its desktops, while it is tracked.
     tracked: Option<Pair>,
     /// When it was entered, as a count of enters (for the late reorder,
-    /// which goes through the tracked windows in the order they entered).
+    /// which places the windows entered since its last pass, in the order
+    /// they entered).
     entered: u64,
 }
 
@@ -72,6 +73,9 @@ struct State {
     timer_set: bool,
     /// Enters so far.
     enters: u64,
+    /// Enters so far when the late reorder's last pass ran: it placed
+    /// those windows, so the next pass places only windows entered later.
+    placed: u64,
 }
 
 thread_local! {
@@ -174,8 +178,10 @@ fn stop_reorder_timer() {
 }
 
 /// `WM_TIMER` for the timer window: the late reorder ([`Reorder::Late`]),
-/// once, for the windows tracked now, in the order they entered (see
-/// [`desktops::reorder`]). If a window is being handled right then, it is
+/// once, for the tracked windows entered since the last pass that ran, in
+/// the order they entered (see [`desktops::reorder`]). An own desktop a
+/// pass placed is never moved again, wherever the user puts it. If a
+/// window is being handled right then, the pass does not run now and is
 /// tried again after another [`REORDER_DELAY`].
 pub fn on_timer(id: usize) {
     if id != REORDER_TIMER {
@@ -183,7 +189,7 @@ pub fn on_timer(id: usize) {
     }
     stop_reorder_timer();
     let ran = exclusive(|| {
-        let pairs = tracked_in_entry_order();
+        let pairs = entered_since_last_pass();
         if !pairs.is_empty() {
             desktops::reorder(&pairs);
         }
@@ -193,12 +199,16 @@ pub fn on_timer(id: usize) {
     }
 }
 
-/// The desktops of every tracked window, in the order the windows entered.
-fn tracked_in_entry_order() -> Vec<Pair> {
-    STATE.with_borrow(|s| {
+/// The desktops of the tracked windows entered since the last pass, in the
+/// order they entered. For the pass about to run: the windows entered up
+/// to now count as placed from here on.
+fn entered_since_last_pass() -> Vec<Pair> {
+    STATE.with_borrow_mut(|s| {
+        let since = std::mem::replace(&mut s.placed, s.enters);
         let mut tracked: Vec<(u64, Pair)> = s
             .windows
             .values()
+            .filter(|w| w.entered > since)
             .filter_map(|w| w.tracked.map(|pair| (w.entered, pair)))
             .collect();
         tracked.sort_by_key(|&(entered, _)| entered);
