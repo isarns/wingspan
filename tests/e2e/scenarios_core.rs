@@ -335,8 +335,9 @@ pub fn hide_returns_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Home in the middle of three desktops: the own desktop goes right
-/// after it, and the others keep their order throughout.
+/// Home in the middle of three desktops: the own desktop goes right after
+/// it (with the late reorder, a second after the enter; with the reorder
+/// off, it stays at the end), and the others keep their order throughout.
 pub fn own_desktop_is_right_of_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let first = current();
@@ -360,14 +361,21 @@ pub fn own_desktop_is_right_of_home(ctx: &Ctx) -> Result<(), String> {
         "set-up: the window did not open on the middle desktop"
     );
     maximize_by_api(&w);
-    // `entered` checks the order: [first, middle, own, last].
+    // `entered` checks the order: [first, middle, own, last], or with the
+    // reorder off [first, middle, last, own].
     let own = entered(&w, middle, &s.desktops)?;
     let index = |d: GUID| winvd::get_desktop(d).get_index();
+    let (want_own, want_last) = if reorder_mode() == "off" {
+        (3, 2)
+    } else {
+        (2, 3)
+    };
     ensure!(
-        index(own) == Ok(2) && index(last) == Ok(3),
-        "indexes: own {:?}, last {:?}",
+        index(own) == Ok(want_own) && index(last) == Ok(want_last),
+        "indexes: own {:?}, last {:?}, want {want_own} and {want_last} (reorder={})",
         index(own),
-        index(last)
+        index(last),
+        reorder_mode()
     );
     restore_by_api(&w);
     back_home(&w, middle, &s.desktops, None)?;
@@ -972,10 +980,11 @@ pub fn mouse_moving_while_entering(ctx: &Ctx) -> Result<(), String> {
     drop(mouse);
     entered?;
     let id = log_id(&w);
-    if let Some(line) = logged("enter", &id).pop() {
-        requests_within_budget(&line)?;
-        note(line);
-    }
+    let line = logged("enter", &id)
+        .pop()
+        .ok_or_else(|| format!("no enter line for {id}"))?;
+    requests_within_budget(&line)?;
+    note(line);
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, None)?;
     finish(&s)
