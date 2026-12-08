@@ -753,8 +753,13 @@ const LATE_CLICK: Duration = Duration::from_millis(150);
 /// right after the switch; 150 ms after the switch the user clicks in W.
 /// W keeps the focus from then on, and every focus request wingspan
 /// logged came within its budget after the switch.
+///
+/// Always with the instant switch: with Windows' slide, Windows reports
+/// home on screen when the slide starts, and a click 150 ms later falls
+/// while the slide still plays and never reaches W (measured), whatever
+/// wingspan does.
 pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
+    let _app = App::start_with(&ctx.app, &[("WINGSPAN_SWITCH", "instant")]);
     let s = Start::now();
     let a = TestWindow::open("e2e A");
     let normal = a.rect();
