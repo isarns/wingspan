@@ -11,7 +11,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL,
-    VK_DOWN, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP,
+    VK_DOWN, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+    VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -100,6 +101,22 @@ pub fn double_click_at(point: POINT) {
 /// Presses the left button at `from`, moves to `to` in small steps,
 /// waits there, and lets go. The button is let go even if a move fails.
 pub fn drag(from: POINT, to: POINT) {
+    drag_holding(from, to, || {
+        // Long enough at the edge for Snap to show where the window will go.
+        thread::sleep(Duration::from_millis(500));
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("drag: {e}"));
+}
+
+/// Presses the left button at `from`, moves to `to` in small steps, runs
+/// `held` with the button still down, and lets go. The button is let go
+/// even if a move or `held` fails.
+pub fn drag_holding(
+    from: POINT,
+    to: POINT,
+    held: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     send(&[mouse_at(from, MOUSE_EVENT_FLAGS(0))], "drag");
     thread::sleep(Duration::from_millis(50));
     send(&[mouse_at(from, MOUSEEVENTF_LEFTDOWN)], "drag");
@@ -117,17 +134,30 @@ pub fn drag(from: POINT, to: POINT) {
         }
         thread::sleep(Duration::from_millis(15));
     }
-    // Long enough at the edge for Snap to show where the window will go.
-    thread::sleep(Duration::from_millis(500));
+    let outcome = if moved {
+        held()
+    } else {
+        Err("SendInput refused a move".to_owned())
+    };
     send(&[mouse_at(to, MOUSEEVENTF_LEFTUP)], "drag");
-    if !moved {
-        panic!("drag: SendInput refused a move");
-    }
+    outcome
 }
 
-fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+/// A key going down (`up` false) or up.
+pub fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
-    if [VK_LWIN, VK_RWIN, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT].contains(&vk) {
+    if [
+        VK_LWIN,
+        VK_RWIN,
+        VK_UP,
+        VK_DOWN,
+        VK_LEFT,
+        VK_RIGHT,
+        VK_RCONTROL,
+        VK_RMENU,
+    ]
+    .contains(&vk)
+    {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     if up {
@@ -181,38 +211,50 @@ pub fn release_held_input() -> Vec<&'static str> {
     held
 }
 
-/// A user busy in another window: a click at `point` every few
-/// milliseconds, on a thread of its own, until dropped.
-pub struct BusyUser {
+/// A user moving the mouse all the time: small moves around `around`,
+/// every few milliseconds, on a thread of its own, until dropped.
+pub struct MovingMouse {
     stop: Arc<AtomicBool>,
-    clicker: Option<JoinHandle<()>>,
+    mover: Option<JoinHandle<()>>,
 }
 
-impl BusyUser {
-    pub fn start(point: POINT) -> BusyUser {
+impl MovingMouse {
+    pub fn start(around: POINT) -> MovingMouse {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let clicker = thread::spawn(move || {
+        let mover = thread::spawn(move || {
+            // Round and round a small square, 1 pixel per move.
+            const SIDE: i32 = 16;
+            let mut step = 0;
             while !stopped.load(Ordering::Relaxed) {
-                let _ = try_send(&[
-                    mouse_at(point, MOUSEEVENTF_LEFTDOWN),
-                    mouse_at(point, MOUSEEVENTF_LEFTUP),
-                ]);
+                let (side, along) = ((step / SIDE) % 4, step % SIDE);
+                let (dx, dy) = match side {
+                    0 => (along, 0),
+                    1 => (SIDE, along),
+                    2 => (SIDE - along, SIDE),
+                    _ => (0, SIDE - along),
+                };
+                let at = POINT {
+                    x: around.x + dx - SIDE / 2,
+                    y: around.y + dy - SIDE / 2,
+                };
+                let _ = try_send(&[mouse_at(at, MOUSE_EVENT_FLAGS(0))]);
+                step += 1;
                 thread::sleep(Duration::from_millis(5));
             }
         });
-        BusyUser {
+        MovingMouse {
             stop,
-            clicker: Some(clicker),
+            mover: Some(mover),
         }
     }
 }
 
-impl Drop for BusyUser {
+impl Drop for MovingMouse {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(clicker) = self.clicker.take() {
-            let _ = clicker.join();
+        if let Some(mover) = self.mover.take() {
+            let _ = mover.join();
         }
     }
 }

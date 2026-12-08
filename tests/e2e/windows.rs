@@ -5,13 +5,19 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Once, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, ClientToScreen, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_DOWN, VK_LWIN, VK_UP,
 };
@@ -25,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_NCHITTEST,
     WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPEDWINDOW, WindowFromPoint,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::checks::*;
 use crate::input::*;
@@ -51,11 +57,61 @@ pub fn foreground() -> HWND {
 
 /// The foreground window, described for an error message.
 pub fn foreground_text() -> String {
-    let window = foreground();
+    describe(foreground())
+}
+
+/// A window, described for an error message: handle, class and program.
+pub fn describe(window: HWND) -> String {
     if window.is_invalid() {
         "none".to_owned()
     } else {
-        format!("{:#x} {:?}", window.0 as usize, class_name(window))
+        format!(
+            "{:#x} {:?} of {:?}",
+            window.0 as usize,
+            class_name(window),
+            exe_name(window_pid(window))
+        )
+    }
+}
+
+/// The file name of a process's exe, such as `explorer.exe`; empty if
+/// Windows does not say.
+pub fn exe_name(pid: u32) -> String {
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: the handle is closed before returning; `len` is the buffer's
+    // real size in characters.
+    let named = unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let named = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        named
+    };
+    if named.is_err() {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buffer[..len as usize]);
+    path.rsplit('\\').next().unwrap_or_default().to_owned()
+}
+
+/// Whether `window` belongs to the Start menu (or the search that the
+/// Start menu turns into when the user types).
+pub fn is_start_menu(window: HWND) -> bool {
+    const START: [&str; 3] = [
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "SearchApp.exe",
+    ];
+    !window.is_invalid() && {
+        let exe = exe_name(window_pid(window));
+        START.iter().any(|s| s.eq_ignore_ascii_case(&exe))
     }
 }
 
@@ -470,6 +526,17 @@ impl TestWindow {
     pub fn win_up(&self) {
         self.expect_focused();
         chord(&[VK_LWIN, VK_UP]);
+    }
+
+    /// Win+Up with Win kept down for `hold` after Up is let go.
+    pub fn win_up_holding_win(&self, hold: Duration) {
+        self.expect_focused();
+        send(
+            &[key(VK_LWIN, false), key(VK_UP, false), key(VK_UP, true)],
+            "keys",
+        );
+        thread::sleep(hold);
+        send(&[key(VK_LWIN, true)], "keys");
     }
 
     pub fn win_down(&self) {
