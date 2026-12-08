@@ -140,8 +140,15 @@ mod driver {
             "background_restore_does_not_pull_user",
             background_restore_does_not_pull_user,
         ),
-        ("user_click_during_leave_wins", user_click_during_leave_wins),
+        (
+            "late_click_is_never_overridden",
+            late_click_is_never_overridden,
+        ),
         ("log_tells_the_story", log_tells_the_story),
+        ("driver_sees_start_menu", driver_sees_start_menu),
+        ("win_held_while_entering", win_held_while_entering),
+        ("mouse_moving_while_entering", mouse_moving_while_entering),
+        ("restore_by_title_drag", restore_by_title_drag),
     ];
 
     // ---------------------------------------------------------------- runner

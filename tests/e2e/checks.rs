@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT,
 };
 use windows::core::GUID;
-use wingspan::decide::{is_own_desktop_name, own_desktop_name};
+use wingspan::decide::{FOCUS_BUDGET, FOCUS_REQUESTS, is_own_desktop_name, own_desktop_name};
 
 use crate::driver::*;
 use crate::windows::*;
@@ -267,6 +267,14 @@ impl ForegroundLog {
         }
     }
 
+    /// How many foreground changes it has seen so far.
+    pub fn count(&self) -> usize {
+        FOREGROUNDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /// Stops recording and returns what it saw.
     pub fn stop(mut self) -> Vec<HWND> {
         self.end();
@@ -306,6 +314,36 @@ pub fn logged(verb: &str, id: &str) -> Vec<String> {
         .into_iter()
         .filter(|l| l.split(' ').next() == Some(verb) && l.split(' ').any(|t| t == id))
         .collect()
+}
+
+/// The focus requests a log line reports (`requests_ms=0,21`: ms after
+/// the switch), or `None` if it reports none (the window was in front
+/// without asking).
+pub fn focus_requests(line: &str) -> Option<Vec<u64>> {
+    let list = line
+        .split(' ')
+        .find_map(|t| t.strip_prefix("requests_ms="))?;
+    Some(
+        list.split(',')
+            .filter(|ms| !ms.is_empty())
+            .map(|ms| {
+                ms.parse()
+                    .unwrap_or_else(|_| panic!("bad requests_ms in {line:?}"))
+            })
+            .collect(),
+    )
+}
+
+/// Fails unless every focus request `line` reports came within wingspan's
+/// budget after the switch, and there were not too many.
+pub fn requests_within_budget(line: &str) -> Result<(), String> {
+    let requests = focus_requests(line).unwrap_or_default();
+    let budget = FOCUS_BUDGET.as_millis() as u64;
+    ensure!(
+        requests.len() <= FOCUS_REQUESTS as usize && requests.iter().all(|&ms| ms < budget),
+        "focus requests {requests:?} ms after the switch, want at most {FOCUS_REQUESTS} within {budget} ms: {line:?}"
+    );
+    Ok(())
 }
 
 /// Where a scenario begins: the desktop on screen (home for the windows

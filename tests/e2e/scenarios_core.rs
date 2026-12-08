@@ -4,7 +4,7 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE};
 use windows::core::GUID;
@@ -724,13 +724,18 @@ pub fn background_restore_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// How long after wingspan's switch the user clicks in
+/// `late_click_is_never_overridden`: later than wingspan may still ask
+/// for the focus, sooner than a person usually reacts.
+const LATE_CLICK: Duration = Duration::from_millis(150);
+
 /// A tracked window restores itself while the user looks at its own
-/// desktop and keeps clicking in W, another program's window pinned to
-/// all desktops. wingspan brings the window home and takes the user
-/// along, but since the user is busy it does not ask for the focus
-/// (even a refused request flashes the window into the foreground): W
-/// keeps it, and wingspan logs that it left the focus to the user.
-pub fn user_click_during_leave_wins(ctx: &Ctx) -> Result<(), String> {
+/// desktop, with W (another program's window, pinned to all desktops) in
+/// front. wingspan takes the user home and may ask for the window's focus
+/// right after the switch; 150 ms after the switch the user clicks in W.
+/// W keeps the focus from then on, and every focus request wingspan
+/// logged came within its budget after the switch.
+pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let a = TestWindow::open("e2e A");
@@ -754,36 +759,61 @@ pub fn user_click_during_leave_wins(ctx: &Ctx) -> Result<(), String> {
         "set-up: W is not in the foreground"
     );
 
+    let seen = ForegroundLog::start();
     a.show(SW_SHOWNOACTIVATE);
-    let user = BusyUser::start(spot);
+    ensure!(
+        wait_until(TIMEOUT, || current() == s.home),
+        "wingspan did not take the user home"
+    );
+    let switched = Instant::now();
+    thread::sleep(LATE_CLICK.saturating_sub(switched.elapsed()));
+    let before_click = seen.count();
+    let clicking = switched.elapsed();
+    click_at(spot);
+    let clicked = switched.elapsed();
+    settles(|| {
+        ensure!(
+            foreground() == w.hwnd(),
+            "W does not have the focus (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+    .map_err(|e| {
+        format!(
+            "after the click {} ms after the switch: {e}",
+            clicked.as_millis()
+        )
+    })?;
+    let foregrounds = seen.stop();
+    let after_click: Vec<String> = foregrounds[before_click.min(foregrounds.len())..]
+        .iter()
+        .filter(|&&h| h != w.hwnd())
+        .map(|&h| describe(h))
+        .collect();
+    ensure!(
+        after_click.is_empty(),
+        "after the click {} ms after the switch, the foreground went to {after_click:?}",
+        clicked.as_millis()
+    );
+
     let id = log_id(&a);
     let left = wait_for(TIMEOUT, || {
         logged("leave", &id)
             .pop()
             .ok_or_else(|| format!("no leave line for {id}"))
-    });
-    drop(user);
-    let left = left?;
-    holds(OBSERVE, || {
-        ensure!(
-            foreground() == w.hwnd(),
-            "W lost the focus (foreground: {})",
-            foreground_text()
-        );
-        Ok(())
     })?;
-    // Windows itself may put A in front for a moment as it switches
-    // desktops (then wingspan finds A already in front); what must
-    // never happen is wingspan getting the focus by asking for it.
-    let yielded = format!("leave {id} reason=restore visible=true focus=yielded");
-    let windows_did = format!("leave {id} reason=restore visible=true");
+    let want = format!("leave {id} reason=restore visible=true");
     ensure!(
-        left == yielded || left == windows_did,
-        "leave line {left:?}, want {yielded:?} (or, if Windows put A in front itself, {windows_did:?})"
+        left.starts_with(&want),
+        "leave line {left:?}, want {want:?} (and the focus outcome)"
     );
-    if left == windows_did {
-        note("Windows put A in front during the switch this time");
-    }
+    requests_within_budget(&left)?;
+    note(format!(
+        "clicked {}..{} ms after the switch; {left}",
+        clicking.as_millis(),
+        clicked.as_millis()
+    ));
 
     winvd::unpin_window(w.hwnd()).map_err(|e| format!("unpin W: {e:?}"))?;
     finish(&s)
@@ -847,4 +877,129 @@ pub fn log_tells_the_story(ctx: &Ctx) -> Result<(), String> {
     let failed: Vec<&String> = lines.iter().filter(|l| l.contains("failed")).collect();
     ensure!(failed.is_empty(), "failures logged: {failed:?}");
     Ok(())
+}
+
+/// The driver's Start-menu check works: a lone press of Win opens the
+/// Start menu, the driver recognises it, and Esc closes it again.
+pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
+    let w = TestWindow::open("e2e start");
+    let seen = ForegroundLog::start();
+    chord(&[VK_LWIN]);
+    let opened = wait_until(TIMEOUT, || is_start_menu(foreground()));
+    let was = foreground_text();
+    chord(&[VK_ESCAPE]);
+    let closed = wait_until(TIMEOUT, || !is_start_menu(foreground()));
+    if !closed {
+        w.activate();
+    }
+    let foregrounds = seen.stop();
+    ensure!(
+        opened,
+        "a lone Win press did not open the Start menu (foreground: {was})"
+    );
+    ensure!(
+        foregrounds.iter().any(|&h| is_start_menu(h)),
+        "the foreground log missed the Start menu: {:?}",
+        foregrounds.iter().map(|&h| describe(h)).collect::<Vec<_>>()
+    );
+    ensure!(closed, "Esc did not close the Start menu");
+    note(format!("Start menu: {was}"));
+    Ok(())
+}
+
+/// How long the user keeps Win down after Win+Up in the scenarios that
+/// hold it.
+pub const WIN_HOLD: Duration = Duration::from_millis(500);
+
+/// Fails if any of `foregrounds` is the Start menu.
+pub fn start_menu_stayed_shut(foregrounds: &[HWND]) -> Result<(), String> {
+    let start: Vec<String> = foregrounds
+        .iter()
+        .filter(|&&h| is_start_menu(h))
+        .map(|&h| describe(h))
+        .collect();
+    ensure!(start.is_empty(), "the Start menu opened: {start:?}");
+    Ok(())
+}
+
+/// Win+Up the way people often press it: Win stays down for half a second
+/// after Up is let go, while wingspan enters. The window gets its own
+/// desktop and keeps the focus, and letting go of Win opens no Start menu.
+pub fn win_held_while_entering(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e win held");
+    let seen = ForegroundLog::start();
+    w.win_up_holding_win(WIN_HOLD);
+    let entered = entered(&w, s.home, &s.desktops).and_then(|_| {
+        holds(Duration::from_secs(1), || {
+            ensure!(
+                foreground() == w.hwnd(),
+                "the window lost the focus after Win was let go (foreground: {})",
+                foreground_text()
+            );
+            Ok(())
+        })
+    });
+    let foregrounds = seen.stop();
+    entered?;
+    start_menu_stayed_shut(&foregrounds)?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None)?;
+    finish(&s)
+}
+
+/// The user keeps moving the mouse while a double-click on the title bar
+/// gives the window its own desktop: it still ends there with the focus.
+pub fn mouse_moving_while_entering(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e mouse moving");
+    let around = w.client_middle();
+    w.double_click_title();
+    let mouse = MovingMouse::start(around);
+    let entered = entered(&w, s.home, &s.desktops);
+    drop(mouse);
+    entered?;
+    let id = log_id(&w);
+    if let Some(line) = logged("enter", &id).pop() {
+        requests_within_budget(&line)?;
+        note(line);
+    }
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None)?;
+    finish(&s)
+}
+
+/// The user drags the title bar of the window on its own desktop down
+/// from the top edge, which restores it, and keeps the button down while
+/// wingspan sends it home: it ends restored on home with nothing left over.
+pub fn restore_by_title_drag(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e title drag");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    let from = w.caption_point();
+    let to = POINT {
+        x: from.x,
+        y: from.y + 300,
+    };
+    let id = log_id(&w);
+    drag_holding(from, to, || {
+        // wingspan moves the window and switches while the button is down.
+        let left = wait_for(TIMEOUT, || {
+            logged("leave", &id)
+                .pop()
+                .ok_or_else(|| format!("no leave line for {id} while the button is down"))
+        })?;
+        ensure!(
+            current() == s.home,
+            "home is not on screen yet while the button is down"
+        );
+        note(left);
+        Ok(())
+    })?;
+    back_home(&w, s.home, &s.desktops, None)?;
+    finish(&s)
 }
