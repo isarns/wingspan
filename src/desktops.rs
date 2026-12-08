@@ -130,13 +130,14 @@ pub fn enter(hwnd: HWND, app: &str, reorder_now: bool) -> Result<Pair, EnterFail
     }
 }
 
-/// The late reorder (`WINGSPAN_REORDER=late`): moves each tracked window's
+/// The late reorder (`WINGSPAN_REORDER=late`): moves each given window's
 /// own desktop right of its home where it is not there already (see
-/// [`decide::reorder_moves`]); `pairs` are the tracked windows' desktops in
-/// the order the windows were entered. Each move is logged. A failure is
-/// logged and ends the pass, as the moves after it were planned on the
-/// order it would have made; nothing else depends on the order, so the
-/// windows stay tracked and nothing is undone.
+/// [`decide::reorder_moves`]); `pairs` are the desktops of the windows to
+/// place, in the order the windows were entered. Each move is logged. A
+/// failure is logged and ends the pass, as the moves after it were planned
+/// on the order it would have made; nothing else depends on the order, so
+/// the windows stay tracked and nothing is undone (no later pass tries
+/// again: it places only windows entered after this pass).
 pub fn reorder(pairs: &[Pair]) {
     let order = match all_desktops() {
         Ok(order) => order,
