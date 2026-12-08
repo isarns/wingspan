@@ -311,8 +311,9 @@ pub struct Left {
 /// With [`Leave::Steps`] it does that step by step, going home with the
 /// slide if `slide`. With [`Leave::Remove`] it only removes the own
 /// desktop, with home as the fallback, and Windows itself moves what is on
-/// it home and, if the own desktop was on screen, goes home; if that call
-/// fails, it goes on step by step.
+/// it home and, if the own desktop was on screen, goes home; wingspan then
+/// checks both, and moves the window or goes home itself where Windows did
+/// not. If the removal fails, it goes on step by step.
 ///
 /// `switched` runs right after the switch to home, before the removal, and
 /// only if that switch was made and succeeded: what has to happen in the
@@ -348,7 +349,7 @@ pub fn leave(
     };
 
     if how == Leave::Remove && own_exists {
-        match leave_by_removing(pair.own, home, switched) {
+        match leave_by_removing(hwnd, pair.own, home, switched, &mut failed) {
             Ok(was_on_screen) => {
                 return Left {
                     was_on_screen,
@@ -372,11 +373,20 @@ pub fn leave(
     leave_by_steps(hwnd, pair.own, home, own_exists, slide, switched, failed)
 }
 
-/// [`Leave::Remove`]: removes `own` with `home` as the fallback, and if
-/// `own` was on screen waits for Windows to bring home on screen, then
-/// runs `switched`. Returns whether `own` was on screen. If the removal
-/// fails, `switched` is handed back, unused, for the steps that follow.
-fn leave_by_removing<F: FnOnce()>(own: GUID, home: GUID, switched: F) -> Result<bool, (String, F)> {
+/// [`Leave::Remove`]: removes `own` with `home` as the fallback, makes
+/// sure the window (if `Some`) is on home, and if `own` was on screen waits
+/// for Windows to bring home on screen (switching there itself if Windows
+/// does not in time), then runs `switched`. Returns whether `own` was on
+/// screen; a step after the removal that fails is added to `failed`. If
+/// the removal fails, `switched` is handed back, unused, for the steps
+/// that follow.
+fn leave_by_removing<F: FnOnce()>(
+    hwnd: Option<HWND>,
+    own: GUID,
+    home: GUID,
+    switched: F,
+    failed: &mut Vec<String>,
+) -> Result<bool, (String, F)> {
     let was_on_screen = match current() {
         Ok(current) => current == own,
         Err(e) => return Err((e, switched)),
@@ -384,6 +394,13 @@ fn leave_by_removing<F: FnOnce()>(own: GUID, home: GUID, switched: F) -> Result<
     let started = Instant::now();
     if let Err(e) = remove(own, home) {
         return Err((e, switched));
+    }
+    // Windows moves what was on the own desktop to the fallback. Checked
+    // before the focus, which must find the window on home.
+    if let Some(hwnd) = hwnd
+        && let Err(e) = put_on(home, hwnd)
+    {
+        failed.push(e);
     }
     if was_on_screen {
         // Windows takes the user to the fallback as part of the removal.
@@ -393,11 +410,39 @@ fn leave_by_removing<F: FnOnce()>(own: GUID, home: GUID, switched: F) -> Result<
             started.elapsed().as_millis(),
             if arrived { "" } else { " arrived=false" }
         );
-        if arrived {
-            switched();
+        // If it does not, in time, wingspan goes home itself.
+        let at_home = if arrived {
+            Ok(())
+        } else {
+            switch_to(home, false)
+        };
+        match at_home {
+            Ok(()) => switched(),
+            Err(e) => failed.push(e),
         }
     }
     Ok(was_on_screen)
+}
+
+/// Makes sure `hwnd` is on `desktop`, moving it there if it is not (and
+/// logging that). A window that closed meanwhile needs no moving.
+fn put_on(desktop: GUID, hwnd: HWND) -> Result<(), String> {
+    let on = winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id());
+    if on == Ok(desktop) {
+        return Ok(());
+    }
+    let moved = step("move window", winvd::move_window_to_desktop(desktop, &hwnd));
+    // SAFETY: plain query.
+    if moved.is_err() && !unsafe { IsWindow(hwnd) }.as_bool() {
+        return Ok(());
+    }
+    if moved.is_ok() {
+        log!(
+            "move window hwnd={:#x} to={desktop:?}: it was on {on:?}",
+            hwnd.0 as isize
+        );
+    }
+    moved
 }
 
 /// How long wingspan waits for Windows to report a desktop on screen after
