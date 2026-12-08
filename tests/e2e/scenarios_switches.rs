@@ -550,6 +550,100 @@ pub fn late_reorder_places_two_windows(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// With the late reorder, an own desktop a pass placed is never moved
+/// again. With another desktop right of home, A is maximized and its pass
+/// moves A's desktop next to home: [home, A's, other]. The user (the
+/// driver) then moves A's desktop to the end, [home, other, A's], and B
+/// is maximized from home. B's pass places only B's desktop: the row ends
+/// exactly [home, B's, other, A's], and the log has no move of A's
+/// desktop after the first pass.
+pub fn late_reorder_leaves_placed_desktops_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start_with(&ctx.app, &[LATE]);
+    let home = current();
+    let other = winvd::create_desktop()
+        .and_then(|d| d.get_id())
+        .map_err(|e| format!("create a desktop: {e:?}"))?;
+    let s = Start::now();
+    ensure!(
+        s.home == home && s.desktops == [home, other],
+        "set-up: desktops {}, home on screen: {}",
+        order(&s.desktops),
+        s.home == home
+    );
+    let a = TestWindow::open("e2e A");
+    maximize_by_api(&a);
+    let own_a = entered(&a, home, &s.desktops).map_err(|e| format!("A: {e}"))?;
+    let a_moved = format!("reorder own={own_a:?} to=1 ms=");
+    wait_for(TIMEOUT, || {
+        let reorders = reorder_lines();
+        ensure!(
+            reorders.len() == 1 && reorders[0].starts_with(&a_moved),
+            "reorder lines {reorders:?}, want one starting {a_moved:?}"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("A's pass: {e}"))?;
+
+    // The user moves A's desktop to the end of the row.
+    go_to(home);
+    winvd::move_desktop(own_a, 2).map_err(|e| format!("move A's desktop: {e:?}"))?;
+    let by_user = [home, other, own_a];
+    wait_for(TIMEOUT, || {
+        let now = desktops();
+        ensure!(
+            now == by_user,
+            "set-up: desktops {}, want {}",
+            order(&now),
+            order(&by_user)
+        );
+        Ok(())
+    })?;
+
+    let b = TestWindow::open("e2e B");
+    maximize_by_api(&b);
+    // Waits for B's pass to put B's desktop right of home.
+    let own_b = entered(&b, home, &by_user).map_err(|e| format!("B: {e}"))?;
+    let b_moved = format!("reorder own={own_b:?} to=1 ms=");
+    wait_for(TIMEOUT, || {
+        ensure!(
+            reorder_lines().iter().any(|l| l.starts_with(&b_moved)),
+            "no line starting {b_moved:?}"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("B's pass: {e}"))?;
+    // A move of A's desktop in the same pass would come right after B's.
+    let placed = [home, own_b, other, own_a];
+    holds(OBSERVE, || {
+        let now = desktops();
+        ensure!(
+            now == placed,
+            "desktops {}, want {}",
+            order(&now),
+            order(&placed)
+        );
+        let reorders = reorder_lines();
+        ensure!(
+            reorders.len() == 2
+                && reorders[0].starts_with(&a_moved)
+                && reorders[1].starts_with(&b_moved),
+            "reorder lines {reorders:?}, want A's first pass and then B's only"
+        );
+        ensure!(
+            desktop_of(a.hwnd()) == Some(own_a) && a.is_maximized(),
+            "A left its own desktop"
+        );
+        Ok(())
+    })?;
+    note(reorder_lines().join("; "));
+
+    restore_by_api(&b);
+    back_home(&b, home, &by_user, None).map_err(|e| format!("B: {e}"))?;
+    a.show(SW_SHOWNOACTIVATE);
+    sent_home_quietly(&a, home, &s.desktops, home, b.hwnd()).map_err(|e| format!("A: {e}"))?;
+    finish(&s)
+}
+
 /// Whether a key is down now.
 fn key_is_down(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: plain query.
