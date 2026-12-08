@@ -196,6 +196,56 @@ pub fn slide_keys(direction: Direction, held: &[Key]) -> Vec<(Key, Press)> {
     keys
 }
 
+/// The key events that put every key back as it was before `plan` (from
+/// [`slide_keys`] for the modifiers in `held`), when Windows took only its
+/// first `sent` events: each key the plan pressed and did not let go of is
+/// let go, latest first, and each held key it let go of is pressed again.
+/// Empty when the plan was sent whole, or not at all.
+///
+/// Like the plan, it never makes a lone Win or Alt press: before a Win the
+/// plan pressed is let go, the unassigned key is tapped (else the release
+/// could open the Start menu); after the plan let go of a held Alt, it is
+/// tapped at the end, once the Alt is down again (else the user's own
+/// release of it would open the window's menu).
+pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, Press)> {
+    if sent == 0 || sent >= plan.len() {
+        return Vec::new();
+    }
+    let sent = &plan[..sent];
+    // What is down now: what was held, changed by the events Windows took.
+    let mut down: Vec<Key> = held.to_vec();
+    for &(key, press) in sent {
+        match press {
+            Press::Down if !down.contains(&key) => down.push(key),
+            Press::Down => {}
+            Press::Up => down.retain(|&k| k != key),
+        }
+    }
+    let is_win = |k: &Key| matches!(k, Key::LeftWin | Key::RightWin);
+    let is_alt = |k: &Key| matches!(k, Key::LeftAlt | Key::RightAlt);
+    let mut let_go: Vec<Key> = down
+        .iter()
+        .rev()
+        .copied()
+        .filter(|k| !held.contains(k))
+        .collect();
+    let press_again: Vec<Key> = held.iter().copied().filter(|k| !down.contains(k)).collect();
+    let tap = [(Key::Unassigned, Press::Down), (Key::Unassigned, Press::Up)];
+
+    let mut keys = Vec::new();
+    if let_go.iter().any(is_win) {
+        keys.extend(tap);
+        // The tap lets go of it, if it was down.
+        let_go.retain(|&k| k != Key::Unassigned);
+    }
+    keys.extend(let_go.iter().map(|&k| (k, Press::Up)));
+    keys.extend(press_again.iter().map(|&k| (k, Press::Down)));
+    if sent.iter().any(|&(k, p)| is_alt(&k) && p == Press::Up) {
+        keys.extend(tap);
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +424,118 @@ mod tests {
             let mut want = held.clone();
             want.sort_by_key(|k| format!("{k:?}"));
             assert_eq!(end, want, "{held:?}: {keys:?}");
+        }
+    }
+
+    /// Every combination of the eight modifiers being held.
+    fn all_held() -> impl Iterator<Item = Vec<Key>> {
+        (0u16..256).map(|bits| {
+            Key::MODIFIERS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| bits & (1 << i) != 0)
+                .map(|(_, &k)| k)
+                .collect()
+        })
+    }
+
+    /// Replays `events` on top of the keys in `held`. Fails on a Win or Alt
+    /// let go with no other key event since it went down (a lone press,
+    /// which opens the Start menu or the window's menu); for a held key,
+    /// "since it went down" counts from the start, as nothing is known
+    /// about what came before. Returns the keys down at the end, sorted,
+    /// and whether each Alt that went down again had another key event
+    /// after it (so the user's own release of it is no lone press either).
+    fn replay(held: &[Key], events: &[(Key, Press)]) -> (Vec<Key>, bool) {
+        let lone_matters = |k: Key| matches!(k, LeftWin | RightWin | LeftAlt | RightAlt);
+        // Each key that is down, and how many other key events came since.
+        let mut down: Vec<(Key, usize)> = held.iter().map(|&k| (k, 0)).collect();
+        let mut alt_pressed_again = Vec::new();
+        for &(key, press) in events {
+            if press == Up
+                && lone_matters(key)
+                && let Some(&(_, others)) = down.iter().find(|(k, _)| *k == key)
+            {
+                assert!(
+                    others > 0,
+                    "lone {key:?} press in {events:?} (held {held:?})"
+                );
+            }
+            for (k, others) in &mut down {
+                if *k != key {
+                    *others += 1;
+                }
+            }
+            match press {
+                Down => {
+                    if !down.iter().any(|(k, _)| *k == key) {
+                        down.push((key, 0));
+                    }
+                    if matches!(key, LeftAlt | RightAlt) {
+                        alt_pressed_again.push(key);
+                    }
+                }
+                Up => down.retain(|(k, _)| *k != key),
+            }
+        }
+        let alt_followed = alt_pressed_again
+            .iter()
+            .all(|alt| down.iter().any(|(k, others)| k == alt && *others > 0));
+        let mut keys: Vec<Key> = down.into_iter().map(|(k, _)| k).collect();
+        keys.sort_by_key(|k| format!("{k:?}"));
+        (keys, alt_followed)
+    }
+
+    #[test]
+    fn a_slide_cut_short_is_put_back() {
+        // Windows took only Win down: Win is let go again, after a tap.
+        let plan = slide_keys(Direction::Right, &[]);
+        assert_eq!(
+            undo_keys(&plan, 1, &[]),
+            [(Unassigned, Down), (Unassigned, Up), (LeftWin, Up)]
+        );
+        // It took Win, Ctrl and the arrow down: all three let go, latest first.
+        assert_eq!(
+            undo_keys(&plan, 3, &[]),
+            [
+                (Unassigned, Down),
+                (Unassigned, Up),
+                (RightArrow, Up),
+                (LeftCtrl, Up),
+                (LeftWin, Up),
+            ]
+        );
+        // A held Shift that was let go is pressed again.
+        let plan = slide_keys(Direction::Right, &[LeftShift]);
+        assert_eq!(undo_keys(&plan, 1, &[LeftShift]), [(LeftShift, Down)]);
+        // Nothing sent, or all of it: nothing to put back.
+        assert!(undo_keys(&plan, 0, &[LeftShift]).is_empty());
+        assert!(undo_keys(&plan, plan.len(), &[LeftShift]).is_empty());
+    }
+
+    #[test]
+    fn every_cut_short_slide_ends_as_it_began() {
+        // For any held modifiers and any point where Windows stops taking
+        // the plan: the plan's part plus the undo leave exactly the held
+        // keys down, with no lone Win or Alt press, and any Alt that went
+        // down again is followed by another key.
+        for held in all_held() {
+            for direction in [Direction::Left, Direction::Right] {
+                let plan = slide_keys(direction, &held);
+                // The plan itself passes the same checks.
+                let (end, alt_followed) = replay(&held, &plan);
+                let mut want = held.clone();
+                want.sort_by_key(|k| format!("{k:?}"));
+                assert_eq!(end, want, "{held:?}: {plan:?}");
+                assert!(alt_followed, "{held:?}: {plan:?}");
+                for sent in 1..plan.len() {
+                    let mut events = plan[..sent].to_vec();
+                    events.extend(undo_keys(&plan, sent, &held));
+                    let (end, alt_followed) = replay(&held, &events);
+                    assert_eq!(end, want, "{held:?}, {sent} sent: {events:?}");
+                    assert!(alt_followed, "{held:?}, {sent} sent: {events:?}");
+                }
+            }
         }
     }
 }

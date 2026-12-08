@@ -200,8 +200,21 @@ fn slide_to(desktop: GUID) -> Result<(), &'static str> {
     let order = all_desktops().map_err(|_| "list_failed")?;
     let here = current().map_err(|_| "list_failed")?;
     let direction = switches::neighbour(&order, &here, &desktop).ok_or("not_adjacent")?;
-    let keys = switches::slide_keys(direction, &held_modifiers());
-    if !press(&keys) {
+    let held = held_modifiers();
+    let keys = switches::slide_keys(direction, &held);
+    let sent = press(&keys);
+    if sent < keys.len() {
+        if sent > 0 {
+            // Windows took only part of the batch: some key the plan
+            // pressed would stay down, or one the user holds would stay up.
+            let undo = switches::undo_keys(&keys, sent, &held);
+            let undone = press(&undo);
+            log!(
+                "slide keys: Windows took {sent} of {}; put back {undone} of {}",
+                keys.len(),
+                undo.len()
+            );
+        }
         return Err("input_refused");
     }
     if arrives(desktop, SLIDE_TIMEOUT) {
@@ -245,8 +258,9 @@ fn held_modifiers() -> Vec<Key> {
 }
 
 /// Sends `keys` as one batch of input, so nothing else comes in between;
-/// false if Windows did not take them all.
-fn press(keys: &[(Key, Press)]) -> bool {
+/// returns how many of them Windows took (all of them, unless something
+/// such as a locked desktop blocks input).
+fn press(keys: &[(Key, Press)]) -> usize {
     let inputs: Vec<INPUT> = keys
         .iter()
         .map(|&(key, press)| {
@@ -270,9 +284,12 @@ fn press(keys: &[(Key, Press)]) -> bool {
             }
         })
         .collect();
+    if inputs.is_empty() {
+        return 0;
+    }
     // SAFETY: plain input call on a slice that outlives it.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    sent as usize == inputs.len()
+    sent as usize
 }
 
 /// What [`leave`] found and did.
