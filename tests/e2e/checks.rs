@@ -224,10 +224,10 @@ pub struct Leftovers {
 /// Back to a known state: no Start menu, no wingspan running, no test
 /// windows, only the first desktop, and that desktop on screen.
 pub fn reset() -> Leftovers {
-    let start_menu = is_start_menu(foreground());
+    let start_menu = start_menu_open();
     if start_menu {
         chord(&[VK_ESCAPE]);
-        if !wait_until(TIMEOUT, || !is_start_menu(foreground())) {
+        if !wait_until(TIMEOUT, || !start_menu_open()) {
             panic!("reset: the Start menu does not close");
         }
     }
