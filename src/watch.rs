@@ -280,7 +280,7 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
             gone: !exists || !IsWindowVisible(hwnd).as_bool(),
             maximized,
             minimized: exists && IsIconic(hwnd).as_bool(),
-            fullscreen: exists && fullscreen(hwnd, maximized),
+            fullscreen: exists && fullscreen(hwnd),
             foreground: exists && GetForegroundWindow() == hwnd,
         }
     }
@@ -590,7 +590,7 @@ fn counts(hwnd: HWND) -> bool {
 }
 
 /// [`Facts::fullscreen`] for a window that exists (see [`is_fullscreen`]).
-fn fullscreen(hwnd: HWND, maximized: bool) -> bool {
+fn fullscreen(hwnd: HWND) -> bool {
     let mut rect = RECT::default();
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -614,12 +614,7 @@ fn fullscreen(hwnd: HWND, maximized: bool) -> bool {
         bottom: r.bottom,
     };
     let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
-    is_fullscreen(
-        bounds(rect),
-        bounds(monitor.rcMonitor),
-        maximized,
-        has_caption,
-    )
+    is_fullscreen(bounds(rect), bounds(monitor.rcMonitor), has_caption)
 }
 
 /// [`Facts::was_maximized`] for a window seen for the first time: whether
