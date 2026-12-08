@@ -36,6 +36,7 @@ use crate::decide::{
 };
 use crate::desktops::{self, Pair};
 use crate::log;
+use crate::switches::{Switch, Switches};
 
 /// What wingspan remembers about one top-level window.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +49,8 @@ struct WindowState {
 
 #[derive(Default)]
 struct State {
+    /// How to switch and how to leave, set once by [`install`].
+    switches: Switches,
     /// Every window seen, by handle.
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
@@ -74,13 +77,15 @@ impl Drop for Hooks {
     }
 }
 
-/// Starts watching: hooks window show/hide/destroy and location changes for
-/// every process (except this one) on the calling thread, then records the
-/// windows that already exist, without acting on them.
-pub fn install() -> Result<Hooks, String> {
+/// Starts watching with `switches`: hooks window show/hide/destroy and
+/// location changes for every process (except this one) on the calling
+/// thread, then records the windows that already exist, without acting on
+/// them.
+pub fn install(switches: Switches) -> Result<Hooks, String> {
     let hooks = Hooks {
         _thread_bound: PhantomData,
     };
+    STATE.with_borrow_mut(|s| s.switches = switches);
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
@@ -252,6 +257,8 @@ fn handle(hwnd: HWND, destroyed: bool) {
 /// track, or `None` if a step failed (and everything was undone).
 fn enter(hwnd: HWND) -> Option<Pair> {
     let key = hwnd.0 as isize;
+    let switches = STATE.with_borrow(|s| s.switches);
+    let slide = switches.switch == Switch::Slide;
     let app = desktops::app_name(hwnd);
     let pair = match desktops::enter(hwnd, &app) {
         Ok(pair) => pair,
@@ -260,13 +267,14 @@ fn enter(hwnd: HWND) -> Option<Pair> {
             return None;
         }
     };
-    let focused = desktops::switch_to(pair.own).and_then(|()| focus(hwnd, Instant::now()));
+    let focused = desktops::switch_to(pair.own, slide).and_then(|()| focus(hwnd, Instant::now()));
     let focused = match focused {
         Ok(focused) => focused,
         Err(error) => {
             // SAFETY: plain query.
             let alive = unsafe { IsWindow(hwnd) }.as_bool();
-            let undo = desktops::leave(alive.then_some(hwnd), &pair, || {}).failed;
+            let undo =
+                desktops::leave(alive.then_some(hwnd), &pair, switches.leave, false, || {}).failed;
             let undo = (!undo.is_empty()).then(|| undo.join("; "));
             log_enter_failed(key, &error, undo);
             return None;
@@ -300,12 +308,21 @@ fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
 fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
     let key = hwnd.0 as isize;
     let reason = if gone { "gone" } else { "restore" };
+    let switches = STATE.with_borrow(|s| s.switches);
+    let slide = switches.switch == Switch::Slide;
     let mut focused = None;
-    let left = desktops::leave((!gone).then_some(hwnd), pair, || {
+    let switched = || {
         if !gone {
             focused = Some(focus(hwnd, Instant::now()));
         }
-    });
+    };
+    let left = desktops::leave(
+        (!gone).then_some(hwnd),
+        pair,
+        switches.leave,
+        slide,
+        switched,
+    );
     let mut failed = left.failed;
     let mut note = String::new();
     match focused {

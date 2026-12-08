@@ -5,6 +5,9 @@
 //! created, moved or removed. Every `winvd` call is a blocking call into
 //! Explorer on the calling thread.
 
+use std::thread;
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -12,10 +15,17 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 use windows::core::{GUID, HSTRING, PWSTR};
 
 use crate::decide;
+use crate::log;
+use crate::switches::{self, Key, Leave, Press};
 
 /// A tracked window's two desktops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +121,150 @@ pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
     }
 }
 
-/// Makes `desktop` the one on screen (instantly).
-pub fn switch_to(desktop: GUID) -> Result<(), String> {
-    step("switch", winvd::switch_desktop(desktop))
+/// The desktop on screen.
+fn current() -> Result<GUID, String> {
+    step(
+        "find current",
+        winvd::get_current_desktop().and_then(|d| d.get_id()),
+    )
+}
+
+/// How long the slide may take to bring the target on screen before
+/// wingspan switches instantly instead (PRD section 5).
+const SLIDE_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// How often a wait for a desktop to come on screen looks again.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Waits up to `timeout` for `desktop` to be on screen.
+fn arrives(desktop: GUID, timeout: Duration) -> bool {
+    let end = Instant::now() + timeout;
+    loop {
+        if current() == Ok(desktop) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Makes `desktop` the one on screen: with Windows' own slide if `slide`
+/// and it is right next to the current one (see [`slide_to`]), otherwise,
+/// or if the slide does not arrive in time, instantly. Logs which way it
+/// went and how long it took.
+pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), String> {
+    let started = Instant::now();
+    let mut why_not = String::new();
+    if slide {
+        match slide_to(desktop) {
+            Ok(()) => {
+                log!(
+                    "switch to={desktop:?} path=slide ms={}",
+                    started.elapsed().as_millis()
+                );
+                return Ok(());
+            }
+            Err(why) => why_not = format!(" slide={why}"),
+        }
+    }
+    let switched = step("switch", winvd::switch_desktop(desktop));
+    log!(
+        "switch to={desktop:?} path=instant ms={}{why_not}",
+        started.elapsed().as_millis()
+    );
+    switched
+}
+
+/// Windows' own slide to `desktop` (PRD section 5, "Windows slide, how"):
+/// if it is right next to the current desktop, presses `Win+Ctrl+arrow` for
+/// the user, minding the modifier keys they hold (see
+/// [`switches::slide_keys`]), and waits up to [`SLIDE_TIMEOUT`] for it to
+/// come on screen. The error says why it did not happen, for the log.
+///
+/// Windows reports the target as current when its slide starts; the slide
+/// itself then still plays. If the keys are handled only after the timeout
+/// (after the instant switch), they move the user one desktop further:
+/// nothing here can take them back, which is one reason the slide is not
+/// the default.
+fn slide_to(desktop: GUID) -> Result<(), &'static str> {
+    let order = all_desktops().map_err(|_| "list_failed")?;
+    let here = current().map_err(|_| "list_failed")?;
+    let direction = switches::neighbour(&order, &here, &desktop).ok_or("not_adjacent")?;
+    let keys = switches::slide_keys(direction, &held_modifiers());
+    if !press(&keys) {
+        return Err("input_refused");
+    }
+    if arrives(desktop, SLIDE_TIMEOUT) {
+        Ok(())
+    } else {
+        Err("timeout")
+    }
+}
+
+/// The virtual-key code for a slide key, and whether Windows wants it
+/// marked as an extended key.
+fn virtual_key(key: Key) -> (VIRTUAL_KEY, bool) {
+    match key {
+        Key::LeftWin => (VK_LWIN, true),
+        Key::RightWin => (VK_RWIN, true),
+        Key::LeftCtrl => (VK_LCONTROL, false),
+        Key::RightCtrl => (VK_RCONTROL, true),
+        Key::LeftShift => (VK_LSHIFT, false),
+        Key::RightShift => (VK_RSHIFT, false),
+        Key::LeftAlt => (VK_LMENU, false),
+        Key::RightAlt => (VK_RMENU, true),
+        Key::LeftArrow => (VK_LEFT, true),
+        Key::RightArrow => (VK_RIGHT, true),
+        // 0xE8 is listed as unassigned among the virtual-key codes.
+        Key::Unassigned => (VIRTUAL_KEY(0xE8), false),
+    }
+}
+
+/// The modifier keys that are down right now.
+fn held_modifiers() -> Vec<Key> {
+    Key::MODIFIERS
+        .into_iter()
+        .filter(|&key| {
+            let (vk, _) = virtual_key(key);
+            // SAFETY: plain query.
+            let state = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
+            // The high bit means "down now".
+            state < 0
+        })
+        .collect()
+}
+
+/// Sends `keys` as one batch of input, so nothing else comes in between;
+/// false if Windows did not take them all.
+fn press(keys: &[(Key, Press)]) -> bool {
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|&(key, press)| {
+            let (vk, extended) = virtual_key(key);
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if press == Press::Up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            }
+        })
+        .collect();
+    // SAFETY: plain input call on a slice that outlives it.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
 }
 
 /// What [`leave`] found and did.
@@ -132,6 +283,12 @@ pub struct Left {
 /// the desktop left of the own desktop stands in for it. An own desktop
 /// that is already gone counts as removed.
 ///
+/// With [`Leave::Steps`] it does that step by step, going home with the
+/// slide if `slide`. With [`Leave::Remove`] it only removes the own
+/// desktop, with home as the fallback, and Windows itself moves what is on
+/// it home and, if the own desktop was on screen, goes home; if that call
+/// fails, it goes on step by step.
+///
 /// `switched` runs right after the switch to home, before the removal, and
 /// only if that switch was made and succeeded: what has to happen in the
 /// moment after the switch (the focus) happens there.
@@ -139,7 +296,13 @@ pub struct Left {
 /// Every step is tried even if an earlier one fails (removing the own
 /// desktop moves the window home anyway). If the desktop list cannot be
 /// read, it goes on as if home and the own desktop both still exist.
-pub fn leave(hwnd: Option<HWND>, pair: &Pair, switched: impl FnOnce()) -> Left {
+pub fn leave(
+    hwnd: Option<HWND>,
+    pair: &Pair,
+    how: Leave,
+    slide: bool,
+    switched: impl FnOnce(),
+) -> Left {
     let mut failed = Vec::new();
     let (home, own_exists) = match all_desktops() {
         Ok(ids) => match landing(pair, &ids) {
@@ -159,6 +322,74 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, switched: impl FnOnce()) -> Left {
         }
     };
 
+    if how == Leave::Remove && own_exists {
+        match leave_by_removing(pair.own, home, switched) {
+            Ok(was_on_screen) => {
+                return Left {
+                    was_on_screen,
+                    failed,
+                };
+            }
+            Err((e, switched_back)) => {
+                failed.push(e);
+                return leave_by_steps(
+                    hwnd,
+                    pair.own,
+                    home,
+                    own_exists,
+                    slide,
+                    switched_back,
+                    failed,
+                );
+            }
+        }
+    }
+    leave_by_steps(hwnd, pair.own, home, own_exists, slide, switched, failed)
+}
+
+/// [`Leave::Remove`]: removes `own` with `home` as the fallback, and if
+/// `own` was on screen waits for Windows to bring home on screen, then
+/// runs `switched`. Returns whether `own` was on screen. If the removal
+/// fails, `switched` is handed back, unused, for the steps that follow.
+fn leave_by_removing<F: FnOnce()>(own: GUID, home: GUID, switched: F) -> Result<bool, (String, F)> {
+    let was_on_screen = match current() {
+        Ok(current) => current == own,
+        Err(e) => return Err((e, switched)),
+    };
+    let started = Instant::now();
+    if let Err(e) = remove(own, home) {
+        return Err((e, switched));
+    }
+    if was_on_screen {
+        // Windows takes the user to the fallback as part of the removal.
+        let arrived = arrives(home, ARRIVAL_TIMEOUT);
+        log!(
+            "switch to={home:?} path=remove ms={}{}",
+            started.elapsed().as_millis(),
+            if arrived { "" } else { " arrived=false" }
+        );
+        if arrived {
+            switched();
+        }
+    }
+    Ok(was_on_screen)
+}
+
+/// How long [`leave_by_removing`] waits for Windows to bring home on
+/// screen after removing the own desktop that was on screen.
+const ARRIVAL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// [`Leave::Steps`]: the window home, home on screen if `own` is, `own`
+/// removed; see [`leave`].
+fn leave_by_steps(
+    hwnd: Option<HWND>,
+    own: GUID,
+    home: GUID,
+    own_exists: bool,
+    slide: bool,
+    switched: impl FnOnce(),
+    mut failed: Vec<String>,
+) -> Left {
     if let Some(hwnd) = hwnd
         && let Err(e) = step("move window", winvd::move_window_to_desktop(home, &hwnd))
         // SAFETY: plain query. A window that closed meanwhile needs no moving.
@@ -166,23 +397,20 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, switched: impl FnOnce()) -> Left {
     {
         failed.push(e);
     }
-    let was_on_screen = match step(
-        "find current",
-        winvd::get_current_desktop().and_then(|d| d.get_id()),
-    ) {
-        Ok(current) => current == pair.own,
+    let was_on_screen = match current() {
+        Ok(current) => current == own,
         Err(e) => {
             failed.push(e);
             false
         }
     };
     if was_on_screen {
-        match switch_to(home) {
+        match switch_to(home, slide) {
             Ok(()) => switched(),
             Err(e) => failed.push(e),
         }
     }
-    if own_exists && let Err(e) = remove(pair.own, home) {
+    if own_exists && let Err(e) = remove(own, home) {
         failed.push(e);
     }
     Left {
