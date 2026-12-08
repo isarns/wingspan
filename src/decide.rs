@@ -1,6 +1,8 @@
 //! The core decision: what to do with one top-level window, given what is
 //! known about it right now. Pure, no Windows imports (PRD section 8).
 
+use std::time::Duration;
+
 /// Everything [`decide`] needs to know about one top-level window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
@@ -139,11 +141,22 @@ pub fn is_fullscreen(window: Bounds, monitor: Bounds, maximized: bool, has_capti
     covers && !(maximized && has_caption)
 }
 
-/// Whether tick count `tick` (milliseconds since boot, as Windows stamps
-/// input) is later than `than`. Tick counts wrap after about 49.7 days,
-/// so the difference decides, not the plain values.
-pub fn tick_after(tick: u32, than: u32) -> bool {
-    tick.wrapping_sub(than) as i32 > 0
+/// The most times wingspan asks Windows to give a window the foreground
+/// after a desktop switch (see [`may_request_focus`]).
+pub const FOCUS_REQUESTS: u32 = 3;
+
+/// How long after a desktop switch wingspan may still ask for the
+/// foreground (see [`may_request_focus`]).
+pub const FOCUS_BUDGET: Duration = Duration::from_millis(60);
+
+/// Whether wingspan may ask (again) for the foreground for the window it
+/// just switched to, having asked `asked` times so far, `since_switch`
+/// after the switch: at most [`FOCUS_REQUESTS`] times, all within
+/// [`FOCUS_BUDGET`] of the switch, and never later. A person reacting to
+/// the switch takes longer than that, so whatever they click afterwards
+/// keeps the focus; and no input has to be told apart from theirs.
+pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
+    asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
 /// Ends the name of every desktop wingspan makes, so a later start can find
@@ -413,12 +426,18 @@ mod tests {
     }
 
     #[test]
-    fn ticks_compare_across_the_wrap() {
-        assert!(tick_after(2, 1));
-        assert!(!tick_after(1, 1));
-        assert!(!tick_after(1, 2));
-        assert!(tick_after(5, u32::MAX - 5)); // after the wrap
-        assert!(!tick_after(u32::MAX - 5, 5));
+    fn focus_is_asked_for_only_right_after_the_switch() {
+        let ms = Duration::from_millis;
+        assert!(may_request_focus(0, ms(0)));
+        assert!(may_request_focus(2, ms(59)));
+        assert!(
+            !may_request_focus(0, ms(60)),
+            "too late, even for a first request"
+        );
+        assert!(!may_request_focus(0, ms(500)));
+        assert!(!may_request_focus(3, ms(0)), "three requests are the most");
+        assert_eq!(FOCUS_REQUESTS, 3);
+        assert_eq!(FOCUS_BUDGET, ms(60));
     }
 
     #[test]

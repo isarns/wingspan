@@ -132,10 +132,14 @@ pub struct Left {
 /// the desktop left of the own desktop stands in for it. An own desktop
 /// that is already gone counts as removed.
 ///
+/// `switched` runs right after the switch to home, before the removal, and
+/// only if that switch was made and succeeded: what has to happen in the
+/// moment after the switch (the focus) happens there.
+///
 /// Every step is tried even if an earlier one fails (removing the own
 /// desktop moves the window home anyway). If the desktop list cannot be
 /// read, it goes on as if home and the own desktop both still exist.
-pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Left {
+pub fn leave(hwnd: Option<HWND>, pair: &Pair, switched: impl FnOnce()) -> Left {
     let mut failed = Vec::new();
     let (home, own_exists) = match all_desktops() {
         Ok(ids) => match landing(pair, &ids) {
@@ -172,8 +176,11 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair) -> Left {
             false
         }
     };
-    if was_on_screen && let Err(e) = switch_to(home) {
-        failed.push(e);
+    if was_on_screen {
+        match switch_to(home) {
+            Ok(()) => switched(),
+            Err(e) => failed.push(e),
+        }
     }
     if own_exists && let Err(e) = remove(pair.own, home) {
         failed.push(e);
