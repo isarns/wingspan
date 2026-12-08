@@ -431,6 +431,9 @@ mod driver {
                 left.marked
             ));
         }
+        if left.start_menu {
+            problems.push("had to close the Start menu".to_owned());
+        }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));
         }
