@@ -1,11 +1,12 @@
 //! The driver's test windows, on its own threads or (`--window`) in a
 //! copy of the driver, and small window queries.
 
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Once, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, Once, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -20,19 +21,22 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_DOWN, VK_LWIN, VK_UP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_DOWN, VK_F11, VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GA_ROOT, GetAncestor,
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, HTCAPTION, HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed,
-    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetCursorPos, SetWindowPos, ShowWindow, TITLEBARINFOEX,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_NCHITTEST,
-    WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPEDWINDOW, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GA_ROOT, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP, IDC_ARROW, IsIconic,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use wingspan::decide::OPEN_GRACE;
 
 use crate::checks::*;
 use crate::input::*;
@@ -145,12 +149,11 @@ pub fn is_start_menu(window: HWND) -> bool {
 
 const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 
-/// How long a new window is left alone before a scenario uses it. wingspan
-/// hears of a window a moment after it shows, and a window it first sees
-/// already maximized counts as opened maximized (never rule 1). Under
-/// load that moment grew past the driver's own pace: about half the runs
-/// of a scenario that maximizes right after opening then saw no enter.
-const SEEN_MARGIN: Duration = Duration::from_millis(300);
+/// How long a new window is left alone before a scenario uses it: a
+/// maximize within [`OPEN_GRACE`] of wingspan first seeing a window counts
+/// as the window opening maximized (never rule 1), and wingspan hears of a
+/// window a moment after it shows (under load, past 300 ms).
+pub const OPEN_WAIT: Duration = Duration::from_millis(OPEN_GRACE.as_millis() as u64 + 500);
 
 /// Every test window that exists, from this run or an earlier one, in
 /// this process or another.
@@ -209,7 +212,26 @@ impl Owner {
 pub struct TestWindow {
     hwnd: HWND,
     title: String,
+    /// What wingspan calls its app (see [`test_app_name`]).
+    app: String,
+    /// When the driver first found it on screen.
+    appeared: Instant,
     owner: Option<Owner>,
+}
+
+/// How [`TestWindow::open_helper`] starts a window in another process.
+#[derive(Default)]
+pub struct Helper<'a> {
+    /// The exe to run: a copy of the driver under another file name (see
+    /// [`renamed_driver`]); the driver itself if `None`.
+    pub exe: Option<&'a Path>,
+    /// `--window` flags for it: `--show-maximized`, `--maximize-after-ms
+    /// <n>`, `--fullscreen-toggle` (see [`host_window`]).
+    pub flags: &'a [&'a str],
+    /// Return right after clicking the window, instead of leaving it alone
+    /// for [`OPEN_WAIT`]: for the scenarios about a window that maximizes
+    /// itself as it opens.
+    pub no_wait: bool,
 }
 
 impl TestWindow {
@@ -219,7 +241,7 @@ impl TestWindow {
         let (sent, received) = mpsc::channel();
         let owned = title.to_owned();
         let pump = thread::spawn(move || {
-            let created = create_window(&owned);
+            let created = create_window(&owned, SW_SHOWNORMAL);
             let ok = created.is_ok();
             let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
             if ok {
@@ -236,10 +258,12 @@ impl TestWindow {
         let window = TestWindow {
             hwnd,
             title: title.to_owned(),
+            app: test_app_name(),
+            appeared: Instant::now(),
             owner: Some(Owner::Thread(pump)),
         };
         window.activate();
-        thread::sleep(SEEN_MARGIN);
+        thread::sleep(OPEN_WAIT);
         window
     }
 
@@ -247,17 +271,30 @@ impl TestWindow {
     /// process, so this one no longer owns the foreground once it is
     /// clicked.
     pub fn open_in_process(title: &str) -> TestWindow {
-        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("own exe: {e}"));
-        let mut child = Command::new(exe)
+        TestWindow::open_helper(title, &Helper::default())
+    }
+
+    /// [`TestWindow::open_in_process`], started as `helper` says.
+    pub fn open_helper(title: &str, helper: &Helper) -> TestWindow {
+        let exe = match helper.exe {
+            Some(exe) => exe.to_owned(),
+            None => std::env::current_exe().unwrap_or_else(|e| panic!("own exe: {e}")),
+        };
+        let app = exe
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| panic!("open {title:?}: {} has no file name", exe.display()));
+        let mut child = Command::new(&exe)
             .args(["--window", title])
+            .args(helper.flags)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap_or_else(|e| panic!("open {title:?} in a process: {e}"));
+            .unwrap_or_else(|e| panic!("open {title:?} in a process ({}): {e}", exe.display()));
         let pid = child.id();
         let mut hwnd = None;
-        if !wait_until(TIMEOUT, || {
+        if !wait_until(READY_TIMEOUT, || {
             hwnd = test_windows().into_iter().find(|&w| window_pid(w) == pid);
             hwnd.is_some()
         }) {
@@ -268,15 +305,30 @@ impl TestWindow {
         let window = TestWindow {
             hwnd: hwnd.unwrap_or_default(),
             title: title.to_owned(),
+            app,
+            appeared: Instant::now(),
             owner: Some(Owner::Process(child)),
         };
         window.activate();
-        thread::sleep(SEEN_MARGIN);
+        if !helper.no_wait {
+            thread::sleep(OPEN_WAIT);
+        }
         window
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// What wingspan calls the window's app: its exe's file name without
+    /// the extension (the driver's exes have no version resource).
+    pub fn app(&self) -> &str {
+        &self.app
+    }
+
+    /// When the driver first found the window on screen.
+    pub fn appeared(&self) -> Instant {
+        self.appeared
     }
 
     /// What the maximize button does.
@@ -331,6 +383,20 @@ impl TestWindow {
     pub fn is_visible(&self) -> bool {
         // SAFETY: plain query.
         unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// Fullscreen as wingspan counts it: exactly the monitor, no caption.
+    pub fn is_fullscreen(&self) -> bool {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) } as u32;
+        self.rect() == self.monitor() && style & WS_CAPTION.0 != WS_CAPTION.0
+    }
+
+    /// F11, as a user presses it: a `--fullscreen-toggle` helper switches
+    /// between fullscreen and back.
+    pub fn press_f11(&self) {
+        self.expect_focused();
+        chord(&[VK_F11]);
     }
 
     /// The window's rectangle on screen.
@@ -612,10 +678,60 @@ impl Drop for TestWindow {
     }
 }
 
-/// `--window <title>`: hosts one test window until it is closed.
-pub fn host_window(title: &str) -> i32 {
-    match create_window(title) {
-        Ok(_) => {
+/// A copy of the driver named `file_name` (such as `Excluded App.EXE`),
+/// for a helper window whose program has another name. Made once per run,
+/// under the driver's scratch folder.
+pub fn renamed_driver(file_name: &str) -> std::path::PathBuf {
+    let folder = crate::driver::scratch().join("helpers");
+    let copy = folder.join(file_name);
+    if !copy.is_file() {
+        let own = std::env::current_exe().unwrap_or_else(|e| panic!("own exe: {e}"));
+        std::fs::create_dir_all(&folder)
+            .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
+        std::fs::copy(&own, &copy)
+            .unwrap_or_else(|e| panic!("copy the driver to {}: {e}", copy.display()));
+    }
+    copy
+}
+
+/// What a `--window` helper does besides showing its window.
+#[derive(Debug, Default)]
+pub struct HelperFlags {
+    /// `--show-maximized`: shows the window maximized from the start.
+    pub show_maximized: bool,
+    /// `--maximize-after-ms <n>`: once the window first has the foreground
+    /// (the driver clicks it), the program maximizes it itself `n` ms
+    /// later, as an app putting back the state it remembered.
+    pub maximize_after: Option<Duration>,
+    /// `--fullscreen-toggle`: F11 switches the window to fullscreen and
+    /// back (see [`toggle_fullscreen`]).
+    pub fullscreen_toggle: bool,
+}
+
+/// `--maximize-after-ms`, in this helper process (0: not given).
+static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+/// `--fullscreen-toggle`, in this helper process.
+static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
+/// The helper's timers on its window: waiting for the foreground, then
+/// the maximize.
+const FOREGROUND_TIMER: usize = 1;
+const MAXIMIZE_TIMER: usize = 2;
+
+/// `--window <title> [flags]`: hosts one test window until it is closed.
+pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
+    FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
+    let show = if flags.show_maximized {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_SHOWNORMAL
+    };
+    match create_window(title, show) {
+        Ok(hwnd) => {
+            if let Some(after) = flags.maximize_after {
+                MAXIMIZE_AFTER_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
+                // SAFETY: a window of this thread; WM_TIMER comes through its pump.
+                unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
+            }
             pump_messages();
             0
         }
@@ -626,10 +742,100 @@ pub fn host_window(title: &str) -> i32 {
     }
 }
 
-/// Creates and shows a test window on the calling thread. Each new one
-/// opens a little lower and to the right of the last, so they are told
-/// apart on screen.
-fn create_window(title: &str) -> Result<HWND, String> {
+/// While a `--fullscreen-toggle` helper's window is fullscreen: its style,
+/// its rectangle, and whether it was maximized, before it went.
+static BEFORE_FULLSCREEN: Mutex<Option<(isize, RECT, bool)>> = Mutex::new(None);
+
+/// F11 in a `--fullscreen-toggle` helper: the window goes fullscreen as a
+/// browser does, dropping its caption and frame (it keeps its maximize
+/// box, so wingspan still looks after it: what is tested is the decision,
+/// not which windows count). A maximized window stays maximized and only
+/// grows to the monitor; a restored one is maximized as a popup, which
+/// Windows sizes to the whole monitor, so Windows reports it maximized
+/// too. F11 again puts style, size and state back.
+fn toggle_fullscreen(hwnd: HWND) {
+    let saved = BEFORE_FULLSCREEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    // SAFETY: calls on this thread's own window; `rect` and `info` outlive them.
+    unsafe {
+        match saved {
+            None => {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let zoomed = IsZoomed(hwnd).as_bool();
+                let mut rect = RECT::default();
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowRect(hwnd, &mut rect).is_err()
+                    || !GetMonitorInfoW(
+                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                        &mut info,
+                    )
+                    .as_bool()
+                {
+                    return;
+                }
+                *BEFORE_FULLSCREEN
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some((style, rect, zoomed));
+                let full = (style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0 | WS_MAXIMIZEBOX.0;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, full as isize);
+                if zoomed {
+                    let m = info.rcMonitor;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        m.left,
+                        m.top,
+                        m.right - m.left,
+                        m.bottom - m.top,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            Some((style, rect, zoomed)) => {
+                if zoomed {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                    );
+                } else {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOOWNERZORDER
+                            | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Creates and shows (with `show`) a test window on the calling thread.
+/// Each new one opens a little lower and to the right of the last, so
+/// they are told apart on screen.
+fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     static REGISTER: Once = Once::new();
     static OFFSET: AtomicI32 = AtomicI32::new(0);
     // SAFETY: static class name; `test_window_proc` matches WNDPROC.
@@ -662,7 +868,7 @@ fn create_window(title: &str) -> Result<HWND, String> {
             None,
         )
         .map_err(|e| format!("create window: {e}"))?;
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = ShowWindow(hwnd, show);
         Ok(hwnd)
     }
 }
@@ -687,6 +893,31 @@ extern "system" fn test_window_proc(
     if msg == WM_DESTROY {
         // SAFETY: plain call on the window's own thread.
         unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN
+        && wparam.0 == usize::from(VK_F11.0)
+        && FULLSCREEN_TOGGLE.load(Ordering::Relaxed)
+    {
+        toggle_fullscreen(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER {
+        // SAFETY: timers of this window, set on its own thread.
+        unsafe {
+            match wparam.0 {
+                FOREGROUND_TIMER if GetForegroundWindow() == hwnd => {
+                    let _ = KillTimer(hwnd, FOREGROUND_TIMER);
+                    let ms = MAXIMIZE_AFTER_MS.load(Ordering::Relaxed) as u32;
+                    SetTimer(hwnd, MAXIMIZE_TIMER, ms, None);
+                }
+                MAXIMIZE_TIMER => {
+                    let _ = KillTimer(hwnd, MAXIMIZE_TIMER);
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                _ => {}
+            }
+        }
         return LRESULT(0);
     }
     // SAFETY: default handling, including WM_CLOSE -> DestroyWindow.
