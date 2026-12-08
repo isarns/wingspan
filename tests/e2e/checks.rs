@@ -1,0 +1,444 @@
+//! Waiting, the desktops, the app's log, and the checks scenarios share.
+
+use std::fs;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_SYSTEM_FOREGROUND, PostMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_CLOSE,
+    WM_QUIT,
+};
+use windows::core::GUID;
+use wingspan::decide::{is_own_desktop_name, own_desktop_name};
+
+use crate::driver::*;
+use crate::windows::*;
+
+/// How long a freshly started wingspan may take to log `ready:`. The x64
+/// exe runs emulated on the ARM64 VM; a new exe's first start is slow.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long anything else may take before the driver gives up on it.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the driver watches for something that must not happen.
+pub const OBSERVE: Duration = Duration::from_secs(2);
+/// How long a window wingspan just focused must keep the focus.
+pub const FOCUS_HOLD: Duration = Duration::from_millis(300);
+
+// --------------------------------------------------------------- helpers
+
+/// Polls `cond` until it holds (true) or `timeout` passes (false).
+pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + timeout;
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Polls `check` until it passes or `timeout` passes; then the error is
+/// its last complaint.
+pub fn wait_for<T>(
+    timeout: Duration,
+    mut check: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let end = Instant::now() + timeout;
+    loop {
+        match check() {
+            Ok(value) => return Ok(value),
+            Err(e) if Instant::now() >= end => {
+                return Err(format!("{e} (still, after {timeout:?})"));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Checks that `check` keeps passing for all of `period`.
+pub fn holds(
+    period: Duration,
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while started.elapsed() < period {
+        check().map_err(|e| format!("{e} (after {} ms)", started.elapsed().as_millis()))?;
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// `check` passes within [`TIMEOUT`] and then keeps passing for [`OBSERVE`].
+pub fn settles(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    wait_for(TIMEOUT, &mut check)?;
+    holds(OBSERVE, check)
+}
+
+/// The app's log, one message per line, timestamps removed.
+pub fn log_lines() -> Vec<String> {
+    fs::read_to_string(wingspan::log::path())
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let line = line.trim_start();
+            line.split_once(' ').map_or(line, |(_, msg)| msg).to_owned()
+        })
+        .collect()
+}
+
+/// What wingspan should call the test windows' app: this exe has no
+/// version resource, so its file name without the extension.
+pub fn test_app_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| panic!("the driver's own exe name"))
+}
+
+// ---------------------------------------------------------------- desktops
+
+/// All desktops, left to right.
+pub fn desktops() -> Vec<GUID> {
+    winvd::get_desktops()
+        .and_then(|all| all.iter().map(|d| d.get_id()).collect())
+        .unwrap_or_else(|e| panic!("list desktops: {e:?}"))
+}
+
+/// The desktop the window is on, if Windows can say.
+pub fn desktop_of(hwnd: HWND) -> Option<GUID> {
+    winvd::get_desktop_by_window(hwnd)
+        .and_then(|d| d.get_id())
+        .ok()
+}
+
+/// The desktop on screen.
+pub fn current() -> GUID {
+    winvd::get_current_desktop()
+        .and_then(|d| d.get_id())
+        .unwrap_or_else(|e| panic!("current desktop: {e:?}"))
+}
+
+/// A desktop's name; empty if it has none or is gone.
+fn name_of(desktop: GUID) -> String {
+    winvd::get_desktop(desktop).get_name().unwrap_or_default()
+}
+
+/// Every desktop whose name carries the wingspan marker.
+pub fn marked() -> Vec<GUID> {
+    desktops()
+        .into_iter()
+        .filter(|&d| is_own_desktop_name(&name_of(d)))
+        .collect()
+}
+
+/// Desktops for an error message: the first block of each GUID.
+pub fn order(list: &[GUID]) -> String {
+    let ids: Vec<String> = list.iter().map(|g| format!("{:08X}", g.data1)).collect();
+    format!("[{}]", ids.join(" "))
+}
+
+/// Switches to `desktop` and waits until it is on screen.
+pub fn go_to(desktop: GUID) {
+    winvd::switch_desktop(desktop).unwrap_or_else(|e| panic!("switch desktop: {e:?}"));
+    if !wait_until(TIMEOUT, || current() == desktop) {
+        panic!("switch desktop: {:08X} not on screen", desktop.data1);
+    }
+}
+
+/// What `reset` had to clean up that only a misbehaving wingspan leaves.
+pub struct Leftovers {
+    /// A wingspan was running.
+    pub wingspan: bool,
+    /// Desktops carrying the wingspan marker.
+    pub marked: usize,
+}
+
+/// Back to a known state: no wingspan running, no test windows, only the
+/// first desktop, and that desktop on screen.
+pub fn reset() -> Leftovers {
+    let running = app_window();
+    if let Some(window) = running {
+        let pid = window_pid(window);
+        // SAFETY: posting to a window; a stale handle just fails.
+        let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        end_process(pid, TIMEOUT);
+    }
+
+    for window in test_windows() {
+        // SAFETY: as above.
+        let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+    if !wait_until(TIMEOUT, || test_windows().is_empty()) {
+        panic!("reset: {} test windows did not close", test_windows().len());
+    }
+
+    let all = desktops();
+    let marked = all
+        .iter()
+        .filter(|&&d| is_own_desktop_name(&name_of(d)))
+        .count();
+    let Some(&first) = all.first() else {
+        panic!("reset: Windows lists no desktops");
+    };
+    for &extra in &all[1..] {
+        winvd::remove_desktop(extra, first)
+            .unwrap_or_else(|e| panic!("reset: remove desktop {extra:?}: {e:?}"));
+    }
+    winvd::switch_desktop(first).unwrap_or_else(|e| panic!("reset: switch: {e:?}"));
+    if !wait_until(TIMEOUT, || desktops() == [first] && current() == first) {
+        panic!(
+            "reset: still {} desktops, first on screen: {}",
+            desktops().len(),
+            current() == first
+        );
+    }
+    Leftovers {
+        wingspan: running.is_some(),
+        marked,
+    }
+}
+
+/// Every window that became the foreground window while it ran, in
+/// order: an `EVENT_SYSTEM_FOREGROUND` hook on a thread of its own, so
+/// even a moment in the foreground is seen. One at a time.
+pub struct ForegroundLog {
+    thread: u32,
+    pump: Option<JoinHandle<()>>,
+}
+
+static FOREGROUNDS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    FOREGROUNDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(hwnd.0 as isize);
+}
+
+impl ForegroundLog {
+    pub fn start() -> ForegroundLog {
+        FOREGROUNDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let (sent, received) = mpsc::channel();
+        let pump = thread::spawn(move || {
+            // SAFETY: `on_foreground` matches WINEVENTPROC; this thread
+            // pumps messages until it is told to quit.
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(on_foreground),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            // SAFETY: plain query.
+            let _ = sent.send((unsafe { GetCurrentThreadId() }, !hook.is_invalid()));
+            pump_messages();
+            // SAFETY: the hook this thread set.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        });
+        match received.recv_timeout(TIMEOUT) {
+            Ok((thread, true)) => ForegroundLog {
+                thread,
+                pump: Some(pump),
+            },
+            Ok((_, false)) => panic!("foreground log: SetWinEventHook failed"),
+            Err(e) => panic!("foreground log: {e}"),
+        }
+    }
+
+    /// Stops recording and returns what it saw.
+    pub fn stop(mut self) -> Vec<HWND> {
+        self.end();
+        std::mem::take(&mut *FOREGROUNDS.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_iter()
+            .map(|h| HWND(h as *mut _))
+            .collect()
+    }
+
+    fn end(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            // SAFETY: posting to a thread of this driver.
+            let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            let _ = pump.join();
+        }
+    }
+}
+
+impl Drop for ForegroundLog {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+// ----------------------------------------------------- scenario checks
+
+/// How the log names a window: `hwnd=0x…`.
+pub fn log_id(w: &TestWindow) -> String {
+    format!("hwnd={:#x}", w.hwnd().0 as usize)
+}
+
+/// The log lines starting with `verb` (`enter`, `leave`, `forget`)
+/// about the window logged as `id` (`enter failed …` lines count as
+/// `enter`).
+pub fn logged(verb: &str, id: &str) -> Vec<String> {
+    log_lines()
+        .into_iter()
+        .filter(|l| l.split(' ').next() == Some(verb) && l.split(' ').any(|t| t == id))
+        .collect()
+}
+
+/// Where a scenario begins: the desktop on screen (home for the windows
+/// it opens) and every desktop, in order.
+pub struct Start {
+    pub home: GUID,
+    pub desktops: Vec<GUID>,
+}
+
+impl Start {
+    pub fn now() -> Start {
+        Start {
+            home: current(),
+            desktops: desktops(),
+        }
+    }
+}
+
+/// Waits for `w` to have its own desktop: one new desktop, right of
+/// `home`, named after the app, on screen, holding `w` maximized and
+/// focused. `before` lists the desktops just before the maximize.
+pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, String> {
+    let name = own_desktop_name(&test_app_name());
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_maximized(), "the window is not maximized");
+        let now = desktops();
+        let new: Vec<GUID> = now
+            .iter()
+            .copied()
+            .filter(|d| !before.contains(d))
+            .collect();
+        let [own] = new[..] else {
+            return Err(format!("{} new desktops, want 1", new.len()));
+        };
+        let mut want = before.to_vec();
+        let home_at = want.iter().position(|&d| d == home).ok_or("home is gone")?;
+        want.insert(home_at + 1, own);
+        ensure!(
+            now == want,
+            "desktops {}, want {} (home {:08X})",
+            order(&now),
+            order(&want),
+            home.data1
+        );
+        ensure!(
+            desktop_of(w.hwnd()) == Some(own),
+            "the window is not on its own desktop"
+        );
+        ensure!(current() == own, "its own desktop is not on screen");
+        let named = name_of(own);
+        ensure!(
+            named == name,
+            "own desktop is named {named:?}, want {name:?}"
+        );
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window is not focused (foreground: {})",
+            foreground_text()
+        );
+        Ok(own)
+    })
+    .and_then(|own| keeps_focus(w).map(|()| own))
+}
+
+/// The focus stays on `w` for a moment: nothing (the shell after a
+/// switch, or wingspan itself) takes it away right after.
+fn keeps_focus(w: &TestWindow) -> Result<(), String> {
+    holds(FOCUS_HOLD, || {
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window lost the focus (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+}
+
+/// Waits for `w` to be back: restored, on `home`, home on screen, `w`
+/// focused, the desktops exactly `want`, and `w` at `rect` if given.
+pub fn back_home(
+    w: &TestWindow,
+    home: GUID,
+    want: &[GUID],
+    rect: Option<RECT>,
+) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(!w.is_maximized(), "the window is still maximized");
+        let now = desktops();
+        ensure!(
+            now == want,
+            "desktops {}, want {}",
+            order(&now),
+            order(want)
+        );
+        ensure!(
+            desktop_of(w.hwnd()) == Some(home),
+            "the window is not on home"
+        );
+        ensure!(current() == home, "home is not on screen");
+        if let Some(rect) = rect {
+            let at = w.rect();
+            ensure!(at == rect, "the window is at {at:?}, want {rect:?}");
+        }
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window is not focused (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+    .and_then(|()| keeps_focus(w))
+}
+
+/// The end of every scenario that ran wingspan: the desktops are those
+/// it started with, none carries the wingspan marker, home is on screen.
+pub fn finish(s: &Start) -> Result<(), String> {
+    wait_for(TIMEOUT, || at_start(s)).map_err(|e| format!("at the end: {e}"))
+}
+
+pub fn at_start(s: &Start) -> Result<(), String> {
+    let now = desktops();
+    ensure!(
+        now == s.desktops,
+        "desktops {}, want {}",
+        order(&now),
+        order(&s.desktops)
+    );
+    let marked = marked();
+    ensure!(
+        marked.is_empty(),
+        "{} desktops carry the wingspan marker",
+        marked.len()
+    );
+    ensure!(current() == s.home, "home is not on screen");
+    Ok(())
+}
