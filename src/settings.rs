@@ -285,13 +285,53 @@ fn stamp(path: &Path) -> Stamp {
 /// How often the reload looks at the file.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
+/// When the reload reads the file: once it has changed and then stopped
+/// changing. A look that finds a new stamp only remembers it; the file is
+/// read at the next look that finds that same stamp again. So a file that
+/// is still being written (an editor that truncates it first, then writes)
+/// is not read half way, and a change is taken two to four seconds after
+/// its last write. Pure, over any stamp `S`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Settle<S> {
+    /// The stamp of the file as last read.
+    read: S,
+    /// A stamp, other than `read`, that the last look found.
+    seen: Option<S>,
+}
+
+impl<S: Copy + PartialEq> Settle<S> {
+    /// For a file last read at `read`.
+    fn new(read: S) -> Self {
+        Settle { read, seen: None }
+    }
+
+    /// A look found the file at `now`: whether to read it now.
+    fn look(&mut self, now: S) -> bool {
+        if now == self.read {
+            self.seen = None;
+            return false;
+        }
+        let stopped = self.seen == Some(now);
+        self.seen = Some(now);
+        stopped
+    }
+
+    /// The file was read at `stamp` (and taken, or skipped as empty or
+    /// gone): later looks wait for it to change from there. Not called when
+    /// the read failed, so the next look that finds the same stamp reads
+    /// it again.
+    fn done(&mut self, stamp: S) {
+        *self = Settle::new(stamp);
+    }
+}
+
 /// Hand edits picked up without a restart: looks at the file now and then
-/// ([`Reload::poll`]) and reads it again when its size or last write time
-/// changed.
+/// ([`Reload::poll`]) and reads it again once its size or last write time
+/// changed and then stayed the same for one look (see [`Settle`]).
 pub struct Reload {
     path: PathBuf,
-    /// The file as last looked at.
-    stamp: Stamp,
+    /// When to read the file again.
+    settle: Settle<Stamp>,
     /// The content the settings in force came from.
     text: String,
 }
@@ -299,56 +339,60 @@ pub struct Reload {
 impl Reload {
     /// Reads the file at `path` as it is now: returns the reload, the
     /// settings in the file (the defaults when there is none, or when it
-    /// cannot be read, which is logged and tried again at the next look)
+    /// cannot be read, which is logged and tried again at the next looks)
     /// and the warnings for its lines.
     pub fn start(path: PathBuf) -> (Reload, Settings, Vec<String>) {
         // The stamp comes first, so a change made during the read is seen
         // at the next look.
         let stamp = stamp(&path);
-        let (stamp, text) = match read_text(&path) {
+        let (read, text) = match read_text(&path) {
             Ok(text) => (stamp, text),
             Err(e) => {
                 log!(
                     "settings: cannot read {}: {e}; using the defaults until it can be read",
                     path.display()
                 );
-                // As if there were no file: the file there now is read at
-                // the next look.
+                // As if there were no file: the file there now is read
+                // once two looks find it unchanged.
                 (None, String::new())
             }
         };
         let (settings, warnings) = parse(&text);
-        (Reload { path, stamp, text }, settings, warnings)
+        let reload = Reload {
+            path,
+            settle: Settle::new(read),
+            text,
+        };
+        (reload, settings, warnings)
     }
 
-    /// Looks at the file: the new settings when it changed and was taken.
-    /// Logs `settings reloaded: …` with the warnings and the settings now
-    /// in force; or, when it keeps the settings in force, why. A file that
-    /// is empty (see [`accept_reload`]) or gone (an editor may delete it
-    /// before putting the new one in place) keeps them until its next
-    /// change; one that cannot be read keeps them, and the next look reads
-    /// it again.
+    /// Looks at the file: the new settings when it changed, stopped
+    /// changing (see [`Settle`]) and was taken. Logs `settings reloaded: …`
+    /// with the warnings and the settings now in force; or, when it keeps
+    /// the settings in force, why. A file that is empty (see
+    /// [`accept_reload`]) or gone (an editor may delete it before putting
+    /// the new one in place) keeps them until its next change; one that
+    /// cannot be read keeps them, and the next look reads it again.
     pub fn poll(&mut self) -> Option<Settings> {
         let now = stamp(&self.path);
-        if now == self.stamp {
+        if !self.settle.look(now) {
             return None;
         }
         if now.is_none() {
-            self.stamp = now;
+            self.settle.done(now);
             log!("settings reload skipped: the file is gone; keeping the settings in force");
             return None;
         }
         let text = match read_text(&self.path) {
             Ok(text) => text,
             Err(e) => {
-                // The stamp stays as it was, so the next look tries again.
                 log!(
                     "settings reload skipped: cannot read the file: {e}; keeping the settings in force, trying again"
                 );
                 return None;
             }
         };
-        self.stamp = now;
+        self.settle.done(now);
         if !accept_reload(&self.text, &text) {
             log!("settings reload skipped: the file is empty; keeping the settings in force");
             return None;
@@ -671,6 +715,67 @@ mod tests {
         assert_eq!(leftovers, ["settings.ini"], "no temporary file is left");
         // Unchanged: nothing to reload.
         assert_eq!(reload.poll(), None);
+        // Changed: taken at the second look that finds it so, once.
+        let resumed = Settings {
+            enabled: true,
+            ..changed()
+        };
+        save_to(&path, &resumed).unwrap();
+        assert_eq!(reload.poll(), None);
+        assert_eq!(reload.poll(), Some(resumed));
+        assert_eq!(reload.poll(), None);
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_still_changing_is_not_read() {
+        // The file's size stands for its stamp.
+        let mut settle = Settle::new(10);
+        assert!(!settle.look(10), "unchanged");
+        // Different at every look: truncated, half written, written.
+        for now in [0, 5, 20] {
+            assert!(!settle.look(now), "{now}");
+        }
+        // Back to what was read before it stopped changing: nothing to read.
+        assert!(!settle.look(10));
+        assert!(!settle.look(10));
+        // A change that is undone before the next look is never read.
+        assert!(!settle.look(30));
+        assert!(!settle.look(10));
+        assert!(!settle.look(30));
+        assert!(!settle.look(10));
+    }
+
+    #[test]
+    fn a_file_that_stopped_changing_is_read_once() {
+        let mut settle = Settle::new(10);
+        assert!(!settle.look(20), "just changed: only remembered");
+        assert!(settle.look(20), "the same at the next look: read");
+        settle.done(20);
+        assert!(!settle.look(20), "read already");
+        assert!(!settle.look(20));
+        // The next change likewise, even after a pause in between.
+        assert!(!settle.look(30));
+        assert!(settle.look(30));
+        settle.done(30);
+        assert!(!settle.look(30));
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again() {
+        let mut settle = Settle::new(10);
+        assert!(!settle.look(20));
+        assert!(settle.look(20));
+        // The read failed (`done` not called): the next looks read again.
+        assert!(settle.look(20));
+        assert!(settle.look(20));
+        settle.done(20);
+        assert!(!settle.look(20));
+        // At start, a file that could not be read counts as none: it is
+        // read once two looks find it unchanged.
+        let mut settle: Settle<Option<u64>> = Settle::new(None);
+        assert!(!settle.look(None), "still no file");
+        assert!(!settle.look(Some(20)));
+        assert!(settle.look(Some(20)));
     }
 }
