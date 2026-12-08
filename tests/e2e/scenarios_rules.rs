@@ -133,9 +133,10 @@ pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 5: a tracked window goes fullscreen (F11: no caption, exactly the
-/// monitor, still maximized) and back: it never leaves its own desktop;
-/// restored afterwards, it goes home.
+/// Rule 5: a tracked window goes fullscreen as a browser does (F11:
+/// restored, no caption, exactly the monitor, so no longer maximized) and
+/// back (maximized again): it never leaves its own desktop; restored
+/// afterwards, it goes home.
 pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -150,10 +151,11 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let own = entered(&w, s.home, &s.desktops)?;
     w.press_f11();
     ensure!(
-        wait_until(TIMEOUT, || w.is_fullscreen()),
-        "set-up: the window did not go fullscreen (at {:?}, monitor {:?})",
+        wait_until(TIMEOUT, || w.is_fullscreen() && !w.is_maximized()),
+        "set-up: the window is not fullscreen and restored (at {:?}, monitor {:?}, maximized {})",
         w.rect(),
-        w.monitor()
+        w.monitor(),
+        w.is_maximized()
     );
     holds(OBSERVE, || still_tracked(&s, &w, own)).map_err(|e| format!("while fullscreen: {e}"))?;
     w.press_f11();
