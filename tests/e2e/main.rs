@@ -217,6 +217,10 @@ mod driver {
             maximize_right_after_open_is_left_alone,
         ),
         ("maximize_later_enters", maximize_later_enters),
+        (
+            "existing_window_can_be_entered_at_once",
+            existing_window_can_be_entered_at_once,
+        ),
         ("paused_does_not_enter", paused_does_not_enter),
         ("paused_still_leaves", paused_still_leaves),
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
