@@ -17,8 +17,20 @@ fn main() -> std::process::ExitCode {
 fn run() -> u32 {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
     use windows::core::w;
     use wingspan::{desktops, log, settings, watch};
+
+    // Real pixels, before any window, monitor or hook call: without it, on
+    // a display scaled to 125 % or 150 % Windows hands wingspan scaled,
+    // rounded rectangles, and rule 5's "the window's rectangle is its
+    // monitor's" would rest on two roundings agreeing. A failure is logged
+    // once the log is open, and otherwise ignored.
+    // SAFETY: plain call with a constant.
+    let dpi_aware =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     // One copy only (PRD section 6). The handle stays open until the process
     // ends. Any failure, typically access denied to a copy running as
@@ -33,6 +45,9 @@ fn run() -> u32 {
 
     log::init();
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
+    if let Err(e) = dpi_aware {
+        log!("dpi: not per-monitor aware: {e}; rectangles may be scaled");
+    }
     // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
     // behaves as stock Windows.
     let code = match window::run(|window| match desktops::api_ok() {

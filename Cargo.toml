@@ -22,6 +22,9 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    # Per-monitor DPI awareness, so window and monitor rectangles are real
+    # pixels on a scaled display (rule 5 compares them exactly).
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
