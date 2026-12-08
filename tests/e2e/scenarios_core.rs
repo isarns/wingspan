@@ -907,7 +907,14 @@ pub fn log_tells_the_story(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// The driver's Start-menu check works: a lone press of Win opens the
-/// Start menu, the driver recognises it, and Esc closes it again.
+/// Start menu, the driver recognises it, and Esc closes it again, for
+/// good.
+///
+/// "For good" is held for [`OBSERVE`] before the test window closes:
+/// closing it while the Start menu still finishes closing makes Windows
+/// hand the activation back to the Start menu, which shows again (measured
+/// in the test VM, with this driver and M1's alike: the cleanup then found
+/// the menu open in 5 of 6 runs; with the window kept 2.5 s, in none).
 pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e start");
     let seen = ForegroundLog::start();
@@ -915,7 +922,12 @@ pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
     let opened = wait_until(TIMEOUT, start_menu_open);
     let was = foreground_text();
     chord(&[VK_ESCAPE]);
-    let closed = wait_until(TIMEOUT, || !start_menu_open());
+    let closed = wait_until(TIMEOUT, || !start_menu_open())
+        && holds(OBSERVE, || {
+            ensure!(!start_menu_open(), "the Start menu showed again");
+            Ok(())
+        })
+        .is_ok();
     if !closed {
         w.activate();
     }
@@ -929,7 +941,7 @@ pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
         "the foreground log missed the Start menu: {:?}",
         foregrounds.iter().map(|&h| describe(h)).collect::<Vec<_>>()
     );
-    ensure!(closed, "Esc did not close the Start menu");
+    ensure!(closed, "Esc did not close the Start menu for good");
     note(format!("Start menu: {was}"));
     Ok(())
 }
