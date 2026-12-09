@@ -124,17 +124,21 @@ impl Drop for ShellDown {
     }
 }
 
-/// Starts Explorer (as the shell: none runs) and waits until it is all
-/// back (see [`shell_back`]); returns how long that took.
+/// Starts Explorer as the shell, unless one runs already (Windows may
+/// restart it by itself; started again, it would open a folder window),
+/// and waits until it is all back (see [`shell_back`]); returns how long
+/// that took.
 fn start_shell() -> Result<Duration, String> {
     let started = Instant::now();
-    // No console handles handed on: the shell outlives the driver.
-    Command::new("explorer.exe")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("start explorer.exe: {e}"))?;
+    if shell_pid().is_none() {
+        // No console handles handed on: the shell outlives the driver.
+        Command::new("explorer.exe")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("start explorer.exe: {e}"))?;
+    }
     wait_for(SHELL_TIMEOUT, shell_back)?;
     Ok(started.elapsed())
 }
