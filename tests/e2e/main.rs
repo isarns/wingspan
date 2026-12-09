@@ -307,6 +307,7 @@ mod driver {
             settings_file_deleted_is_recreated,
         ),
         ("menu_quit_runs_rule_8", menu_quit_runs_rule_8),
+        ("menu_quit_from_open_menu", menu_quit_from_open_menu),
         (
             "tray_returns_after_explorer_restart",
             tray_returns_after_explorer_restart,
