@@ -113,6 +113,66 @@ pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
     }
 }
 
+/// Every desktop, left to right, with its name (empty if it cannot be
+/// read).
+fn named_desktops() -> Result<Vec<(GUID, String)>, String> {
+    step(
+        "list desktops",
+        winvd::get_desktops().and_then(|all| {
+            all.iter()
+                .map(|d| Ok((d.get_id()?, d.get_name().unwrap_or_default())))
+                .collect()
+        }),
+    )
+}
+
+/// Rule 7's first half: removes every desktop whose name carries the
+/// wingspan marker, one at a time, each with the desktop left of it (right
+/// of it, for the first desktop) taking what is on it; never the last
+/// desktop (see [`decide::next_leftover`]). Logs each removal, and the
+/// failure that ends the sweep early if one does. Returns how many were
+/// removed.
+pub fn sweep_leftovers() -> u32 {
+    let mut removed = 0;
+    let mut passes_left = None;
+    loop {
+        let desktops = match named_desktops() {
+            Ok(desktops) => desktops,
+            Err(e) => {
+                log!("leftover sweep failed: {e}");
+                return removed;
+            }
+        };
+        // Each pass removes a desktop: never more passes than there were
+        // desktops to begin with, whatever Windows reports.
+        let left = passes_left.get_or_insert(desktops.len());
+        if *left == 0 {
+            return removed;
+        }
+        *left -= 1;
+        let marks: Vec<(GUID, bool)> = desktops
+            .iter()
+            .map(|(id, name)| (*id, decide::is_own_desktop_name(name)))
+            .collect();
+        let Some((leftover, fallback)) = decide::next_leftover(&marks) else {
+            return removed;
+        };
+        let name = desktops
+            .iter()
+            .find(|(id, _)| *id == leftover)
+            .map(|(_, name)| name.trim_end_matches(decide::MARKER))
+            .unwrap_or_default();
+        if let Err(error) = winvd::remove_desktop(leftover, fallback) {
+            // Tried again at the next start (or quit), not now: the next
+            // pass would pick the same desktop.
+            log!("leftover not removed desktop={leftover:?} name={name:?}: {error:?}");
+            return removed;
+        }
+        removed += 1;
+        log!("leftover removed desktop={leftover:?} name={name:?} fallback={fallback:?}");
+    }
+}
+
 /// The late reorder: moves each given window's own desktop right of its
 /// home where it is not there already (see
 /// [`decide::reorder_moves`]); `pairs` are the desktops of the windows to
