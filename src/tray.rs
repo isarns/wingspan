@@ -26,7 +26,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    HINSTANCE, HWND, LPARAM, POINT, SetLastError, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -296,7 +298,10 @@ fn picture() -> (HICON, bool) {
         Err(e) => {
             log!("tray: no icon in the exe: {e}; using Windows' application icon");
             // SAFETY: a stock icon.
-            let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+            let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_else(|e| {
+                log!("tray: no application icon either: {e}; the icon is blank");
+                HICON::default()
+            });
             (stock, false)
         }
     }
@@ -359,7 +364,7 @@ fn open_menu(window: HWND, at: POINT) {
     };
     TRAY.with_borrow_mut(|t| t.menu_open = true);
     // SAFETY: plain calls on our own window and menu.
-    let chosen = unsafe {
+    let (chosen, failed) = unsafe {
         // So the menu closes when the user clicks elsewhere. Windows lets
         // the program whose icon was clicked take the foreground.
         let _ = SetForegroundWindow(window);
@@ -373,14 +378,22 @@ fn open_menu(window: HWND, at: POINT) {
             TPM_LEFTALIGN
         };
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | side;
+        // 0 is a cancel too; only an error says it failed.
+        SetLastError(WIN32_ERROR(0));
         let chosen = TrackPopupMenuEx(menu, flags.0, at.x, at.y, window, None);
+        let failed = (chosen.0 == 0)
+            .then(windows::core::Error::from_win32)
+            .filter(|e| e.code().is_err());
         let _ = DestroyMenu(menu);
         // So the next menu also closes as it should (the documented way
         // for a notification icon's menu).
         let _ = PostMessageW(window, WM_NULL, WPARAM(0), LPARAM(0));
-        chosen
+        (chosen, failed)
     };
     TRAY.with_borrow_mut(|t| t.menu_open = false);
+    if let Some(e) = failed {
+        log!("tray: the menu failed: {e}");
+    }
     if let Ok(id) = u16::try_from(chosen.0)
         && id != 0
     {
