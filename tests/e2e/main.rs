@@ -213,6 +213,10 @@ mod driver {
         ("minimize_keeps_tracking", minimize_keeps_tracking),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (
+            "restore_then_maximize_within_settle_stays",
+            restore_then_maximize_within_settle_stays,
+        ),
+        (
             "fullscreen_alone_does_not_enter",
             fullscreen_alone_does_not_enter,
         ),
