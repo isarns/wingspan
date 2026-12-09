@@ -29,14 +29,14 @@ use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     GetDpiAwarenessContextForProcess,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSE_EVENT_FLAGS, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSE_EVENT_FLAGS, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetCursorPos,
     GetMenuItemCount, GetMenuItemRect, GetMenuState, GetMenuStringW, GetSubMenu, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MF_BYPOSITION, MF_CHECKED, MF_GRAYED,
-    MN_GETHMENU, PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE, SendMessageW,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
+    MF_HILITE, MN_GETHMENU, PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE,
+    SendMessageW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::settings::{Animation, RELOAD_EVERY, Settings, parse};
@@ -903,6 +903,67 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         log_lines().last()
     );
     note(format!("ended {} ms after Quit; {line}", took.as_millis()));
+    finish(&s)
+}
+
+/// `Quit` picked in the real menu with keys (Up selects the last item,
+/// Enter picks it), the user on a tracked window's own desktop: wingspan's
+/// hidden window has the foreground then (it took it for the menu), and
+/// rule 8 still sends the window home, still maximized, and gives it the
+/// foreground; its own desktop is gone, home is on screen, and the process
+/// ends within [`QUIT_WITHIN`].
+pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e menu quit keys");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    let window = app.window()?;
+    let menu = open_menu(&app)?;
+    ensure!(
+        foreground() == window,
+        "set-up: wingspan's window does not have the foreground with the menu open (foreground: {})",
+        foreground_text()
+    );
+    let (handle, shown) = shown_menu(menu)?;
+    ensure!(
+        shown.last().is_some_and(|i| i.text == "Quit"),
+        "the menu does not end with Quit: {shown:?}"
+    );
+    let quit = (shown.len() - 1) as u32;
+    chord(&[VK_UP]);
+    wait_for(TIMEOUT, || {
+        // SAFETY: plain query on a menu handle; a stale one answers 0.
+        let state = unsafe { GetMenuState(handle, quit, MF_BYPOSITION) };
+        ensure!(state & MF_HILITE.0 != 0, "Up does not select Quit");
+        Ok(())
+    })?;
+    let pid = app.pid();
+    chord(&[VK_RETURN]);
+    let took = app
+        .ends_within(QUIT_WITHIN)
+        .ok_or_else(|| format!("still running {QUIT_WITHIN:?} after Quit"))?;
+    ensure!(!process_alive(pid), "process {pid} still exists");
+    settles(|| {
+        all_home_maximized(&s, &[("the window", &w)])?;
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window is not focused (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after Quit: {e}"))?;
+    let line = one_leave(
+        &w,
+        &format!("leave {} reason=quit visible=true", log_id(&w)),
+    )?;
+    ensure!(
+        log_lines().last().map(String::as_str) == Some("quit"),
+        "last log line {:?}, want \"quit\"",
+        log_lines().last()
+    );
+    note(format!("ended {} ms after Enter; {line}", took.as_millis()));
     finish(&s)
 }
 
