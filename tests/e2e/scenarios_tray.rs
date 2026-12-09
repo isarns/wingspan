@@ -496,14 +496,22 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
 
 /// While the tray menu is open, the event engine keeps working: a tracked
 /// window restored then goes home (the menu's own message loop hands
-/// wingspan the window's events).
+/// wingspan the window's events). Opening the menu on the window's own
+/// desktop leaves the user there.
 pub fn menu_open_engine_keeps_working(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e menu open");
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    let own = entered(&w, s.home, &s.desktops)?;
     open_menu(&app)?;
+    holds(OBSERVE, || {
+        ensure!(
+            current() == own,
+            "opening the menu moved the user off the window's own desktop"
+        );
+        Ok(())
+    })?;
     w.show(SW_SHOWNOACTIVATE);
     ensure!(
         !menus_shown(app.pid()).is_empty(),
