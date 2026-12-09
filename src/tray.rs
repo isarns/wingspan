@@ -104,7 +104,8 @@ struct Tray {
     installed: bool,
     /// Explorer took `NOTIFYICON_VERSION_4`: how clicks are reported.
     version_4: bool,
-    /// The icon's picture, to destroy when it is replaced or removed.
+    /// The icon's picture, to destroy when it is replaced or removed (none
+    /// while it is Windows' shared stock icon).
     picture: Option<HICON>,
     /// What the tooltip says (none set yet: `Running`'s).
     state: Option<TrayState>,
@@ -221,7 +222,7 @@ pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
 /// and asks for version 4 of the click messages. Logs `tray: installed`.
 fn add() -> Result<(), String> {
     let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
-    let picture = picture();
+    let (picture, owned) = picture();
     let mut data = icon_data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY;
@@ -238,8 +239,10 @@ fn add() -> Result<(), String> {
     };
     if !added {
         let error = windows::core::Error::from_win32();
-        // SAFETY: the icon just loaded, used by nothing.
-        let _ = unsafe { DestroyIcon(picture) };
+        if owned {
+            // SAFETY: the icon just loaded, used by nothing.
+            let _ = unsafe { DestroyIcon(picture) };
+        }
         TRAY.with_borrow_mut(|t| t.installed = false);
         return Err(format!("Shell_NotifyIcon add: {error}"));
     }
@@ -255,7 +258,7 @@ fn add() -> Result<(), String> {
     let old = TRAY.with_borrow_mut(|t| {
         t.installed = true;
         t.version_4 = version_4;
-        t.picture.replace(picture)
+        std::mem::replace(&mut t.picture, owned.then_some(picture))
     });
     if let Some(old) = old {
         // SAFETY: the icon's earlier picture, no longer shown.
@@ -276,8 +279,9 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
 }
 
 /// The icon's picture at the notification area's size: the exe's icon 1;
-/// Windows' plain application icon if the exe has none.
-fn picture() -> HICON {
+/// Windows' plain application icon if the exe has none. Says whether it is
+/// wingspan's own to destroy (the stock icon is shared).
+fn picture() -> (HICON, bool) {
     // SAFETY: the module handle of this exe; icon 1 as an integer resource.
     let loaded = unsafe {
         GetModuleHandleW(None).and_then(|module| {
@@ -288,11 +292,15 @@ fn picture() -> HICON {
             )
         })
     };
-    loaded.unwrap_or_else(|e| {
-        log!("tray: no icon in the exe: {e}; using Windows' application icon");
-        // SAFETY: a stock icon.
-        unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
-    })
+    match loaded {
+        Ok(picture) => (picture, true),
+        Err(e) => {
+            log!("tray: no icon in the exe: {e}; using Windows' application icon");
+            // SAFETY: a stock icon.
+            let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+            (stock, false)
+        }
+    }
 }
 
 /// Copies `text` into a fixed-size UTF-16 field, cut to fit and ended
