@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::decide::{
-    Action, Bounds, Facts, OPEN_GRACE, decide, is_fullscreen, may_request_focus, opening,
+    Above, Action, Bounds, Facts, OPEN_GRACE, decide, is_fullscreen, may_request_focus, opening,
     was_maximized_after,
 };
 use crate::desktops::{self, Pair};
@@ -69,11 +69,17 @@ struct WindowState {
     /// they entered).
     entered: u64,
     /// The file name of its program's exe, read once on first sight, for
-    /// the exclusion list. `None` if Windows does not say (a protected
-    /// process): such a window is never excluded by name, so a maximize by
-    /// hand tries the enter, and if Windows refuses a step the enter is
-    /// rolled back.
+    /// the exclusion list. `None` if Windows does not say: such a window is
+    /// never excluded by name (if Windows does not let wingspan open its
+    /// program at all, it is left alone anyway, see `above`).
     exe: Option<Rc<str>>,
+    /// Its program runs above wingspan (see [`desktops::runs_above`]),
+    /// read once on first sight: it is left alone like a window of an
+    /// excluded app.
+    above: Option<Above>,
+    /// A maximize by hand was left alone because of `above` and logged
+    /// (once per window).
+    above_logged: bool,
     /// When wingspan first saw it (see [`opening`]); `None` when that is
     /// unknown and its opening is over (see [`record_existing`]).
     first_seen: Option<Instant>,
@@ -89,6 +95,8 @@ impl WindowState {
             postponed: false,
             entered: 0,
             exe: desktops::exe_file_name(hwnd).map(Rc::from),
+            above: desktops::runs_above(hwnd),
+            above_logged: false,
             first_seen,
         }
     }
@@ -604,6 +612,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
     };
 
     let mut now = read(hwnd, destroyed);
+    let mut above_logged = known.above_logged;
     let opening_since = known
         .first_seen
         .map(|seen| seen.elapsed())
@@ -620,7 +629,24 @@ fn handle(hwnd: HWND, destroyed: bool) {
         }
         Action::Nothing
     } else {
-        decide(facts(hwnd, &known, &now))
+        let facts = facts(hwnd, &known, &now);
+        let action = decide(facts);
+        if let Some(above) = known.above
+            && !above_logged
+            && decide(Facts {
+                excluded: listed(&known),
+                ..facts
+            }) == Action::Enter
+        {
+            // Entered but for `above`: logged the first time only.
+            log!(
+                "skip hwnd={key:#x} app={} reason={}",
+                desktops::app_name(hwnd),
+                above.word()
+            );
+            above_logged = true;
+        }
+        action
     };
     if action == Action::Leave && !now.gone {
         // Restored: does it still stand a moment later? Read and decide
@@ -677,6 +703,8 @@ fn handle(hwnd: HWND, destroyed: bool) {
                     postponed,
                     entered: entered_at,
                     exe: known.exe,
+                    above: known.above,
+                    above_logged,
                     first_seen: known.first_seen,
                 },
             );
@@ -692,19 +720,24 @@ fn handle(hwnd: HWND, destroyed: bool) {
     }
 }
 
-/// What [`decide`] is told about `hwnd`, known as `known` and found as
-/// `now`, with the settings in force.
-fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
-    let (enabled, excluded) = STATE.with_borrow(|s| {
-        let excluded = known
+/// Whether `known`'s app is on the exclusion list in force.
+fn listed(known: &WindowState) -> bool {
+    STATE.with_borrow(|s| {
+        known
             .exe
             .as_deref()
-            .is_some_and(|exe| s.settings.is_excluded(exe));
-        (s.settings.enabled, excluded)
-    });
+            .is_some_and(|exe| s.settings.is_excluded(exe))
+    })
+}
+
+/// What [`decide`] is told about `hwnd`, known as `known` and found as
+/// `now`, with the settings in force. A window whose program runs above
+/// wingspan counts as excluded.
+fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
+    let enabled = STATE.with_borrow(|s| s.settings.enabled);
     Facts {
         enabled,
-        excluded,
+        excluded: listed(known) || known.above.is_some(),
         tracked: known.tracked.is_some(),
         gone: now.gone,
         displaced: known

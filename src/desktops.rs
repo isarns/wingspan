@@ -5,15 +5,21 @@
 //! created, moved or removed. Every `winvd` call is a blocking call into
 //! Explorer on the calling thread.
 
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -577,10 +583,71 @@ pub fn app_name(hwnd: HWND) -> String {
 }
 
 /// The file name of the exe that owns the window (such as `game.exe`),
-/// for the exclusion list; `None` if Windows does not say (a protected or
-/// elevated process).
+/// for the exclusion list; `None` if Windows does not say (a process it
+/// does not let wingspan look into; an elevated one does say).
 pub fn exe_file_name(hwnd: HWND) -> Option<String> {
     exe_path(hwnd).map(|path| settings::file_name(&path).to_owned())
+}
+
+/// Whether the window's program runs above wingspan (see
+/// [`decide::above`]): its integrity level against wingspan's own, which
+/// is read once.
+pub fn runs_above(hwnd: HWND) -> Option<decide::Above> {
+    static OWN: OnceLock<Option<u32>> = OnceLock::new();
+    // SAFETY: the pseudo handle of this process; it needs no closing.
+    let own = *OWN.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }));
+    decide::above(own, owner_level(hwnd))
+}
+
+/// The integrity level of the program that owns the window; `None` if
+/// Windows does not let wingspan look (opening the process or its token is
+/// denied). Measured in the test VM: a program that is not elevated may
+/// open an elevated one's token and read its level.
+fn owner_level(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    // SAFETY: plain query; `pid` outlives the call.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let level = integrity_level(process);
+    // SAFETY: `process` is a handle we own.
+    let _ = unsafe { CloseHandle(process) };
+    level
+}
+
+/// A process's integrity level: the last part of its token's mandatory
+/// label (such as [`decide::MEDIUM`]).
+fn integrity_level(process: HANDLE) -> Option<u32> {
+    let mut token = HANDLE::default();
+    // SAFETY: `token` is closed below on every path.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    // u64 units keep the label, which starts with a pointer, aligned; the
+    // label and its SID take 28 bytes.
+    let mut buffer = [0u64; 8];
+    let mut len = 0;
+    // SAFETY: the length passed is the buffer's real size in bytes.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            &mut len,
+        )
+    };
+    // SAFETY: `token` is a handle we own.
+    let _ = unsafe { CloseHandle(token) };
+    read.ok()?;
+    // SAFETY: Windows filled the buffer with a TOKEN_MANDATORY_LABEL whose
+    // SID lies inside the buffer, which is still alive.
+    unsafe {
+        let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let last = u32::from(*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, last))
+    }
 }
 
 /// Full path of the exe that owns the window.
