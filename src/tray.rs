@@ -1,0 +1,565 @@
+//! The notification-area (tray) icon and its menu, the whole settings UI
+//! (PRD section 6), on wingspan's hidden window:
+//!
+//! ```text
+//! wingspan vX.Y.Z                    (label only)
+//! Enabled                            tick: run, or pause
+//! Animation ▸                        Mac-style / Windows slide / Off
+//! Excluded apps ▸                    apps seen recently, tick to exclude;
+//!                                    Edit list…
+//! Start at login                     tick
+//! Check for updates automatically    tick
+//! Open log
+//! Quit                               rule 8
+//! ```
+//!
+//! A left or right click on the icon opens the menu at the cursor. A
+//! change from the menu applies at once and is saved (see
+//! `settings::change`). While the menu is open, the event engine keeps
+//! working: the menu's own message loop hands it its events.
+//!
+//! Nothing here can break the core behaviour: every call that fails is
+//! logged and skipped. An icon that cannot be added (no taskbar yet, or
+//! Explorer restarting) is added again when Explorer announces a new
+//! taskbar (`TaskbarCreated`).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuRadioItem, CreatePopupMenu, DestroyIcon,
+    DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, LoadIconW,
+    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
+    PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SW_SHOWNORMAL, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
+    TPM_WORKAREA, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::settings::{self, Animation, Settings};
+use crate::{log, watch};
+
+/// The icon's callback message: Explorer posts it to wingspan's window for
+/// clicks on the icon (`lParam`'s low word says what happened, see
+/// `NOTIFYICON_VERSION_4`; `wParam` holds the screen point).
+pub const WM_TRAY: u32 = WM_APP + 1;
+
+/// The id of wingspan's one icon on its window.
+pub const ICON_ID: u32 = 1;
+
+// The menu's commands: what `WM_COMMAND`'s `wParam` carries. The driver
+// posts them to wingspan's window to drive the menu.
+pub const CMD_ENABLED: u16 = 100;
+pub const CMD_ANIM_MAC: u16 = 101;
+pub const CMD_ANIM_SLIDE: u16 = 102;
+pub const CMD_ANIM_OFF: u16 = 103;
+pub const CMD_START_AT_LOGIN: u16 = 104;
+pub const CMD_CHECK_UPDATES_AUTO: u16 = 105;
+pub const CMD_EDIT_EXCLUDED: u16 = 106;
+pub const CMD_OPEN_LOG: u16 = 107;
+pub const CMD_QUIT: u16 = 108;
+/// `CMD_EXCLUDE_FIRST + n` ticks or unticks the n-th app (from 0) of the
+/// `Excluded apps` menu (see `settings::excluded_menu`).
+pub const CMD_EXCLUDE_FIRST: u16 = 200;
+
+/// What the tooltip says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    /// Watching every window.
+    Running,
+    /// `Enabled` is unticked.
+    Paused,
+    /// The desktop API is unreachable: wingspan is idle (PRD section 4).
+    Unavailable,
+}
+
+impl TrayState {
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            TrayState::Running => "wingspan",
+            TrayState::Paused => "wingspan (paused)",
+            TrayState::Unavailable => "wingspan: virtual desktops unavailable, see log",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tray {
+    /// wingspan's window: owns the icon and the menu.
+    window: HWND,
+    /// The message Explorer broadcasts when it makes the taskbar (again).
+    taskbar_created: u32,
+    /// The icon is in the notification area.
+    installed: bool,
+    /// Explorer took `NOTIFYICON_VERSION_4`: how clicks are reported.
+    version_4: bool,
+    /// The icon's picture, to destroy when it is replaced or removed.
+    picture: Option<HICON>,
+    /// What the tooltip says (none set yet: `Running`'s).
+    state: Option<TrayState>,
+    /// The menu is open.
+    menu_open: bool,
+}
+
+thread_local! {
+    static TRAY: RefCell<Tray> = RefCell::new(Tray::default());
+}
+
+/// Adds the icon for `window`, wingspan's window on this thread, whose
+/// procedure passes its messages to [`handle`] first. On failure (typically
+/// no taskbar yet) the icon is added when Explorer announces its taskbar.
+pub fn install(window: HWND) -> Result<(), String> {
+    // SAFETY: a static, NUL-terminated name.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    if taskbar_created == 0 {
+        log!(
+            "tray: no TaskbarCreated message: {}; the icon will not come back after Explorer restarts",
+            windows::core::Error::from_win32()
+        );
+    }
+    TRAY.with_borrow_mut(|t| {
+        t.window = window;
+        t.taskbar_created = taskbar_created;
+    });
+    // Explorer runs as the user; a wingspan started as administrator would
+    // not get these from it otherwise.
+    for message in [taskbar_created, WM_TRAY] {
+        if message == 0 {
+            continue;
+        }
+        // SAFETY: our own window.
+        if let Err(e) = unsafe { ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None) }
+        {
+            log!("tray: cannot let message {message:#x} through: {e}");
+        }
+    }
+    add()
+}
+
+/// Removes the icon, if it is there. For the end: wingspan quits, or the
+/// session ends.
+pub fn remove() {
+    let (window, installed, picture) =
+        TRAY.with_borrow_mut(|t| (t.window, std::mem::take(&mut t.installed), t.picture.take()));
+    // SAFETY: the data outlives the call.
+    if installed && !unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(window)) }.as_bool() {
+        log!(
+            "tray: cannot remove the icon: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+    if let Some(picture) = picture {
+        // SAFETY: an icon this module loaded and no longer uses.
+        let _ = unsafe { DestroyIcon(picture) };
+    }
+}
+
+/// Sets what the tooltip says; logs it when it changes (`tray: tooltip
+/// "…"`).
+pub fn set_state(state: TrayState) {
+    let changed = TRAY.with_borrow_mut(|t| {
+        (t.state != Some(state)).then(|| {
+            t.state = Some(state);
+            (t.window, t.installed)
+        })
+    });
+    let Some((window, installed)) = changed else {
+        return;
+    };
+    log!("tray: tooltip {:?}", state.tooltip());
+    if installed {
+        let mut data = icon_data(window);
+        data.uFlags = NIF_TIP | NIF_SHOWTIP;
+        copy_text(&mut data.szTip, state.tooltip());
+        // SAFETY: the data outlives the call.
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            log!(
+                "tray: cannot change the tooltip: {}",
+                windows::core::Error::from_win32()
+            );
+        }
+    }
+}
+
+/// The tray's messages to wingspan's window: clicks on the icon
+/// ([`WM_TRAY`]), the menu's commands (`WM_COMMAND`) and a new taskbar.
+/// Returns whether the message was the tray's (then it is handled).
+pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    if msg == WM_TRAY {
+        clicked(window, wparam, lparam);
+        return true;
+    }
+    if msg == WM_COMMAND {
+        // A menu's command: the id in the low word, 0 in the high word and
+        // in lParam.
+        return wparam.0 >> 16 == 0
+            && lparam.0 == 0
+            && run(window, (wparam.0 & 0xFFFF) as u16, None);
+    }
+    let taskbar_created = TRAY.with_borrow(|t| t.taskbar_created);
+    if taskbar_created != 0 && msg == taskbar_created {
+        if let Err(e) = add() {
+            log!("tray: not installed: {e}; trying again when the taskbar comes back");
+        }
+        return true;
+    }
+    false
+}
+
+/// Adds the icon (taking out one this window may still have there first)
+/// and asks for version 4 of the click messages. Logs `tray: installed`.
+fn add() -> Result<(), String> {
+    let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
+    let picture = picture();
+    let mut data = icon_data(window);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    data.uCallbackMessage = WM_TRAY;
+    data.hIcon = picture;
+    copy_text(
+        &mut data.szTip,
+        state.unwrap_or(TrayState::Running).tooltip(),
+    );
+    // SAFETY: the data outlives each call; a delete of an icon that is not
+    // there just fails.
+    let added = unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
+        Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+    };
+    if !added {
+        let error = windows::core::Error::from_win32();
+        // SAFETY: the icon just loaded, used by nothing.
+        let _ = unsafe { DestroyIcon(picture) };
+        TRAY.with_borrow_mut(|t| t.installed = false);
+        return Err(format!("Shell_NotifyIcon add: {error}"));
+    }
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    // SAFETY: as above.
+    let version_4 = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool();
+    if !version_4 {
+        log!(
+            "tray: no version 4 of the icon's messages: {}; using the old ones",
+            windows::core::Error::from_win32()
+        );
+    }
+    let old = TRAY.with_borrow_mut(|t| {
+        t.installed = true;
+        t.version_4 = version_4;
+        t.picture.replace(picture)
+    });
+    if let Some(old) = old {
+        // SAFETY: the icon's earlier picture, no longer shown.
+        let _ = unsafe { DestroyIcon(old) };
+    }
+    log!("tray: installed");
+    Ok(())
+}
+
+/// What identifies the icon to Explorer: the window and its id.
+fn icon_data(window: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: ICON_ID,
+        ..Default::default()
+    }
+}
+
+/// The icon's picture at the notification area's size: the exe's icon 1;
+/// Windows' plain application icon if the exe has none.
+fn picture() -> HICON {
+    // SAFETY: the module handle of this exe; icon 1 as an integer resource.
+    let loaded = unsafe {
+        GetModuleHandleW(None).and_then(|module| {
+            LoadIconMetric(
+                HINSTANCE(module.0),
+                PCWSTR(ICON_ID as usize as *const u16),
+                LIM_SMALL,
+            )
+        })
+    };
+    loaded.unwrap_or_else(|e| {
+        log!("tray: no icon in the exe: {e}; using Windows' application icon");
+        // SAFETY: a stock icon.
+        unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+    })
+}
+
+/// Copies `text` into a fixed-size UTF-16 field, cut to fit and ended
+/// with a NUL.
+fn copy_text(field: &mut [u16], text: &str) {
+    let room = field.len().saturating_sub(1);
+    let mut end = 0;
+    for (slot, unit) in field.iter_mut().zip(text.encode_utf16().take(room)) {
+        *slot = unit;
+        end += 1;
+    }
+    if let Some(slot) = field.get_mut(end) {
+        *slot = 0;
+    }
+}
+
+/// A click on the icon: a left or right click (or Enter on it) opens the
+/// menu where it happened.
+fn clicked(window: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let event = (lparam.0 & 0xFFFF) as u32;
+    let version_4 = TRAY.with_borrow(|t| t.version_4);
+    let at = if version_4 {
+        if !matches!(event, WM_CONTEXTMENU | NIN_SELECT) && event != (NIN_SELECT | NINF_KEY) {
+            return;
+        }
+        // The screen point, x in the low word, y in the high one.
+        POINT {
+            x: (wparam.0 & 0xFFFF) as u16 as i16 as i32,
+            y: ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+        }
+    } else {
+        if !matches!(event, WM_LBUTTONUP | WM_RBUTTONUP) {
+            return;
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` outlives the call.
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        cursor
+    };
+    open_menu(window, at);
+}
+
+/// Shows the menu at `at` until the user picks a command (then runs it) or
+/// closes it. Once at a time.
+fn open_menu(window: HWND, at: POINT) {
+    if TRAY.with_borrow(|t| t.menu_open) {
+        return;
+    }
+    let settings = settings::in_force();
+    let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
+    let menu = match build_menu(&settings, &apps) {
+        Ok(menu) => menu,
+        Err(e) => {
+            log!("tray: no menu: {e}");
+            return;
+        }
+    };
+    TRAY.with_borrow_mut(|t| t.menu_open = true);
+    // SAFETY: plain calls on our own window and menu.
+    let chosen = unsafe {
+        // So the menu closes when the user clicks elsewhere. Windows lets
+        // the program whose icon was clicked take the foreground.
+        let _ = SetForegroundWindow(window);
+        let side = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
+            TPM_RIGHTALIGN
+        } else {
+            TPM_LEFTALIGN
+        };
+        let flags =
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_WORKAREA | side;
+        let chosen = TrackPopupMenuEx(menu, flags.0, at.x, at.y, window, None);
+        let _ = DestroyMenu(menu);
+        // So the next menu also closes as it should (the documented way
+        // for a notification icon's menu).
+        let _ = PostMessageW(window, WM_NULL, WPARAM(0), LPARAM(0));
+        chosen
+    };
+    TRAY.with_borrow_mut(|t| t.menu_open = false);
+    if let Ok(id) = u16::try_from(chosen.0)
+        && id != 0
+    {
+        run(window, id, Some(&apps));
+    }
+}
+
+/// The menu for `settings`, with `apps` (see `settings::excluded_menu`)
+/// under `Excluded apps`.
+fn build_menu(settings: &Settings, apps: &[(String, bool)]) -> windows::core::Result<HMENU> {
+    // SAFETY: plain calls; every menu made here is destroyed with `menu`,
+    // or with it on failure.
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        let filled = (|| {
+            let item = |menu: HMENU, id: u16, text: &str, ticked: bool| {
+                let tick = if ticked { MF_CHECKED } else { MF_STRING };
+                AppendMenuW(
+                    menu,
+                    MF_STRING | tick,
+                    usize::from(id),
+                    &HSTRING::from(text),
+                )
+            };
+            let label = format!("wingspan v{}", env!("CARGO_PKG_VERSION"));
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(label))?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
+
+            let animation = CreatePopupMenu()?;
+            AppendMenuW(menu, MF_POPUP, animation.0 as usize, w!("Animation"))?;
+            item(animation, CMD_ANIM_MAC, "Mac-style", false)?;
+            item(animation, CMD_ANIM_SLIDE, "Windows slide", false)?;
+            item(animation, CMD_ANIM_OFF, "Off", false)?;
+            let chosen = match settings.animation {
+                Animation::Mac => CMD_ANIM_MAC,
+                Animation::Slide => CMD_ANIM_SLIDE,
+                Animation::Off => CMD_ANIM_OFF,
+            };
+            CheckMenuRadioItem(
+                animation,
+                u32::from(CMD_ANIM_MAC),
+                u32::from(CMD_ANIM_OFF),
+                u32::from(chosen),
+                MF_BYCOMMAND.0,
+            )?;
+
+            let excluded = CreatePopupMenu()?;
+            AppendMenuW(menu, MF_POPUP, excluded.0 as usize, w!("Excluded apps"))?;
+            if apps.is_empty() {
+                AppendMenuW(excluded, MF_STRING | MF_GRAYED, 0, w!("No apps seen yet"))?;
+            }
+            for (id, (exe, ticked)) in (CMD_EXCLUDE_FIRST..=u16::MAX).zip(apps) {
+                // `&` would underline the next letter.
+                item(excluded, id, &exe.replace('&', "&&"), *ticked)?;
+            }
+            AppendMenuW(excluded, MF_SEPARATOR, 0, PCWSTR::null())?;
+            item(excluded, CMD_EDIT_EXCLUDED, "Edit list…", false)?;
+
+            item(
+                menu,
+                CMD_START_AT_LOGIN,
+                "Start at login",
+                settings.start_at_login,
+            )?;
+            item(
+                menu,
+                CMD_CHECK_UPDATES_AUTO,
+                "Check for updates automatically",
+                settings.check_for_updates,
+            )?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            item(menu, CMD_OPEN_LOG, "Open log", false)?;
+            item(menu, CMD_QUIT, "Quit", false)
+        })();
+        match filled {
+            Ok(()) => Ok(menu),
+            Err(e) => {
+                let _ = DestroyMenu(menu);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Runs the menu's command `id`; `shown` is the `Excluded apps` list the
+/// menu showed (`None` for a command that came without the menu: the list
+/// as it would show now). Returns whether `id` is a command of the menu.
+fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bool {
+    match id {
+        CMD_ENABLED => settings::change(|s| {
+            s.enabled = !s.enabled;
+            log!("menu: enabled={}", s.enabled);
+        }),
+        CMD_ANIM_MAC | CMD_ANIM_SLIDE | CMD_ANIM_OFF => {
+            let (animation, word) = match id {
+                CMD_ANIM_MAC => (Animation::Mac, "mac"),
+                CMD_ANIM_SLIDE => (Animation::Slide, "slide"),
+                _ => (Animation::Off, "off"),
+            };
+            settings::change(|s| {
+                s.animation = animation;
+                log!("menu: animation={word}");
+            });
+        }
+        CMD_START_AT_LOGIN => settings::change(|s| {
+            s.start_at_login = !s.start_at_login;
+            log!("menu: start_at_login={}", s.start_at_login);
+        }),
+        CMD_CHECK_UPDATES_AUTO => settings::change(|s| {
+            s.check_for_updates = !s.check_for_updates;
+            log!("menu: check_for_updates={}", s.check_for_updates);
+        }),
+        CMD_EDIT_EXCLUDED => open(settings::ensure_file()),
+        CMD_OPEN_LOG => open(log::path()),
+        CMD_QUIT => {
+            // Exactly what WM_CLOSE does: rule 8.
+            // SAFETY: posting to our own window.
+            if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+                log!("menu: cannot quit: {e}");
+            }
+        }
+        _ if id >= CMD_EXCLUDE_FIRST => {
+            let at = usize::from(id - CMD_EXCLUDE_FIRST);
+            let app = match shown {
+                Some(apps) => apps.get(at).map(|(exe, _)| exe.clone()),
+                None => {
+                    let settings = settings::in_force();
+                    settings::excluded_menu(&watch::recent_apps(), &settings.exclude)
+                        .into_iter()
+                        .nth(at)
+                        .map(|(exe, _)| exe)
+                }
+            };
+            match app {
+                Some(exe) => settings::change(|s| {
+                    settings::toggle_excluded(s, &exe);
+                    let word = if s.is_excluded(&exe) {
+                        "exclude"
+                    } else {
+                        "include"
+                    };
+                    log!("menu: {word} {exe}");
+                }),
+                None => log!("menu: no app at place {at} of Excluded apps"),
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Opens `path` as a double-click would (the user's editor for `.ini` or
+/// `.log`), on a thread of its own: the shell may take a while, and wants
+/// a single-threaded COM apartment, which wingspan's thread is not.
+fn open(path: PathBuf) {
+    let opened = std::thread::Builder::new()
+        .name("open".to_owned())
+        .spawn(move || {
+            let file = HSTRING::from(path.as_os_str());
+            // SAFETY: plain calls on this thread; `file` outlives them.
+            let (code, error) = unsafe {
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                let code = ShellExecuteW(
+                    HWND::default(),
+                    w!("open"),
+                    &file,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+                .0 as usize;
+                let error = windows::core::Error::from_win32();
+                if com.is_ok() {
+                    CoUninitialize();
+                }
+                (code, error)
+            };
+            // Anything above 32 is success.
+            if code > 32 {
+                log!("menu: opened {}", path.display());
+            } else {
+                log!(
+                    "menu: cannot open {}: ShellExecute {code}: {error}",
+                    path.display()
+                );
+            }
+        });
+    if let Err(e) = opened {
+        log!("menu: cannot open a file: no thread: {e}");
+    }
+}
