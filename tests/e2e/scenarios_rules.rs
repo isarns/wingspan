@@ -22,7 +22,7 @@ const EXCLUDED_EXE: &str = "Excluded App.EXE";
 /// Checks, for [`OBSERVE`], that wingspan leaves `w` alone: the desktops
 /// as at the start, `w` on home, and no enter line for `w` beyond the
 /// `enters_before` it had before the maximize.
-fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
+pub fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
     left_alone_for(OBSERVE, s, w, enters_before)
 }
 
@@ -51,7 +51,7 @@ fn left_alone_for(
 /// foreground: it gets its own desktop, and restored it goes home. Shows
 /// that wingspan does look after `w`, so a "left alone" before it was not
 /// for some other reason.
-fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
+pub fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
     if w.is_maximized() {
         restore_by_api(w);
         ensure!(
@@ -100,7 +100,7 @@ fn still_tracked(s: &Start, w: &TestWindow, own: GUID) -> Result<(), String> {
 }
 
 /// Creates a desktop (at the end of the row).
-fn new_desktop() -> Result<GUID, String> {
+pub fn new_desktop() -> Result<GUID, String> {
     winvd::create_desktop()
         .and_then(|d| d.get_id())
         .map_err(|e| format!("create a desktop: {e:?}"))
