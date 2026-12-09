@@ -37,22 +37,56 @@ pub struct Pair {
     pub own: GUID,
 }
 
+/// A step that failed: which one, and the desktop API's error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepError {
+    pub step: &'static str,
+    pub error: winvd::Error,
+}
+
+impl StepError {
+    /// Whether it failed because Explorer, which serves the desktop API,
+    /// is not there (it was stopped or crashed: `ClassNotRegistered`,
+    /// `RpcServerNotAvailable`, `ComObjectNotConnected`) or is just
+    /// starting again (see [`decide::shell_starting`]). Such a step is worth
+    /// trying again a moment later; nothing is to be concluded from it.
+    pub fn shell_away(&self) -> bool {
+        match &self.error {
+            winvd::Error::ClassNotRegistered
+            | winvd::Error::RpcServerNotAvailable
+            | winvd::Error::ComObjectNotConnected => true,
+            winvd::Error::ComError(code) => decide::shell_starting(code.0),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for StepError {
+    /// `"<step>: <error>"`, for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {:?}", self.step, self.error)
+    }
+}
+
 /// Why [`enter`] gave up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnterFailed {
-    /// The step that failed and Windows' error: `"<step>: <error>"`.
-    pub error: String,
+    /// The step that failed.
+    pub error: StepError,
     /// Why undoing the steps before it failed too, if it did.
-    pub undo: Option<String>,
+    pub undo: Option<StepError>,
+    /// The new desktop, if it could not be removed again and is known
+    /// (with the window's home): see [`remove_stray`].
+    pub stray: Option<Pair>,
 }
 
 /// Labels a failed `winvd` call with the step it belongs to.
-fn step<T>(name: &str, result: winvd::Result<T>) -> Result<T, String> {
-    result.map_err(|e| format!("{name}: {e:?}"))
+fn step<T>(name: &'static str, result: winvd::Result<T>) -> Result<T, StepError> {
+    result.map_err(|error| StepError { step: name, error })
 }
 
 /// Every desktop, left to right.
-fn all_desktops() -> Result<Vec<GUID>, String> {
+fn all_desktops() -> Result<Vec<GUID>, StepError> {
     step(
         "list desktops",
         winvd::get_desktops().and_then(|all| all.iter().map(|d| d.get_id()).collect()),
@@ -67,11 +101,14 @@ pub fn exists(desktop: GUID) -> bool {
 
 /// Removes `desktop`, with `fallback` taking anything on it. A desktop that
 /// is already gone (someone else removed it) counts as removed.
-fn remove(desktop: GUID, fallback: GUID) -> Result<(), String> {
+fn remove(desktop: GUID, fallback: GUID) -> Result<(), StepError> {
     match winvd::remove_desktop(desktop, fallback) {
         Ok(()) => Ok(()),
         Err(_) if all_desktops().is_ok_and(|ids| !ids.contains(&desktop)) => Ok(()),
-        Err(e) => Err(format!("remove: {e:?}")),
+        Err(error) => Err(StepError {
+            step: "remove",
+            error,
+        }),
     }
 }
 
@@ -82,22 +119,33 @@ fn remove(desktop: GUID, fallback: GUID) -> Result<(), String> {
 ///
 /// If any step after the create fails, the new desktop is removed again
 /// (anything on it falls back to the window's desktop, home), and the
-/// error names the step.
+/// error names the step. If that removal fails too, the new desktop is
+/// handed back as a stray when its GUID is known.
 pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
-    let failed = |error: String, undo: Option<String>| EnterFailed { error, undo };
+    let failed = |error: StepError| EnterFailed {
+        error,
+        undo: None,
+        stray: None,
+    };
     let home = step(
         "find home",
         winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id()),
     )
-    .map_err(|e| failed(e, None))?;
-    let created = step("create", winvd::create_desktop()).map_err(|e| failed(e, None))?;
+    .map_err(failed)?;
+    let created = step("create", winvd::create_desktop()).map_err(failed)?;
     let own = match step("create", created.get_id()) {
         Ok(own) => own,
         Err(e) => {
             // Without its GUID the new desktop can still be removed by the
             // handle `create_desktop` gave back.
-            let undo = winvd::remove_desktop(created, winvd::get_desktop(home)).err();
-            return Err(failed(e, undo.map(|u| format!("remove: {u:?}"))));
+            let undo = step(
+                "remove",
+                winvd::remove_desktop(created, winvd::get_desktop(home)),
+            );
+            return Err(EnterFailed {
+                undo: undo.err(),
+                ..failed(e)
+            });
         }
     };
 
@@ -109,13 +157,38 @@ pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
 
     match placed {
         Ok(()) => Ok(Pair { home, own }),
-        Err(e) => Err(failed(e, remove(own, home).err())),
+        Err(e) => {
+            let undo = remove(own, home).err();
+            let stray = undo.is_some().then_some(Pair { home, own });
+            Err(EnterFailed {
+                error: e,
+                undo,
+                stray,
+            })
+        }
+    }
+}
+
+/// Removes a desktop that undoing a failed enter could not remove: what is
+/// on it goes to the window's home (or, if that is gone, to a neighbour:
+/// see [`landing`]). One that is already gone counts as removed, and so
+/// does one that is the last desktop (it cannot be removed; it is no
+/// longer in the way of anything). An error that is not
+/// [`StepError::shell_away`] means there is no point trying again.
+pub fn remove_stray(pair: &Pair) -> Result<(), StepError> {
+    let ids = all_desktops()?;
+    if !ids.contains(&pair.own) {
+        return Ok(());
+    }
+    match landing(pair, &ids) {
+        Ok(fallback) => remove(pair.own, fallback),
+        Err(_) => Ok(()),
     }
 }
 
 /// Every desktop, left to right, with its name (empty if it cannot be
 /// read).
-fn named_desktops() -> Result<Vec<(GUID, String)>, String> {
+fn named_desktops() -> Result<Vec<(GUID, String)>, StepError> {
     step(
         "list desktops",
         winvd::get_desktops().and_then(|all| {
@@ -204,7 +277,7 @@ pub fn reorder(pairs: &[Pair]) {
 }
 
 /// The desktop on screen.
-fn current() -> Result<GUID, String> {
+fn current() -> Result<GUID, StepError> {
     step(
         "find current",
         winvd::get_current_desktop().and_then(|d| d.get_id()),
@@ -236,7 +309,7 @@ fn arrives(desktop: GUID, timeout: Duration) -> bool {
 /// and it is right next to the current one (see [`slide_to`]), otherwise,
 /// or if the slide does not arrive in time, instantly. Logs which way it
 /// went and how long it took.
-pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), String> {
+pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), StepError> {
     let started = Instant::now();
     let mut why_not = String::new();
     if slide {
@@ -383,6 +456,10 @@ pub struct Left {
     pub was_on_screen: bool,
     /// Every step that failed, as `"<step>: <error>"`.
     pub failed: Vec<String>,
+    /// A step failed because Explorer is away (see
+    /// [`StepError::shell_away`]): the leave is not done and should be
+    /// tried again; every step can be (each is a no-op once done).
+    pub shell_away: bool,
 }
 
 /// Takes a window's own desktop away, step by step: puts the window
@@ -399,23 +476,34 @@ pub struct Left {
 ///
 /// Every step is tried even if an earlier one fails (removing the own
 /// desktop moves the window home anyway). If the desktop list cannot be
-/// read, it goes on as if home and the own desktop both still exist.
+/// read, it goes on as if home and the own desktop both still exist;
+/// unless Explorer is away, which makes every other step fail as well:
+/// then it stops there.
 pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce()) -> Left {
-    let mut failed = Vec::new();
+    let mut left = Left {
+        was_on_screen: false,
+        failed: Vec::new(),
+        shell_away: false,
+    };
+    let mut fail = |e: StepError| {
+        left.shell_away |= e.shell_away();
+        left.failed.push(e.to_string());
+    };
     let (home, own_exists) = match all_desktops() {
         Ok(ids) => match landing(pair, &ids) {
             Ok(home) => (home, ids.contains(&pair.own)),
             Err(e) => {
                 // Home and the own desktop are both gone: nothing to undo.
-                failed.push(e);
-                return Left {
-                    was_on_screen: false,
-                    failed,
-                };
+                left.failed.push(e);
+                return left;
             }
         },
+        Err(e) if e.shell_away() => {
+            fail(e);
+            return left;
+        }
         Err(e) => {
-            failed.push(e);
+            fail(e);
             (pair.home, true)
         }
     };
@@ -426,28 +514,26 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce
         // SAFETY: plain query. A window that closed meanwhile needs no moving.
         && unsafe { IsWindow(hwnd) }.as_bool()
     {
-        failed.push(e);
+        fail(e);
     }
     let was_on_screen = match current() {
         Ok(current) => current == own,
         Err(e) => {
-            failed.push(e);
+            fail(e);
             false
         }
     };
     if was_on_screen {
         match switch_to(home, slide) {
             Ok(()) => switched(),
-            Err(e) => failed.push(e),
+            Err(e) => fail(e),
         }
     }
     if own_exists && let Err(e) = remove(own, home) {
-        failed.push(e);
+        fail(e);
     }
-    Left {
-        was_on_screen,
-        failed,
-    }
+    left.was_on_screen = was_on_screen;
+    left
 }
 
 /// How long wingspan waits for Windows to report a desktop on screen after

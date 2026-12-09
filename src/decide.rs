@@ -281,6 +281,19 @@ pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
     Some((desktops[at].0, desktops[fallback].0))
 }
 
+/// Whether an error code the desktop API returned means that Explorer,
+/// which serves it, is starting: measured in the test VM in the moment
+/// after Explorer is started again, `E_NOTIMPL` (0x80004001) while it sets
+/// up, then for about 200 ms `RPC_E_DISCONNECTED` (0x80010108) from
+/// removing a desktop, before every call works again. Such a failure says
+/// nothing about the window or the desktop: the same step works a moment
+/// later.
+pub fn shell_starting(code: i32) -> bool {
+    const E_NOTIMPL: u32 = 0x8000_4001;
+    const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
+    matches!(code as u32, E_NOTIMPL | RPC_E_DISCONNECTED)
+}
+
 /// What to call a window's app: its exe's description (as Task Manager
 /// shows it), else the exe's file name without extension, else `"Window"`.
 pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
@@ -822,6 +835,20 @@ mod tests {
                     assert_eq!(Some(to), want, "{desktops:?}: what was on {from}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn explorer_starting_codes() {
+        assert!(shell_starting(0x8000_4001_u32 as i32), "E_NOTIMPL");
+        assert!(shell_starting(0x8001_0108_u32 as i32), "RPC_E_DISCONNECTED");
+        for other in [
+            0,
+            0x8007_0005_u32 as i32,
+            0x8002_802B_u32 as i32,
+            0x8000_4005_u32 as i32,
+        ] {
+            assert!(!shell_starting(other), "{other:#x}");
         }
     }
 
