@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
     WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -393,6 +393,16 @@ impl TestWindow {
         self.rect() == self.monitor() && style & WS_CAPTION.0 != WS_CAPTION.0
     }
 
+    /// The window's own thread restores it and maximizes it again
+    /// [`RESTORED_PAUSE`] later, as a program putting its window back can.
+    /// Returns how long that took on that thread: the most the window was
+    /// restored.
+    pub fn restore_and_maximize(&self) -> Duration {
+        // SAFETY: a window of this test; its thread is always pumping.
+        let us = unsafe { SendMessageW(self.hwnd, RESTORE_AND_MAXIMIZE, WPARAM(0), LPARAM(0)) };
+        Duration::from_micros(us.0 as u64)
+    }
+
     /// F11, as a user presses it: a `--fullscreen-toggle` helper switches
     /// between fullscreen and back.
     pub fn press_f11(&self) {
@@ -717,6 +727,16 @@ static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
 /// the maximize.
 const FOREGROUND_TIMER: usize = 1;
 const MAXIMIZE_TIMER: usize = 2;
+/// Sent to a test window: its thread restores it and maximizes it again
+/// (see [`TestWindow::restore_and_maximize`]); the result is how long that
+/// took, in µs.
+const RESTORE_AND_MAXIMIZE: u32 = WM_APP + 1;
+/// How long [`TestWindow::restore_and_maximize`] leaves the window
+/// restored: longer than wingspan takes to see a restore and decide on it
+/// (1 to 8 ms in the test VM), so a second look without a pause would
+/// still find it restored; well short of
+/// [`wingspan::watch::RESTORE_SETTLE`].
+const RESTORED_PAUSE: Duration = Duration::from_millis(30);
 
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
@@ -914,6 +934,16 @@ extern "system" fn test_window_proc(
     {
         toggle_fullscreen(hwnd);
         return LRESULT(0);
+    }
+    if msg == RESTORE_AND_MAXIMIZE {
+        let started = Instant::now();
+        // SAFETY: calls on this thread's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            thread::sleep(RESTORED_PAUSE);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        return LRESULT(started.elapsed().as_micros() as isize);
     }
     if msg == WM_TIMER {
         // SAFETY: timers of this window, set on its own thread.
