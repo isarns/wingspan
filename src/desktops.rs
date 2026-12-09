@@ -205,50 +205,76 @@ fn named_desktops() -> Result<Vec<(GUID, String)>, StepError> {
     )
 }
 
+/// What [`sweep_leftovers`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Swept {
+    /// How many leftovers it removed.
+    pub removed: u32,
+    /// Why it ended early, if a step found Explorer away or just starting
+    /// (see [`StepError::shell_away`]): the sweep is worth running again
+    /// once Explorer answers. Left to the caller to log.
+    pub put_off: Option<String>,
+}
+
 /// Rule 7's first half: removes every desktop whose name carries the
-/// wingspan marker, one at a time, each with the desktop left of it (right
-/// of it, for the first desktop) taking what is on it; never the last
-/// desktop (see [`decide::next_leftover`]). Logs each removal, and the
-/// failure that ends the sweep early if one does. Returns how many were
-/// removed.
-pub fn sweep_leftovers() -> u32 {
+/// wingspan marker, except those in `keep` (own desktops still in use),
+/// one at a time, each with the desktop left of it (right of it, for the
+/// first desktop) taking what is on it; never the last desktop (see
+/// [`decide::next_leftover`]). Logs each removal, and any other failure
+/// that ends the sweep early.
+pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
     let mut removed = 0;
     let mut passes_left = None;
+    let put_off = |removed, why| Swept {
+        removed,
+        put_off: Some(why),
+    };
     loop {
         let desktops = match named_desktops() {
             Ok(desktops) => desktops,
+            Err(e) if e.shell_away() => return put_off(removed, e.to_string()),
             Err(e) => {
                 log!("leftover sweep failed: {e}");
-                return removed;
+                break;
             }
         };
         // Each pass removes a desktop: never more passes than there were
         // desktops to begin with, whatever Windows reports.
         let left = passes_left.get_or_insert(desktops.len());
         if *left == 0 {
-            return removed;
+            break;
         }
         *left -= 1;
         let marks: Vec<(GUID, bool)> = desktops
             .iter()
-            .map(|(id, name)| (*id, decide::is_own_desktop_name(name)))
+            .map(|(id, name)| (*id, decide::is_own_desktop_name(name) && !keep.contains(id)))
             .collect();
         let Some((leftover, fallback)) = decide::next_leftover(&marks) else {
-            return removed;
+            break;
         };
         let name = desktops
             .iter()
             .find(|(id, _)| *id == leftover)
             .map(|(_, name)| name.trim_end_matches(decide::MARKER))
             .unwrap_or_default();
-        if let Err(error) = winvd::remove_desktop(leftover, fallback) {
+        if let Err(e) = step("remove", winvd::remove_desktop(leftover, fallback)) {
+            if e.shell_away() {
+                return put_off(removed, format!("desktop={leftover:?} name={name:?}: {e}"));
+            }
             // Tried again at the next start (or quit), not now: the next
             // pass would pick the same desktop.
-            log!("leftover not removed desktop={leftover:?} name={name:?}: {error:?}");
-            return removed;
+            log!(
+                "leftover not removed desktop={leftover:?} name={name:?}: {:?}",
+                e.error
+            );
+            break;
         }
         removed += 1;
         log!("leftover removed desktop={leftover:?} name={name:?} fallback={fallback:?}");
+    }
+    Swept {
+        removed,
+        put_off: None,
     }
 }
 
