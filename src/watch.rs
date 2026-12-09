@@ -142,6 +142,9 @@ struct State {
     /// again because Explorer was away (with the window's home, which
     /// takes what is on them). The look removes them once it can.
     strays: Vec<Pair>,
+    /// The start's leftover sweep was put off because Explorer was away or
+    /// just starting: the look runs it again once Explorer answers.
+    sweep_due: bool,
     /// Enters so far.
     enters: u64,
     /// Enters so far when the late reorder's last pass ran: it placed
@@ -194,12 +197,18 @@ pub fn start(window: HWND) {
 /// The start, once the desktop API answered with `count` desktops: rule 7
 /// (leftovers removed, then the windows that exist recorded), the hooks,
 /// `ready:`, the settings. Fails, saying nothing, if the window events
-/// cannot be hooked: wingspan stays idle.
+/// cannot be hooked: wingspan stays idle. A sweep that finds Explorer
+/// away or just starting is logged once and left to the look.
 fn begin(count: u32) -> Result<(), String> {
-    let removed = desktops::sweep_leftovers();
+    let swept = desktops::sweep_leftovers(&[]);
+    STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
+    if let Some(why) = &swept.put_off {
+        log!("leftover sweep put off: {why}; Explorer is away, trying again later");
+        start_probe();
+    }
     record_existing();
     hook()?;
-    log!("ready: {} desktops", count.saturating_sub(removed));
+    log!("ready: {} desktops", count.saturating_sub(swept.removed));
     STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
     let window = STATE.with_borrow(|s| s.timer_window);
     // No window event is handled before this returns, so every decision
@@ -312,7 +321,9 @@ fn quit() {
         let there = unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
         leave(hwnd, &pair, !there, Why::Quit, false);
     }
-    desktops::sweep_leftovers();
+    if let Some(why) = desktops::sweep_leftovers(&[]).put_off {
+        log!("leftover sweep put off: {why}; Explorer is away, left for the next start");
+    }
 }
 
 /// Stops watching, for good, without moving anything: the hooks and
@@ -433,6 +444,7 @@ fn on_probe_timer() {
         Phase::Idle => {
             if let Ok(count) = desktops::api_ok()
                 && begin(count).is_ok()
+                && !waiting_for_explorer()
             {
                 stop_probe();
             }
@@ -449,11 +461,12 @@ fn on_probe_timer() {
     });
 }
 
-/// Whether something waits for Explorer to be back: a postponed leave, or
-/// a desktop left over by a failed enter.
+/// Whether something waits for Explorer to be back: a postponed leave, a
+/// desktop left over by a failed enter, or the start's leftover sweep.
 fn waiting_for_explorer() -> bool {
     STATE.with_borrow(|s| {
-        !s.strays.is_empty()
+        s.sweep_due
+            || !s.strays.is_empty()
             || s.windows
                 .values()
                 .any(|w| w.postponed && w.tracked.is_some())
@@ -461,9 +474,11 @@ fn waiting_for_explorer() -> bool {
 }
 
 /// Explorer answers again: removes the desktops failed enters left over
-/// ([`desktops::remove_stray`]), and handles every window whose leave was
+/// ([`desktops::remove_stray`]), handles every window whose leave was
 /// postponed (see [`WindowState::postponed`]) as if an event had come for
-/// it. What still finds Explorer away waits for the next look.
+/// it, and runs the start's leftover sweep if it was put off, sparing the
+/// own desktops of the windows tracked by then. What still finds Explorer
+/// away waits for the next look, without a new log line.
 fn catch_up() {
     let strays = STATE.with_borrow_mut(|s| std::mem::take(&mut s.strays));
     for stray in strays {
@@ -482,6 +497,16 @@ fn catch_up() {
     });
     for key in postponed {
         handle(HWND(key as *mut _), false);
+    }
+    if STATE.with_borrow(|s| s.sweep_due) {
+        let in_use: Vec<_> = STATE.with_borrow(|s| {
+            s.windows
+                .values()
+                .filter_map(|w| w.tracked.map(|pair| pair.own))
+                .collect()
+        });
+        let swept = desktops::sweep_leftovers(&in_use);
+        STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
     }
 }
 
