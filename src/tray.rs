@@ -392,7 +392,7 @@ fn open_menu(window: HWND, at: POINT) {
 /// under `Excluded apps`.
 fn build_menu(settings: &Settings, apps: &[(String, bool)]) -> windows::core::Result<HMENU> {
     // SAFETY: plain calls; every menu made here is destroyed with `menu`,
-    // or with it on failure.
+    // or with it on failure (a submenu not yet attached, on its own).
     unsafe {
         let menu = CreatePopupMenu()?;
         let filled = (|| {
@@ -411,7 +411,11 @@ fn build_menu(settings: &Settings, apps: &[(String, bool)]) -> windows::core::Re
             item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
 
             let animation = CreatePopupMenu()?;
-            AppendMenuW(menu, MF_POPUP, animation.0 as usize, w!("Animation"))?;
+            AppendMenuW(menu, MF_POPUP, animation.0 as usize, w!("Animation")).inspect_err(
+                |_| {
+                    let _ = DestroyMenu(animation);
+                },
+            )?;
             item(animation, CMD_ANIM_MAC, "Mac-style", false)?;
             item(animation, CMD_ANIM_SLIDE, "Windows slide", false)?;
             item(animation, CMD_ANIM_OFF, "Off", false)?;
@@ -429,7 +433,11 @@ fn build_menu(settings: &Settings, apps: &[(String, bool)]) -> windows::core::Re
             )?;
 
             let excluded = CreatePopupMenu()?;
-            AppendMenuW(menu, MF_POPUP, excluded.0 as usize, w!("Excluded apps"))?;
+            AppendMenuW(menu, MF_POPUP, excluded.0 as usize, w!("Excluded apps")).inspect_err(
+                |_| {
+                    let _ = DestroyMenu(excluded);
+                },
+            )?;
             if apps.is_empty() {
                 AppendMenuW(excluded, MF_STRING | MF_GRAYED, 0, w!("No apps seen yet"))?;
             }
