@@ -1,7 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 //! wingspan: a background program with no window of its own. It runs a
-//! plain message loop until its hidden `wingspan` window gets `WM_CLOSE`.
+//! plain message loop until its hidden `wingspan` window gets `WM_CLOSE`
+//! (quit: rule 8 sends every tracked window home first) or `WM_ENDSESSION`
+//! (the session ends: it exits without cleaning up).
 
 /// A plain return is enough: measured in the test VM, the process is gone
 /// well within a second of its last log line (`ExitProcess` and
@@ -58,8 +60,8 @@ fn run() -> u32 {
             1
         }
     };
-    // However the loop ended: nothing is watched any more (after `WM_CLOSE`
-    // it was stopped already).
+    // However the loop ended: nothing is watched any more (after a quit or
+    // the end of the session, it was stopped already).
     watch::stop();
     log!("quit");
     code
@@ -79,7 +81,7 @@ mod window {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW,
+        WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW,
     };
     use windows::core::w;
 
@@ -142,9 +144,26 @@ mod window {
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
-            // Shutting down: stop watching (tracked windows stay where they
-            // are; quitting from the tray, rule 8, comes later), end the loop.
+            // Quit (rule 8): every tracked window home first, then end the
+            // loop. If a window is being handled right now, the quit runs
+            // right after it and posts `WM_CLOSE` again.
             WM_CLOSE => {
+                if wingspan::watch::shutdown() {
+                    // SAFETY: our own window, on its own thread.
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+                LRESULT(0)
+            }
+            // Shutdown or sign-out may go ahead. (Windows sends these to
+            // top-level windows only, so this message-only window gets them
+            // only when someone sends them to it; otherwise Windows simply
+            // ends the process at the end of the session, which cleans
+            // nothing up either.)
+            WM_QUERYENDSESSION => LRESULT(1),
+            // The session ends (rule 8): exit without cleaning up; the next
+            // start removes what is left (rule 7).
+            WM_ENDSESSION if wparam.0 != 0 => {
+                wingspan::log!("session ends: exit without cleaning up");
                 wingspan::watch::stop();
                 // SAFETY: our own window, on its own thread.
                 let _ = unsafe { DestroyWindow(hwnd) };
