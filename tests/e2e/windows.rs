@@ -21,20 +21,21 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_DOWN, VK_F11, VK_LWIN, VK_UP,
+    INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_F11,
+    VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GA_ROOT, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP, IDC_ARROW, IsIconic,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
-    WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP, IDC_ARROW,
+    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -117,8 +118,8 @@ pub fn start_menu_open() -> bool {
 }
 
 /// Whether DWM keeps `window` off screen (as Windows does with the Start
-/// menu's window while it is closed).
-fn is_cloaked(window: HWND) -> bool {
+/// menu's window while it is closed, and with a window on another desktop).
+pub fn is_cloaked(window: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: plain query into a u32 that outlives the call.
     let asked = unsafe {
@@ -155,6 +156,21 @@ const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 /// as the window opening maximized (never rule 1), and wingspan hears of a
 /// window a moment after it shows (under load, past 300 ms).
 pub const OPEN_WAIT: Duration = Duration::from_millis(OPEN_GRACE.as_millis() as u64 + 500);
+
+/// The test window titled `title`, from this run or an earlier one, in this
+/// process or another (one running elevated included).
+pub fn find_test_window(title: &str) -> Option<HWND> {
+    // SAFETY: plain query with a static class name and a NUL-terminated title.
+    unsafe {
+        FindWindowExW(
+            HWND::default(),
+            HWND::default(),
+            TEST_CLASS,
+            &HSTRING::from(title),
+        )
+    }
+    .ok()
+}
 
 /// Every test window that exists, from this run or an earlier one, in
 /// this process or another.
@@ -227,7 +243,7 @@ pub struct Helper<'a> {
     /// [`renamed_driver`]); the driver itself if `None`.
     pub exe: Option<&'a Path>,
     /// `--window` flags for it: `--show-maximized`, `--maximize-after-ms
-    /// <n>`, `--fullscreen-toggle` (see [`host_window`]).
+    /// <n>`, `--fullscreen-toggle`, `--self-activate` (see [`host_window`]).
     pub flags: &'a [&'a str],
     /// Return right after clicking the window, instead of leaving it alone
     /// for [`OPEN_WAIT`]: for the scenarios about a window that maximizes
@@ -315,6 +331,19 @@ impl TestWindow {
             thread::sleep(OPEN_WAIT);
         }
         window
+    }
+
+    /// A test window the driver did not open and cannot close (one a
+    /// helper running elevated hosts): only looked at. `app` is what
+    /// wingspan calls its app.
+    pub fn adopt(hwnd: HWND, title: &str, app: &str) -> TestWindow {
+        TestWindow {
+            hwnd,
+            title: title.to_owned(),
+            app: app.to_owned(),
+            appeared: Instant::now(),
+            owner: None,
+        }
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -717,6 +746,12 @@ pub struct HelperFlags {
     /// `--fullscreen-toggle`: F11 switches the window to fullscreen and
     /// back (see [`toggle_fullscreen`]).
     pub fullscreen_toggle: bool,
+    /// `--self-activate`: for a helper the driver can neither click nor
+    /// close (one running elevated: Windows keeps a program that is not
+    /// from sending it input or messages). The window takes the foreground
+    /// itself, as soon as it shows, and closes itself [`SELF_CLOSE_AFTER`]
+    /// after it opened.
+    pub self_activate: bool,
 }
 
 /// `--maximize-after-ms`, in this helper process (0: not given).
@@ -724,9 +759,17 @@ static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
 /// The helper's timers on its window: waiting for the foreground, then
-/// the maximize.
+/// the maximize; with `--self-activate`, taking the foreground, then
+/// closing.
 const FOREGROUND_TIMER: usize = 1;
 const MAXIMIZE_TIMER: usize = 2;
+const SELF_ACTIVATE_TIMER: usize = 3;
+const SELF_CLOSE_TIMER: usize = 4;
+/// How long a `--self-activate` helper's window stays open.
+pub const SELF_CLOSE_AFTER: Duration = Duration::from_secs(10);
+/// How often a `--self-activate` helper asks for the foreground until it
+/// has it.
+const SELF_ACTIVATE_EVERY: Duration = Duration::from_millis(50);
 /// Sent to a test window: its thread restores it and maximizes it again
 /// (see [`TestWindow::restore_and_maximize`]); the result is how long that
 /// took, in µs.
@@ -753,6 +796,24 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                 // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                 unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
             }
+            if flags.self_activate {
+                take_foreground(hwnd);
+                // SAFETY: as above.
+                unsafe {
+                    SetTimer(
+                        hwnd,
+                        SELF_ACTIVATE_TIMER,
+                        SELF_ACTIVATE_EVERY.as_millis() as u32,
+                        None,
+                    );
+                    SetTimer(
+                        hwnd,
+                        SELF_CLOSE_TIMER,
+                        SELF_CLOSE_AFTER.as_millis() as u32,
+                        None,
+                    );
+                }
+            }
             pump_messages();
             0
         }
@@ -760,6 +821,26 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
             println!("e2e --window: {e}");
             1
         }
+    }
+}
+
+/// A `--self-activate` helper asks for the foreground for its window, as
+/// wingspan does after a switch: Windows grants it to the program that sent
+/// the last input, so an empty mouse event (no movement, no button) goes
+/// first. Returns whether the window has it now.
+fn take_foreground(hwnd: HWND) -> bool {
+    // SAFETY: plain calls on this thread's own window; a refusal changes
+    // nothing.
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let empty = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        SendInput(&[empty], size_of::<INPUT>() as i32);
+        SetForegroundWindow(hwnd).as_bool()
     }
 }
 
@@ -957,6 +1038,15 @@ extern "system" fn test_window_proc(
                 MAXIMIZE_TIMER => {
                     let _ = KillTimer(hwnd, MAXIMIZE_TIMER);
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                SELF_ACTIVATE_TIMER => {
+                    if take_foreground(hwnd) {
+                        let _ = KillTimer(hwnd, SELF_ACTIVATE_TIMER);
+                    }
+                }
+                SELF_CLOSE_TIMER => {
+                    let _ = KillTimer(hwnd, SELF_CLOSE_TIMER);
+                    let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
             }
