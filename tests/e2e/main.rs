@@ -23,9 +23,14 @@
 //! `--pause-in-task-view <secs>` holds Task View open for that long in
 //! `maximize_by_api_enters` while the window has its own desktop, for a
 //! screenshot. `--window <title> [--show-maximized] [--maximize-after-ms
-//! <n>] [--fullscreen-toggle]` is internal: the driver starts a copy of
-//! itself with it to host one test window in another process (see
-//! [`windows::host_window`]).
+//! <n>] [--fullscreen-toggle] [--self-activate]` is internal: the driver
+//! starts a copy of itself with it to host one test window in another
+//! process (see [`windows::host_window`]).
+//!
+//! Some scenarios need the Windows test VM's harness: a scheduled task
+//! `ws-elevated` that runs `C:\ws\elevated.cmd` elevated in the desktop
+//! session (`elevated_window_is_left_alone`), and the right to stop and
+//! start Explorer (the scenarios with `explorer` or `idle` in their name).
 //!
 //! Writing a scenario: a `fn(&Ctx) -> Result<(), String>` added to
 //! [`driver::SCENARIOS`]. `reset()` runs before and after each one. The one
@@ -75,6 +80,8 @@ mod input;
 #[cfg(windows)]
 mod scenarios_core;
 #[cfg(windows)]
+mod scenarios_life;
+#[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
 mod scenarios_switches;
@@ -104,6 +111,7 @@ mod driver {
     use crate::checks::*;
     use crate::input::*;
     use crate::scenarios_core::*;
+    use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
     use crate::windows::*;
@@ -248,6 +256,32 @@ mod driver {
             settings_torn_write_is_survived,
         ),
         ("slide_setting_selects_slide", slide_setting_selects_slide),
+        ("startup_sweeps_leftovers", startup_sweeps_leftovers),
+        (
+            "existing_maximized_is_not_entered",
+            existing_maximized_is_not_entered,
+        ),
+        ("quit_sends_everything_home", quit_sends_everything_home),
+        ("quit_elsewhere_stays_put", quit_elsewhere_stays_put),
+        ("kill_then_restart_cleans", kill_then_restart_cleans),
+        ("session_end_cleans_nothing", session_end_cleans_nothing),
+        (
+            "elevated_window_is_left_alone",
+            elevated_window_is_left_alone,
+        ),
+        (
+            "explorer_restart_keeps_tracking",
+            explorer_restart_keeps_tracking,
+        ),
+        (
+            "explorer_away_leaves_finish_later",
+            explorer_away_leaves_finish_later,
+        ),
+        (
+            "starts_while_explorer_is_down",
+            starts_while_explorer_is_down,
+        ),
+        ("quit_while_idle_is_clean", quit_while_idle_is_clean),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -302,6 +336,7 @@ mod driver {
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
+                "--self-activate" => options.helper.self_activate = true,
                 "--maximize-after-ms" => {
                     let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
                     match ms.parse() {
@@ -521,7 +556,7 @@ mod driver {
     }
 
     /// The shell's explorer.exe: the process that owns the taskbar.
-    fn shell_pid() -> Option<u32> {
+    pub fn shell_pid() -> Option<u32> {
         // SAFETY: plain query with a static class name.
         unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
             .ok()
@@ -543,7 +578,6 @@ mod driver {
     static SHELL_RESTART_EXPECTED: AtomicBool = AtomicBool::new(false);
 
     /// Tells the watchdog that this scenario restarts Explorer on purpose.
-    #[allow(dead_code)] // for the stress scenarios of later tasks
     pub fn expect_shell_restart() {
         SHELL_RESTART_EXPECTED.store(true, Ordering::Relaxed);
     }
@@ -719,6 +753,49 @@ mod driver {
         /// writing its settings file there first when `settings` is given,
         /// and waits for its `ready:` log line.
         pub fn start_with(path: &Path, settings: Option<&str>) -> App {
+            let mut app = App::launch_fresh(path, settings);
+            let lines = app.settled();
+            if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
+                panic!("wingspan started idle: {idle}");
+            }
+            app
+        }
+
+        /// Starts wingspan as [`App::start`] does, for a scenario in which
+        /// the desktop API cannot answer: waits for its `idle:` log line
+        /// instead.
+        pub fn start_idle(path: &Path) -> App {
+            let mut app = App::launch_fresh(path, None);
+            let lines = app.settled();
+            if let Some(ready) = lines.iter().find(|l| l.starts_with("ready:")) {
+                panic!("wingspan started ready, not idle: {ready}");
+            }
+            app
+        }
+
+        /// Waits for the `ready:` or `idle:` line of a wingspan just
+        /// started; returns the log then. Panics if it ended, or logged
+        /// neither in time.
+        fn settled(&mut self) -> Vec<String> {
+            let settled = wait_until(READY_TIMEOUT, || {
+                !self.is_running()
+                    || log_lines()
+                        .iter()
+                        .any(|l| l.starts_with("ready:") || l.starts_with("idle:"))
+            });
+            let lines = log_lines();
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!("wingspan exited before it was ready ({status}); log: {lines:?}");
+            }
+            if !settled {
+                panic!("no ready line within {READY_TIMEOUT:?}; log: {lines:?}");
+            }
+            lines
+        }
+
+        /// Starts wingspan with fresh private folders (see
+        /// [`App::start_with`]); does not wait for anything.
+        fn launch_fresh(path: &Path, settings: Option<&str>) -> App {
             let run = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
             let root = scratch().join(format!("app-{run}"));
             let (appdata, temp) = (root.join("appdata"), root.join("temp"));
@@ -738,27 +815,10 @@ mod driver {
             *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(Folders { appdata, temp });
             let child = launch(path).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
-            let mut app = App {
+            App {
                 child,
                 settings: settings_file,
-            };
-            let settled = wait_until(READY_TIMEOUT, || {
-                !app.is_running()
-                    || log_lines()
-                        .iter()
-                        .any(|l| l.starts_with("ready:") || l.starts_with("idle:"))
-            });
-            let lines = log_lines();
-            if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
-                panic!("wingspan started idle: {idle}");
             }
-            if let Ok(Some(status)) = app.child.try_wait() {
-                panic!("wingspan exited before it was ready ({status}); log: {lines:?}");
-            }
-            if !settled {
-                panic!("no ready line within {READY_TIMEOUT:?}; log: {lines:?}");
-            }
-            app
         }
 
         pub fn pid(&self) -> u32 {
@@ -815,6 +875,32 @@ mod driver {
                 panic!("quit: still running {took:?} after WM_CLOSE");
             }
             took
+        }
+
+        /// Ends wingspan the way `taskkill /f` does (no clean-up of any
+        /// kind: as a crash) and waits for the process to be gone.
+        pub fn kill(mut self) {
+            let pid = self.pid().to_string();
+            let killed = Command::new("taskkill")
+                .args(["/f", "/pid", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap_or_else(|e| panic!("taskkill: {e}"));
+            if !killed.success() {
+                panic!("taskkill /f /pid {pid}: {killed}");
+            }
+            if wait_for_exit(&mut self.child, TIMEOUT).is_none() {
+                panic!("still running {TIMEOUT:?} after taskkill /f");
+            }
+        }
+
+        /// Waits up to `timeout` for wingspan to end by itself; how long
+        /// it took, or `None` if it still runs (it is killed when dropped).
+        pub fn ends_within(&mut self, timeout: Duration) -> Option<Duration> {
+            let waiting = Instant::now();
+            wait_for_exit(&mut self.child, timeout).map(|_| waiting.elapsed())
         }
     }
 
