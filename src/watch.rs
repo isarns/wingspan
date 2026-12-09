@@ -1,8 +1,9 @@
-//! Watches every top-level window and carries out rules 1 to 7: a window
+//! Watches every top-level window and carries out rules 1 to 8: a window
 //! maximized by hand gets its own desktop; restored, closed or hidden, it
 //! goes back home; minimized or fullscreen, it stays; when its own desktop
 //! is gone or it was moved off it, it is forgotten. At the start, leftover
-//! own desktops are removed (rule 7).
+//! own desktops are removed (rule 7); at a quit, every tracked window goes
+//! home (rule 8).
 //!
 //! A global WinEvent hook reports window events to this thread through its
 //! message loop. Each event makes [`observe`] read that window's state now,
@@ -10,7 +11,7 @@
 //! handled at a time: an event that arrives while an action runs is queued
 //! and handled right after it, against the updated table, so the events
 //! wingspan's own moves cause decide [`Action::Nothing`]. The start's sweep
-//! takes the same turn.
+//! and a quit take the same turn.
 //!
 //! Three timers on wingspan's window come here ([`on_timer`]): the late
 //! reorder moves the own desktops of the windows entered since its last
@@ -24,7 +25,7 @@ use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
 };
@@ -36,8 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EnumWindows, GA_ROOT, GWL_EXSTYLE,
     GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, OBJID_WINDOW, SetForegroundWindow, SetTimer, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    KillTimer, OBJID_WINDOW, PostMessageW, SetForegroundWindow, SetTimer, WINDOWPLACEMENT,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 use crate::decide::{
@@ -95,7 +97,7 @@ enum Phase {
     Idle,
     /// Watching every window.
     Ready,
-    /// wingspan is quitting: nothing more is done.
+    /// Quit, or the session is ending: nothing more is done.
     Stopped,
 }
 
@@ -107,12 +109,14 @@ struct State {
     /// Every window seen, by handle.
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
-    /// A window (or the late reorder, the start or the look) is being
-    /// handled.
+    /// A window (or the late reorder, the start, the look, or a quit) is
+    /// being handled.
     busy: bool,
     /// Windows whose events arrived while busy, and whether one of those
     /// events said the window was destroyed.
     queue: VecDeque<(isize, bool)>,
+    /// A quit was asked for while busy: it runs once that is done.
+    quit_asked: bool,
     /// wingspan's window: its message loop gets the timers.
     timer_window: HWND,
     /// The late reorder's timer is running.
@@ -237,10 +241,63 @@ pub fn set_settings(settings: &Settings) {
     STATE.with_borrow_mut(|s| s.settings = settings.clone());
 }
 
+/// Rule 8, quit: every tracked window goes home, still maximized (newest
+/// first, each with the steps of a leave: [`desktops::leave`]), and its own
+/// desktop is removed; then every desktop still carrying the marker (one
+/// whose window was moved off it by hand, or that a failed enter could not
+/// remove) is removed too. A user looking at a tracked window's own desktop
+/// ends on that window's home (or where rule 6 puts it, if home is gone),
+/// with the window focused; a user anywhere else stays there. The switch is
+/// instant. Then nothing more is watched ([`stop`]).
+///
+/// Returns true once that is done (at once, or already earlier), so the
+/// caller may end the message loop. Returns false if a window is being
+/// handled right now (only possible if a message is dispatched inside its
+/// handling): then the quit runs as soon as that is done, and `WM_CLOSE`
+/// is posted to wingspan's window again, which calls this once more.
+///
+/// While idle there is nothing to send home. What cannot be done is logged
+/// and left for the next start (rule 7).
+pub fn shutdown() -> bool {
+    if STATE.with_borrow(|s| s.phase == Phase::Stopped) {
+        return true;
+    }
+    if exclusive(quit) {
+        return true;
+    }
+    STATE.with_borrow_mut(|s| s.quit_asked = true);
+    false
+}
+
+/// The work of [`shutdown`], in its turn.
+fn quit() {
+    let was = STATE.with_borrow(|s| s.phase);
+    stop();
+    if was != Phase::Ready {
+        return;
+    }
+    let mut tracked: Vec<(u64, isize, Pair)> = STATE.with_borrow(|s| {
+        s.windows
+            .iter()
+            .filter_map(|(&key, w)| w.tracked.map(|pair| (w.entered, key, pair)))
+            .collect()
+    });
+    // Newest first: a window maximized on another one's own desktop goes
+    // to it before that desktop goes.
+    tracked.sort_by_key(|&(entered, _, _)| std::cmp::Reverse(entered));
+    for (_, key, pair) in tracked {
+        let hwnd = HWND(key as *mut _);
+        // SAFETY: plain queries; a stale handle just answers false.
+        let there = unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
+        leave(hwnd, &pair, !there, Why::Quit);
+    }
+    desktops::sweep_leftovers();
+}
+
 /// Stops watching, for good, without moving anything: the hooks and
 /// wingspan's own timers go, and events still on their way are dropped.
-/// Tracked windows stay where they are (the next start removes their own
-/// desktops: rule 7). Safe to call more than once.
+/// What a quit does after it; on its own, what the end of the session
+/// does (rule 8: nothing is cleaned up). Safe to call more than once.
 pub fn stop() {
     unhook();
     stop_reorder_timer();
@@ -412,7 +469,7 @@ fn observe(hwnd: HWND, destroyed: bool) {
 
 /// Runs `f` unless a window is being handled already (then returns false),
 /// and then handles the window events that were queued meanwhile (unless
-/// wingspan stopped).
+/// wingspan stopped), and a quit asked for meanwhile (see [`shutdown`]).
 fn exclusive(f: impl FnOnce()) -> bool {
     if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.busy, true)) {
         return false;
@@ -425,6 +482,15 @@ fn exclusive(f: impl FnOnce()) -> bool {
         s.queue.pop_front()
     }) {
         handle(HWND(key as *mut _), destroyed);
+    }
+    if STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_asked)) {
+        quit();
+        let window = STATE.with_borrow(|s| s.timer_window);
+        // SAFETY: posting to wingspan's own window; its `WM_CLOSE` calls
+        // `shutdown`, which now finds the quit done.
+        if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+            log!("quit: cannot post WM_CLOSE: {e}");
+        }
     }
     STATE.with_borrow_mut(|s| s.busy = false);
     true
@@ -513,7 +579,8 @@ fn handle(hwnd: HWND, destroyed: bool) {
             (pair, pair.is_some())
         }
         (Action::Leave, Some(pair)) => {
-            leave(hwnd, &pair, now.gone);
+            let why = if now.gone { Why::Gone } else { Why::Restore };
+            leave(hwnd, &pair, now.gone, why);
             (None, false)
         }
         (Action::Forget, Some(_)) => {
@@ -642,15 +709,38 @@ fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
     }
 }
 
-/// Rules 2 and 3: the window (if it is still there) back on home, the own
-/// desktop removed. Only a user who was looking at the own desktop is
-/// taken home, and only then is a restored window focused, right after the
-/// switch; a user looking at another desktop stays where they are
-/// (`visible=false`).
-fn leave(hwnd: HWND, pair: &Pair, gone: bool) {
+/// Why a window leaves its own desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// Rule 2.
+    Restore,
+    /// Rule 3: closed or hidden.
+    Gone,
+    /// Rule 8: wingspan quits.
+    Quit,
+}
+
+impl Why {
+    /// For the log: `reason=…`.
+    fn word(self) -> &'static str {
+        match self {
+            Why::Restore => "restore",
+            Why::Gone => "gone",
+            Why::Quit => "quit",
+        }
+    }
+}
+
+/// Rules 2 and 3, and rule 8 for one window: the window (if it is still
+/// there: not `gone`) back on home, the own desktop removed. Only a user
+/// who was looking at the own desktop is taken home, and only then is a
+/// window still there focused, right after the switch; a user looking at
+/// another desktop stays where they are (`visible=false`). A quit switches
+/// instantly, whatever the animation setting.
+fn leave(hwnd: HWND, pair: &Pair, gone: bool, why: Why) {
     let key = hwnd.0 as isize;
-    let reason = if gone { "gone" } else { "restore" };
-    let slide = sliding();
+    let reason = why.word();
+    let slide = why != Why::Quit && sliding();
     let mut focused = None;
     // Runs once Windows reports home on screen; the focus budget starts then.
     let switched = || {
