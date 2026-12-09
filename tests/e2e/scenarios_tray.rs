@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::LibraryLoader::{
     FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
     LoadResource, LockResource, SizeofResource,
@@ -29,11 +32,11 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSE_EVENT_FLAGS, VK_ESCAPE};
 use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowExW, GWL_EXSTYLE, GetCursorPos, GetMenuItemCount,
-    GetMenuItemRect, GetMenuState, GetMenuStringW, GetSubMenu, GetWindowLongPtrW, GetWindowTextW,
-    HMENU, IsWindowVisible, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MN_GETHMENU, PostMessageW,
-    RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE, SendMessageW, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetCursorPos,
+    GetMenuItemCount, GetMenuItemRect, GetMenuState, GetMenuStringW, GetSubMenu, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MF_BYPOSITION, MF_CHECKED, MF_GRAYED,
+    MN_GETHMENU, PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE, SendMessageW,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::settings::{Animation, RELOAD_EVERY, Settings, parse};
@@ -154,6 +157,11 @@ fn middle(rect: &RECT) -> POINT {
 /// the same; it gets the right to hand on the foreground with an empty
 /// input event (as wingspan's focus does). Returns the menu's window.
 fn open_menu(app: &App) -> Result<HWND, String> {
+    open_menu_at(app).map(|(menu, _)| menu)
+}
+
+/// [`open_menu`], also returning the point the icon's message gave.
+fn open_menu_at(app: &App) -> Result<(HWND, POINT), String> {
     let window = app.window()?;
     let at = icon_rect(window)
         .map(|rect| middle(&rect))
@@ -172,12 +180,62 @@ fn open_menu(app: &App) -> Result<HWND, String> {
     // SAFETY: posting to wingspan's window; no pointers.
     unsafe { PostMessageW(window, WM_TRAY, WPARAM(point), LPARAM(event)) }
         .map_err(|e| format!("post the icon's message: {e}"))?;
-    wait_for(TIMEOUT, || {
+    let menu = wait_for(TIMEOUT, || {
         menus_shown(app.pid())
             .first()
             .copied()
             .ok_or_else(|| "the tray menu does not show".to_owned())
-    })
+    })?;
+    Ok((menu, at))
+}
+
+/// How far, in pixels, the menu's edges may be from where
+/// [`menu_is_at`] wants them.
+const MENU_PLACE_TOLERANCE: i32 = 4;
+
+/// The menu window `menu`, opened at `at` on the taskbar, is where the
+/// user clicked: its bottom edge at the point (at the monitor's bottom if
+/// the point is lower) or on the taskbar's top edge, and the point within
+/// its width or on its left or right edge. Returns where it is.
+fn menu_is_at(menu: HWND, at: POINT) -> Result<RECT, String> {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    unsafe { GetWindowRect(menu, &mut rect) }.map_err(|e| format!("where the menu is: {e}"))?;
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `monitor` outlives them.
+    let found = unsafe {
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+    };
+    ensure!(found, "no monitor at {at:?}");
+    let mut taskbar = RECT::default();
+    // SAFETY: plain queries; `taskbar` outlives them.
+    unsafe {
+        let window = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .map_err(|e| format!("no taskbar: {e}"))?;
+        GetWindowRect(window, &mut taskbar).map_err(|e| format!("where the taskbar is: {e}"))?;
+    }
+    let near = |y: i32, want: i32| (y - want).abs() <= MENU_PLACE_TOLERANCE;
+    let point_y = at.y.min(monitor.rcMonitor.bottom);
+    ensure!(
+        near(rect.bottom, point_y) || near(rect.bottom, taskbar.top),
+        "the menu's bottom edge is at y={}, want {point_y} (the point) or {} (the taskbar's top), \
+         within {MENU_PLACE_TOLERANCE} px; menu {:?}, point {:?}",
+        rect.bottom,
+        taskbar.top,
+        (rect.left, rect.top, rect.right, rect.bottom),
+        (at.x, at.y)
+    );
+    ensure!(
+        rect.left - MENU_PLACE_TOLERANCE <= at.x && at.x <= rect.right + MENU_PLACE_TOLERANCE,
+        "the menu spans x={}..{}, the point's x={} is not within it (tolerance {MENU_PLACE_TOLERANCE} px)",
+        rect.left,
+        rect.right,
+        at.x
+    );
+    Ok(rect)
 }
 
 /// Closes the tray menu (and a submenu) as a user does, with Esc. Esc
@@ -374,8 +432,9 @@ fn with(change: impl FnOnce(&mut Settings)) -> Settings {
 /// wingspan's icon is in the notification area: Explorer knows where it
 /// is (`Shell_NotifyIconGetRect` for wingspan's window and icon id), the
 /// log says `tray: installed` once, and the icon's right-click message
-/// opens the real menu, in PRD section 6's order with the default ticks;
-/// Esc closes it. wingspan's window is hidden and a tool window (no
+/// opens the real menu where the click was (on the taskbar: right above
+/// it, see [`menu_is_at`]), in PRD section 6's order with the default
+/// ticks; Esc closes it. wingspan's window is hidden and a tool window (no
 /// taskbar button, not in Alt+Tab), and the engine never handled it as a
 /// user's window, even while it had the foreground for the menu.
 pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
@@ -396,11 +455,13 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     );
     logs("tray: installed")?;
     let rect = wait_for(TIMEOUT, || icon_rect(window))?;
-    let menu = open_menu(&app)?;
+    let (menu, at) = open_menu_at(&app)?;
     let menu_window = describe(menu);
+    let placed = menu_is_at(menu, at);
     let (_, shown) = shown_menu(menu)?;
     menu_shows(&shown, &Settings::default())?;
     close_menu(&app)?;
+    let placed = placed?;
     ensure!(
         count("tray: installed") == 1,
         "want one `tray: installed` line: {:?}",
@@ -416,8 +477,18 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
         "wingspan handled its own window: {about:?}"
     );
     note(format!(
-        "icon at ({}, {})-({}, {}); menu {}",
-        rect.left, rect.top, rect.right, rect.bottom, menu_window
+        "icon at ({}, {})-({}, {}); menu {} at ({}, {})-({}, {}), opened at ({}, {})",
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        menu_window,
+        placed.left,
+        placed.top,
+        placed.right,
+        placed.bottom,
+        at.x,
+        at.y
     ));
     app.quit();
     finish(&s)
