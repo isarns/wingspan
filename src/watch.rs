@@ -13,6 +13,9 @@
 //! wingspan's own moves cause decide [`Action::Nothing`]. The start's sweep
 //! and a quit take the same turn.
 //!
+//! It also keeps the apps seen recently, for the tray's `Excluded apps`
+//! menu ([`recent_apps`]), and tells the tray what state it is in.
+//!
 //! Three timers on wingspan's window come here ([`on_timer`]): the late
 //! reorder moves the own desktops of the windows entered since its last
 //! pass right of home, a moment after the last enter; the look waits for
@@ -35,12 +38,12 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EnumWindows, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, OBJID_WINDOW, PostMessageW, SetForegroundWindow, SetTimer, WINDOWPLACEMENT,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EnumWindows,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW, SetForegroundWindow,
+    SetTimer, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 use crate::decide::{
@@ -51,6 +54,7 @@ use crate::desktops::{self, Pair};
 use crate::log;
 use crate::settings::{self, Animation, Settings};
 use crate::switches::REORDER_DELAY;
+use crate::tray::{self, TrayState};
 
 /// What wingspan remembers about one top-level window.
 #[derive(Debug, Clone)]
@@ -150,6 +154,9 @@ struct State {
     /// Enters so far when the late reorder's last pass ran: it placed
     /// those windows, so the next pass places only windows entered later.
     placed: u64,
+    /// The exe file names of the apps whose windows came to the foreground
+    /// or were maximized, most recent first (see [`recent_apps`]).
+    recent: Vec<String>,
 }
 
 thread_local! {
@@ -189,6 +196,7 @@ pub fn start(window: HWND) {
         if let Some(why) = idle {
             // Once: the looks that find it still so say nothing.
             log!("idle: {why}");
+            tray::set_state(TrayState::Unavailable);
             start_probe();
         }
     });
@@ -217,9 +225,9 @@ fn begin(count: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Hooks window show/hide/destroy, location changes and cloaking for every
-/// process except this one, on this thread. On failure, the hooks already
-/// set are removed.
+/// Hooks window show/hide/destroy, location changes, cloaking and the
+/// foreground for every process except this one, on this thread. On
+/// failure, the hooks already set are removed.
 ///
 /// Windows cloaks a window when it leaves the desktop on screen and
 /// uncloaks it when it arrives there, so a tracked window that is moved to
@@ -230,6 +238,7 @@ fn hook() -> Result<(), String> {
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
     ] {
         // SAFETY: `on_event` matches WINEVENTPROC; out-of-context events
         // arrive on this thread through its message loop.
@@ -266,9 +275,58 @@ fn unhook() {
 /// The settings that the next decisions see: `enabled` and `exclude` go
 /// into [`Facts`], `animation` chooses how the next switch is made.
 /// Applying them moves no window: a window already tracked keeps following
-/// rules 2 to 6.
+/// rules 2 to 6. The tray's tooltip follows `enabled` (once wingspan is
+/// ready).
 pub fn set_settings(settings: &Settings) {
-    STATE.with_borrow_mut(|s| s.settings = settings.clone());
+    let phase = STATE.with_borrow_mut(|s| {
+        s.settings = settings.clone();
+        s.phase
+    });
+    if phase == Phase::Ready {
+        tray::set_state(if settings.enabled {
+            TrayState::Running
+        } else {
+            TrayState::Paused
+        });
+    }
+}
+
+/// The exe file names (such as `game.exe`) of the apps whose windows came
+/// to the foreground or were maximized since wingspan was ready, most
+/// recent first, each once (ignoring case), at most
+/// [`settings::RECENT_MAX`]; kept in memory only. Windows wingspan leaves
+/// alone because their program runs above it are not among them (there is
+/// nothing to exclude).
+pub fn recent_apps() -> Vec<String> {
+    STATE.with_borrow(|s| s.recent.clone())
+}
+
+/// A window came to the foreground: its app counts as seen recently (see
+/// [`recent_apps`]), if wingspan looks after windows like it. Nothing is
+/// decided.
+fn foreground_seen(hwnd: HWND) {
+    let known = STATE.with_borrow(|s| {
+        s.windows
+            .get(&(hwnd.0 as isize))
+            .map(|w| (w.exe.clone(), w.above))
+    });
+    let (exe, above) = match known {
+        Some(known) => known,
+        None if counts(hwnd) => (
+            desktops::exe_file_name(hwnd).map(Rc::from),
+            desktops::runs_above(hwnd),
+        ),
+        None => return,
+    };
+    seen_recently(exe.as_deref(), above);
+}
+
+/// Puts the app `exe` first among the apps seen recently, unless it runs
+/// above wingspan or Windows did not say what it is.
+fn seen_recently(exe: Option<&str>, above: Option<Above>) {
+    if let (Some(exe), None) = (exe, above) {
+        STATE.with_borrow_mut(|s| settings::push_recent(&mut s.recent, exe));
+    }
 }
 
 /// Rule 8, quit: every tracked window goes home, still maximized (newest
@@ -539,6 +597,12 @@ unsafe extern "system" fn on_event(
     if hwnd.is_invalid() || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        if STATE.with_borrow(|s| s.phase == Phase::Ready) {
+            foreground_seen(hwnd);
+        }
+        return;
+    }
     observe(hwnd, event == EVENT_OBJECT_DESTROY);
 }
 
@@ -637,6 +701,9 @@ fn handle(hwnd: HWND, destroyed: bool) {
     };
 
     let mut now = read(hwnd, destroyed);
+    if now.maximized && !known.was_maximized {
+        seen_recently(known.exe.as_deref(), known.above);
+    }
     let mut above_logged = known.above_logged;
     let opening_since = known
         .first_seen

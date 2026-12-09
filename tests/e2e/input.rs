@@ -77,6 +77,12 @@ fn mouse_at(point: POINT, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
+/// The pointer moves to `point`, as a user's mouse moves it (what makes a
+/// tooltip show).
+pub fn move_to(point: POINT) {
+    send(&[mouse_at(point, MOUSE_EVENT_FLAGS(0))], "move");
+}
+
 pub fn click_at(point: POINT) {
     send(
         &[

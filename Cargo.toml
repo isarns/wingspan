@@ -19,15 +19,29 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    # The tray opens the settings file and the log in a COM apartment of
+    # their own (ShellExecute wants one).
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    # LoadIconMetric: the tray icon at the notification area's size.
+    "Win32_UI_Controls",
     # Per-monitor DPI awareness, so window and monitor rectangles are real
-    # pixels on a scaled display (rule 5 compares them exactly).
+    # pixels on a scaled display (rule 5 compares them exactly): the exe's
+    # manifest asks for it and wingspan checks it has it; the driver, which
+    # has no manifest, asks for it itself.
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    # The tray icon (Shell_NotifyIcon) and opening files (ShellExecute).
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+# Compiles the icon, version information and manifest (assets/wingspan.rc)
+# into the exe (see build.rs).
+embed-resource = "3.0.12"
 
 # The end-to-end driver: runs the real exe in the Windows VM (see tests/e2e/main.rs).
 [[test]]

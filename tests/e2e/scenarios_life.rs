@@ -21,7 +21,7 @@ use crate::scenarios_rules::*;
 use crate::windows::*;
 
 /// How soon after `WM_CLOSE` wingspan must be gone, rule 8 included.
-const QUIT_WITHIN: Duration = Duration::from_secs(2);
+pub const QUIT_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long Explorer may take to come back once the driver starts it: its
 /// taskbar shown and the desktop API answering.
@@ -42,7 +42,7 @@ const SHELL_AWAY: [&str; 5] = [
 ];
 
 /// The log lines that start with `start`.
-fn lines_starting(start: &str) -> Vec<String> {
+pub fn lines_starting(start: &str) -> Vec<String> {
     log_lines()
         .into_iter()
         .filter(|l| l.starts_with(start))
@@ -66,7 +66,7 @@ fn new_named_desktop(name: &str) -> Result<GUID, String> {
 
 /// The desktops are those at the start, none is marked, home is on screen,
 /// and each window is on home and still maximized.
-fn all_home_maximized(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), String> {
+pub fn all_home_maximized(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), String> {
     at_start(s)?;
     for (name, w) in windows {
         ensure!(
@@ -79,7 +79,7 @@ fn all_home_maximized(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), 
 }
 
 /// The one leave line for `w`, which must start with `want`.
-fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
+pub fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
     let leaves = logged("leave", &log_id(w));
     ensure!(
         leaves.len() == 1 && leaves[0].starts_with(want),
@@ -170,7 +170,7 @@ fn shell_back() -> Result<(), String> {
 }
 
 /// Stops Explorer and starts it again; returns how long it was away.
-fn restart_shell() -> Result<Duration, String> {
+pub fn restart_shell() -> Result<Duration, String> {
     ShellDown::kill()?.start()
 }
 
@@ -446,10 +446,9 @@ pub fn kill_then_restart_cleans(ctx: &Ctx) -> Result<(), String> {
 
 /// `WM_ENDSESSION` (the session ends: shutdown or sign-out) makes wingspan
 /// exit at once without cleaning up, unlike a quit: the window stays on its
-/// own desktop, still marked. (A message-only window is not sent these
-/// messages by Windows, which then simply ends the process, cleaning up
-/// nothing either; the driver sends them itself.) The next start cleans up
-/// (rule 7).
+/// own desktop, still marked. (Windows sends these messages to wingspan's
+/// hidden top-level window at a real sign-out; the driver sends them
+/// itself.) The next start cleans up (rule 7).
 pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     /// `lParam` of both messages: the user is signing out.
     const ENDSESSION_LOGOFF: isize = 0x8000_0000;
@@ -779,9 +778,11 @@ pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// Explorer is not running when wingspan starts: it says it is idle and
-/// does nothing. Explorer is started: within 30 s wingspan says it is
-/// ready (one `idle:` line, then one `ready:` line), and a maximize then
-/// enters as usual.
+/// does nothing; its tray icon cannot be added, and its tooltip says the
+/// virtual desktops are unavailable. Explorer is started: the icon is added
+/// when the taskbar is back, and within 30 s wingspan says it is ready
+/// (one `idle:` line, then one `ready:` line) and the tooltip is plain
+/// `wingspan`; a maximize then enters as usual.
 pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let shell = ShellDown::kill()?;
@@ -806,6 +807,31 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
         idle.len() == 1 && readies.len() == 1 && idle[0] < readies[0],
         "want one `idle:` line, then one `ready:` line: {lines:?}"
     );
+    let at = |want: &str| lines.iter().position(|l| l == want);
+    let unavailable = at(r#"tray: tooltip "wingspan: virtual desktops unavailable, see log""#);
+    let not_installed = lines
+        .iter()
+        .position(|l| l.starts_with("tray: not installed: "));
+    let installed = wait_for(TIMEOUT, || {
+        let lines = log_lines();
+        let installed: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i] == "tray: installed")
+            .collect();
+        match installed[..] {
+            [one] => Ok(one),
+            _ => Err(format!("want one `tray: installed` line: {lines:?}")),
+        }
+    })?;
+    let lines = log_lines();
+    let running = lines
+        .iter()
+        .rposition(|l| l == r#"tray: tooltip "wingspan""#);
+    ensure!(
+        unavailable.is_some_and(|u| u < readies[0])
+            && not_installed.is_some_and(|n| n < installed)
+            && running.is_some_and(|r| r > readies[0] && Some(r) > unavailable),
+        "want the tooltip unavailable while idle, then plain once ready, and the icon added once the taskbar is back: {lines:?}"
+    );
     note(format!(
         "{}; Explorer back in {} ms, {ready} {} ms later",
         lines[idle[0]],
@@ -822,7 +848,8 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
 
 /// Explorer is not running when wingspan starts, so it is idle; asked to
 /// quit then, it is gone within [`QUIT_WITHIN`] and its log says only that
-/// it started, was idle, and quit.
+/// it started, was idle (its tray icon could not be added, the tooltip says
+/// why), and quit.
 pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let shell = ShellDown::kill()?;
@@ -838,11 +865,13 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     ensure!(!process_alive(pid), "process {pid} still exists");
     let lines = log_lines();
     ensure!(
-        lines.len() == 3
+        lines.len() == 5
             && lines[0].ends_with(" started")
             && lines[1].starts_with("idle:")
-            && lines[2] == "quit",
-        "want `started`, `idle: …`, `quit` and nothing else: {lines:?}"
+            && lines[2] == r#"tray: tooltip "wingspan: virtual desktops unavailable, see log""#
+            && lines[3].starts_with("tray: not installed: ")
+            && lines[4] == "quit",
+        "want `started`, `idle: …`, the tray's two lines, `quit` and nothing else: {lines:?}"
     );
     shell.start()?;
     finish(&s)

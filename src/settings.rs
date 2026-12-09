@@ -1,6 +1,6 @@
 //! The settings file (PRD section 6): one small text file,
-//! `%APPDATA%\wingspan\settings.ini`, that the user may edit by hand
-//! (the tray writes it later), and that wingspan reads again while it runs.
+//! `%APPDATA%\wingspan\settings.ini`, that the user may edit by hand, that
+//! the tray menu writes, and that wingspan reads again while it runs.
 //!
 //! The format: UTF-8 text, one `key = value` per line. `#` starts a comment
 //! at the start of a line or after a space or tab (so a file name such as
@@ -9,8 +9,10 @@
 //! key, a line that is not `key = value`, or a bad value is skipped with a
 //! warning; a key with a bad value keeps its default.
 //!
-//! Parsing and rendering are pure. Reading, writing and re-reading the file
-//! use only the standard library; the reload's timer is Windows glue.
+//! Parsing and rendering are pure, as are the tray menu's helpers (the
+//! `Excluded apps` list). Reading, writing and re-reading the file use only
+//! the standard library; the reload's timer and the menu's changes are
+//! Windows glue.
 
 use std::fs;
 use std::io;
@@ -93,6 +95,73 @@ impl Settings {
             self.exclude.len()
         )
     }
+}
+
+// ------------------------------------------------------- tray helpers
+
+/// wingspan's own exe: never offered for exclusion.
+pub const OWN_EXE: &str = "wingspan.exe";
+
+/// How many recently seen apps the tray's `Excluded apps` menu lists.
+pub const RECENT_MAX: usize = 10;
+
+/// The tray's `Excluded apps` menu: the apps in `recent` (most recent
+/// first) up to [`RECENT_MAX`], then the apps on the exclusion list
+/// `excluded` that are not among them, so each excluded app can be
+/// unticked. Each comes with its tick (excluded or not). Names compare
+/// ignoring case (and spaces around them); each app is listed once, and
+/// wingspan's own exe never.
+pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, bool)> {
+    let mut menu: Vec<(String, bool)> = Vec::new();
+    let add = |name: &str, menu: &mut Vec<(String, bool)>| {
+        let name = name.trim();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case(OWN_EXE)
+            || menu
+                .iter()
+                .any(|(listed, _)| listed.eq_ignore_ascii_case(name))
+        {
+            return;
+        }
+        let ticked = excluded
+            .iter()
+            .any(|entry| entry.trim().eq_ignore_ascii_case(name));
+        menu.push((name.to_owned(), ticked));
+    };
+    for name in recent {
+        if menu.len() == RECENT_MAX {
+            break;
+        }
+        add(name, &mut menu);
+    }
+    for name in excluded {
+        add(name, &mut menu);
+    }
+    menu
+}
+
+/// Ticks or unticks `exe` on the exclusion list: removes every entry that
+/// names it (ignoring case), or adds it at the end if none did.
+pub fn toggle_excluded(settings: &mut Settings, exe: &str) {
+    let exe = exe.trim();
+    let before = settings.exclude.len();
+    settings
+        .exclude
+        .retain(|entry| !entry.trim().eq_ignore_ascii_case(exe));
+    if settings.exclude.len() == before && !exe.is_empty() {
+        settings.exclude.push(exe.to_owned());
+    }
+}
+
+/// Puts `exe` first in `recent` (most recent first, each name once,
+/// ignoring case), keeping at most [`RECENT_MAX`].
+pub fn push_recent(recent: &mut Vec<String>, exe: &str) {
+    if exe.is_empty() {
+        return;
+    }
+    recent.retain(|seen| !seen.eq_ignore_ascii_case(exe));
+    recent.insert(0, exe.to_owned());
+    recent.truncate(RECENT_MAX);
 }
 
 /// The last part of a path: `C:\Games\game.exe` → `game.exe`.
@@ -339,6 +408,14 @@ impl<S: Copy + PartialEq> Settle<S> {
         self.failed = Some(stamp);
         news
     }
+
+    /// The file is wanted now, found at `now`: the next look that finds it
+    /// so reads it, without waiting for another one.
+    fn hurry(&mut self, now: S) {
+        if now != self.read {
+            self.seen = Some(now);
+        }
+    }
 }
 
 /// Hand edits picked up without a restart: looks at the file now and then
@@ -348,8 +425,11 @@ pub struct Reload {
     path: PathBuf,
     /// When to read the file again.
     settle: Settle<Stamp>,
-    /// The content the settings in force came from.
+    /// The content the settings in force came from (or that a change made
+    /// in wingspan wrote: see [`Reload::save`]).
     text: String,
+    /// The settings in force.
+    settings: Settings,
 }
 
 impl Reload {
@@ -376,7 +456,12 @@ impl Reload {
             }
         };
         let (settings, warnings) = parse(&text);
-        let reload = Reload { path, settle, text };
+        let reload = Reload {
+            path,
+            settle,
+            text,
+            settings: settings.clone(),
+        };
         (reload, settings, warnings)
     }
 
@@ -416,6 +501,7 @@ impl Reload {
         }
         let (settings, warnings) = parse(&text);
         self.text = text;
+        self.settings = settings.clone();
         if warnings.is_empty() {
             log!("settings reloaded: no warnings");
         } else {
@@ -423,6 +509,35 @@ impl Reload {
         }
         log!("settings: {}", settings.describe());
         Some(settings)
+    }
+
+    /// The settings in force: as the file was last taken, or as a change
+    /// made in wingspan last left them.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// A change of the file that the looks have not taken yet (a hand edit
+    /// saved less than two looks ago): read now, as [`Reload::poll`] would
+    /// at its next look, before wingspan changes the settings itself, so
+    /// the change is made on top of it rather than overwriting it.
+    pub fn take_pending(&mut self) -> Option<Settings> {
+        self.settle.hurry(stamp(&self.path));
+        self.poll()
+    }
+
+    /// A change made in wingspan (the tray menu): `settings` are in force
+    /// from now on, and written to the file (see [`save`]), which is
+    /// created again if it is gone. The looks that follow find the file as
+    /// written and read nothing. If it cannot be written, the settings are
+    /// in force all the same, until the file changes or the next change is
+    /// saved.
+    pub fn save(&mut self, settings: &Settings) -> Result<(), String> {
+        self.settings = settings.clone();
+        save_to(&self.path, settings)?;
+        self.text = render(settings);
+        self.settle.done(stamp(&self.path));
+        Ok(())
     }
 }
 
@@ -472,6 +587,55 @@ pub fn on_timer() {
     if let Some(settings) = changed {
         crate::watch::set_settings(&settings);
     }
+}
+
+// ------------------------------------------------------ the tray's side
+
+/// The reload, or, before [`start_reload`] ran (wingspan is idle, see
+/// `watch::start`), one made now from the file as it is, without a timer:
+/// the tray menu shows and changes the settings in the file even then.
+/// [`start_reload`] replaces it later, reading the file again.
+#[cfg(windows)]
+fn reload(slot: &mut Option<Reload>) -> &mut Reload {
+    slot.get_or_insert_with(|| Reload::start(path()).0)
+}
+
+/// The settings in force, for the tray menu.
+#[cfg(windows)]
+pub fn in_force() -> Settings {
+    RELOAD.with_borrow_mut(|slot| reload(slot).settings().clone())
+}
+
+/// A change from the tray menu, applied at once: `change` is made to the
+/// settings in force (after a hand edit of the file not taken yet, see
+/// [`Reload::take_pending`]), they are handed to `watch`, and then saved
+/// (see [`Reload::save`]): `settings saved: …`, or why the file could not
+/// be written (the change is in force all the same).
+#[cfg(windows)]
+pub fn change(change: impl FnOnce(&mut Settings)) {
+    let settings = RELOAD.with_borrow_mut(|slot| {
+        let reload = reload(slot);
+        reload.take_pending();
+        let mut settings = reload.settings().clone();
+        change(&mut settings);
+        settings
+    });
+    crate::watch::set_settings(&settings);
+    match RELOAD.with_borrow_mut(|slot| reload(slot).save(&settings)) {
+        Ok(()) => log!("settings saved: {}", settings.describe()),
+        Err(e) => log!("settings not saved: {e}; the change applies until wingspan quits"),
+    }
+}
+
+/// The settings file, for `Edit list…`: written first, with the settings
+/// in force, if there is none.
+#[cfg(windows)]
+pub fn ensure_file() -> PathBuf {
+    let path = path();
+    if !path.exists() {
+        change(|_| {});
+    }
+    path
 }
 
 #[cfg(test)]
@@ -700,6 +864,114 @@ mod tests {
         assert_eq!(two.describe(), "enabled=false animation=slide exclude=2");
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&name| name.to_owned()).collect()
+    }
+
+    #[test]
+    fn excluded_menu_lists_union() {
+        let recent = names(&["Code.exe", "game.exe", "chrome.exe"]);
+        // One excluded app was seen recently (in another letter case), two
+        // were not, one of them listed twice.
+        let excluded = names(&["GAME.EXE", "old tool.exe", " Old Tool.EXE ", "steam.exe"]);
+        assert_eq!(
+            excluded_menu(&recent, &excluded),
+            [
+                ("Code.exe".to_owned(), false),
+                ("game.exe".to_owned(), true),
+                ("chrome.exe".to_owned(), false),
+                ("old tool.exe".to_owned(), true),
+                ("steam.exe".to_owned(), true),
+            ]
+        );
+        assert!(excluded_menu(&[], &[]).is_empty());
+        assert_eq!(
+            excluded_menu(&[], &names(&["a.exe", "", "  "])),
+            [("a.exe".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn excluded_menu_caps_recent_at_ten() {
+        let recent: Vec<String> = (1..=12).map(|n| format!("app{n}.exe")).collect();
+        // app12.exe is excluded but beyond the ten: listed after them.
+        let menu = excluded_menu(&recent, &names(&["app12.exe", "app2.exe"]));
+        let listed: Vec<&str> = menu.iter().map(|(name, _)| name.as_str()).collect();
+        let mut want: Vec<String> = (1..=10).map(|n| format!("app{n}.exe")).collect();
+        want.push("app12.exe".to_owned());
+        assert_eq!(listed, want);
+        let ticked: Vec<&str> = menu
+            .iter()
+            .filter(|(_, tick)| *tick)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(ticked, ["app2.exe", "app12.exe"]);
+        // A name seen twice counts once.
+        let menu = excluded_menu(&names(&["a.exe", "A.EXE", "b.exe"]), &[]);
+        assert_eq!(menu.len(), 2, "{menu:?}");
+    }
+
+    #[test]
+    fn excluded_menu_skips_self() {
+        let menu = excluded_menu(
+            &names(&["wingspan.exe", "game.exe", "WingSpan.EXE"]),
+            &names(&["WINGSPAN.exe", "tool.exe"]),
+        );
+        assert_eq!(
+            menu,
+            [
+                ("game.exe".to_owned(), false),
+                ("tool.exe".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn toggle_excluded_adds_and_removes_ignoring_case() {
+        let mut settings = Settings {
+            exclude: names(&["a.exe", "Game.EXE", "b.exe", " game.exe"]),
+            ..changed()
+        };
+        toggle_excluded(&mut settings, "game.exe");
+        assert_eq!(
+            settings.exclude,
+            ["a.exe", "b.exe"],
+            "every entry for it goes"
+        );
+        toggle_excluded(&mut settings, "Other App.exe");
+        assert_eq!(settings.exclude, ["a.exe", "b.exe", "Other App.exe"]);
+        toggle_excluded(&mut settings, "OTHER APP.EXE");
+        assert_eq!(settings.exclude, ["a.exe", "b.exe"]);
+        // Nothing else changes.
+        assert_eq!(
+            settings,
+            Settings {
+                exclude: names(&["a.exe", "b.exe"]),
+                ..changed()
+            }
+        );
+        let mut empty = Settings::default();
+        toggle_excluded(&mut empty, "x.exe");
+        assert_eq!(empty.exclude, ["x.exe"]);
+    }
+
+    #[test]
+    fn push_recent_puts_it_first_once() {
+        let mut recent = Vec::new();
+        for exe in ["a.exe", "b.exe", "c.exe", "B.EXE"] {
+            push_recent(&mut recent, exe);
+        }
+        assert_eq!(recent, ["B.EXE", "c.exe", "a.exe"]);
+        for n in 0..20 {
+            push_recent(&mut recent, &format!("app{n}.exe"));
+        }
+        assert_eq!(recent.len(), RECENT_MAX);
+        assert_eq!(recent[0], "app19.exe");
+        assert_eq!(recent[RECENT_MAX - 1], "app10.exe");
+        push_recent(&mut recent, "");
+        assert_eq!(recent[0], "app19.exe", "an empty name is not an app");
+    }
+
     #[test]
     fn file_name_is_the_last_part_of_a_path() {
         assert_eq!(file_name(r"C:\Program Files\My App\app.exe"), "app.exe");
@@ -741,6 +1013,84 @@ mod tests {
         assert_eq!(reload.poll(), None);
         assert_eq!(reload.poll(), Some(resumed));
         assert_eq!(reload.poll(), None);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A fresh folder for a settings file, named after the test.
+    fn scratch(test: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("wingspan-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        folder
+    }
+
+    #[test]
+    fn a_menu_save_is_not_read_back() {
+        let folder = scratch("menu-save");
+        let path = path_under(&folder);
+        save_to(&path, &Settings::default()).unwrap();
+        let (mut reload, _, _) = Reload::start(path.clone());
+        reload.save(&changed()).unwrap();
+        assert_eq!(reload.settings(), &changed());
+        let (on_disk, _) = parse(&fs::read_to_string(&path).unwrap());
+        assert_eq!(on_disk, changed());
+        // The looks that follow find the file as saved: nothing to read.
+        for _ in 0..3 {
+            assert_eq!(reload.poll(), None);
+        }
+        // A hand edit after it is read as usual.
+        let edited = Settings {
+            enabled: true,
+            ..changed()
+        };
+        save_to(&path, &edited).unwrap();
+        assert_eq!(reload.poll(), None);
+        assert_eq!(reload.poll(), Some(edited.clone()));
+        assert_eq!(reload.settings(), &edited);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_hand_edit_not_read_yet_is_taken_first() {
+        let folder = scratch("pending");
+        let path = path_under(&folder);
+        save_to(&path, &Settings::default()).unwrap();
+        let (mut reload, _, _) = Reload::start(path.clone());
+        assert_eq!(reload.take_pending(), None, "nothing changed");
+        save_to(&path, &changed()).unwrap();
+        // Taken at once, without waiting for a second look.
+        assert_eq!(reload.take_pending(), Some(changed()));
+        assert_eq!(reload.settings(), &changed());
+        assert_eq!(reload.take_pending(), None);
+        assert_eq!(reload.poll(), None);
+        assert_eq!(reload.poll(), None);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_menu_save_recreates_a_deleted_file() {
+        let folder = scratch("recreate");
+        let path = path_under(&folder);
+        save_to(&path, &changed()).unwrap();
+        let (mut reload, _, _) = Reload::start(path.clone());
+        fs::remove_dir_all(&folder).unwrap();
+        // Gone: the settings in force stay.
+        assert_eq!(reload.take_pending(), None);
+        assert_eq!(reload.settings(), &changed());
+        let mut settings = reload.settings().clone();
+        settings.check_for_updates = true;
+        reload.save(&settings).unwrap();
+        let (on_disk, warnings) = parse(&fs::read_to_string(&path).unwrap());
+        assert_eq!(on_disk, settings);
+        assert!(warnings.is_empty());
+        assert_eq!(reload.poll(), None);
+        assert_eq!(reload.poll(), None);
+        // A file that cannot be written: the change is in force all the
+        // same, and the error says which file.
+        fs::remove_dir_all(&folder).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        let error = reload.save(&changed()).unwrap_err();
+        assert!(error.contains("settings.ini"), "{error}");
+        assert_eq!(reload.settings(), &changed());
         fs::remove_dir_all(&folder).unwrap();
     }
 

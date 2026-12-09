@@ -5,6 +5,8 @@
 //! ```text
 //! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
 //!         [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
+//! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
+//! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
 //! ```
 //!
 //! Prints `PASS <name>` or `FAIL <name>: <reason>` per scenario (indented
@@ -22,7 +24,12 @@
 //!
 //! `--pause-in-task-view <secs>` holds Task View open for that long in
 //! `maximize_by_api_enters` while the window has its own desktop, for a
-//! screenshot. `--window <title> [--show-maximized] [--maximize-after-ms
+//! screenshot. `--hold-menu`, `--hover-icon` and `--show-exe` run no
+//! scenario: each starts wingspan and holds something on screen for that
+//! many seconds, for a screenshot: the tray menu (with its `Animation` or
+//! `Excluded apps` submenu open, `--submenu animation|excluded`), the
+//! pointer over the tray icon (its tooltip), or File Explorer showing the
+//! exe (its icon). See `scenarios_tray::show`. `--window <title> [--show-maximized] [--maximize-after-ms
 //! <n>] [--fullscreen-toggle] [--self-activate]` is internal: the driver
 //! starts a copy of itself with it to host one test window in another
 //! process (see [`windows::host_window`]).
@@ -86,6 +93,8 @@ mod scenarios_rules;
 #[cfg(windows)]
 mod scenarios_switches;
 #[cfg(windows)]
+mod scenarios_tray;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
@@ -103,9 +112,7 @@ mod driver {
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, HWND_MESSAGE, PostMessageW, WM_CLOSE,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
     use windows::core::{PCWSTR, w};
 
     use crate::checks::*;
@@ -114,9 +121,10 @@ mod driver {
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
+    use crate::scenarios_tray::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -282,6 +290,26 @@ mod driver {
             starts_while_explorer_is_down,
         ),
         ("quit_while_idle_is_clean", quit_while_idle_is_clean),
+        ("tray_icon_is_registered", tray_icon_is_registered),
+        (
+            "menu_open_engine_keeps_working",
+            menu_open_engine_keeps_working,
+        ),
+        ("menu_toggles_enabled", menu_toggles_enabled),
+        ("menu_sets_animation", menu_sets_animation),
+        ("menu_excludes_recent_app", menu_excludes_recent_app),
+        ("menu_open_log_and_edit_list", menu_open_log_and_edit_list),
+        ("settings_survive_restart", settings_survive_restart),
+        (
+            "settings_file_deleted_is_recreated",
+            settings_file_deleted_is_recreated,
+        ),
+        ("menu_quit_runs_rule_8", menu_quit_runs_rule_8),
+        (
+            "tray_returns_after_explorer_restart",
+            tray_returns_after_explorer_restart,
+        ),
+        ("exe_has_icon_and_version", exe_has_icon_and_version),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -297,6 +325,10 @@ mod driver {
         list: bool,
         repeat: Option<u32>,
         poll: Option<Duration>,
+        /// `--hold-menu`, `--hover-icon` or `--show-exe`.
+        show: Option<(Show, Duration)>,
+        /// `--submenu`, with `--hold-menu`.
+        submenu: Option<String>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -351,6 +383,27 @@ mod driver {
                     }
                 }
                 "--list" => options.list = true,
+                flag @ ("--hold-menu" | "--hover-icon" | "--show-exe") => {
+                    let what = match flag {
+                        "--hold-menu" => Show::Menu,
+                        "--hover-icon" => Show::Tooltip,
+                        _ => Show::ExeIcon,
+                    };
+                    let secs = value(&mut args, flag, "seconds")?;
+                    let secs = secs
+                        .parse()
+                        .map_err(|_| format!("{flag} needs whole seconds, not {secs:?}"))?;
+                    options.show = Some((what, Duration::from_secs(secs)));
+                }
+                "--submenu" => {
+                    let name = value(&mut args, "--submenu", "animation or excluded")?;
+                    if !matches!(name.as_str(), "animation" | "excluded") {
+                        return Err(format!(
+                            "--submenu needs animation or excluded, not {name:?}"
+                        ));
+                    }
+                    options.submenu = Some(name);
+                }
                 "--repeat" => {
                     let n = value(&mut args, "--repeat", "a count")?;
                     match n.parse() {
@@ -404,6 +457,7 @@ mod driver {
                 || options.task_view.is_some()
                 || options.repeat.is_some()
                 || options.poll.is_some()
+                || options.show.is_some()
             {
                 println!("e2e: no --app given");
                 println!("{USAGE}");
@@ -432,6 +486,23 @@ mod driver {
         }
         // What an earlier run left; a file still in use stays, harmlessly.
         let _ = fs::remove_dir_all(scratch());
+        if let Some((what, hold)) = options.show {
+            let outcome = guarded(|| {
+                reset();
+                show(&ctx, what, hold, options.submenu.as_deref())
+            });
+            let cleanup = guarded(after_scenario);
+            return match outcome.and(cleanup) {
+                Ok(()) => {
+                    println!("e2e: shown");
+                    0
+                }
+                Err(e) => {
+                    println!("e2e: {e}");
+                    1
+                }
+            };
+        }
         let rounds = options.repeat.unwrap_or(1);
 
         let only = options.only;
@@ -661,18 +732,11 @@ mod driver {
         }
     }
 
-    /// wingspan's hidden message-only window, if a wingspan is running.
+    /// wingspan's hidden window (class and title `wingspan`), if a
+    /// wingspan is running.
     pub fn app_window() -> Option<HWND> {
         // SAFETY: plain query with static strings.
-        unsafe {
-            FindWindowExW(
-                HWND_MESSAGE,
-                HWND::default(),
-                w!("wingspan"),
-                PCWSTR::null(),
-            )
-        }
-        .ok()
+        unsafe { FindWindowW(w!("wingspan"), w!("wingspan")) }.ok()
     }
 
     // ------------------------------------------------------------------ app
@@ -773,6 +837,28 @@ mod driver {
             app
         }
 
+        /// Starts wingspan again in the folders of the one the scenario
+        /// started last (its settings file is still there; its log is
+        /// cleared), and waits for its `ready:` log line.
+        pub fn start_again(path: &Path) -> App {
+            let appdata = FOLDERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|f| f.appdata.clone())
+                .unwrap_or_else(|| panic!("start again: no wingspan was started before"));
+            let child = launch(path).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
+            let mut app = App {
+                child,
+                settings: wingspan::settings::path_under(&appdata),
+            };
+            let lines = app.settled();
+            if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
+                panic!("wingspan started idle: {idle}");
+            }
+            app
+        }
+
         /// Waits for the `ready:` or `idle:` line of a wingspan just
         /// started; returns the log then. Panics if it ended, or logged
         /// neither in time.
@@ -823,6 +909,13 @@ mod driver {
 
         pub fn pid(&self) -> u32 {
             self.child.id()
+        }
+
+        /// Its hidden window.
+        pub fn window(&self) -> Result<HWND, String> {
+            app_window()
+                .filter(|&w| window_pid(w) == self.pid())
+                .ok_or_else(|| "wingspan's window not found".to_owned())
         }
 
         /// Its settings file.
