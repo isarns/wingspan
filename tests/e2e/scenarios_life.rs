@@ -1,6 +1,6 @@
 //! The scenarios for wingspan's life cycle: what it does when it starts
 //! (rule 7) and when it quits (rule 8), after it was killed, when the
-//! session ends, when Windows refuses a step (an elevated window), and when
+//! session ends, when a window runs as administrator (left alone), and when
 //! Explorer restarts or is not there when it starts.
 
 use std::fs;
@@ -483,7 +483,7 @@ pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-// ----------------------------------------------------------- refusal
+// ----------------------------------------------------- administrator
 
 /// The batch file the scheduled task `ws-elevated` runs, elevated, in the
 /// desktop session (the test VM's harness provides the task).
@@ -491,14 +491,16 @@ const ELEVATED_CMD: &str = r"C:\ws\elevated.cmd";
 const ELEVATED_TASK: &str = "ws-elevated";
 const ELEVATED_TITLE: &str = "Elevated";
 
-/// Windows refuses a step: a window of a program running as administrator
-/// (a helper started elevated through the scheduled task) maximizes itself
-/// while it is in front, 3 s after it took the foreground: a maximize by
-/// hand as far as wingspan can tell. wingspan, not elevated, cannot move
-/// it: the enter is rolled back. The log says so in one `enter failed …
-/// rolled back` line; the desktops are as before, none is marked, and the
-/// window is still maximized on home, the user there too. The helper
-/// closes itself after 10 s (the driver can neither click nor close it).
+/// A window of a program running as administrator (a helper started
+/// elevated through the scheduled task) maximizes itself while it is in
+/// front, 3 s after it took the foreground: a maximize by hand as far as
+/// wingspan can tell. Windows would let wingspan, not elevated, move it;
+/// wingspan leaves it alone on purpose, as if its app were excluded. The
+/// log says so in one `skip … reason=elevated` line and has no enter line
+/// for it (nor any `enter failed`); the desktops are as before, none is
+/// marked, and the window is still maximized on home, the user there too.
+/// The helper closes itself after 10 s (the driver can neither click nor
+/// close it).
 pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -549,19 +551,28 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
         "set-up: the Elevated window did not maximize itself"
     );
     let id = log_id(&w);
-    let failed = wait_for(TIMEOUT, || {
+    let not_entered = || {
         let enters = logged("enter", &id);
-        if let Some(done) = enters.iter().find(|l| !l.starts_with("enter failed")) {
-            return Err(format!(
-                "Windows did not refuse: wingspan gave the elevated window its own desktop: {done:?}"
-            ));
-        }
-        enters
-            .into_iter()
-            .find(|l| l.ends_with("rolled back"))
-            .ok_or_else(|| format!("no `enter failed … rolled back` line for {id}"))
+        ensure!(
+            enters.is_empty(),
+            "wingspan tried to enter the elevated window: {enters:?}"
+        );
+        let failed = lines_starting("enter failed");
+        ensure!(failed.is_empty(), "an enter failed: {failed:?}");
+        Ok(())
+    };
+    let skipped = wait_for(TIMEOUT, || {
+        not_entered()?;
+        logged("skip", &id)
+            .pop()
+            .ok_or_else(|| format!("no skip line for {id}"))
     })?;
+    ensure!(
+        skipped.ends_with(" reason=elevated"),
+        "the skip line names another reason: {skipped:?}"
+    );
     holds(OBSERVE, || {
+        not_entered()?;
         at_start(&s)?;
         ensure!(
             desktop_of(hwnd) == Some(s.home),
@@ -573,12 +584,12 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
-    let enters = logged("enter", &id);
+    let skips = logged("skip", &id);
     ensure!(
-        enters.len() == 1,
-        "want exactly one enter line for {id}: {enters:?}"
+        skips.len() == 1,
+        "want exactly one skip line for {id}: {skips:?}"
     );
-    note(failed);
+    note(skipped);
     ensure!(
         wait_until(SELF_CLOSE_AFTER + TIMEOUT, || find_test_window(
             ELEVATED_TITLE
