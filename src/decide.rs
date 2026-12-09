@@ -8,7 +8,8 @@ use std::time::Duration;
 pub struct Facts {
     /// wingspan is enabled (`enabled` in the settings; not paused).
     pub enabled: bool,
-    /// The window's program is on the exclusion list.
+    /// The window's program is on the exclusion list, or runs above
+    /// wingspan (see [`above`]).
     pub excluded: bool,
     /// The window has its own desktop: tracked from rule 1 until rule 2, 3 or 6.
     pub tracked: bool,
@@ -308,6 +309,45 @@ pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
         "Window".to_owned()
     } else {
         stem.to_owned()
+    }
+}
+
+/// The integrity level (the last part of a process's mandatory label) a
+/// program started normally runs at; one run as administrator runs at
+/// High, `0x3000`.
+pub const MEDIUM: u32 = 0x2000;
+
+/// Why a window's program runs above wingspan (see [`above`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Above {
+    /// At a higher integrity level than wingspan: run as administrator
+    /// while wingspan is not.
+    Elevated,
+    /// Windows does not let wingspan look at the program's level at all.
+    Denied,
+}
+
+impl Above {
+    /// For the log: `reason=…`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Above::Elevated => "elevated",
+            Above::Denied => "denied",
+        }
+    }
+}
+
+/// Whether a window's program runs above wingspan, given wingspan's own
+/// integrity level (`None` if it cannot read it: taken as [`MEDIUM`]) and
+/// the program's (`None` if Windows does not let wingspan look). Such a
+/// window is left alone, as if its app were excluded (PRD section 13: a
+/// window running as administrator is left alone). While wingspan runs
+/// elevated, windows at its own level are windows like any other.
+pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
+    match other {
+        None => Some(Above::Denied),
+        Some(other) if other > own.unwrap_or(MEDIUM) => Some(Above::Elevated),
+        Some(_) => None,
     }
 }
 
@@ -850,6 +890,51 @@ mod tests {
         ] {
             assert!(!shell_starting(other), "{other:#x}");
         }
+    }
+
+    #[test]
+    fn a_program_above_wingspan_is_left_alone() {
+        const HIGH: u32 = 0x3000;
+        const SYSTEM: u32 = 0x4000;
+        for (own, other, want) in [
+            (Some(MEDIUM), Some(HIGH), Some(Above::Elevated)),
+            (Some(MEDIUM), Some(SYSTEM), Some(Above::Elevated)),
+            (Some(HIGH), Some(SYSTEM), Some(Above::Elevated)),
+            (Some(MEDIUM), None, Some(Above::Denied)),
+            (Some(HIGH), None, Some(Above::Denied)),
+            (None, None, Some(Above::Denied)),
+            // wingspan cannot read its own level: taken as Medium.
+            (None, Some(HIGH), Some(Above::Elevated)),
+            (None, Some(MEDIUM), None),
+        ] {
+            assert_eq!(above(own, other), want, "own {own:x?} other {other:x?}");
+        }
+    }
+
+    #[test]
+    fn a_program_at_or_below_wingspan_is_handled() {
+        const LOW: u32 = 0x1000;
+        const HIGH: u32 = 0x3000;
+        for (own, other) in [
+            (MEDIUM, MEDIUM),
+            (MEDIUM, LOW),
+            (MEDIUM, 0),
+            // wingspan elevated: elevated windows are windows like any other.
+            (HIGH, HIGH),
+            (HIGH, MEDIUM),
+        ] {
+            assert_eq!(
+                above(Some(own), Some(other)),
+                None,
+                "own {own:#x} other {other:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn above_words_for_the_log() {
+        assert_eq!(Above::Elevated.word(), "elevated");
+        assert_eq!(Above::Denied.word(), "denied");
     }
 
     #[test]
