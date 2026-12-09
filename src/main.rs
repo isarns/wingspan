@@ -21,7 +21,7 @@ fn run() -> u32 {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     use windows::core::w;
-    use wingspan::{desktops, log, settings, watch};
+    use wingspan::{log, watch};
 
     // Real pixels, before any window, monitor or hook call: without it, on
     // a display scaled to 125 % or 150 % Windows hands wingspan scaled,
@@ -48,33 +48,19 @@ fn run() -> u32 {
     if let Err(e) = dpi_aware {
         log!("dpi: not per-monitor aware: {e}; rectangles may be scaled");
     }
-    // Idle (PRD section 4, "Hidden API unreachable"): no hooks, so maximize
-    // behaves as stock Windows.
-    let code = match window::run(|window| match desktops::api_ok() {
-        Ok(count) => match watch::install(window) {
-            Ok(hooks) => {
-                log!("ready: {count} desktops");
-                // No window event is handled before the message loop
-                // runs, so every decision sees these settings.
-                watch::set_settings(&settings::start_reload(window));
-                Some(hooks)
-            }
-            Err(e) => {
-                log!("idle: window events unavailable: {e}");
-                None
-            }
-        },
-        Err(e) => {
-            log!("idle: virtual desktop API unavailable: {e}");
-            None
-        }
-    }) {
+    // The start (rule 7), or idle until the desktop API answers (PRD
+    // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
+    // stock Windows): see `watch::start`.
+    let code = match window::run(watch::start) {
         Ok(()) => 0,
         Err(e) => {
             log!("error: {e}");
             1
         }
     };
+    // However the loop ended: nothing is watched any more (after `WM_CLOSE`
+    // it was stopped already).
+    watch::stop();
     log!("quit");
     code
 }
@@ -98,9 +84,8 @@ mod window {
     use windows::core::w;
 
     /// Creates the window, calls `ready` with it, then runs the message
-    /// loop until the window gets `WM_CLOSE`. What `ready` returns is kept
-    /// until then.
-    pub fn run<T>(ready: impl FnOnce(HWND) -> T) -> Result<(), String> {
+    /// loop until the window is destroyed (see `proc`).
+    pub fn run(ready: impl FnOnce(HWND)) -> Result<(), String> {
         // SAFETY: the class and window name are static strings; `proc`
         // matches WNDPROC.
         let window = unsafe {
@@ -134,7 +119,7 @@ mod window {
             .map_err(|e| format!("create window: {e}"))?
         };
 
-        let _kept = ready(window);
+        ready(window);
 
         let mut msg = MSG::default();
         loop {
@@ -160,7 +145,7 @@ mod window {
             // Shutting down: stop watching (tracked windows stay where they
             // are; quitting from the tray, rule 8, comes later), end the loop.
             WM_CLOSE => {
-                wingspan::watch::shutdown();
+                wingspan::watch::stop();
                 // SAFETY: our own window, on its own thread.
                 let _ = unsafe { DestroyWindow(hwnd) };
                 LRESULT(0)
@@ -170,7 +155,8 @@ mod window {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            // The settings file's reload, and the late reorder.
+            // The settings file's reload; the late reorder and the look at
+            // the desktop API (see `watch::on_timer`).
             WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
                 wingspan::settings::on_timer();
                 LRESULT(0)

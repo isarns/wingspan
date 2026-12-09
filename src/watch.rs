@@ -1,22 +1,25 @@
-//! Watches every top-level window and carries out rules 1 to 6: a window
+//! Watches every top-level window and carries out rules 1 to 7: a window
 //! maximized by hand gets its own desktop; restored, closed or hidden, it
 //! goes back home; minimized or fullscreen, it stays; when its own desktop
-//! is gone or it was moved off it, it is forgotten.
+//! is gone or it was moved off it, it is forgotten. At the start, leftover
+//! own desktops are removed (rule 7).
 //!
 //! A global WinEvent hook reports window events to this thread through its
 //! message loop. Each event makes [`observe`] read that window's state now,
 //! ask [`decide`] what to do, do it, and record the outcome. One window is
 //! handled at a time: an event that arrives while an action runs is queued
 //! and handled right after it, against the updated table, so the events
-//! wingspan's own moves cause decide [`Action::Nothing`].
+//! wingspan's own moves cause decide [`Action::Nothing`]. The start's sweep
+//! takes the same turn.
 //!
-//! The late reorder: a timer on wingspan's window moves the own desktops
-//! of the windows entered since its last pass right of home, a moment
-//! after the last enter ([`on_timer`]).
+//! Three timers on wingspan's window come here ([`on_timer`]): the late
+//! reorder moves the own desktops of the windows entered since its last
+//! pass right of home, a moment after the last enter; the look waits for
+//! the desktop API while wingspan is idle (see [`PROBE_EVERY`]). The
+//! settings file's reload is the third, in `settings`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::marker::PhantomData;
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +46,7 @@ use crate::decide::{
 };
 use crate::desktops::{self, Pair};
 use crate::log;
-use crate::settings::{Animation, Settings};
+use crate::settings::{self, Animation, Settings};
 use crate::switches::REORDER_DELAY;
 
 /// What wingspan remembers about one top-level window.
@@ -58,10 +61,10 @@ struct WindowState {
     /// they entered).
     entered: u64,
     /// The file name of its program's exe, read once on first sight, for
-    /// the exclusion list. `None` if Windows does not say (a protected or
-    /// elevated process): such a window is never excluded by name, so a
-    /// maximize by hand tries the enter, and if Windows refuses a step the
-    /// enter is rolled back (a later task hardens that path).
+    /// the exclusion list. `None` if Windows does not say (a protected
+    /// process): such a window is never excluded by name, so a maximize by
+    /// hand tries the enter, and if Windows refuses a step the enter is
+    /// rolled back.
     exe: Option<Rc<str>>,
     /// When wingspan first saw it (see [`opening`]); `None` when that is
     /// unknown and its opening is over (see [`record_existing`]).
@@ -82,22 +85,40 @@ impl WindowState {
     }
 }
 
+/// Where wingspan is in its life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    /// Not watching: the desktop API did not answer (or the window events
+    /// could not be hooked). Maximize behaves as stock Windows. The look
+    /// tries again every [`PROBE_EVERY`].
+    #[default]
+    Idle,
+    /// Watching every window.
+    Ready,
+    /// wingspan is quitting: nothing more is done.
+    Stopped,
+}
+
 #[derive(Default)]
 struct State {
+    phase: Phase,
     /// What the settings file says (see [`set_settings`]).
     settings: Settings,
     /// Every window seen, by handle.
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
-    /// A window (or the late reorder) is being handled.
+    /// A window (or the late reorder, the start or the look) is being
+    /// handled.
     busy: bool,
     /// Windows whose events arrived while busy, and whether one of those
     /// events said the window was destroyed.
     queue: VecDeque<(isize, bool)>,
-    /// The window whose message loop gets the late reorder's timer.
+    /// wingspan's window: its message loop gets the timers.
     timer_window: HWND,
     /// The late reorder's timer is running.
     timer_set: bool,
+    /// The look's timer is running.
+    probe_set: bool,
     /// Enters so far.
     enters: u64,
     /// Enters so far when the late reorder's last pass ran: it placed
@@ -109,33 +130,68 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// The installed hooks; dropping this removes them. It belongs to the
-/// thread that installed them, which must run a message loop.
-pub struct Hooks {
-    _thread_bound: PhantomData<*const ()>,
+/// The id of the late reorder's timer on wingspan's window.
+const REORDER_TIMER: usize = 1;
+/// The id of the look's timer (the settings reload's is 2, see
+/// [`settings::RELOAD_TIMER`]).
+const PROBE_TIMER: usize = 3;
+
+/// How often wingspan looks at the desktop API while it is idle.
+pub const PROBE_EVERY: Duration = Duration::from_secs(10);
+
+/// Starts wingspan's work in the order rule 7 asks for: looks at the
+/// desktop API; if it answers, removes the leftover own desktops, records
+/// the windows that exist, hooks the window events, says `ready:` and
+/// reads the settings file (see [`begin`]). If it does not answer, says
+/// `idle:` and looks again every [`PROBE_EVERY`] until it does.
+///
+/// `window` is wingspan's own window, on this thread: its procedure passes
+/// `WM_TIMER` on to [`on_timer`] (or, for [`settings::RELOAD_TIMER`], to
+/// `settings::on_timer`). The work runs on this thread, which must run a
+/// message loop.
+pub fn start(window: HWND) {
+    STATE.with_borrow_mut(|s| s.timer_window = window);
+    exclusive(|| {
+        let idle = match desktops::api_ok() {
+            Ok(count) => begin(count)
+                .err()
+                .map(|e| format!("window events unavailable: {e}")),
+            Err(e) => Some(format!("virtual desktop API unavailable: {e}")),
+        };
+        if let Some(why) = idle {
+            // Once: the looks that find it still so say nothing.
+            log!("idle: {why}");
+            start_probe();
+        }
+    });
 }
 
-impl Drop for Hooks {
-    fn drop(&mut self) {
-        shutdown();
-    }
+/// The start, once the desktop API answered with `count` desktops: rule 7
+/// (leftovers removed, then the windows that exist recorded), the hooks,
+/// `ready:`, the settings. Fails, saying nothing, if the window events
+/// cannot be hooked: wingspan stays idle.
+fn begin(count: u32) -> Result<(), String> {
+    let removed = desktops::sweep_leftovers();
+    record_existing();
+    hook()?;
+    log!("ready: {} desktops", count.saturating_sub(removed));
+    STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
+    let window = STATE.with_borrow(|s| s.timer_window);
+    // No window event is handled before this returns, so every decision
+    // sees these settings.
+    set_settings(&settings::start_reload(window));
+    Ok(())
 }
 
-/// Starts watching: hooks window show/hide/destroy, location changes and
-/// cloaking for every process (except this one) on the calling thread,
-/// then records the windows that already exist, without acting on them.
-/// `timer_window` is a window of this thread whose procedure passes
-/// `WM_TIMER` on to [`on_timer`].
+/// Hooks window show/hide/destroy, location changes and cloaking for every
+/// process except this one, on this thread. On failure, the hooks already
+/// set are removed.
 ///
 /// Windows cloaks a window when it leaves the desktop on screen and
 /// uncloaks it when it arrives there, so a tracked window that is moved to
 /// another desktop by hand (or whose desktop goes away) is seen at once
 /// (rule 6), not only at its next move or restore.
-pub fn install(timer_window: HWND) -> Result<Hooks, String> {
-    let hooks = Hooks {
-        _thread_bound: PhantomData,
-    };
-    STATE.with_borrow_mut(|s| s.timer_window = timer_window);
+fn hook() -> Result<(), String> {
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
@@ -155,16 +211,22 @@ pub fn install(timer_window: HWND) -> Result<Hooks, String> {
             )
         };
         if hook.is_invalid() {
-            // Dropping `hooks` removes the ones already set.
-            return Err(format!(
-                "SetWinEventHook {first:#x}..{last:#x}: {}",
-                windows::core::Error::from_win32()
-            ));
+            let error = windows::core::Error::from_win32();
+            unhook();
+            return Err(format!("SetWinEventHook {first:#x}..{last:#x}: {error}"));
         }
         STATE.with_borrow_mut(|s| s.hooks.push(hook));
     }
-    record_existing();
-    Ok(hooks)
+    Ok(())
+}
+
+/// Removes the window event hooks.
+fn unhook() {
+    let hooks = STATE.with_borrow_mut(|s| std::mem::take(&mut s.hooks));
+    for hook in hooks {
+        // SAFETY: a hook this thread set.
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
 }
 
 /// The settings that the next decisions see: `enabled` and `exclude` go
@@ -175,18 +237,19 @@ pub fn set_settings(settings: &Settings) {
     STATE.with_borrow_mut(|s| s.settings = settings.clone());
 }
 
-/// Stops watching. Safe to call more than once.
-pub fn shutdown() {
-    let hooks = STATE.with_borrow_mut(|s| std::mem::take(&mut s.hooks));
-    for hook in hooks {
-        // SAFETY: a hook this thread set.
-        let _ = unsafe { UnhookWinEvent(hook) };
-    }
+/// Stops watching, for good, without moving anything: the hooks and
+/// wingspan's own timers go, and events still on their way are dropped.
+/// Tracked windows stay where they are (the next start removes their own
+/// desktops: rule 7). Safe to call more than once.
+pub fn stop() {
+    unhook();
     stop_reorder_timer();
+    stop_probe();
+    STATE.with_borrow_mut(|s| {
+        s.phase = Phase::Stopped;
+        s.queue.clear();
+    });
 }
-
-/// The id of the late reorder's timer on the timer window.
-const REORDER_TIMER: usize = 1;
 
 /// (Re)starts the late reorder's one-shot timer: it fires
 /// [`REORDER_DELAY`] from now, whatever was set before.
@@ -215,18 +278,54 @@ fn stop_reorder_timer() {
     }
 }
 
-/// `WM_TIMER` for the timer window: the late reorder, once, for the
-/// tracked windows entered since the last pass that ran, in
-/// the order they entered (see [`desktops::reorder`]). An own desktop a
-/// pass placed is never moved again, wherever the user puts it. If a
-/// window is being handled right then, the pass does not run now and is
-/// tried again after another [`REORDER_DELAY`].
+/// Starts the look's timer (every [`PROBE_EVERY`]), unless it runs.
+fn start_probe() {
+    let (window, set) = STATE.with_borrow(|s| (s.timer_window, s.probe_set));
+    if set {
+        return;
+    }
+    let ms = PROBE_EVERY.as_millis() as u32;
+    // SAFETY: as in `start_reorder_timer`.
+    let set = unsafe { SetTimer(window, PROBE_TIMER, ms, None) } != 0;
+    if !set {
+        log!(
+            "no timer to look at the desktop API again: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+    STATE.with_borrow_mut(|s| s.probe_set = set);
+}
+
+/// Stops the look's timer, if it runs.
+fn stop_probe() {
+    let (window, set) =
+        STATE.with_borrow_mut(|s| (s.timer_window, std::mem::take(&mut s.probe_set)));
+    if set {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, PROBE_TIMER) };
+    }
+}
+
+/// `WM_TIMER` for wingspan's window: the late reorder or the look.
+pub fn on_timer(id: usize) {
+    match id {
+        REORDER_TIMER => on_reorder_timer(),
+        PROBE_TIMER => on_probe_timer(),
+        _ => {}
+    }
+}
+
+/// The late reorder, once, for the tracked windows entered since the last
+/// pass that ran, in the order they entered (see [`desktops::reorder`]).
+/// An own desktop a pass placed is never moved again, wherever the user
+/// puts it. If a window is being handled right then, the pass does not run
+/// now and is tried again after another [`REORDER_DELAY`].
 ///
 /// `KillTimer` does not take back a `WM_TIMER` already posted, so one can
 /// still come after the timer was stopped: it belongs to no pending pass
 /// and does nothing.
-pub fn on_timer(id: usize) {
-    if id != REORDER_TIMER || !STATE.with_borrow(|s| s.timer_set) {
+fn on_reorder_timer() {
+    if !STATE.with_borrow(|s| s.timer_set) {
         return;
     }
     stop_reorder_timer();
@@ -239,6 +338,27 @@ pub fn on_timer(id: usize) {
     if !ran {
         start_reorder_timer();
     }
+}
+
+/// The look, every [`PROBE_EVERY`] while wingspan is idle: it starts
+/// wingspan's work as soon as the desktop API answers (see [`begin`]: one
+/// `ready:` line, nothing logged while it does not answer), and then stops.
+/// A look that comes while a window is being handled is skipped: the next
+/// one is [`PROBE_EVERY`] later.
+fn on_probe_timer() {
+    if !STATE.with_borrow(|s| s.probe_set) {
+        return;
+    }
+    exclusive(|| match STATE.with_borrow(|s| s.phase) {
+        Phase::Idle => {
+            if let Ok(count) = desktops::api_ok()
+                && begin(count).is_ok()
+            {
+                stop_probe();
+            }
+        }
+        Phase::Ready | Phase::Stopped => stop_probe(),
+    });
 }
 
 /// The desktops of the tracked windows entered since the last pass, in the
@@ -274,8 +394,12 @@ unsafe extern "system" fn on_event(
 }
 
 /// Handles an event about `hwnd` (`destroyed`: the event said so), or
-/// queues it if another window is being handled.
+/// queues it if another window is being handled. Once stopped, events
+/// still on their way are dropped.
 fn observe(hwnd: HWND, destroyed: bool) {
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        return;
+    }
     if exclusive(|| handle(hwnd, destroyed)) {
         return;
     }
@@ -287,13 +411,19 @@ fn observe(hwnd: HWND, destroyed: bool) {
 }
 
 /// Runs `f` unless a window is being handled already (then returns false),
-/// and then handles the window events that were queued meanwhile.
+/// and then handles the window events that were queued meanwhile (unless
+/// wingspan stopped).
 fn exclusive(f: impl FnOnce()) -> bool {
     if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.busy, true)) {
         return false;
     }
     f();
-    while let Some((key, destroyed)) = STATE.with_borrow_mut(|s| s.queue.pop_front()) {
+    while let Some((key, destroyed)) = STATE.with_borrow_mut(|s| {
+        if s.phase == Phase::Stopped {
+            s.queue.clear();
+        }
+        s.queue.pop_front()
+    }) {
         handle(HWND(key as *mut _), destroyed);
     }
     STATE.with_borrow_mut(|s| s.busy = false);
@@ -378,7 +508,10 @@ fn handle(hwnd: HWND, destroyed: bool) {
         action = decide(facts(hwnd, &known, &now));
     }
     let (tracked, entered) = match (action, known.tracked) {
-        (Action::Enter, _) if counts(hwnd) => (enter(hwnd), true),
+        (Action::Enter, _) if counts(hwnd) => {
+            let pair = enter(hwnd);
+            (pair, pair.is_some())
+        }
         (Action::Leave, Some(pair)) => {
             leave(hwnd, &pair, now.gone);
             (None, false)
@@ -389,7 +522,6 @@ fn handle(hwnd: HWND, destroyed: bool) {
         }
         (_, tracked) => (tracked, false),
     };
-    let entered = entered && tracked.is_some();
 
     let timer_unneeded = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
@@ -725,7 +857,7 @@ fn maximized_at_first_sight(hwnd: HWND) -> bool {
 /// [`OPEN_GRACE`] ago (or, if the clock cannot go back that far, as seen
 /// too long ago to be opening), so a maximize by hand right after wingspan
 /// starts gets its own desktop.
-fn record_existing() {
+pub fn record_existing() {
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: `collect` only runs during this call, while `found` lives.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
