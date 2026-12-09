@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16">
+  <!-- The source of wingspan.ico (task icon): the Mac's green full-screen
+       button, two arrowheads pointing out to the top-right and bottom-left
+       corners. Drawn on a 16-unit grid with whole-unit corners, so the 16 px
+       icon stays sharp. -->
+  <circle cx="8" cy="8" r="7.75" fill="#28C840"/>
+  <path d="M7 4H12V9Z M4 7V12H9Z" fill="#0B6518"/>
+</svg>

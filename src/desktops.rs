@@ -709,6 +709,12 @@ fn exe_path(hwnd: HWND) -> Option<String> {
 
 /// The FileDescription string from an exe's version resource.
 fn file_description(path: &str) -> Option<String> {
+    version_string(path, "FileDescription")
+}
+
+/// A string (such as `FileDescription` or `ProductVersion`) from an exe's
+/// version resource.
+pub fn version_string(path: &str, name: &str) -> Option<String> {
     let path = HSTRING::from(path);
     // SAFETY: plain query on a NUL-terminated path.
     let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
@@ -735,7 +741,7 @@ fn file_description(path: &str) -> Option<String> {
     tables.push((0x0409, 0x04b0));
 
     tables.into_iter().find_map(|(language, code_page)| {
-        let key = format!(r"\StringFileInfo\{language:04x}{code_page:04x}\FileDescription");
+        let key = format!(r"\StringFileInfo\{language:04x}{code_page:04x}\{name}");
         let text = String::from_utf16_lossy(query(&data, &key, false)?);
         let text = text.trim_end_matches('\0').trim();
         (!text.is_empty()).then(|| text.to_owned())

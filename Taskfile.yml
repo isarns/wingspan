@@ -55,6 +55,28 @@ tasks:
       - target/{{.TARGET}}/release/wingspan.exe
     cmd: cargo build --release --target {{.TARGET}} --locked
 
+  icon:
+    desc: Rebuild assets/wingspan.ico (16, 20, 24, 32, 48 and 256 px) from assets/icon.svg
+    platforms: [darwin]
+    preconditions:
+      - sh: command -v sips
+        msg: 'Missing sips: it comes with macOS and renders the SVG'
+      - sh: command -v ffmpeg
+        msg: 'Missing ffmpeg (packs the sizes into the .ico): brew install ffmpeg'
+    vars:
+      SIZES: 16 20 24 32 48 256
+    cmds:
+      - rm -rf .task/icon && mkdir -p .task/icon
+      # Each size is rendered from the SVG on its own, not scaled down from
+      # the largest.
+      - for: { var: SIZES, split: ' ' }
+        cmd: sips -s format png -z {{.ITEM}} {{.ITEM}} assets/icon.svg --out .task/icon/{{.ITEM}}.png > /dev/null
+      - >-
+        ffmpeg -loglevel error -y
+        {{range $s := splitList " " .SIZES}}-i .task/icon/{{$s}}.png {{end}}
+        {{range $i, $s := splitList " " .SIZES}}-map {{$i}} {{end}}
+        -c:v png -pix_fmt rgba -f ico assets/wingspan.ico
+
   lint:actions:
     desc: 'Lint the GitHub Actions workflows with actionlint and zizmor; zizmor''s online audits need a token: GH_TOKEN="$(gh auth token)" task lint:actions'
     preconditions:

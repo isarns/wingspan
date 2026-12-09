@@ -1,0 +1,45 @@
+// The resources compiled into wingspan.exe: its icon, its version
+// information and its manifest (build.rs compiles this file).
+//
+// build.rs writes wingspan-resources.h into OUT_DIR, which is on the include
+// path: the version from Cargo.toml, and the full paths of the icon and the
+// manifest next to this file.
+#include "wingspan-resources.h"
+
+// The first icon group: the one Explorer shows for the exe, and the tray
+// icon (tray.rs loads icon 1).
+1 ICON WINGSPAN_ICON
+
+// RT_MANIFEST (24), CREATEPROCESS_MANIFEST_RESOURCE_ID (1).
+1 24 WINGSPAN_MANIFEST
+
+1 VERSIONINFO
+FILEVERSION WINGSPAN_VERSION
+PRODUCTVERSION WINGSPAN_VERSION
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+// VOS_NT_WINDOWS32
+FILEOS 0x40004
+// VFT_APP
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // US English, Unicode.
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "wingspan"
+            VALUE "FileVersion", WINGSPAN_VERSION_TEXT
+            VALUE "InternalName", "wingspan"
+            VALUE "LegalCopyright", "MIT licence"
+            VALUE "OriginalFilename", "wingspan.exe"
+            VALUE "ProductName", "wingspan"
+            VALUE "ProductVersion", WINGSPAN_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

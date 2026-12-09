@@ -1,9 +1,10 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-//! wingspan: a background program with no window of its own. It runs a
-//! plain message loop until its hidden `wingspan` window gets `WM_CLOSE`
-//! (quit: rule 8 sends every tracked window home first) or `WM_ENDSESSION`
-//! (the session ends: it exits without cleaning up).
+//! wingspan: a background program whose only window is hidden. Its tray
+//! icon is all the user sees of it. It runs a plain message loop until its
+//! hidden `wingspan` window gets `WM_CLOSE` (quit, also the tray's `Quit`:
+//! rule 8 sends every tracked window home first) or `WM_ENDSESSION` (the
+//! session ends: it exits without cleaning up).
 
 /// A plain return is enough: measured in the test VM, the process is gone
 /// well within a second of its last log line (`ExitProcess` and
@@ -20,19 +21,11 @@ fn run() -> u32 {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        GetThreadDpiAwarenessContext,
     };
     use windows::core::w;
-    use wingspan::{log, watch};
-
-    // Real pixels, before any window, monitor or hook call: without it, on
-    // a display scaled to 125 % or 150 % Windows hands wingspan scaled,
-    // rounded rectangles, and rule 5's "the window's rectangle is its
-    // monitor's" would rest on two roundings agreeing. A failure is logged
-    // once the log is open, and otherwise ignored.
-    // SAFETY: plain call with a constant.
-    let dpi_aware =
-        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    use wingspan::{log, tray, watch};
 
     // One copy only (PRD section 6). The handle stays open until the process
     // ends. Any failure, typically access denied to a copy running as
@@ -47,13 +40,30 @@ fn run() -> u32 {
 
     log::init();
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
-    if let Err(e) = dpi_aware {
-        log!("dpi: not per-monitor aware: {e}; rectangles may be scaled");
+    // Real pixels: the exe's manifest makes wingspan per-monitor DPI aware
+    // before its first instruction. Without it (an exe built with no
+    // resources), on a display scaled to 125 % or 150 % Windows would hand
+    // wingspan scaled, rounded rectangles, and rule 5's "the window's
+    // rectangle is its monitor's" would rest on two roundings agreeing.
+    // SAFETY: plain queries.
+    let aware = unsafe {
+        AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+    };
+    if !aware.as_bool() {
+        log!("dpi: not per-monitor aware (no manifest?); rectangles may be scaled");
     }
     // The start (rule 7), or idle until the desktop API answers (PRD
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
-    // stock Windows): see `watch::start`.
-    let code = match window::run(watch::start) {
+    // stock Windows): see `watch::start`. Then the tray icon.
+    let code = match window::run(|window| {
+        watch::start(window);
+        if let Err(e) = tray::install(window) {
+            log!("tray: not installed: {e}; trying again when the taskbar comes back");
+        }
+    }) {
         Ok(()) => 0,
         Err(e) => {
             log!("error: {e}");
@@ -73,20 +83,27 @@ fn main() {
     std::process::exit(1);
 }
 
-/// The hidden message-only window and the message loop.
+/// The hidden window and the message loop.
 #[cfg(windows)]
 mod window {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+        WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
 
     /// Creates the window, calls `ready` with it, then runs the message
     /// loop until the window is destroyed (see `proc`).
+    ///
+    /// The window is top-level (so Windows sends it `TaskbarCreated` and the
+    /// end-of-session messages) but never shown, and a tool window: no
+    /// taskbar button, not in Alt+Tab. Its class and title are `wingspan`.
+    /// wingspan never handles it as a user's window: its window events are
+    /// not hooked (they come from this process), and a hidden window does
+    /// not count (see `watch`).
     pub fn run(ready: impl FnOnce(HWND)) -> Result<(), String> {
         // SAFETY: the class and window name are static strings; `proc`
         // matches WNDPROC.
@@ -105,15 +122,15 @@ mod window {
                 ));
             }
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                WS_EX_TOOLWINDOW,
                 w!("wingspan"),
                 w!("wingspan"),
-                WINDOW_STYLE::default(),
+                WS_POPUP,
                 0,
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                HWND::default(),
                 None,
                 instance,
                 None,
@@ -143,6 +160,10 @@ mod window {
     }
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // The tray icon's clicks, the menu's commands, a new taskbar.
+        if wingspan::tray::handle(hwnd, msg, wparam, lparam) {
+            return LRESULT(0);
+        }
         match msg {
             // Quit (rule 8): every tracked window home first, then end the
             // loop. If a window is being handled right now, the quit runs
@@ -154,11 +175,7 @@ mod window {
                 }
                 LRESULT(0)
             }
-            // Shutdown or sign-out may go ahead. (Windows sends these to
-            // top-level windows only, so this message-only window gets them
-            // only when someone sends them to it; otherwise Windows simply
-            // ends the process at the end of the session, which cleans
-            // nothing up either.)
+            // Shutdown or sign-out may go ahead.
             WM_QUERYENDSESSION => LRESULT(1),
             // The session ends (rule 8): exit without cleaning up; the next
             // start removes what is left (rule 7).
@@ -170,6 +187,7 @@ mod window {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                wingspan::tray::remove();
                 // SAFETY: plain call on the window's thread.
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
