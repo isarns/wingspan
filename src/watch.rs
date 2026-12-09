@@ -598,6 +598,7 @@ unsafe extern "system" fn on_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
+        // Not in exclusive(): it decides nothing, only reads the state and notes the app as seen.
         if STATE.with_borrow(|s| s.phase == Phase::Ready) {
             foreground_seen(hwnd);
         }
