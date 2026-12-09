@@ -492,6 +492,9 @@ pub struct Left {
     /// [`StepError::shell_away`]): the leave is not done and should be
     /// tried again; every step can be (each is a no-op once done).
     pub shell_away: bool,
+    /// The own desktop is gone: removed here, or gone already. False if
+    /// its removal failed or was never reached.
+    pub removed: bool,
 }
 
 /// Takes a window's own desktop away, step by step: puts the window
@@ -516,6 +519,7 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce
         was_on_screen: false,
         failed: Vec::new(),
         shell_away: false,
+        removed: false,
     };
     let mut fail = |e: StepError| {
         left.shell_away |= e.shell_away();
@@ -527,6 +531,7 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce
             Err(e) => {
                 // Home and the own desktop are both gone: nothing to undo.
                 left.failed.push(e);
+                left.removed = true;
                 return left;
             }
         },
@@ -561,10 +566,9 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce
             Err(e) => fail(e),
         }
     }
-    if own_exists && let Err(e) = remove(own, home) {
-        fail(e);
-    }
+    let removed = !own_exists || remove(own, home).map_err(&mut fail).is_ok();
     left.was_on_screen = was_on_screen;
+    left.removed = removed;
     left
 }
 
