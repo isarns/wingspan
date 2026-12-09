@@ -432,11 +432,11 @@ fn with(change: impl FnOnce(&mut Settings)) -> Settings {
 /// wingspan's icon is in the notification area: Explorer knows where it
 /// is (`Shell_NotifyIconGetRect` for wingspan's window and icon id), the
 /// log says `tray: installed` once, and the icon's right-click message
-/// opens the real menu where the click was (on the taskbar: right above
-/// it, see [`menu_is_at`]), in PRD section 6's order with the default
-/// ticks; Esc closes it. wingspan's window is hidden and a tool window (no
-/// taskbar button, not in Alt+Tab), and the engine never handled it as a
-/// user's window, even while it had the foreground for the menu.
+/// opens the real menu where the click was (see [`menu_is_at`]), in PRD
+/// section 6's order with the default ticks; Esc closes it. wingspan's
+/// window is hidden and a tool window (no taskbar button, not in
+/// Alt+Tab), and the engine never handled it as a user's window, even
+/// while it had the foreground for the menu.
 pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
