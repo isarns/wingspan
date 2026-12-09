@@ -29,10 +29,12 @@
 //! many seconds, for a screenshot: the tray menu (with its `Animation` or
 //! `Excluded apps` submenu open, `--submenu animation|excluded`), the
 //! pointer over the tray icon (its tooltip), or File Explorer showing the
-//! exe (its icon). See `scenarios_tray::show`. `--window <title> [--show-maximized] [--maximize-after-ms
-//! <n>] [--fullscreen-toggle] [--self-activate]` is internal: the driver
-//! starts a copy of itself with it to host one test window in another
-//! process (see [`windows::host_window`]).
+//! exe (its icon). See `scenarios_tray::show`.
+//!
+//! `--window <title> [--show-maximized] [--maximize-after-ms <n>]
+//! [--fullscreen-toggle] [--self-activate]` is internal: the driver starts
+//! a copy of itself with it to host one test window in another process
+//! (see [`windows::host_window`]).
 //!
 //! Some scenarios need the Windows test VM's harness: a scheduled task
 //! `ws-elevated` that runs `C:\ws\elevated.cmd` elevated in the desktop
