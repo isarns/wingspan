@@ -31,6 +31,16 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 /// every 10 s while it waits for Explorer) and catch up.
 const CATCH_UP: Duration = Duration::from_secs(30);
 
+/// How the log writes the desktop API errors that mean Explorer is away or
+/// just starting (wingspan's `StepError::shell_away`).
+const SHELL_AWAY: [&str; 5] = [
+    "ClassNotRegistered",
+    "RpcServerNotAvailable",
+    "ComObjectNotConnected",
+    "0x80004001",
+    "0x80010108",
+];
+
 /// The log lines that start with `start`.
 fn lines_starting(start: &str) -> Vec<String> {
     log_lines()
@@ -737,16 +747,26 @@ pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
     .map_err(|e| format!("after Explorer is back: {e}"))?;
     let took = caught_up.elapsed();
     holds(OBSERVE, || at_start(&s)).map_err(|e| format!("after catching up: {e}"))?;
+    // A catch-up in Explorer's starting moment may log a step that failed
+    // for another reason (`move window: WindowNotFound`) while the removal
+    // still brings the window home: the outcome above is what counts.
     for id in [&id_a, &id_b] {
         let done: Vec<String> = logged("leave", id)
             .into_iter()
-            .filter(|l| !l.contains(" postponed: ") && !l.contains("failed"))
+            .filter(|l| !l.contains(" postponed: "))
             .collect();
         ensure!(
             done.len() == 1,
             "want one finished leave line for {id}: {:?}",
             logged("leave", id)
         );
+        if let Some((_, failed)) = done[0].split_once(" failed: ") {
+            ensure!(
+                !SHELL_AWAY.iter().any(|error| failed.contains(error)),
+                "the leave for {id} finished with Explorer still away: {:?}",
+                done[0]
+            );
+        }
     }
     note(format!(
         "{}; {}; Explorer back in {} ms, caught up {} ms later",
