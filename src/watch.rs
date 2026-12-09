@@ -16,8 +16,9 @@
 //! Three timers on wingspan's window come here ([`on_timer`]): the late
 //! reorder moves the own desktops of the windows entered since its last
 //! pass right of home, a moment after the last enter; the look waits for
-//! the desktop API while wingspan is idle (see [`PROBE_EVERY`]). The
-//! settings file's reload is the third, in `settings`.
+//! the desktop API while wingspan is idle, and for Explorer to be back
+//! after it was away (see [`PROBE_EVERY`]). The settings file's reload is
+//! the third, in `settings`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -58,6 +59,11 @@ struct WindowState {
     was_maximized: bool,
     /// Its desktops, while it is tracked.
     tracked: Option<Pair>,
+    /// Its leave is postponed: it was decided, but a step failed because
+    /// Explorer was away (see [`desktops::Left::shell_away`]). It stays
+    /// tracked, even if it is gone, and the leave is tried again at its
+    /// next event or the next look ([`PROBE_EVERY`]).
+    postponed: bool,
     /// When it was entered, as a count of enters (for the late reorder,
     /// which places the windows entered since its last pass, in the order
     /// they entered).
@@ -80,6 +86,7 @@ impl WindowState {
         WindowState {
             was_maximized: maximized_at_first_sight(hwnd),
             tracked: None,
+            postponed: false,
             entered: 0,
             exe: desktops::exe_file_name(hwnd).map(Rc::from),
             first_seen,
@@ -123,6 +130,10 @@ struct State {
     timer_set: bool,
     /// The look's timer is running.
     probe_set: bool,
+    /// Desktops made for an enter that failed, which could not be removed
+    /// again because Explorer was away (with the window's home, which
+    /// takes what is on them). The look removes them once it can.
+    strays: Vec<Pair>,
     /// Enters so far.
     enters: u64,
     /// Enters so far when the late reorder's last pass ran: it placed
@@ -140,7 +151,9 @@ const REORDER_TIMER: usize = 1;
 /// [`settings::RELOAD_TIMER`]).
 const PROBE_TIMER: usize = 3;
 
-/// How often wingspan looks at the desktop API while it is idle.
+/// How often wingspan looks at the desktop API while it is idle, and while
+/// it waits for Explorer to be back after a step found it away (a leave
+/// postponed, a desktop left over by a failed enter).
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
 
 /// Starts wingspan's work in the order rule 7 asks for: looks at the
@@ -256,8 +269,8 @@ pub fn set_settings(settings: &Settings) {
 /// handling): then the quit runs as soon as that is done, and `WM_CLOSE`
 /// is posted to wingspan's window again, which calls this once more.
 ///
-/// While idle there is nothing to send home. What cannot be done is logged
-/// and left for the next start (rule 7).
+/// While idle there is nothing to send home. If Explorer is away at a quit,
+/// what cannot be done is logged and left for the next start (rule 7).
 pub fn shutdown() -> bool {
     if STATE.with_borrow(|s| s.phase == Phase::Stopped) {
         return true;
@@ -289,7 +302,7 @@ fn quit() {
         let hwnd = HWND(key as *mut _);
         // SAFETY: plain queries; a stale handle just answers false.
         let there = unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
-        leave(hwnd, &pair, !there, Why::Quit);
+        leave(hwnd, &pair, !there, Why::Quit, false);
     }
     desktops::sweep_leftovers();
 }
@@ -397,11 +410,13 @@ fn on_reorder_timer() {
     }
 }
 
-/// The look, every [`PROBE_EVERY`] while wingspan is idle: it starts
-/// wingspan's work as soon as the desktop API answers (see [`begin`]: one
-/// `ready:` line, nothing logged while it does not answer), and then stops.
-/// A look that comes while a window is being handled is skipped: the next
-/// one is [`PROBE_EVERY`] later.
+/// The look, every [`PROBE_EVERY`] while there is something to wait for:
+/// idle, it starts wingspan's work as soon as the desktop API answers
+/// (see [`begin`]: one `ready:` line, nothing logged while it does not
+/// answer); ready, once the API answers again after Explorer was away, it
+/// tries again what had to wait for it (see [`catch_up`]). Stops itself
+/// when nothing is left to wait for. A look that comes while a window is
+/// being handled is skipped: the next one is [`PROBE_EVERY`] later.
 fn on_probe_timer() {
     if !STATE.with_borrow(|s| s.probe_set) {
         return;
@@ -414,8 +429,52 @@ fn on_probe_timer() {
                 stop_probe();
             }
         }
-        Phase::Ready | Phase::Stopped => stop_probe(),
+        Phase::Ready => {
+            if desktops::api_ok().is_ok() {
+                catch_up();
+            }
+            if !waiting_for_explorer() {
+                stop_probe();
+            }
+        }
+        Phase::Stopped => stop_probe(),
     });
+}
+
+/// Whether something waits for Explorer to be back: a postponed leave, or
+/// a desktop left over by a failed enter.
+fn waiting_for_explorer() -> bool {
+    STATE.with_borrow(|s| {
+        !s.strays.is_empty()
+            || s.windows
+                .values()
+                .any(|w| w.postponed && w.tracked.is_some())
+    })
+}
+
+/// Explorer answers again: removes the desktops failed enters left over
+/// ([`desktops::remove_stray`]), and handles every window whose leave was
+/// postponed (see [`WindowState::postponed`]) as if an event had come for
+/// it. What still finds Explorer away waits for the next look.
+fn catch_up() {
+    let strays = STATE.with_borrow_mut(|s| std::mem::take(&mut s.strays));
+    for stray in strays {
+        match desktops::remove_stray(&stray) {
+            Ok(()) => log!("stray removed own={:?}", stray.own),
+            Err(e) if e.shell_away() => STATE.with_borrow_mut(|s| s.strays.push(stray)),
+            Err(e) => log!("stray not removed own={:?}: {e}", stray.own),
+        }
+    }
+    let postponed: Vec<isize> = STATE.with_borrow(|s| {
+        s.windows
+            .iter()
+            .filter(|(_, w)| w.postponed && w.tracked.is_some())
+            .map(|(&key, _)| key)
+            .collect()
+    });
+    for key in postponed {
+        handle(HWND(key as *mut _), false);
+    }
 }
 
 /// The desktops of the tracked windows entered since the last pass, in the
@@ -573,21 +632,24 @@ fn handle(hwnd: HWND, destroyed: bool) {
         now = read(hwnd, destroyed);
         action = decide(facts(hwnd, &known, &now));
     }
-    let (tracked, entered) = match (action, known.tracked) {
+    let (tracked, entered, postponed) = match (action, known.tracked) {
         (Action::Enter, _) if counts(hwnd) => {
             let pair = enter(hwnd);
-            (pair, pair.is_some())
+            (pair, pair.is_some(), false)
         }
         (Action::Leave, Some(pair)) => {
             let why = if now.gone { Why::Gone } else { Why::Restore };
-            leave(hwnd, &pair, now.gone, why);
-            (None, false)
+            if leave(hwnd, &pair, now.gone, why, known.postponed) {
+                (None, false, false)
+            } else {
+                (Some(pair), false, true)
+            }
         }
         (Action::Forget, Some(_)) => {
             log!("forget hwnd={key:#x}");
-            (None, false)
+            (None, false, false)
         }
-        (_, tracked) => (tracked, false),
+        (_, tracked) => (tracked, false, false),
     };
 
     let timer_unneeded = STATE.with_borrow_mut(|s| {
@@ -597,7 +659,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
         } else {
             known.entered
         };
-        if now.gone {
+        if now.gone && tracked.is_none() {
             // Shown again later, it counts as seen for the first time.
             s.windows.remove(&key);
         } else {
@@ -612,6 +674,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
                 WindowState {
                     was_maximized,
                     tracked,
+                    postponed,
                     entered: entered_at,
                     exe: known.exe,
                     first_seen: known.first_seen,
@@ -646,7 +709,7 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
         gone: now.gone,
         displaced: known
             .tracked
-            .is_some_and(|pair| displaced(hwnd, &pair, now.gone)),
+            .is_some_and(|pair| displaced(hwnd, &pair, now.gone || known.postponed)),
         was_maximized: known.was_maximized,
         maximized: now.maximized,
         minimized: now.minimized,
@@ -663,7 +726,10 @@ fn sliding() -> bool {
 }
 
 /// Rule 1: own desktop, go there, focus the window. Returns the desktops to
-/// track, or `None` if a step failed (and everything was undone).
+/// track, or `None` if a step failed and everything was undone: the window
+/// is where it was, still maximized, and the new desktop is gone (or, if
+/// Explorer was away to remove it, removed by the look later: see
+/// [`catch_up`]).
 fn enter(hwnd: HWND) -> Option<Pair> {
     let key = hwnd.0 as isize;
     let slide = sliding();
@@ -671,21 +737,32 @@ fn enter(hwnd: HWND) -> Option<Pair> {
     let pair = match desktops::enter(hwnd, &app) {
         Ok(pair) => pair,
         Err(failed) => {
-            log_enter_failed(key, &failed.error, failed.undo);
+            let undo = failed.undo.as_ref().map(ToString::to_string);
+            log_enter_failed(key, &failed.error.to_string(), undo);
+            if let Some(stray) = failed.stray
+                && failed.undo.is_some_and(|undo| undo.shell_away())
+            {
+                keep_stray(stray);
+            }
             return None;
         }
     };
     // The focus budget starts when Windows reports the switch: `switch_to`
     // returns once the own desktop is on screen (or after its wait).
-    let focused = desktops::switch_to(pair.own, slide).and_then(|()| focus(hwnd, Instant::now()));
+    let focused = desktops::switch_to(pair.own, slide)
+        .map_err(|e| e.to_string())
+        .and_then(|()| focus(hwnd, Instant::now()));
     let focused = match focused {
         Ok(focused) => focused,
         Err(error) => {
             // SAFETY: plain query.
             let alive = unsafe { IsWindow(hwnd) }.as_bool();
-            let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {}).failed;
-            let undo = (!undo.is_empty()).then(|| undo.join("; "));
-            log_enter_failed(key, &error, undo);
+            let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
+            if undo.shell_away {
+                keep_stray(pair);
+            }
+            let failed = (!undo.failed.is_empty()).then(|| undo.failed.join("; "));
+            log_enter_failed(key, &error, failed);
             return None;
         }
     };
@@ -707,6 +784,13 @@ fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
             log!("enter failed hwnd={key:#x} at {error}; rolling back failed too: {undo}");
         }
     }
+}
+
+/// A desktop made for a failed enter that Explorer was away to remove: the
+/// look removes it once Explorer is back (what is on it goes home).
+fn keep_stray(pair: Pair) {
+    STATE.with_borrow_mut(|s| s.strays.push(pair));
+    start_probe();
 }
 
 /// Why a window leaves its own desktop.
@@ -737,7 +821,13 @@ impl Why {
 /// window still there focused, right after the switch; a user looking at
 /// another desktop stays where they are (`visible=false`). A quit switches
 /// instantly, whatever the animation setting.
-fn leave(hwnd: HWND, pair: &Pair, gone: bool, why: Why) {
+///
+/// Returns false if the leave is postponed: a step failed because Explorer
+/// is away (see [`desktops::Left::shell_away`]); the caller keeps tracking
+/// the window, and the look starts (see [`catch_up`]). That is logged once:
+/// not again when the leave was `postponed` already. A quit postpones
+/// nothing: what failed is logged and left for the next start (rule 7).
+fn leave(hwnd: HWND, pair: &Pair, gone: bool, why: Why, postponed: bool) -> bool {
     let key = hwnd.0 as isize;
     let reason = why.word();
     let slide = why != Why::Quit && sliding();
@@ -750,6 +840,16 @@ fn leave(hwnd: HWND, pair: &Pair, gone: bool, why: Why) {
     };
     let left = desktops::leave((!gone).then_some(hwnd), pair, slide, switched);
     let mut failed = left.failed;
+    if left.shell_away && why != Why::Quit {
+        if !postponed {
+            log!(
+                "leave hwnd={key:#x} reason={reason} postponed: {}; Explorer is away, trying again later",
+                failed.join("; ")
+            );
+        }
+        start_probe();
+        return false;
+    }
     let mut note = String::new();
     match focused {
         Some(Ok(focused)) => note = focused.note(),
@@ -765,16 +865,19 @@ fn leave(hwnd: HWND, pair: &Pair, gone: bool, why: Why) {
             failed.join("; ")
         );
     }
+    true
 }
 
-/// Rule 6: the own desktop is gone, or (for a window still there) the
-/// window is no longer on it. Asked at decision time, every time.
-fn displaced(hwnd: HWND, pair: &Pair, gone: bool) -> bool {
+/// Rule 6: the own desktop is gone, or (unless `own_only`) the window is no
+/// longer on it. Asked at decision time, every time. `own_only` for a
+/// window that is gone, and for one whose leave was postponed (part of
+/// that leave may have moved it home already).
+fn displaced(hwnd: HWND, pair: &Pair, own_only: bool) -> bool {
     if !desktops::exists(pair.own) {
         return true;
     }
     // When Windows cannot say where the window is, keep tracking it.
-    !gone
+    !own_only
         && winvd::get_desktop_by_window(hwnd)
             .and_then(|d| d.get_id())
             .is_ok_and(|on| on != pair.own)
