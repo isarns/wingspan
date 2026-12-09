@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use windows::core::GUID;
 use wingspan::decide::OPEN_GRACE;
 use wingspan::settings::RELOAD_EVERY;
+use wingspan::watch::RESTORE_SETTLE;
 
 use crate::checks::*;
 use crate::driver::*;
@@ -176,6 +177,37 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     );
     holds(OBSERVE, || still_tracked(&s, &w, own))
         .map_err(|e| format!("back from fullscreen: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// A tracked window is restored by its program and maximized again about
+/// 30 ms later (two `ShowWindow` calls on its own thread, see
+/// [`TestWindow::restore_and_maximize`]), within [`RESTORE_SETTLE`]:
+/// wingspan does not act on that restore. No leave line, the desktops
+/// unchanged and the window on its own desktop for [`OBSERVE`]; restored
+/// for good afterwards, it goes home.
+pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e restore and maximize");
+    maximize_by_api(&w);
+    let own = entered(&w, s.home, &s.desktops)?;
+    let restored_for = w.restore_and_maximize();
+    ensure!(
+        restored_for < RESTORE_SETTLE && w.is_maximized(),
+        "set-up: restored and maximized again in {} ms (want under {} ms), maximized {}",
+        restored_for.as_millis(),
+        RESTORE_SETTLE.as_millis(),
+        w.is_maximized()
+    );
+    holds(OBSERVE, || still_tracked(&s, &w, own))
+        .map_err(|e| format!("after the restore and maximize: {e}"))?;
+    note(format!(
+        "restored and maximized again within {} ms",
+        restored_for.as_millis()
+    ));
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
     finish(&s)
