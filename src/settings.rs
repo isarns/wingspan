@@ -297,12 +297,18 @@ struct Settle<S> {
     read: S,
     /// A stamp, other than `read`, that the last look found.
     seen: Option<S>,
+    /// The stamp at which a read last failed (see [`Settle::failed`]).
+    failed: Option<S>,
 }
 
 impl<S: Copy + PartialEq> Settle<S> {
     /// For a file last read at `read`.
     fn new(read: S) -> Self {
-        Settle { read, seen: None }
+        Settle {
+            read,
+            seen: None,
+            failed: None,
+        }
     }
 
     /// A look found the file at `now`: whether to read it now.
@@ -322,6 +328,16 @@ impl<S: Copy + PartialEq> Settle<S> {
     /// it again.
     fn done(&mut self, stamp: S) {
         *self = Settle::new(stamp);
+    }
+
+    /// A read of the file at `stamp` failed: whether that is news for the
+    /// log. Only the first failure at a stamp is; the same file failing
+    /// again at the next looks (each reads it again) is not, until it
+    /// changes or is read.
+    fn failed(&mut self, stamp: S) -> bool {
+        let news = self.failed != Some(stamp);
+        self.failed = Some(stamp);
+        news
     }
 }
 
@@ -345,24 +361,22 @@ impl Reload {
         // The stamp comes first, so a change made during the read is seen
         // at the next look.
         let stamp = stamp(&path);
-        let (read, text) = match read_text(&path) {
-            Ok(text) => (stamp, text),
+        let (settle, text) = match read_text(&path) {
+            Ok(text) => (Settle::new(stamp), text),
             Err(e) => {
                 log!(
                     "settings: cannot read {}: {e}; using the defaults until it can be read",
                     path.display()
                 );
                 // As if there were no file: the file there now is read
-                // once two looks find it unchanged.
-                (None, String::new())
+                // once two looks find it unchanged. This failure is logged.
+                let mut settle = Settle::new(None);
+                settle.failed(stamp);
+                (settle, String::new())
             }
         };
         let (settings, warnings) = parse(&text);
-        let reload = Reload {
-            path,
-            settle: Settle::new(read),
-            text,
-        };
+        let reload = Reload { path, settle, text };
         (reload, settings, warnings)
     }
 
@@ -372,7 +386,8 @@ impl Reload {
     /// the settings in force, why. A file that is empty (see
     /// [`accept_reload`]) or gone (an editor may delete it before putting
     /// the new one in place) keeps them until its next change; one that
-    /// cannot be read keeps them, and the next look reads it again.
+    /// cannot be read keeps them, and the next look reads it again (that
+    /// is logged once for as long as the file stays as it is).
     pub fn poll(&mut self) -> Option<Settings> {
         let now = stamp(&self.path);
         if !self.settle.look(now) {
@@ -386,9 +401,11 @@ impl Reload {
         let text = match read_text(&self.path) {
             Ok(text) => text,
             Err(e) => {
-                log!(
-                    "settings reload skipped: cannot read the file: {e}; keeping the settings in force, trying again"
-                );
+                if self.settle.failed(now) {
+                    log!(
+                        "settings reload skipped: cannot read the file: {e}; keeping the settings in force, trying again"
+                    );
+                }
                 return None;
             }
         };
@@ -777,5 +794,50 @@ mod tests {
         assert!(!settle.look(None), "still no file");
         assert!(!settle.look(Some(20)));
         assert!(settle.look(Some(20)));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_logged_once_per_stamp() {
+        let mut settle = Settle::new(10);
+        assert!(!settle.look(20));
+        assert!(settle.look(20));
+        assert!(settle.failed(20), "the first failure is news");
+        for _ in 0..3 {
+            assert!(settle.look(20), "read again at every look");
+            assert!(!settle.failed(20), "the same failure again is not news");
+        }
+        // It changes and still cannot be read: news once more.
+        assert!(!settle.look(30));
+        assert!(settle.look(30));
+        assert!(settle.failed(30));
+        assert!(settle.look(30));
+        assert!(!settle.failed(30));
+        // Read at last; a later failure at another stamp is news again.
+        settle.done(30);
+        assert!(!settle.look(40));
+        assert!(settle.look(40));
+        assert!(settle.failed(40));
+    }
+
+    #[test]
+    fn a_file_unreadable_from_the_start_is_logged_once() {
+        // A folder where the file should be: it has a stamp, but reading
+        // it fails on every system.
+        let folder =
+            std::env::temp_dir().join(format!("wingspan-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let path = path_under(&folder);
+        fs::create_dir_all(&path).unwrap();
+        let (mut reload, settings, _) = Reload::start(path.clone());
+        assert_eq!(settings, Settings::default());
+        let at = stamp(&path);
+        assert!(at.is_some());
+        // The start logged the failure at this stamp: the looks that read
+        // it again (and fail) do not log it again.
+        for _ in 0..4 {
+            assert_eq!(reload.poll(), None);
+            assert!(!reload.settle.failed(at));
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 }
