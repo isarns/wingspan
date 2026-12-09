@@ -325,8 +325,19 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
     }
 }
 
+/// How long after a tracked window is seen restored wingspan looks at it
+/// again before it takes it home (see [`handle`]). It buys programs that
+/// restore their window an instant before they take it fullscreen (as a
+/// browser may on F11) or maximize it again: by the second look the window
+/// is fullscreen or maximized, and it stays on its own desktop. It costs
+/// every restore of a tracked window being acted on this much later. A
+/// window closed or hidden is acted on at once.
+pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
+
 /// One window: record it on first sight, or while it is still opening;
-/// otherwise decide and act.
+/// otherwise decide and act. A tracked window seen restored (still there,
+/// not closed or hidden) is looked at again [`RESTORE_SETTLE`] later, and
+/// only that second answer is acted on.
 fn handle(hwnd: HWND, destroyed: bool) {
     let key = hwnd.0 as isize;
     let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
@@ -337,12 +348,12 @@ fn handle(hwnd: HWND, destroyed: bool) {
         return;
     };
 
-    let now = read(hwnd, destroyed);
+    let mut now = read(hwnd, destroyed);
     let opening_since = known
         .first_seen
         .map(|seen| seen.elapsed())
         .filter(|&since| known.tracked.is_none() && opening(since));
-    let action = if let Some(since_seen) = opening_since {
+    let mut action = if let Some(since_seen) = opening_since {
         // Still opening (the note "By hand only"): an app that shows its
         // window and then puts back the maximized state it remembered.
         // The maximize is recorded below; nothing is decided.
@@ -356,6 +367,16 @@ fn handle(hwnd: HWND, destroyed: bool) {
     } else {
         decide(facts(hwnd, &known, &now))
     };
+    if action == Action::Leave && !now.gone {
+        // Restored: does it still stand a moment later? Read and decide
+        // afresh; a window closed meanwhile is handled as closed.
+        // ponytail: a blocking wait holds this thread's message loop for
+        // RESTORE_SETTLE (events wait in the queue meanwhile); move it to
+        // a timer if that ever matters.
+        thread::sleep(RESTORE_SETTLE);
+        now = read(hwnd, destroyed);
+        action = decide(facts(hwnd, &known, &now));
+    }
     let (tracked, entered) = match (action, known.tracked) {
         (Action::Enter, _) if counts(hwnd) => (enter(hwnd), true),
         (Action::Leave, Some(pair)) => {
