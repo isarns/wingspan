@@ -41,9 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, LoadIconW,
     MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
     PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SW_SHOWNORMAL, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-    TPM_WORKAREA, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -364,13 +363,16 @@ fn open_menu(window: HWND, at: POINT) {
         // So the menu closes when the user clicks elsewhere. Windows lets
         // the program whose icon was clicked take the foreground.
         let _ = SetForegroundWindow(window);
+        // Placed as in Microsoft's notification icon sample: at the point,
+        // on the side menus drop to here, and above the point when there is
+        // no room below it. Not held to the work area: a point on the
+        // taskbar is outside it, and the menu would float away from it.
         let side = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
             TPM_RIGHTALIGN
         } else {
             TPM_LEFTALIGN
         };
-        let flags =
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_WORKAREA | side;
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | side;
         let chosen = TrackPopupMenuEx(menu, flags.0, at.x, at.y, window, None);
         let _ = DestroyMenu(menu);
         // So the next menu also closes as it should (the documented way
