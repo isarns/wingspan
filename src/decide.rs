@@ -262,6 +262,25 @@ pub fn is_own_desktop_name(name: &str) -> bool {
     name.ends_with(MARKER)
 }
 
+/// Rule 7, one step: given every desktop, left to right, each with whether
+/// it carries the wingspan marker, the next leftover to remove and the
+/// desktop that takes whatever is on it: the first marked desktop, with
+/// its left neighbour (its right one if it is the first desktop). `None`
+/// when no desktop is marked, or only one desktop is left (Windows always
+/// keeps one).
+///
+/// Removing the first marked desktop each time means its left neighbour is
+/// never marked, so what was on a leftover ends on the nearest unmarked
+/// desktop to its left, or, if there is none, to its right.
+pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
+    if desktops.len() < 2 {
+        return None;
+    }
+    let at = desktops.iter().position(|&(_, marked)| marked)?;
+    let fallback = if at > 0 { at - 1 } else { at + 1 };
+    Some((desktops[at].0, desktops[fallback].0))
+}
+
 /// What to call a window's app: its exe's description (as Task Manager
 /// shows it), else the exe's file name without extension, else `"Window"`.
 pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
@@ -735,6 +754,74 @@ mod tests {
     fn plain_names_are_not_ours() {
         for name in ["", "Notepad", "Desktop 2", "wingspan"] {
             assert!(!is_own_desktop_name(name), "{name:?}");
+        }
+    }
+
+    /// Rule 7 run to the end on `desktops` (name, marked): the desktops
+    /// left, and for each desktop where what was on it ended.
+    fn sweep(
+        desktops: &[(&'static str, bool)],
+    ) -> (Vec<&'static str>, Vec<(&'static str, &'static str)>) {
+        let mut now = desktops.to_vec();
+        let mut lands: Vec<(&str, &str)> = desktops.iter().map(|&(d, _)| (d, d)).collect();
+        while let Some((gone, to)) = next_leftover(&now) {
+            assert!(now.len() > 1);
+            now.retain(|&(d, _)| d != gone);
+            for (_, at) in &mut lands {
+                if *at == gone {
+                    *at = to;
+                }
+            }
+        }
+        (now.into_iter().map(|(d, _)| d).collect(), lands)
+    }
+
+    #[test]
+    fn nothing_marked_nothing_removed() {
+        assert_eq!(next_leftover(&[("h", false), ("x", false)]), None);
+        assert_eq!(next_leftover::<&str>(&[]), None);
+        // The last desktop stays, marked or not.
+        assert_eq!(next_leftover(&[("m", true)]), None);
+    }
+
+    #[test]
+    fn a_leftover_falls_back_left_or_right_if_first() {
+        assert_eq!(
+            next_leftover(&[("h", false), ("m", true)]),
+            Some(("m", "h"))
+        );
+        assert_eq!(
+            next_leftover(&[("m", true), ("h", false)]),
+            Some(("m", "h"))
+        );
+        assert_eq!(
+            next_leftover(&[("a", false), ("m", true), ("b", false), ("n", true)]),
+            Some(("m", "a"))
+        );
+    }
+
+    #[test]
+    fn every_marking_sweeps_to_the_plain_desktops() {
+        let names = ["a", "b", "c", "d", "e"];
+        for n in 1..=names.len() {
+            for bits in 0u32..(1 << n) {
+                let desktops: Vec<(&str, bool)> =
+                    (0..n).map(|i| (names[i], bits & (1 << i) != 0)).collect();
+                let plain: Vec<&str> = desktops.iter().filter(|d| !d.1).map(|d| d.0).collect();
+                let (left, lands) = sweep(&desktops);
+                if plain.is_empty() {
+                    assert_eq!(left.len(), 1, "{desktops:?}: one desktop always stays");
+                    continue;
+                }
+                assert_eq!(left, plain, "{desktops:?}");
+                for (i, &(from, to)) in lands.iter().enumerate() {
+                    // The nearest plain desktop to the left, else to the right.
+                    let left_of = desktops[..=i].iter().rev().find(|d| !d.1);
+                    let right_of = desktops[i..].iter().find(|d| !d.1);
+                    let want = left_of.or(right_of).map(|d| d.0);
+                    assert_eq!(Some(to), want, "{desktops:?}: what was on {from}");
+                }
+            }
         }
     }
 
