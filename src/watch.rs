@@ -816,7 +816,8 @@ fn enter(hwnd: HWND) -> Option<Pair> {
             // SAFETY: plain query.
             let alive = unsafe { IsWindow(hwnd) }.as_bool();
             let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
-            if undo.shell_away {
+            // Only a desktop that may still exist is worth the look.
+            if undo.shell_away && !undo.removed {
                 keep_stray(pair);
             }
             let failed = (!undo.failed.is_empty()).then(|| undo.failed.join("; "));
