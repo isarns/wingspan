@@ -18,6 +18,7 @@
 //! Windows imports and is tested on any host.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The name of wingspan's value under the `Run` key.
 pub const RUN_NAME: &str = "wingspan";
@@ -140,6 +141,39 @@ pub fn replace_because(mine: &str, installed: &Installed) -> Option<String> {
     }
 }
 
+/// One change of start at login at a time: [`OneAtATime::take`] gives the
+/// turn to the change about to be made. The turn belongs to the thread
+/// that makes the change and ends when that thread drops it, however the
+/// thread ends (a panic too), not when a message saying it is done
+/// arrives: a lost message cannot leave every later change refused.
+pub struct OneAtATime(AtomicBool);
+
+/// A turn from [`OneAtATime::take`]; dropping it ends the turn.
+pub struct Turn(&'static AtomicBool);
+
+impl OneAtATime {
+    pub const fn new() -> Self {
+        OneAtATime(AtomicBool::new(false))
+    }
+
+    /// The turn, or `None` while another change has it.
+    pub fn take(&'static self) -> Option<Turn> {
+        (!self.0.swap(true, Ordering::AcqRel)).then_some(Turn(&self.0))
+    }
+}
+
+impl Default for OneAtATime {
+    fn default() -> Self {
+        OneAtATime::new()
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// The numbers of a dotted version (`0.2.10`: 0, 2, 10); `None` unless
 /// every part is a number.
 fn numbers(version: &str) -> Option<Vec<u64>> {
@@ -187,8 +221,8 @@ mod windows_glue {
     use windows::core::HSTRING;
 
     use super::{
-        HANDOVER_ARG, Installed, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME, installed_under,
-        replace_because, run_value, run_value_path, same_path, should_hand_over,
+        HANDOVER_ARG, Installed, OneAtATime, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME,
+        installed_under, replace_because, run_value, run_value_path, same_path, should_hand_over,
     };
     use crate::{log, settings};
 
@@ -233,9 +267,11 @@ mod windows_glue {
     thread_local! {
         /// wingspan's window (see [`set_window`]).
         static WINDOW: Cell<HWND> = Cell::new(HWND::default());
-        /// A change of start at login is being made on its own thread.
-        static CHANGING: Cell<bool> = const { Cell::new(false) };
     }
+
+    /// The change of start at login being made on its own thread, if any
+    /// (see [`change_in_background`]).
+    static CHANGE: OneAtATime = OneAtATime::new();
 
     /// How long a file operation on an exe that a process just stopped
     /// running from is tried again: Windows (its malware scan, say) may
@@ -686,13 +722,17 @@ mod windows_glue {
     /// quick, but Windows may scan the new exe before it lets go of it
     /// (once measured at 13 s in the test VM); meanwhile the event engine
     /// keeps running. One change at a time: a request while one is being
-    /// made is logged and dropped.
+    /// made is logged and dropped. The thread ends its turn itself, before
+    /// it posts, so neither a lost message nor a thread that dies leaves
+    /// later changes refused.
     fn change_in_background(on: bool, request: Request) {
-        if CHANGING.get() {
+        let Some(turn) = CHANGE.take() else {
             log!("start at login: a change is still being made; this one is dropped");
             return;
-        }
+        };
         let target = WINDOW.get().0 as isize;
+        // If there is no thread, the closure is dropped, and the turn ends
+        // with it.
         let spawned = thread::Builder::new()
             .name("start-at-login".to_owned())
             .spawn(move || {
@@ -709,6 +749,8 @@ mod windows_glue {
                         Err(e) => log!("start at login: cannot turn it {}: {e}", word(on)),
                     }
                 }
+                // Done: the answer below may ask for the next change.
+                drop(turn);
                 // SAFETY: posting to wingspan's window; no pointers. Fails
                 // harmlessly if the window is gone.
                 let _ = unsafe {
@@ -720,9 +762,8 @@ mod windows_glue {
                     )
                 };
             });
-        match spawned {
-            Ok(_) => CHANGING.set(true),
-            Err(e) => log!("start at login: no thread to change it: {e}"),
+        if let Err(e) = spawned {
+            log!("start at login: no thread to change it: {e}");
         }
     }
 
@@ -754,7 +795,6 @@ mod windows_glue {
                 true
             }
             WM_AUTOSTART_DONE => {
-                CHANGING.set(false);
                 let now = is_enabled();
                 match Request::decode(wparam.0) {
                     Some(Request::Menu) => settings::change(|s| {
@@ -927,6 +967,29 @@ mod tests {
         assert!(replace_because("0.2.0-dev", &Installed::Missing).is_some());
         assert!(replace_because("0.2.0-dev", &Installed::NoVersion).is_some());
         assert_eq!(replace_because("0.2.0-dev", &version("0.0.1")), None);
+    }
+
+    #[test]
+    fn one_change_at_a_time() {
+        static CHANGE: OneAtATime = OneAtATime::new();
+        let turn = CHANGE.take();
+        assert!(turn.is_some(), "no change runs yet");
+        assert!(CHANGE.take().is_none(), "one runs");
+        drop(turn);
+        let next = CHANGE.take();
+        assert!(next.is_some(), "the one before is done");
+    }
+
+    #[test]
+    fn a_worker_ends_its_turn_even_when_it_panics() {
+        static CHANGE: OneAtATime = OneAtATime::new();
+        let turn = CHANGE.take().expect("no change runs yet");
+        let worker = std::thread::spawn(move || {
+            let _turn = turn;
+            panic!("the change failed badly");
+        });
+        assert!(worker.join().is_err(), "the worker panicked");
+        assert!(CHANGE.take().is_some(), "its turn ended with it");
     }
 
     #[test]
