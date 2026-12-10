@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
-//!         [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
+//!         [--animation off|slide|mac] [--poll-ms <ms>]
+//!         [--pause-in-task-view <secs>] [--list]
 //! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
 //! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
 //! e2e.exe --attach maximize | answer-yes | start-at-login
@@ -15,7 +16,10 @@
 //! `--repeat <n>` runs the chosen scenarios `n` times over, and the lines
 //! then name the round (`PASS <name> [3/300]`). `--poll-ms <ms>` sets how
 //! often the driver looks again while it waits for something (default 10).
-//! The exit code is the number of failures. Run with no arguments at all, as
+//! The exit code is the number of failures. `--animation` sets the
+//! `animation` line of the settings file the driver writes for every
+//! scenario that does not write its own (default `off`, as wingspan's own
+//! default). Run with no arguments at all, as
 //! a plain `cargo test` does, it runs nothing and exits 0; any other run
 //! without a usable `--app` is an error (exit 1).
 //!
@@ -100,6 +104,8 @@ mod checks;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod scenarios_anim;
+#[cfg(windows)]
 mod scenarios_autostart;
 #[cfg(windows)]
 mod scenarios_core;
@@ -132,9 +138,11 @@ mod driver {
     };
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
     use windows::core::{PCWSTR, w};
+    use wingspan::settings::{Animation, Settings};
 
     use crate::checks::*;
     use crate::input::*;
+    use crate::scenarios_anim::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_life::*;
@@ -143,7 +151,7 @@ mod driver {
     use crate::scenarios_tray::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -367,6 +375,19 @@ mod driver {
             "login_start_leaves_opening_windows_alone",
             login_start_leaves_opening_windows_alone,
         ),
+        (
+            "freeze_frame_enter_matches_instant",
+            freeze_frame_enter_matches_instant,
+        ),
+        (
+            "overlay_is_click_through_and_not_in_alt_tab",
+            overlay_is_click_through_and_not_in_alt_tab,
+        ),
+        ("overlay_gone_after_kill", overlay_gone_after_kill),
+        (
+            "thumbnail_failure_goes_instant",
+            thumbnail_failure_goes_instant,
+        ),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -382,6 +403,8 @@ mod driver {
         list: bool,
         repeat: Option<u32>,
         poll: Option<Duration>,
+        /// `--animation`.
+        animation: Option<Animation>,
         /// `--hold-menu`, `--hover-icon` or `--show-exe`.
         show: Option<(Show, Duration)>,
         /// `--submenu`, with `--hold-menu`.
@@ -487,6 +510,19 @@ mod driver {
                         _ => return Err(format!("--repeat needs a count above 0, not {n:?}")),
                     }
                 }
+                "--animation" => {
+                    let word = value(&mut args, "--animation", "off, slide or mac")?;
+                    options.animation = Some(match word.as_str() {
+                        "off" => Animation::Off,
+                        "slide" => Animation::Slide,
+                        "mac" => Animation::Mac,
+                        _ => {
+                            return Err(format!(
+                                "--animation needs off, slide or mac, not {word:?}"
+                            ));
+                        }
+                    });
+                }
                 "--poll-ms" => {
                     let ms = value(&mut args, "--poll-ms", "milliseconds")?;
                     match ms.parse() {
@@ -551,6 +587,7 @@ mod driver {
                 || options.task_view.is_some()
                 || options.repeat.is_some()
                 || options.poll.is_some()
+                || options.animation.is_some()
                 || options.show.is_some()
             {
                 println!("e2e: no --app given");
@@ -577,6 +614,10 @@ mod driver {
         record_panics();
         if let Some(poll) = options.poll {
             set_poll_interval(poll);
+        }
+        if let Some(animation) = options.animation {
+            *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner) = animation;
+            println!("e2e: animation = {animation:?} for scenarios with the driver's settings");
         }
         // What an earlier run left; a file still in use stays, harmlessly.
         let _ = fs::remove_dir_all(scratch());
@@ -954,10 +995,22 @@ mod driver {
         });
     }
 
-    /// The settings file's text that changes nothing: the defaults, as
-    /// wingspan writes them.
+    /// The animation of the driver's settings (`--animation`).
+    static ANIMATION: Mutex<Animation> = Mutex::new(Animation::Off);
+
+    /// The driver's settings: wingspan's defaults, with the animation
+    /// `--animation` chose (by default `off`, wingspan's own default).
+    pub fn defaults() -> Settings {
+        Settings {
+            animation: *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner),
+            ..Settings::default()
+        }
+    }
+
+    /// The settings file's text the driver writes for a scenario that
+    /// does not write its own: [`defaults`], as wingspan writes them.
     pub fn default_settings() -> String {
-        wingspan::settings::render(&wingspan::settings::Settings::default())
+        wingspan::settings::render(&defaults())
     }
 
     /// Starts wingspan.exe with the current scenario's folders, without
@@ -1319,6 +1372,19 @@ mod driver {
             }
             if !self.ended_within(TIMEOUT) {
                 panic!("still running {TIMEOUT:?} after taskkill /f");
+            }
+        }
+
+        /// Ends wingspan as [`App::kill`] does (no clean-up of any kind),
+        /// but at once: `TerminateProcess` on the handle the driver has,
+        /// with no `taskkill` to start first, for a kill timed to a
+        /// moment. Waits for the process to be gone.
+        pub fn terminate(mut self) {
+            if let Err(e) = self.child.kill() {
+                panic!("terminate wingspan: {e}");
+            }
+            if !self.ended_within(TIMEOUT) {
+                panic!("still running {TIMEOUT:?} after TerminateProcess");
             }
         }
 

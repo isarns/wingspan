@@ -469,9 +469,10 @@ fn close_editors(file_name: &str) {
     }
 }
 
-/// The settings as the menu scenarios leave them, from the defaults.
+/// The settings as the menu scenarios leave them, from the driver's
+/// defaults (see [`defaults`]).
 pub fn with(change: impl FnOnce(&mut Settings)) -> Settings {
-    let mut settings = Settings::default();
+    let mut settings = defaults();
     change(&mut settings);
     settings
 }
@@ -514,7 +515,7 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     }
     let placed = menu_is_at(menu, at);
     let (_, shown) = shown_menu(menu)?;
-    menu_shows(&shown, &Settings::default())?;
+    menu_shows(&shown, &defaults())?;
     close_menu(&app)?;
     let placed = placed?;
     ensure!(
@@ -616,7 +617,7 @@ pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     );
     left_alone(&s, &w, 0).map_err(|e| format!("paused from the menu: {e}"))?;
     command(&app, CMD_ENABLED)?;
-    file_says(&app, &Settings::default())?;
+    file_says(&app, &defaults())?;
     let lines = log_lines();
     let paused = lines
         .iter()
@@ -722,7 +723,7 @@ pub fn menu_excludes_recent_app(ctx: &Ctx) -> Result<(), String> {
         "the window did not restore"
     );
     command(&app, CMD_EXCLUDE_FIRST)?;
-    file_says(&app, &Settings::default())?;
+    file_says(&app, &defaults())?;
     logs(&format!("menu: include {OTHER_EXE}"))?;
     still_enters(&s, &x).map_err(|e| format!("included again from the menu: {e}"))?;
     finish(&s)
@@ -739,7 +740,7 @@ pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
     close_editors("wingspan.log");
     fs::remove_file(app.settings_file()).map_err(|e| format!("delete the settings file: {e}"))?;
     command(&app, CMD_EDIT_EXCLUDED)?;
-    file_says(&app, &Settings::default())?;
+    file_says(&app, &defaults())?;
     let settings_editor = editor_shows("settings.ini")?;
     logs(&format!("menu: opened {}", app.settings_file().display()))?;
     command(&app, CMD_OPEN_LOG)?;

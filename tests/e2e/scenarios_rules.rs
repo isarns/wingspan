@@ -12,6 +12,7 @@ use wingspan::watch::RESTORE_SETTLE;
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::scenarios_anim::anim_lines;
 use crate::scenarios_core::*;
 use crate::scenarios_switches::*;
 use crate::windows::*;
@@ -147,7 +148,8 @@ pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
 
 /// Rule 5: a tracked window goes fullscreen as a browser does (F11:
 /// restored, no caption, exactly the monitor, so no longer maximized) and
-/// back (maximized again): it never leaves its own desktop; restored
+/// back (maximized again): it never leaves its own desktop, and no
+/// animation shows (no `anim:` line after the enter's); restored
 /// afterwards, it goes home.
 pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -161,6 +163,7 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     );
     maximize_by_api(&w);
     let own = entered(&w, s.home, &s.desktops)?;
+    let animated = anim_lines();
     w.press_f11();
     ensure!(
         wait_until(TIMEOUT, || w.is_fullscreen() && !w.is_maximized()),
@@ -177,6 +180,7 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     );
     holds(OBSERVE, || still_tracked(&s, &w, own))
         .map_err(|e| format!("back from fullscreen: {e}"))?;
+    no_new_animation(&animated).map_err(|e| format!("to fullscreen and back: {e}"))?;
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
     finish(&s)
@@ -186,8 +190,9 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
 /// 30 ms later (two `ShowWindow` calls on its own thread, see
 /// [`TestWindow::restore_and_maximize`]), within [`RESTORE_SETTLE`]:
 /// wingspan does not act on that restore. No leave line, the desktops
-/// unchanged and the window on its own desktop for [`OBSERVE`]; restored
-/// for good afterwards, it goes home.
+/// unchanged and the window on its own desktop for [`OBSERVE`], and no
+/// animation shows (no `anim:` line after the enter's); restored for good
+/// afterwards, it goes home.
 ///
 /// The set-up needs the window restored for less than [`RESTORE_SETTLE`],
 /// which a stalling guest can stretch: then it is tried again with a new
@@ -195,13 +200,14 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
 pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (w, own, timing) = set_up_tries(&s, || {
+    let (w, own, timing, animated) = set_up_tries(&s, || {
         let w = TestWindow::open("e2e restore and maximize");
         maximize_by_api(&w);
         let own = entered(&w, s.home, &s.desktops)?;
+        let animated = anim_lines();
         let timing = w.restore_and_maximize();
         if timing.restored < RESTORE_SETTLE && w.is_maximized() {
-            return Ok(Ok((w, own, timing)));
+            return Ok(Ok((w, own, timing, animated)));
         }
         let why = format!(
             "restored for {} ms (want under {} ms; both steps {} ms), maximized {}",
@@ -215,6 +221,7 @@ pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String
     })?;
     holds(OBSERVE, || still_tracked(&s, &w, own))
         .map_err(|e| format!("after the restore and maximize: {e}"))?;
+    no_new_animation(&animated).map_err(|e| format!("after the restore and maximize: {e}"))?;
     note(format!(
         "restored for {} ms, both steps {} ms",
         timing.restored.as_millis(),
@@ -223,6 +230,15 @@ pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
     finish(&s)
+}
+
+/// No `anim:` line was logged since `before` were (with `animation = mac`
+/// any animation logs one).
+fn no_new_animation(before: &[String]) -> Result<(), String> {
+    let now = anim_lines();
+    let new = &now[before.len().min(now.len())..];
+    ensure!(new.is_empty(), "an animation was shown: {new:?}");
+    Ok(())
 }
 
 /// A window that is not tracked goes fullscreen, and Windows reports it
@@ -904,10 +920,11 @@ fn switches_to(to: GUID) -> Vec<String> {
 }
 
 /// The `animation` setting chooses how wingspan switches, and a change
-/// applies without a restart: with no settings file (`off`) the enter and
-/// the leave switch instantly without trying the slide; with `animation =
-/// slide` both slide; with `animation = mac` (not built yet) both are
-/// instant again. Home is the only desktop, so the own desktop is made
+/// applies without a restart: with the driver's settings (`off` unless
+/// `--animation` says otherwise) the enter and the leave switch instantly
+/// without trying the slide; with `animation = slide` both slide; with
+/// `animation = mac` both are instant again (the enter under a
+/// freeze-frame). Home is the only desktop, so the own desktop is made
 /// right next to it, where the slide reaches it.
 pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
@@ -924,7 +941,7 @@ pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
         (Some("animation = slide\n"), "slide"),
         (Some("animation = mac\n"), "instant"),
     ] {
-        let what = settings.map_or("no settings file", str::trim);
+        let what = settings.map_or("the driver's settings", str::trim);
         if let Some(text) = settings {
             app.write_settings(text)?;
         }
