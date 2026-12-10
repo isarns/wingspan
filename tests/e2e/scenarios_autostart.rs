@@ -28,8 +28,8 @@ use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::autostart::{
     self, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME, run_value, run_value_path, same_path,
 };
-use wingspan::settings::Settings;
-use wingspan::tray::CMD_START_AT_LOGIN;
+use wingspan::settings::{RELOAD_EVERY, Settings};
+use wingspan::tray::{CMD_CHECK_UPDATES_AUTO, CMD_START_AT_LOGIN};
 
 use crate::checks::*;
 use crate::driver::*;
@@ -537,6 +537,92 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
     file_says(&app, &at_login(false))?;
     logs("menu: start_at_login=false")?;
     tick_shows(&app, &at_login(false)).map_err(|e| format!("off: {e}"))?;
+    app.quit();
+    finish(&s)
+}
+
+/// A hand edit of `start_at_login` that a change from the menu takes
+/// before the reload does (the command comes right after the edit, well
+/// within the reload's settle of two to four seconds): the `Run` value
+/// follows the edit all the same, and the menu's change is kept. The edit
+/// says on: after the settle the value starts the installed copy, which is
+/// made (the exe's bytes). It says off: the value is gone, and so is the
+/// installed copy (wingspan does not run from it). The same wingspan runs
+/// throughout (no hand-over).
+pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let installed = installed()?;
+    let file = app.settings_file().to_owned();
+    let pid = app.pid();
+    ensure!(
+        autostart::registered().is_none() && !installed.exists(),
+        "set-up: a Run value or an installed copy is there"
+    );
+    let mut notes = Vec::new();
+    for on in [true, false] {
+        let word = if on { "on" } else { "off" };
+        // The edit leaves `check_for_updates` as the menu left it; the
+        // menu's command then turns it the other way.
+        let edited = with(|x| {
+            x.start_at_login = on;
+            x.check_for_updates = on;
+        });
+        let menu = format!("menu: check_for_updates={}", !on);
+        let menus_before = count(&menu);
+        let wrote = Instant::now();
+        fs::write(&file, wingspan::settings::render(&edited))
+            .map_err(|e| format!("{word}: edit the settings file: {e}"))?;
+        command(&app, CMD_CHECK_UPDATES_AUTO)?;
+        wait_for(TIMEOUT, || {
+            ensure!(count(&menu) > menus_before, "no log line {menu:?}");
+            Ok(())
+        })
+        .map_err(|e| format!("{word}: {e}"))?;
+        let handled = wrote.elapsed();
+        // The reload reads a changed file at its second look that finds it
+        // unchanged: never sooner than RELOAD_EVERY after the edit.
+        ensure!(
+            handled < RELOAD_EVERY,
+            "{word}: set-up: the menu's change was seen {} ms after the edit, so the reload may have taken the edit first",
+            handled.as_millis()
+        );
+        thread::sleep(
+            (RELOAD_EVERY * 2 + Duration::from_millis(500)).saturating_sub(wrote.elapsed()),
+        );
+        let want = with(|x| {
+            x.start_at_login = on;
+            x.check_for_updates = !on;
+        });
+        file_says(&app, &want).map_err(|e| format!("{word}: {e}"))?;
+        if on {
+            run_value_is(Some(&wanted(&installed))).map_err(|e| format!("{word}: {e}"))?;
+            same_bytes(&installed, &ctx.app).map_err(|e| format!("{word}: {e}"))?;
+        } else {
+            run_value_is(None).map_err(|e| format!("{word}: {e}"))?;
+            ensure!(
+                wait_until(TIMEOUT, || !installed.exists()),
+                "{word}: the installed copy is still there"
+            );
+        }
+        // The line the change made for the file writes last, just before
+        // its thread is done (so the next round's change is not refused).
+        let followed = wait_for(TIMEOUT, || {
+            lines_starting(&format!("start at login: the settings file says {word}"))
+                .pop()
+                .ok_or_else(|| format!("{word}: no line saying the settings file says {word}"))
+        })?;
+        ensure!(
+            app.is_running() && app.pid() == pid,
+            "{word}: the wingspan started is no longer running"
+        );
+        notes.push(format!(
+            "{word}: menu's change seen {} ms after the edit; {followed}",
+            handled.as_millis()
+        ));
+    }
+    note(notes.join("; "));
     app.quit();
     finish(&s)
 }
