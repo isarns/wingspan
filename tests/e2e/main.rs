@@ -340,6 +340,10 @@ mod driver {
         ("first_run_quit_while_asking", first_run_quit_while_asking),
         ("menu_toggles_start_at_login", menu_toggles_start_at_login),
         (
+            "hand_edit_of_start_at_login_moves_run_value",
+            hand_edit_of_start_at_login_moves_run_value,
+        ),
+        (
             "autostart_points_at_installed_copy",
             autostart_points_at_installed_copy,
         ),

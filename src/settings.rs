@@ -525,6 +525,13 @@ impl Reload {
         &self.settings
     }
 
+    /// Whether [`Reload::start`] read a file (an empty one too): not when
+    /// there was none, or it could not be read (then its settings are the
+    /// defaults, which no file said).
+    pub fn read_a_file(&self) -> bool {
+        self.settle.read.is_some()
+    }
+
     /// A change of the file that the looks have not taken yet (a hand edit
     /// saved less than two looks ago): read now, as [`Reload::poll`] would
     /// at its next look, before wingspan changes the settings itself, so
@@ -560,12 +567,30 @@ thread_local! {
     static RELOAD: std::cell::RefCell<Option<Reload>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Reads the settings file, logs the settings in force and the file's
-/// warnings, and starts looking at the file every [`RELOAD_EVERY`].
-/// `window` is a window of this thread whose procedure passes `WM_TIMER`
-/// for [`RELOAD_TIMER`] on to [`on_timer`]. Returns the settings.
+/// Settings read from the file put in force: handed to `watch`, and the
+/// `Run` value made to follow `start_at_login` (see
+/// `autostart::follow_file`, which changes nothing when it matches
+/// already). Every way settings are taken from the file comes through
+/// here: the reload's looks ([`on_timer`]), the read when wingspan turns
+/// ready ([`start_reload`]) or when the tray needs the settings before
+/// that, and a hand edit that a change made in wingspan takes first
+/// ([`change`]). So a hand edit of `start_at_login` always moves the `Run`
+/// value. Applying them moves no window: they only change what the next
+/// decision sees.
 #[cfg(windows)]
-pub fn start_reload(window: windows::Win32::Foundation::HWND) -> Settings {
+fn apply_from_file(settings: &Settings) {
+    crate::watch::set_settings(settings);
+    crate::autostart::follow_file(settings.start_at_login);
+}
+
+/// Reads the settings file, logs the settings in force and the file's
+/// warnings, puts the settings in force (through [`apply_from_file`] when
+/// a file said them; the defaults with no file only go to `watch`) and
+/// starts looking at the file every [`RELOAD_EVERY`]. `window` is a window
+/// of this thread whose procedure passes `WM_TIMER` for [`RELOAD_TIMER`]
+/// on to [`on_timer`].
+#[cfg(windows)]
+pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
     let (reload, settings, warnings) = Reload::start(path());
@@ -573,6 +598,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) -> Settings {
     for warning in warnings {
         log!("settings: {warning}");
     }
+    let from_file = reload.read_a_file();
     RELOAD.set(Some(reload));
     let ms = RELOAD_EVERY.as_millis() as u32;
     // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives
@@ -583,55 +609,86 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) -> Settings {
             windows::core::Error::from_win32()
         );
     }
-    settings
+    if from_file {
+        apply_from_file(&settings);
+    } else {
+        crate::watch::set_settings(&settings);
+    }
 }
 
 /// `WM_TIMER` for [`RELOAD_TIMER`]: looks at the file and, when it changed
-/// and was taken, hands the new settings to `watch`, and makes the `Run`
-/// value follow `start_at_login` (see `autostart::follow_file`). Applying
-/// them moves no window: they only change what the next decision sees.
+/// and was taken, puts the new settings in force (see
+/// [`apply_from_file`]).
 #[cfg(windows)]
 pub fn on_timer() {
     let changed = RELOAD.with_borrow_mut(|reload| reload.as_mut().and_then(Reload::poll));
     if let Some(settings) = changed {
-        crate::watch::set_settings(&settings);
-        crate::autostart::follow_file(settings.start_at_login);
+        apply_from_file(&settings);
     }
 }
 
 // ------------------------------------------------------ the tray's side
 
-/// The reload, or, before [`start_reload`] ran (wingspan is idle, see
-/// `watch::start`), one made now from the file as it is, without a timer:
-/// the tray menu shows and changes the settings in the file even then.
-/// [`start_reload`] replaces it later, reading the file again.
+/// Runs `with` on the reload. Before [`start_reload`] ran (wingspan is
+/// idle, see `watch::start`), one is made first from the file as it is,
+/// without a timer, so the tray menu shows and changes the settings in the
+/// file even then ([`start_reload`] replaces it later, reading the file
+/// again). Returns what `with` returned, and the settings of a reload just
+/// made from a file, which the caller puts in force (see
+/// [`apply_from_file`]) once the reload is no longer borrowed.
 #[cfg(windows)]
-fn reload(slot: &mut Option<Reload>) -> &mut Reload {
-    slot.get_or_insert_with(|| Reload::start(path()).0)
+fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) {
+    RELOAD.with_borrow_mut(|slot| {
+        let mut made = None;
+        let reload = slot.get_or_insert_with(|| {
+            let (reload, settings, _) = Reload::start(path());
+            if reload.read_a_file() {
+                made = Some(settings);
+            }
+            reload
+        });
+        (with(reload), made)
+    })
 }
 
 /// The settings in force, for the tray menu.
 #[cfg(windows)]
 pub fn in_force() -> Settings {
-    RELOAD.with_borrow_mut(|slot| reload(slot).settings().clone())
+    let (settings, made) = with_reload(|reload| reload.settings().clone());
+    if let Some(made) = made {
+        apply_from_file(&made);
+    }
+    settings
 }
 
-/// A change from the tray menu, applied at once: `change` is made to the
-/// settings in force (after a hand edit of the file not taken yet, see
-/// [`Reload::take_pending`]), they are handed to `watch`, and then saved
-/// (see [`Reload::save`]): `settings saved: …`, or why the file could not
-/// be written (the change is in force all the same).
+/// A change made in wingspan (the tray menu, the first-run answer),
+/// applied at once: `change` is made to the settings in force, they are
+/// put in force and then saved (see [`Reload::save`]): `settings saved:
+/// …`, or why the file could not be written (the change is in force all
+/// the same).
+///
+/// A hand edit of the file that the looks have not taken yet is taken
+/// first (see [`Reload::take_pending`]), so the change is made on top of
+/// it; the settings then came from the file in part and are put in force
+/// as any settings read from it are (see [`apply_from_file`]): a hand edit
+/// of `start_at_login` moves the `Run` value here too. A `change` that
+/// sets `start_at_login` itself makes the `Run` value follow it on its
+/// own (see `autostart`); following the file then changes nothing, or is
+/// refused while that change is being made.
 #[cfg(windows)]
 pub fn change(change: impl FnOnce(&mut Settings)) {
-    let settings = RELOAD.with_borrow_mut(|slot| {
-        let reload = reload(slot);
-        reload.take_pending();
+    let ((settings, edited), made) = with_reload(|reload| {
+        let edited = reload.take_pending().is_some();
         let mut settings = reload.settings().clone();
         change(&mut settings);
-        settings
+        (settings, edited)
     });
-    crate::watch::set_settings(&settings);
-    match RELOAD.with_borrow_mut(|slot| reload(slot).save(&settings)) {
+    if edited || made.is_some() {
+        apply_from_file(&settings);
+    } else {
+        crate::watch::set_settings(&settings);
+    }
+    match with_reload(|reload| reload.save(&settings)).0 {
         Ok(()) => log!("settings saved: {}", settings.describe()),
         Err(e) => log!("settings not saved: {e}; the change applies until wingspan quits"),
     }
@@ -1073,6 +1130,26 @@ mod tests {
         assert_eq!(reload.take_pending(), None);
         assert_eq!(reload.poll(), None);
         assert_eq!(reload.poll(), None);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_reload_knows_whether_a_file_said_its_settings() {
+        let folder = scratch("read-a-file");
+        let path = path_under(&folder);
+        let (reload, _, _) = Reload::start(path.clone());
+        assert!(!reload.read_a_file(), "no file");
+        fs::create_dir_all(&path).unwrap();
+        let (reload, _, _) = Reload::start(path.clone());
+        assert!(!reload.read_a_file(), "a file that cannot be read");
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        let (reload, _, _) = Reload::start(path.clone());
+        assert!(reload.read_a_file(), "an empty file says the defaults");
+        save_to(&path, &changed()).unwrap();
+        let (reload, settings, _) = Reload::start(path.clone());
+        assert!(reload.read_a_file());
+        assert_eq!(settings, changed());
         fs::remove_dir_all(&folder).unwrap();
     }
 

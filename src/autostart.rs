@@ -563,9 +563,11 @@ mod windows_glue {
         }
     }
 
-    /// A hand edit of the settings file was read, saying start at login is
-    /// `want`: the registry is made to match it, on a thread of its own
-    /// (see [`change_in_background`]), with one log line.
+    /// Settings read from the file (a hand edit, or the file read when
+    /// wingspan turns ready: see `settings::apply_from_file`) say start at
+    /// login is `want`: unless the registry matches already, it is made to
+    /// match, on a thread of its own (see [`change_in_background`]), with
+    /// one log line.
     pub fn follow_file(want: bool) {
         if file_differs(want) {
             change_in_background(want, Request::File);
@@ -772,10 +774,10 @@ mod windows_glue {
     /// ([`WM_AUTOSTART_DONE`]). Returns whether the message was one of
     /// these (then it is handled).
     ///
-    /// The answer: the settings file is written at once with what the
-    /// user chose, so the question never comes again; then start at login
-    /// is turned on (yes) or, if a `Run` value is there, off (no), in the
-    /// background. Once a yes is done, the file follows the registry (if
+    /// The answer: start at login is turned on (yes) or, if a `Run` value
+    /// is there, off (no), in the background, and the settings file is
+    /// written at once with what the user chose, so the question never
+    /// comes again. Once a yes is done, the file follows the registry (if
     /// turning it on failed), and wingspan hands over to the installed
     /// copy: it quits as `Quit` does (rule 8) once that copy started.
     pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
@@ -786,12 +788,15 @@ mod windows_glue {
                     "first run: start at login? {}",
                     if yes { "yes" } else { "no" }
                 );
-                settings::change(|s| s.start_at_login = yes);
+                // The answer's own change first: if writing the file takes
+                // a hand edit with it (see `settings::change`), the `Run`
+                // value is already on its way to what the file will say.
                 if yes {
                     change_in_background(true, Request::FirstRunYes);
                 } else if registered().is_some() {
                     change_in_background(false, Request::FirstRunNo);
                 }
+                settings::change(|s| s.start_at_login = yes);
                 true
             }
             WM_AUTOSTART_DONE => {
