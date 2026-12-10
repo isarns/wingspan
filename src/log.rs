@@ -38,8 +38,19 @@ pub fn path_in(temp: &Path) -> PathBuf {
 /// Clears the log and installs the panic hook. Call once, first thing.
 /// If the file cannot be opened, logging is silently off.
 pub fn init() {
+    start(open_cleared(&path()));
+}
+
+/// [`init`], but the log goes on after what is in it: for the copy a
+/// hand-over started (see `autostart`), so the log keeps the lines of the
+/// copy that handed over. Its times count from this start again.
+pub fn init_appending() {
+    start(open_appending(&path()));
+}
+
+fn start(file: io::Result<File>) {
     START.get_or_init(Instant::now);
-    if let Ok(file) = open_cleared(&path()) {
+    if let Ok(file) = file {
         let _ = FILE.set(file);
     }
     std::panic::set_hook(Box::new(|info| {
@@ -69,7 +80,12 @@ pub fn line(msg: &str) {
 /// written from several threads land whole and in order.
 fn open_cleared(path: &Path) -> io::Result<File> {
     File::create(path)?;
-    OpenOptions::new().append(true).open(path)
+    open_appending(path)
+}
+
+/// Opens (or creates) the file for appending.
+fn open_appending(path: &Path) -> io::Result<File> {
+    OpenOptions::new().append(true).create(true).open(path)
 }
 
 /// One line as it appears in the file.
@@ -97,5 +113,22 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(text, "      5 wingspan 0.0.0 started\n12345678 quit\n");
+    }
+
+    #[test]
+    fn appending_keeps_what_is_there() {
+        let path =
+            std::env::temp_dir().join(format!("wingspan-test-append-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        append(&open_appending(&path).unwrap(), 7, "hand-over: started").unwrap();
+        append(&open_appending(&path).unwrap(), 3, "wingspan 0.0.0 started").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(
+            text,
+            "      7 hand-over: started\n      3 wingspan 0.0.0 started\n"
+        );
     }
 }

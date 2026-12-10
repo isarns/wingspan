@@ -16,30 +16,46 @@ fn main() -> std::process::ExitCode {
 }
 
 /// Everything up to the last log line; returns the exit code.
+///
+/// Arguments (only wingspan itself passes them): `--login`, from the `Run`
+/// value (wingspan starts because the user signed in), and `--handover`,
+/// from a copy that handed over to the installed one (see `autostart`).
 #[cfg(windows)]
 fn run() -> u32 {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::HiDpi::{
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         GetThreadDpiAwarenessContext,
     };
-    use windows::core::w;
+    use wingspan::autostart::{self, HANDOVER_ARG, HANDOVER_WAIT, LOGIN_ARG};
     use wingspan::{log, tray, watch};
 
-    // One copy only (PRD section 6). The handle stays open until the process
-    // ends. Any failure, typically access denied to a copy running as
-    // administrator, also means another copy exists. Checked before the log
-    // is opened, so a second copy leaves the first one's log alone.
-    // SAFETY: plain call with a static name.
-    let mutex = unsafe { CreateMutexW(None, false, w!(r"Local\wingspan-single-instance")) };
-    // SAFETY: reads this thread's last error, set by the call above.
-    if mutex.is_err() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let login = args.iter().any(|arg| arg == LOGIN_ARG);
+    let handed_over = args.iter().any(|arg| arg == HANDOVER_ARG);
+
+    // One copy only (PRD section 6), checked before the log is opened, so
+    // a second copy leaves the first one's log alone. The copy a hand-over
+    // started waits for the one that started it to end.
+    if !single_instance(handed_over.then_some(HANDOVER_WAIT)) {
+        if handed_over {
+            log::init_appending();
+            log!(
+                "hand-over: another wingspan still runs after {} s; this copy exits",
+                HANDOVER_WAIT.as_secs()
+            );
+        }
         return 0;
     }
 
-    log::init();
+    if handed_over {
+        log::init_appending();
+    } else {
+        log::init();
+    }
     log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
+    if login {
+        log!("at sign-in: the windows open now may still be opening");
+    }
     // Real pixels: the exe's manifest makes wingspan per-monitor DPI aware
     // before its first instruction. Without it (an exe built with no
     // resources), on a display scaled to 125 % or 150 % Windows would hand
@@ -55,11 +71,17 @@ fn run() -> u32 {
     if !aware.as_bool() {
         log!("dpi: not per-monitor aware (no manifest?); rectangles may be scaled");
     }
+    // Start at login: the registry follows the settings file; a copy that
+    // is not the installed one hands over to it and ends here.
+    if autostart::at_start(handed_over) {
+        log!("quit");
+        return 0;
+    }
     // The start (rule 7), or idle until the desktop API answers (PRD
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
     // stock Windows): see `watch::start`. Then the tray icon.
     let code = match window::run(|window| {
-        watch::start(window);
+        watch::start(window, login);
         tray::install(window);
     }) {
         Ok(()) => 0,
@@ -73,6 +95,42 @@ fn run() -> u32 {
     watch::stop();
     log!("quit");
     code
+}
+
+/// Takes the single-instance mutex; false if another wingspan has it. With
+/// `wait`, tries again for that long first (the copy that started this one
+/// is ending).
+///
+/// The handle stays open until the process ends. Any failure, typically
+/// access denied to a copy running as administrator, also means another
+/// copy exists.
+#[cfg(windows)]
+fn single_instance(wait: Option<std::time::Duration>) -> bool {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::w;
+
+    let give_up = Instant::now() + wait.unwrap_or_default();
+    loop {
+        // SAFETY: plain call with a static name.
+        let mutex = unsafe { CreateMutexW(None, false, w!(r"Local\wingspan-single-instance")) };
+        // SAFETY: reads this thread's last error, set by the call above.
+        let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        match mutex {
+            Ok(_) if !exists => return true,
+            // Let go of it, so it goes once the other copy ends.
+            // SAFETY: the handle just opened.
+            Ok(handle) => unsafe {
+                let _ = CloseHandle(handle);
+            },
+            Err(_) => {}
+        }
+        if Instant::now() >= give_up {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(not(windows))]
@@ -159,8 +217,10 @@ mod window {
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // The tray icon's clicks, the menu's commands, a new taskbar, the
-        // icon's retry timer.
-        if wingspan::tray::handle(hwnd, msg, wparam, lparam) {
+        // icon's retry timer; the first-run question's answer.
+        if wingspan::tray::handle(hwnd, msg, wparam, lparam)
+            || wingspan::autostart::handle(hwnd, msg, wparam)
+        {
             return LRESULT(0);
         }
         match msg {
