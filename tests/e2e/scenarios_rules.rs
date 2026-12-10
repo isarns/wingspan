@@ -475,7 +475,9 @@ const GRACE_MARGIN: Duration = Duration::from_millis(200);
 /// How long after it began to show the window maximized is what the
 /// helper itself measured (see [`TestWindow::maximized_after`]); a guest
 /// that stalls past the grace misses the set-up, which is then tried again
-/// with a new window (see [`set_up_tries`]).
+/// with a new window (see [`set_up_tries`]). A window that maximized
+/// within the grace but is not in the foreground is tried again only if
+/// wingspan did not enter it.
 pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -506,10 +508,19 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
                 OPEN_GRACE.as_millis()
             )
         } else if foreground() != w.hwnd() {
-            format!(
-                "the window is not in the foreground (foreground: {})",
-                foreground_text()
-            )
+            let held = foreground_text();
+            // Within the grace, an enter is wingspan's failure, not the
+            // guest's: its switch would have taken the foreground. Its
+            // line comes just after the switch, so it is waited for.
+            let id = log_id(&w);
+            if wait_until(OBSERVE, || !logged("enter", &id).is_empty()) {
+                return Err(format!(
+                    "wingspan entered the window that maximized {} ms after it began to show (the foreground then: {held}): {:?}",
+                    after.as_millis(),
+                    logged("enter", &id)
+                ));
+            }
+            format!("the window is not in the foreground (foreground: {held})")
         } else {
             return Ok(Ok((w, after)));
         };
