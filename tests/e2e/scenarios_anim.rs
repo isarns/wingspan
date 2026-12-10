@@ -148,6 +148,29 @@ fn has_taskbar_button(window: HWND) -> bool {
             || (!owned && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0))
 }
 
+/// How long after a window's death the overlay may still draw anything:
+/// the watchdog's bound, which counts from the freeze (asked for before
+/// the death, or nothing of the window came up), and a little for its
+/// timer, whose `WM_TIMER` comes a tick or so late.
+const DRAWS_NOTHING_WITHIN: Duration = WATCHDOG.saturating_add(Duration::from_millis(100));
+
+/// Whether the overlay draws nothing now, taken from what the user sees:
+/// it is hidden, or wingspan's watchdog took its thumbnail down (an
+/// `anim: watchdog` line in the log from line `since` on). The overlay has
+/// no content of its own: without its thumbnail nothing of it shows.
+///
+/// `IsWindowVisible` alone is not the check: when the animation thread
+/// hangs in a DWM call (seen on a CPU-starved guest), the engine's
+/// watchdog unregisters the thumbnail at once, but the hide is queued to
+/// that thread (`ShowWindowAsync`, the release), so the overlay reads as
+/// visible, drawing nothing, until the thread wakes.
+fn draws_nothing(overlay: HWND, since: usize) -> bool {
+    !visible(overlay)
+        || log_lines()
+            .get(since..)
+            .is_some_and(|new| new.iter().any(|l| l.starts_with("anim: watchdog")))
+}
+
 /// Polls `cond` without sleeping until it holds (true) or `timeout`
 /// passes (false): for something that lasts only a few compositor frames.
 fn spin_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -607,7 +630,9 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
 /// maximizing it) with `animation = mac`, and before that windows that
 /// destroy themselves on their own thread µs after their maximize, the
 /// nearest the driver gets to the thumbnail's registration. After each:
-/// the overlay is down within [`WATCHDOG`] of the window's end, the
+/// the overlay draws nothing within [`DRAWS_NOTHING_WITHIN`] of the
+/// window's end (hidden, or its thumbnail taken down by the watchdog: see
+/// [`draws_nothing`] for why visibility alone is not the check), the
 /// desktops are as at the start, at most one `anim: failed` line names the
 /// window, never together with `anim: shown` unless it says the freeze was
 /// late, and an enter that went through is followed by its leave. At least
@@ -646,6 +671,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
             ),
         };
         let id = log_id(&w);
+        let since = log_lines().len();
         match death {
             Death::Own(us) => {
                 w.maximize_then_destroy(Duration::from_micros(us));
@@ -662,10 +688,15 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         w.close();
         let died = Instant::now();
         ensure!(
-            wait_until(WATCHDOG, || !visible(overlay)),
-            "{what}: the overlay is still up {WATCHDOG:?} after the window died"
+            wait_until(DRAWS_NOTHING_WITHIN, || draws_nothing(overlay, since)),
+            "{what}: the overlay still draws {DRAWS_NOTHING_WITHIN:?} after the window died"
         );
         let down_ms = died.elapsed().as_millis();
+        let down = if visible(overlay) {
+            "drawing nothing (watchdog)"
+        } else {
+            "overlay down"
+        };
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("{what}: {e}"))?;
         let about = anim_about(&id);
         let failed: Vec<&String> = about
@@ -703,7 +734,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
             (None, true) => "shown",
             (None, false) => "not entered",
         };
-        outcomes.push(format!("{what}: {outcome} (overlay down {down_ms} ms)"));
+        outcomes.push(format!("{what}: {outcome} ({down} {down_ms} ms)"));
     }
     note(outcomes.join("; "));
     ensure!(
