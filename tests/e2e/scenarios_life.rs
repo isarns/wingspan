@@ -150,7 +150,56 @@ fn start_shell() -> Result<Duration, String> {
             .map_err(|e| format!("start explorer.exe: {e}"))?;
     }
     wait_for(SHELL_TIMEOUT, shell_back)?;
+    let back = started.elapsed();
+    let settled = shell_settled()?;
+    note(format!(
+        "Explorer back in {} ms, settled {} ms after that",
+        back.as_millis(),
+        settled.as_millis()
+    ));
     Ok(started.elapsed())
+}
+
+/// Waits until Explorer has settled after a start: its taskbar answers
+/// `WM_NULL` within 100 ms and the desktop API answers within 100 ms, 30
+/// times in a row (100 ms apart), within 120 s. Returns how long that took.
+/// Measured in a busy guest: Explorer answers desktop calls slowly for a
+/// while after its taskbar is back, and announces `TaskbarCreated` 28 to
+/// 31 s after it starts; a scenario that went on at once ran into its own
+/// limits, not into wingspan.
+fn shell_settled() -> Result<Duration, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
+    };
+    use windows::core::{PCWSTR, w};
+    let began = Instant::now();
+    let mut fast = 0;
+    while began.elapsed() < Duration::from_secs(120) {
+        let call = Instant::now();
+        let api = winvd::get_desktop_count().is_ok() && call.elapsed() < Duration::from_millis(100);
+        // SAFETY: plain calls; a missing taskbar just fails.
+        let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            .ok()
+            // SAFETY: a message with no pointers, with a timeout.
+            .is_some_and(|tray| unsafe {
+                SendMessageTimeoutW(
+                    tray,
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    100,
+                    None,
+                )
+                .0 != 0
+            });
+        fast = if api && taskbar { fast + 1 } else { 0 };
+        if fast >= 30 {
+            return Ok(began.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("Explorer did not settle within 120 s".into())
 }
 
 /// Explorer is all back: its taskbar shows, the desktop API answers, and it
