@@ -60,9 +60,7 @@ fn run() -> u32 {
     // stock Windows): see `watch::start`. Then the tray icon.
     let code = match window::run(|window| {
         watch::start(window);
-        if let Err(e) = tray::install(window) {
-            log!("tray: not installed: {e}; trying again when the taskbar comes back");
-        }
+        tray::install(window);
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -160,7 +158,8 @@ mod window {
     }
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        // The tray icon's clicks, the menu's commands, a new taskbar.
+        // The tray icon's clicks, the menu's commands, a new taskbar, the
+        // icon's retry timer.
         if wingspan::tray::handle(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }

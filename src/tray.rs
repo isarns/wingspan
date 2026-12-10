@@ -20,11 +20,13 @@
 //!
 //! Nothing here can break the core behaviour: every call that fails is
 //! logged and skipped. An icon that cannot be added (no taskbar yet, or
-//! Explorer restarting) is added again when Explorer announces a new
-//! taskbar (`TaskbarCreated`).
+//! Explorer restarting, or too busy to answer in time, as right after
+//! sign-in) is tried again every [`RETRY_EVERY`] for about a minute, and
+//! when Explorer announces a new taskbar (`TaskbarCreated`).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
     HINSTANCE, HWND, LPARAM, POINT, SetLastError, WIN32_ERROR, WPARAM,
@@ -40,11 +42,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuRadioItem, CreatePopupMenu, DestroyIcon,
-    DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, LoadIconW,
-    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
-    PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SW_SHOWNORMAL, SetForegroundWindow,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, KillTimer,
+    LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SW_SHOWNORMAL,
+    SetForegroundWindow, SetTimer, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -73,6 +76,18 @@ pub const CMD_QUIT: u16 = 108;
 /// `CMD_EXCLUDE_FIRST + n` ticks or unticks the n-th app (from 0) of the
 /// `Excluded apps` menu (see `settings::excluded_menu`).
 pub const CMD_EXCLUDE_FIRST: u16 = 200;
+
+/// The id of the timer that tries again to add an icon that could not be
+/// added (the others on wingspan's window: 1 and 3 are `watch`'s, 2 the
+/// settings reload's).
+pub const RETRY_TIMER: usize = 4;
+
+/// How often an icon that could not be added is tried again.
+pub const RETRY_EVERY: Duration = Duration::from_secs(5);
+
+/// How many times it is tried again on the timer (about a minute's worth)
+/// before only `TaskbarCreated` brings it back.
+pub const RETRIES: u32 = 12;
 
 /// What the tooltip says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +127,8 @@ struct Tray {
     state: Option<TrayState>,
     /// The menu is open.
     menu_open: bool,
+    /// Tries left on [`RETRY_TIMER`] while it runs (`None`: it does not).
+    retries_left: Option<u32>,
 }
 
 thread_local! {
@@ -119,9 +136,10 @@ thread_local! {
 }
 
 /// Adds the icon for `window`, wingspan's window on this thread, whose
-/// procedure passes its messages to [`handle`] first. On failure (typically
-/// no taskbar yet) the icon is added when Explorer announces its taskbar.
-pub fn install(window: HWND) -> Result<(), String> {
+/// procedure passes its messages to [`handle`] first. On failure (no
+/// taskbar yet, or Explorer too busy) that is logged, and the icon is
+/// tried again (see [`not_added`]).
+pub fn install(window: HWND) {
     // SAFETY: a static, NUL-terminated name.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     if taskbar_created == 0 {
@@ -146,12 +164,75 @@ pub fn install(window: HWND) -> Result<(), String> {
             log!("tray: cannot let message {message:#x} through: {e}");
         }
     }
-    add()
+    if let Err(e) = add() {
+        not_added(&e);
+    }
+}
+
+/// The icon could not be added: logs why, and tries again every
+/// [`RETRY_EVERY`], at most [`RETRIES`] times, without a line per try
+/// (Windows documents that adding an icon can time out while the shell is
+/// busy, as right after sign-in, and then no `TaskbarCreated` follows); and
+/// again when Explorer announces a new taskbar.
+fn not_added(error: &str) {
+    log!(
+        "tray: not installed: {error}; trying again every {} s for a minute, and when the taskbar comes back",
+        RETRY_EVERY.as_secs()
+    );
+    let window = TRAY.with_borrow(|t| t.window);
+    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives
+    // through its message loop (and [`handle`]).
+    let set = unsafe { SetTimer(window, RETRY_TIMER, RETRY_EVERY.as_millis() as u32, None) } != 0;
+    if !set {
+        log!(
+            "tray: no timer to try again: {}; only when the taskbar comes back",
+            windows::core::Error::from_win32()
+        );
+    }
+    TRAY.with_borrow_mut(|t| t.retries_left = set.then_some(RETRIES));
+}
+
+/// Stops trying again on the timer, if it runs.
+fn stop_retry() {
+    let (window, running) = TRAY.with_borrow_mut(|t| (t.window, t.retries_left.take().is_some()));
+    if running {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, RETRY_TIMER) };
+    }
+}
+
+/// [`RETRY_TIMER`]: tries to add the icon again; stops once it is there,
+/// or after the last try (one line then). A `WM_TIMER` still on its way
+/// after the timer stopped does nothing.
+fn on_retry_timer() {
+    let left = TRAY.with_borrow_mut(|t| {
+        let left = t.retries_left.as_mut()?;
+        *left = left.saturating_sub(1);
+        Some(*left)
+    });
+    let Some(left) = left else {
+        return;
+    };
+    if TRAY.with_borrow(|t| t.installed) {
+        stop_retry();
+        return;
+    }
+    match add() {
+        Ok(()) => stop_retry(),
+        Err(e) if left == 0 => {
+            stop_retry();
+            log!(
+                "tray: still not installed after a minute: {e}; trying again when the taskbar comes back"
+            );
+        }
+        Err(_) => {}
+    }
 }
 
 /// Removes the icon, if it is there. For the end: wingspan quits, or the
 /// session ends.
 pub fn remove() {
+    stop_retry();
     let (window, installed, picture) =
         TRAY.with_borrow_mut(|t| (t.window, std::mem::take(&mut t.installed), t.picture.take()));
     // SAFETY: the data outlives the call.
@@ -195,11 +276,16 @@ pub fn set_state(state: TrayState) {
 }
 
 /// The tray's messages to wingspan's window: clicks on the icon
-/// ([`WM_TRAY`]), the menu's commands (`WM_COMMAND`) and a new taskbar.
-/// Returns whether the message was the tray's (then it is handled).
+/// ([`WM_TRAY`]), the menu's commands (`WM_COMMAND`), a new taskbar, and
+/// [`RETRY_TIMER`]. Returns whether the message was the tray's (then it is
+/// handled).
 pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     if msg == WM_TRAY {
         clicked(window, wparam, lparam);
+        return true;
+    }
+    if msg == WM_TIMER && wparam.0 == RETRY_TIMER {
+        on_retry_timer();
         return true;
     }
     if msg == WM_COMMAND {
@@ -211,12 +297,33 @@ pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     let taskbar_created = TRAY.with_borrow(|t| t.taskbar_created);
     if taskbar_created != 0 && msg == taskbar_created {
-        if let Err(e) = add() {
-            log!("tray: not installed: {e}; trying again when the taskbar comes back");
+        // A retry may have added the icon to this taskbar already (it was
+        // starting); after an Explorer restart the new one knows nothing
+        // of it.
+        if TRAY.with_borrow(|t| t.installed) && still_there() {
+            return true;
+        }
+        match add() {
+            Ok(()) => stop_retry(),
+            Err(e) => not_added(&e),
         }
         return true;
     }
     false
+}
+
+/// Whether Explorer knows the icon now: changing it (to the tooltip it
+/// has) works only then.
+fn still_there() -> bool {
+    let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
+    let mut data = icon_data(window);
+    data.uFlags = NIF_TIP | NIF_SHOWTIP;
+    copy_text(
+        &mut data.szTip,
+        state.unwrap_or(TrayState::Running).tooltip(),
+    );
+    // SAFETY: the data outlives the call.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
 }
 
 /// Adds the icon (taking out one this window may still have there first)
