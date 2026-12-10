@@ -933,9 +933,14 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let quit = (shown.len() - 1) as u32;
     chord(&[VK_UP]);
     wait_for(TIMEOUT, || {
-        // SAFETY: plain query on a menu handle; a stale one answers 0.
+        // SAFETY: plain query on a menu handle. For a menu or item that no
+        // longer exists it answers u32::MAX (-1), which has every bit set,
+        // MF_HILITE's too: that is never "selected".
         let state = unsafe { GetMenuState(handle, quit, MF_BYPOSITION) };
-        ensure!(state & MF_HILITE.0 != 0, "Up does not select Quit");
+        ensure!(
+            state != u32::MAX && state & MF_HILITE.0 != 0,
+            "Up does not select Quit"
+        );
         Ok(())
     })?;
     let pid = app.pid();
