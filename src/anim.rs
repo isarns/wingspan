@@ -506,8 +506,9 @@ impl Overlay {
 
     /// Freeze `seq`'s freeze-frame (or an older one) down: two compositor
     /// frames (none if `at_once`), then hidden and unregistered; logs
-    /// `anim: hidden` if one was up. A newer one stays up: the release is
-    /// not for it.
+    /// `anim: hidden` if this took it down (not if the engine's watchdog
+    /// did first: one take-down, one line). A newer one stays up: the
+    /// release is not for it.
     fn release(&mut self, seq: u64, at_once: bool) {
         let Some((up, shown)) = self.shown else {
             self.hide();
@@ -521,38 +522,45 @@ impl Overlay {
             let _ = unsafe { DwmFlush() };
             let _ = unsafe { DwmFlush() };
         }
-        self.hide();
-        log!("anim: hidden hwnd={shown:#x} us={}", log::micros());
+        if self.hide() {
+            log!("anim: hidden hwnd={shown:#x} us={}", log::micros());
+        }
     }
 
     /// The guard: a freeze-frame still up [`WATCHDOG`] after it went up is
     /// taken down from here, released or not. The engine's watchdog cannot
     /// do that while the engine is still busy with the enter (stuck in a
-    /// desktop call, say): this one can. Logs `anim: watchdog`.
+    /// desktop call, say): this one can. Logs `anim: watchdog` if this took
+    /// it down (not if the engine's watchdog did first).
     fn expire(&mut self) {
         let Some((_, shown)) = self.shown else {
             self.hide();
             return;
         };
-        self.hide();
-        log!(
-            "anim: watchdog hwnd={shown:#x} us={}: still up {} ms after it went up; taken down",
-            log::micros(),
-            WATCHDOG.as_millis()
-        );
+        if self.hide() {
+            log!(
+                "anim: watchdog hwnd={shown:#x} us={}: still up {} ms after it went up; taken down",
+                log::micros(),
+                WATCHDOG.as_millis()
+            );
+        }
     }
 
-    /// Hidden at once, the thumbnail unregistered.
-    fn hide(&mut self) {
+    /// Hidden at once, the thumbnail unregistered. Returns whether this
+    /// took the thumbnail down (`false`: none was registered, or the
+    /// engine's watchdog took it first).
+    fn hide(&mut self) -> bool {
         self.shown = None;
         // SAFETY: the overlay, on its own thread; a thumbnail taken out of
         // the shared slot is unregistered once.
         unsafe {
             let _ = KillTimer(self.window, GUARD_TIMER);
             let _ = ShowWindow(self.window, SW_HIDE);
-            if let Some(thumbnail) = lock(&self.thumbnail).take() {
+            let taken = lock(&self.thumbnail).take();
+            if let Some(thumbnail) = taken {
                 let _ = DwmUnregisterThumbnail(thumbnail.handle);
             }
+            taken.is_some()
         }
     }
 }
