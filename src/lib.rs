@@ -3,6 +3,7 @@ pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
 pub mod log;
+pub mod motion;
 pub mod settings;
 pub mod switches;
 #[cfg(windows)]
