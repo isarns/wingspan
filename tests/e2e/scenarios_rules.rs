@@ -465,6 +465,32 @@ pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
 /// finds a new window a little after wingspan does.
 const GRACE_MARGIN: Duration = Duration::from_millis(200);
 
+/// A `--maximize-after-ms` helper's window had the foreground but was not
+/// maximized [`TIMEOUT`] later. Seen twice in M3's runs (once in each
+/// scenario that uses such a helper), never in 10 rounds of either. The
+/// helper's code gives no cause: it maximizes 100 ms, or 2.5 s, after it
+/// first has the foreground. A guest that stalls for seconds would do it
+/// (the driver's wait wakes up past its end and looks once more, before
+/// the helper has run its overdue step). So it is a set-up miss, worth a
+/// new window: returns why, with what the helper said.
+/// Unless wingspan logged an enter for the window: it enters only a
+/// maximized window, so the window was maximized and is no longer, which
+/// is never retried away (an error).
+fn not_maximized(w: &TestWindow) -> Result<String, String> {
+    let (held, visible, said) = (foreground_text(), w.is_visible(), w.maximized_after());
+    let enters = logged("enter", &log_id(w));
+    ensure!(
+        enters.is_empty(),
+        "wingspan entered the window, which is not maximized {TIMEOUT:?} after it had the foreground (foreground now: {held}): {enters:?}"
+    );
+    let said = said.map_or("not yet".to_owned(), |after| {
+        format!("{} ms after it began to show", after.as_millis())
+    });
+    Ok(format!(
+        "the window did not maximize itself {TIMEOUT:?} after it had the foreground (foreground now: {held}; the window visible: {visible}; the helper says it maximized: {said})"
+    ))
+}
+
 /// A window shows itself and maximizes itself a moment later while it is
 /// the foreground window (an app the user just started, putting back the
 /// state it remembered: it takes the foreground as it shows and maximizes
@@ -475,9 +501,10 @@ const GRACE_MARGIN: Duration = Duration::from_millis(200);
 /// How long after it began to show the window maximized is what the
 /// helper itself measured (see [`TestWindow::maximized_after`]); a guest
 /// that stalls past the grace misses the set-up, which is then tried again
-/// with a new window (see [`set_up_tries`]). A window that maximized
-/// within the grace but is not in the foreground is tried again only if
-/// wingspan did not enter it.
+/// with a new window (see [`set_up_tries`]), and so does a helper that does
+/// not maximize itself in time (see [`not_maximized`]). A window that
+/// maximized within the grace but is not in the foreground is tried again
+/// only if wingspan did not enter it.
 pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -491,13 +518,13 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
                 ..Helper::default()
             },
         );
-        ensure!(
-            wait_until(TIMEOUT, || w.is_maximized()
-                && w.maximized_after().is_some()),
-            "set-up: the window did not maximize itself (maximized {}, foreground: {})",
-            w.is_maximized(),
-            foreground_text()
-        );
+        if !wait_until(TIMEOUT, || {
+            w.is_maximized() && w.maximized_after().is_some()
+        }) {
+            let why = not_maximized(&w)?;
+            drop(w);
+            return Ok(Err(why));
+        }
         let after = w
             .maximized_after()
             .unwrap_or_else(|| w.appeared().elapsed());
@@ -538,25 +565,28 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
 
 /// The same window maximizing itself 2.5 s after it first has the
 /// foreground, well after wingspan's grace: that counts as a maximize by
-/// hand, and it enters.
+/// hand, and it enters. A helper that does not maximize itself in time is
+/// a set-up miss, tried again with a new window (see [`not_maximized`]).
 pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open_helper(
-        "e2e maximize later",
-        &Helper {
-            flags: &["--maximize-after-ms", "2500"],
-            no_wait: true,
-            takes_foreground: true,
-            ..Helper::default()
-        },
-    );
-    ensure!(
-        wait_until(TIMEOUT, || w.is_maximized()),
-        "set-up: the window did not maximize itself {TIMEOUT:?} after it had the foreground (foreground now: {}, the window visible: {})",
-        foreground_text(),
-        w.is_visible()
-    );
+    let w = set_up_tries(&s, || {
+        let w = TestWindow::open_helper(
+            "e2e maximize later",
+            &Helper {
+                flags: &["--maximize-after-ms", "2500"],
+                no_wait: true,
+                takes_foreground: true,
+                ..Helper::default()
+            },
+        );
+        if wait_until(TIMEOUT, || w.is_maximized()) {
+            return Ok(Ok(w));
+        }
+        let why = not_maximized(&w)?;
+        drop(w);
+        Ok(Err(why))
+    })?;
     let after = w.appeared().elapsed();
     ensure!(
         after > OPEN_GRACE,
