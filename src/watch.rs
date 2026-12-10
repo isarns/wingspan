@@ -21,8 +21,8 @@
 //! pass right of home, a moment after the last enter; the look waits for
 //! the desktop API while wingspan is idle, and for Explorer to be back
 //! after it was away (see [`PROBE_EVERY`]); the animation's watchdog takes
-//! a freeze-frame down that is still up a second after it went up (see
-//! [`anim::WATCHDOG`]). The settings file's reload is the fourth, in
+//! a freeze-frame down that is still up a second after it was asked for
+//! (see [`anim::WATCHDOG`]). The settings file's reload is the fourth, in
 //! `settings`.
 //!
 //! With `animation = mac`, an enter puts a freeze-frame of the window up
@@ -229,6 +229,9 @@ struct State {
     animator_failed: bool,
     /// The animation's watchdog timer is running.
     watchdog_set: bool,
+    /// When the newest freeze-frame was asked for: the watchdog guards it,
+    /// and any older one still up (see [`on_watchdog_timer`]).
+    newest_freeze: Option<Instant>,
 }
 
 thread_local! {
@@ -501,12 +504,25 @@ pub fn stop() {
     }
 }
 
-/// (Re)starts the animation's watchdog: it fires [`anim::WATCHDOG`] from
-/// now, whatever was set before.
+/// The animation's watchdog guards a freeze-frame being asked for now: its
+/// timer fires [`anim::WATCHDOG`] from now, unless it runs already (for an
+/// older freeze-frame, which comes first; it looks again for this one).
 fn start_watchdog() {
+    let set = STATE.with_borrow_mut(|s| {
+        s.newest_freeze = Some(Instant::now());
+        s.watchdog_set
+    });
+    if !set {
+        set_watchdog(anim::WATCHDOG);
+    }
+}
+
+/// (Re)sets the animation's watchdog timer to fire `after` from now
+/// (never early: rounded up to the next ms).
+fn set_watchdog(after: Duration) {
     let window = STATE.with_borrow(|s| s.timer_window);
-    let ms = anim::WATCHDOG.as_millis() as u32;
-    // SAFETY: as in `start_reorder_timer`.
+    let ms = u32::try_from(after.as_micros().div_ceil(1000)).unwrap_or(u32::MAX);
+    // SAFETY: as in `start_reorder_timer`; a timer with this id is replaced.
     let set = unsafe { SetTimer(window, WATCHDOG_TIMER, ms, None) } != 0;
     if !set {
         log!(
@@ -527,16 +543,33 @@ fn stop_watchdog() {
     }
 }
 
-/// The animation's watchdog fired: a freeze-frame still up is taken down
-/// (see [`Animator::watchdog`]). The enter that put it up finished the
-/// instant way already: it ran to its end while the freeze-frame was up.
+/// The animation's watchdog fired: a freeze-frame still up
+/// [`anim::WATCHDOG`] after it was asked for is taken down (see
+/// [`Animator::watchdog`]); the enter that put it up finished the instant
+/// way already, as it ran to its end while the freeze-frame was up. The
+/// timer is set again for a younger freeze-frame up, or one that may still
+/// come up, and stops once nothing is left to guard.
+///
+/// It is tied to the freeze-frames, not to the timer: a fire that was
+/// already due for an earlier freeze when the next one started (or one
+/// that comes after the timer was stopped: `KillTimer` does not take back
+/// a `WM_TIMER` already posted) never takes a younger freeze-frame down,
+/// nor logs anything. It is not stopped by the release: a release waits
+/// two compositor frames on the animation thread, which can hang there,
+/// and then only this watchdog takes the freeze-frame down.
 fn on_watchdog_timer() {
-    if !STATE.with_borrow(|s| s.watchdog_set) {
+    let (set, animator, newest) =
+        STATE.with_borrow(|s| (s.watchdog_set, s.animator.clone(), s.newest_freeze));
+    if !set {
         return;
     }
-    stop_watchdog();
-    if let Some(animator) = STATE.with_borrow(|s| s.animator.clone()) {
-        animator.watchdog();
+    let again = match (animator, newest) {
+        (Some(animator), Some(newest)) => animator.watchdog(newest),
+        _ => None,
+    };
+    match again {
+        Some(left) => set_watchdog(left),
+        None => stop_watchdog(),
     }
 }
 
