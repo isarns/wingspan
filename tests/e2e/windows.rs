@@ -28,9 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
     GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
     GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP,
-    IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetForegroundWindow,
     SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX,
@@ -462,6 +462,22 @@ impl TestWindow {
         }
     }
 
+    /// The window's own thread maximizes it (as a program does) and
+    /// destroys it `after` that (waited with [`spin_for`]), the moment
+    /// this posted message comes up in its queue. Does not wait.
+    pub fn maximize_then_destroy(&self, after: Duration) {
+        let us = usize::try_from(after.as_micros()).unwrap_or(usize::MAX);
+        // SAFETY: posting to a window of this test.
+        unsafe { PostMessageW(self.hwnd, MAXIMIZE_THEN_DESTROY, WPARAM(us), LPARAM(0)) }
+            .unwrap_or_else(|e| panic!("maximize then destroy {:?}: {e}", self.title));
+    }
+
+    /// Whether the window still exists.
+    pub fn exists(&self) -> bool {
+        // SAFETY: plain query.
+        unsafe { IsWindow(self.hwnd) }.as_bool()
+    }
+
     /// F11, as a user presses it: a `--fullscreen-toggle` helper switches
     /// between fullscreen and back.
     pub fn press_f11(&self) {
@@ -832,6 +848,9 @@ const SELF_ACTIVATE_EVERY: Duration = Duration::from_millis(50);
 /// steps took, in µs, in the high 32 bits, and how long it was restored,
 /// in µs, in the low 32 bits.
 const RESTORE_AND_MAXIMIZE: u32 = WM_APP + 1;
+/// Posted to a test window: its thread maximizes it and destroys it
+/// `wParam` µs later (see [`TestWindow::maximize_then_destroy`]).
+const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
 
 /// What [`TestWindow::restore_and_maximize`] measured on the window's own
 /// thread.
@@ -1191,6 +1210,15 @@ extern "system" fn test_window_proc(
                 .min(0xFFFF_FFFF)
         };
         return LRESULT(((us(took) << 32) | us(restored)) as isize);
+    }
+    if msg == MAXIMIZE_THEN_DESTROY {
+        // SAFETY: calls on this thread's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            spin_for(Duration::from_micros(wparam.0 as u64));
+            let _ = DestroyWindow(hwnd);
+        }
+        return LRESULT(0);
     }
     if msg == WM_TIMER {
         // SAFETY: timers of this window, set on its own thread.
