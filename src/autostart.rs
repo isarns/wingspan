@@ -114,6 +114,32 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
         .is_some_and(std::cmp::Ordering::is_gt)
 }
 
+/// What is at the installed copy's place, as [`replace_because`] sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installed {
+    /// No file.
+    Missing,
+    /// A file without version information (not a wingspan, or a broken one).
+    NoVersion,
+    /// A file whose `FileVersion` says this.
+    Version(String),
+}
+
+/// Whether a wingspan of version `mine` is copied over what is at the
+/// installed copy's place, and why (for the log): when it is missing, has
+/// no version, or has an older one (one that cannot be read counts as
+/// older, see [`is_newer`]). `None` when it is the same version or newer:
+/// an installed copy is never replaced by an older one.
+pub fn replace_because(mine: &str, installed: &Installed) -> Option<String> {
+    match installed {
+        Installed::Missing => Some("it is missing".to_owned()),
+        Installed::NoVersion => Some("it has no version".to_owned()),
+        Installed::Version(theirs) => {
+            is_newer(mine, theirs).then(|| format!("it is version {theirs}"))
+        }
+    }
+}
+
 /// The numbers of a dotted version (`0.2.10`: 0, 2, 10); `None` unless
 /// every part is a number.
 fn numbers(version: &str) -> Option<Vec<u64>> {
@@ -161,10 +187,13 @@ mod windows_glue {
     use windows::core::HSTRING;
 
     use super::{
-        HANDOVER_ARG, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME, installed_under, is_newer,
-        run_value, run_value_path, same_path, should_hand_over,
+        HANDOVER_ARG, Installed, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME, installed_under,
+        replace_because, run_value, run_value_path, same_path, should_hand_over,
     };
     use crate::{log, settings};
+
+    /// This wingspan's version.
+    const MINE: &str = env!("CARGO_PKG_VERSION");
 
     /// The first-run question's answer, posted to wingspan's window by the
     /// thread that asks it: `wParam` 1 for yes, 0 for no (see [`handle`]).
@@ -317,16 +346,59 @@ mod windows_glue {
             .is_some_and(|path| same_path(path, &installed))
     }
 
-    /// Turns start at login on: copies the running exe to the installed
-    /// copy (unless it runs from there already), then writes the `Run`
-    /// value. On failure nothing is registered.
+    /// Turns start at login on: puts the running exe in place of the
+    /// installed copy unless it runs from there already or that copy is
+    /// as new or newer (see [`place`]), then writes the `Run` value. On
+    /// failure nothing is registered.
     pub fn enable() -> Result<(), String> {
         let installed = installed_path();
         let current = current_exe()?;
-        if !same_path(&text(&current), &text(&installed)) {
-            install_copy(&current, &installed)?;
+        if !same_path(&text(&current), &text(&installed))
+            && let Placed::Kept(theirs) = place(&current, &installed)?
+        {
+            log!(
+                "installed copy: kept {} (version {theirs}, not older than {MINE})",
+                installed.display()
+            );
         }
         set_run_value(&run_value(&text(&installed)))
+    }
+
+    /// What is at the installed copy's place now.
+    fn installed_state(installed: &Path) -> Installed {
+        if !installed.exists() {
+            return Installed::Missing;
+        }
+        match crate::desktops::version_string(&text(installed), "FileVersion") {
+            Some(version) => Installed::Version(version),
+            None => Installed::NoVersion,
+        }
+    }
+
+    /// What [`place`] did.
+    enum Placed {
+        /// This copy was put in place; why (see [`replace_because`]).
+        Copied(String),
+        /// The installed copy, of this version, is as new or newer: it stays.
+        Kept(String),
+    }
+
+    /// Puts this copy (`current`) in place of the installed copy (see
+    /// [`install_copy`]) if that is missing, has no version or is older;
+    /// otherwise keeps it: an installed copy is never replaced by an older
+    /// one. The error says what failed and why the copy was wanted.
+    fn place(current: &Path, installed: &Path) -> Result<Placed, String> {
+        let there = installed_state(installed);
+        let Some(why) = replace_because(MINE, &there) else {
+            // Only a copy with a version is ever kept.
+            let theirs = match there {
+                Installed::Version(theirs) => theirs,
+                Installed::Missing | Installed::NoVersion => String::new(),
+            };
+            return Ok(Placed::Kept(theirs));
+        };
+        install_copy(current, installed).map_err(|e| format!("{e} ({why})"))?;
+        Ok(Placed::Copied(why))
     }
 
     /// Turns start at login off: deletes the `Run` value, and the installed
@@ -505,40 +577,27 @@ mod windows_glue {
 
     /// Hands over from this copy (`current`) to the installed copy: copies
     /// itself over it if this version is newer or it is missing (or has no
-    /// readable version), then starts it with [`HANDOVER_ARG`]. Returns
-    /// true if it started; then this copy must end, so the new one gets
-    /// the single-instance mutex. Otherwise this copy carries on.
+    /// readable version, see [`place`]), then starts it with
+    /// [`HANDOVER_ARG`]. Returns true if it started; then this copy must
+    /// end, so the new one gets the single-instance mutex. Otherwise this
+    /// copy carries on.
     fn hand_over(current: &Path, installed: &Path) -> bool {
-        let mine = env!("CARGO_PKG_VERSION");
-        let theirs = installed
-            .exists()
-            .then(|| crate::desktops::version_string(&text(installed), "FileVersion"));
-        let replace = match &theirs {
-            None => Some("it is missing".to_owned()),
-            Some(None) => Some("it has no version".to_owned()),
-            Some(Some(version)) => {
-                is_newer(mine, version).then(|| format!("it is version {version}"))
-            }
-        };
-        match replace {
-            Some(why) => {
-                if let Err(e) = install_copy(current, installed) {
-                    log!(
-                        "hand-over: cannot put version {mine} in place ({why}): {e}; carrying on from {}",
-                        current.display()
-                    );
-                    return false;
-                }
-                log!(
-                    "hand-over: copied version {mine} over {} ({why})",
-                    installed.display()
-                );
-            }
-            None => log!(
-                "hand-over: kept {} (version {}, not older than {mine})",
-                installed.display(),
-                theirs.flatten().unwrap_or_default()
+        match place(current, installed) {
+            Ok(Placed::Copied(why)) => log!(
+                "hand-over: copied version {MINE} over {} ({why})",
+                installed.display()
             ),
+            Ok(Placed::Kept(theirs)) => log!(
+                "hand-over: kept {} (version {theirs}, not older than {MINE})",
+                installed.display()
+            ),
+            Err(e) => {
+                log!(
+                    "hand-over: cannot put version {MINE} in place: {e}; carrying on from {}",
+                    current.display()
+                );
+                return false;
+            }
         }
         let started = Command::new(installed)
             .arg(HANDOVER_ARG)
@@ -836,6 +895,38 @@ mod tests {
             assert!(!is_newer(unreadable, "0.0.1"), "{unreadable:?}");
             assert!(!is_newer(unreadable, "stub"), "{unreadable:?}");
         }
+    }
+
+    #[test]
+    fn installed_copy_is_replaced_only_by_a_newer_one() {
+        let version = |v: &str| Installed::Version(v.to_owned());
+        assert_eq!(
+            replace_because("0.2.0", &Installed::Missing).as_deref(),
+            Some("it is missing")
+        );
+        assert_eq!(
+            replace_because("0.2.0", &Installed::NoVersion).as_deref(),
+            Some("it has no version")
+        );
+        assert_eq!(
+            replace_because("0.2.0", &version("0.1.9")).as_deref(),
+            Some("it is version 0.1.9")
+        );
+        // A version that cannot be read counts as older.
+        assert_eq!(
+            replace_because("0.2.0", &version("stub")).as_deref(),
+            Some("it is version stub")
+        );
+        // The same version, or a newer one, is kept.
+        assert_eq!(replace_because("0.2.0", &version("0.2.0")), None);
+        assert_eq!(replace_because("0.2.0", &version("0.2")), None);
+        assert_eq!(replace_because("0.2.0", &version("0.10.0")), None);
+        assert_eq!(replace_because("0.2.0", &version("1.0.0")), None);
+        // A copy whose own version cannot be read replaces only a copy
+        // that is missing or has none.
+        assert!(replace_because("0.2.0-dev", &Installed::Missing).is_some());
+        assert!(replace_because("0.2.0-dev", &Installed::NoVersion).is_some());
+        assert_eq!(replace_because("0.2.0-dev", &version("0.0.1")), None);
     }
 
     #[test]
