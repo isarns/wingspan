@@ -13,14 +13,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GA_ROOT, GetAncestor, GetDlgItem, GetWindowRect, GetWindowTextW, IDCANCEL, IDNO,
-    IDYES, IsWindow, IsWindowVisible, PostMessageW, WM_COMMAND, WindowFromPoint,
+    BM_GETSTATE, FindWindowExW, GA_ROOT, GetAncestor, GetCursorPos, GetDlgItem, GetWindowRect,
+    GetWindowTextW, IDCANCEL, IDNO, IDYES, IsWindow, IsWindowVisible, PostMessageW,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, WM_COMMAND, WM_NULL, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::autostart::{
@@ -37,6 +39,9 @@ use crate::scenarios_life::*;
 use crate::scenarios_rules::*;
 use crate::scenarios_tray::*;
 use crate::windows::*;
+
+/// Folders that stand for the user's downloads, made so far.
+static DOWNLOADS: AtomicU32 = AtomicU32::new(0);
 
 /// How long the driver watches for a first-run question that must not
 /// come (the question comes right after `ready:`).
@@ -96,9 +101,11 @@ fn set_run_value(value: &str) -> Result<(), String> {
     .map_err(|e| format!("set-up: write the Run value: {e}"))
 }
 
-/// Waits for the `Run` value to be `want` (`None`: no value).
+/// Waits for the `Run` value to be `want` (`None`: no value). wingspan
+/// copies the exe before it writes the value, which can wait for Windows
+/// to scan the new file: hence the hand-over's generous limit.
 fn run_value_is(want: Option<&str>) -> Result<(), String> {
-    wait_for(TIMEOUT, || {
+    wait_for(HANDOVER_TIMEOUT, || {
         let now = autostart::registered();
         ensure!(
             now.as_deref() == want,
@@ -231,6 +238,10 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
 
 /// Answers the question as a user does: clicks its `Yes` (`yes`) or `No`
 /// button, which must be on screen and uncovered; waits for it to close.
+/// The click waits until the question's thread runs its message loop. If
+/// the question is still open [`TIMEOUT`] later, what the screen looked
+/// like is noted and the button clicked once more (a note says so): a
+/// second click that is needed is a finding, not a pass to overlook.
 fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     let (id, name) = if yes {
         (IDYES.0, "Yes")
@@ -238,10 +249,25 @@ fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
         (IDNO.0, "No")
     };
     let pressed = button(dialog, id).ok_or_else(|| format!("no {name} button"))?;
-    let mut rect = RECT::default();
-    // SAFETY: plain query; `rect` outlives it.
-    unsafe { GetWindowRect(pressed, &mut rect) }.map_err(|e| format!("where {name} is: {e}"))?;
-    let at = middle(&rect);
+    ensure!(
+        wait_until(TIMEOUT, || {
+            // SAFETY: a message with no pointers, with a timeout.
+            unsafe {
+                SendMessageTimeoutW(
+                    dialog,
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    None,
+                )
+            }
+            .0 != 0
+        }),
+        "the question does not answer messages"
+    );
+    let at = middle(&rect_of(pressed)?);
     // SAFETY: plain queries.
     let on_top = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) };
     ensure!(
@@ -249,13 +275,48 @@ fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
         "the {name} button is covered by {}",
         describe(on_top)
     );
+    // SAFETY: plain query; a stale handle answers false.
+    let closed = || !unsafe { IsWindow(dialog) }.as_bool();
+    let clicked = Instant::now();
+    click_at(at);
+    if wait_until(TIMEOUT, closed) {
+        let took = clicked.elapsed();
+        if took > Duration::from_secs(1) {
+            note(format!(
+                "the question closed {} ms after the click on {name}",
+                took.as_millis()
+            ));
+        }
+        return Ok(());
+    }
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` outlives the call.
+    let _ = unsafe { GetCursorPos(&mut cursor) };
+    // SAFETY: a message with no pointers.
+    let state = unsafe { SendMessageW(pressed, BM_GETSTATE, WPARAM(0), LPARAM(0)) }.0;
+    note(format!(
+        "a click on {name} at ({}, {}) did nothing within {TIMEOUT:?}: foreground {}, cursor at ({}, {}), button state {state:#x}, question at {:?}; clicking again",
+        at.x,
+        at.y,
+        foreground_text(),
+        cursor.x,
+        cursor.y,
+        rect_of(dialog).map(|r| (r.left, r.top, r.right, r.bottom))
+    ));
     click_at(at);
     ensure!(
-        // SAFETY: plain query; a stale handle answers false.
-        wait_until(TIMEOUT, || !unsafe { IsWindow(dialog) }.as_bool()),
-        "the question is still open after a click on {name}"
+        wait_until(TIMEOUT, closed),
+        "the question is still open after two clicks on {name}"
     );
     Ok(())
+}
+
+/// Where a window is on screen.
+fn rect_of(window: HWND) -> Result<RECT, String> {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    unsafe { GetWindowRect(window, &mut rect) }.map_err(|e| format!("where {window:?} is: {e}"))?;
+    Ok(rect)
 }
 
 /// The settings as the defaults, but start at login `on`.
@@ -488,8 +549,10 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
 pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
-    let downloads = scratch().join(format!("downloads-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&downloads);
+    let downloads = scratch().join(format!(
+        "downloads-{}",
+        DOWNLOADS.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::create_dir_all(&downloads).map_err(|e| format!("set-up: {e}"))?;
     let download = downloads.join("wingspan.exe");
     fs::copy(&ctx.app, &download).map_err(|e| format!("set-up: copy the exe: {e}"))?;
@@ -498,7 +561,11 @@ pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     command(&app, CMD_START_AT_LOGIN)?;
     run_value_is(Some(&wanted(&installed)))?;
     app.quit();
-    fs::remove_dir_all(&downloads).map_err(|e| format!("clean the downloads: {e}"))?;
+    // Windows may hold an exe for a moment after its process ended (seen
+    // in the test VM: access denied right after the quit).
+    wait_for(TIMEOUT, || {
+        fs::remove_dir_all(&downloads).map_err(|e| format!("clean the downloads: {e}"))
+    })?;
 
     let value = autostart::registered().ok_or("the Run value is gone")?;
     let exe = run_value_path(&value)

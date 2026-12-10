@@ -959,6 +959,11 @@ mod driver {
     /// `wingspan::settings::Reload`), plus time for the emulated exe.
     pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(8);
 
+    /// How long a wingspan may take to hand over to the installed copy and
+    /// end: copying the exe there can wait for Windows to scan the new
+    /// file (seen in the test VM: 13 s under load).
+    pub const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// A wingspan the driver did not start itself: the installed copy that
     /// a wingspan it started handed over to (see [`App::follow_handover`]).
     /// Killed on drop unless it already ended.
@@ -1048,7 +1053,9 @@ mod driver {
         }
 
         /// Starts wingspan with `args` in the folders the scenario made
-        /// last (see [`fresh_folders`]); does not wait for anything.
+        /// last (see [`fresh_folders`]); does not wait for anything. The
+        /// log of a wingspan that ran there before is deleted first, so a
+        /// `ready:` line in it is never taken for the new one's.
         pub fn launch_here(path: &Path, args: &[&str]) -> App {
             let appdata = FOLDERS
                 .lock()
@@ -1056,6 +1063,14 @@ mod driver {
                 .as_ref()
                 .map(|f| f.appdata.clone())
                 .unwrap_or_else(|| panic!("start: no folders made for wingspan"));
+            if let Some(log) = app_log() {
+                match fs::remove_file(&log) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        panic!("start: delete the old log {}: {e}", log.display())
+                    }
+                    _ => {}
+                }
+            }
             let child =
                 launch_args(path, args).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
             App {
@@ -1102,9 +1117,9 @@ mod driver {
         /// started <path> (pid <n>)`), to log `ready:`. From then on this
         /// stands for that copy. Returns the log's `hand-over:` lines.
         pub fn follow_handover(&mut self) -> Result<Vec<String>, String> {
-            let status = wait_for_exit(&mut self.child, READY_TIMEOUT).ok_or_else(|| {
+            let status = wait_for_exit(&mut self.child, HANDOVER_TIMEOUT).ok_or_else(|| {
                 format!(
-                    "the wingspan started still runs {READY_TIMEOUT:?} later: no hand-over; log: {:?}",
+                    "the wingspan started still runs {HANDOVER_TIMEOUT:?} later: no hand-over; log: {:?}",
                     log_lines()
                 )
             })?;
