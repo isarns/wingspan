@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
-//!         [--animation off|slide|mac] [--poll-ms <ms>]
+//!         [--animation off|slide|mac] [--fresh-explorer] [--poll-ms <ms>]
 //!         [--pause-in-task-view <secs>] [--list]
 //! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
 //! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
@@ -19,7 +19,13 @@
 //! The exit code is the number of failures. `--animation` sets the
 //! `animation` line of the settings file the driver writes for every
 //! scenario that does not write its own (default `off`, as wingspan's own
-//! default). Run with no arguments at all, as
+//! default). `--fresh-explorer` restarts Explorer before every scenario
+//! and waits until it has settled (as the scenarios that restart it do),
+//! so each starts on a calm Explorer: in the test VM, which has no GPU,
+//! a shown overlay leaves Explorer burning CPU on every later desktop
+//! change until it restarts (M4 Task 1, F6; not seen on a real PC). Off
+//! by default; each restart costs about half a minute. Run with no
+//! arguments at all, as
 //! a plain `cargo test` does, it runs nothing and exits 0; any other run
 //! without a usable `--app` is an error (exit 1).
 //!
@@ -151,7 +157,7 @@ mod driver {
     use crate::scenarios_tray::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -405,6 +411,8 @@ mod driver {
         poll: Option<Duration>,
         /// `--animation`.
         animation: Option<Animation>,
+        /// `--fresh-explorer`: restart Explorer before every scenario.
+        fresh_explorer: bool,
         /// `--hold-menu`, `--hover-icon` or `--show-exe`.
         show: Option<(Show, Duration)>,
         /// `--submenu`, with `--hold-menu`.
@@ -465,6 +473,7 @@ mod driver {
                     }
                 }
                 "--list" => options.list = true,
+                "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu" | "--hover-icon" | "--show-exe") => {
                     let what = match flag {
                         "--hold-menu" => Show::Menu,
@@ -588,6 +597,7 @@ mod driver {
                 || options.repeat.is_some()
                 || options.poll.is_some()
                 || options.animation.is_some()
+                || options.fresh_explorer
                 || options.show.is_some()
             {
                 println!("e2e: no --app given");
@@ -658,6 +668,9 @@ mod driver {
                 } else {
                     name.to_owned()
                 };
+                if options.fresh_explorer {
+                    fresh_explorer();
+                }
                 match run_one(&ctx, &name, scenario) {
                     Ran::Passed => passed += 1,
                     Ran::Failed => failed += 1,
@@ -676,6 +689,23 @@ mod driver {
         }
         println!("e2e: {passed} passed, {failed} failed");
         failed as i32
+    }
+
+    /// `--fresh-explorer`: Explorer restarted and settled before the next
+    /// scenario (see [`restart_shell`]), noted under it. A restart that
+    /// does not come back is noted too; the scenario then runs anyway and
+    /// fails on its own terms.
+    fn fresh_explorer() {
+        let mut back = None;
+        let restarted = guarded(|| {
+            back = Some(restart_shell()?);
+            Ok(())
+        });
+        match (restarted, back) {
+            (Ok(()), Some(back)) => note(format!("fresh Explorer: {back}")),
+            (Err(e), _) => note(format!("fresh Explorer: {e}")),
+            (Ok(()), None) => {}
+        }
     }
 
     /// How one scenario went.
