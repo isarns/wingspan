@@ -1008,10 +1008,11 @@ fn sliding() -> bool {
 
 /// With `animation = mac`, the start of an enter: the freeze-frame goes
 /// up over `hwnd` (its live thumbnail exactly on its maximized frame, see
-/// [`Animator::freeze`]), so the desktop work under it does not show, and
-/// the watchdog starts. Returns whether it is up; if not, the enter goes
-/// the instant way (`anim:` says why). A window whose restored frame
-/// (`restored`) or monitor is unknown goes the instant way too.
+/// [`Animator::freeze`]), so the desktop work under it does not show; the
+/// watchdog starts as it is asked for. Returns whether it is up; if not,
+/// the enter goes the instant way (`anim:` says why). A window whose
+/// restored frame (`restored`) or monitor is unknown goes the instant way
+/// too.
 fn freeze(hwnd: HWND, restored: Option<Rect>) -> bool {
     let animator = STATE.with_borrow(|s| {
         (s.settings.animation == Animation::Mac)
@@ -1038,11 +1039,12 @@ fn freeze(hwnd: HWND, restored: Option<Rect>) -> bool {
             return false;
         }
     };
-    if animator.freeze(hwnd, at, monitor).is_err() {
-        return false;
-    }
+    // Armed before the freeze is handed over, whatever comes of it: one
+    // given up on can still come up (the animation thread was past its
+    // last look at whether it is still wanted), and should that thread
+    // then hang in a DWM call, only this watchdog takes it down.
     start_watchdog();
-    true
+    animator.freeze(hwnd, at, monitor).is_ok()
 }
 
 /// The end of the freeze-frame, if [`freeze`] put one up (`frozen`, which
