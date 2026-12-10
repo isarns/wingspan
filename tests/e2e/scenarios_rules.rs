@@ -188,25 +188,37 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
 /// wingspan does not act on that restore. No leave line, the desktops
 /// unchanged and the window on its own desktop for [`OBSERVE`]; restored
 /// for good afterwards, it goes home.
+///
+/// The set-up needs the window restored for less than [`RESTORE_SETTLE`],
+/// which a stalling guest can stretch: then it is tried again with a new
+/// window (see [`set_up_tries`]).
 pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e restore and maximize");
-    maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
-    let restored_for = w.restore_and_maximize();
-    ensure!(
-        restored_for < RESTORE_SETTLE && w.is_maximized(),
-        "set-up: restored and maximized again in {} ms (want under {} ms), maximized {}",
-        restored_for.as_millis(),
-        RESTORE_SETTLE.as_millis(),
-        w.is_maximized()
-    );
+    let (w, own, timing) = set_up_tries(&s, || {
+        let w = TestWindow::open("e2e restore and maximize");
+        maximize_by_api(&w);
+        let own = entered(&w, s.home, &s.desktops)?;
+        let timing = w.restore_and_maximize();
+        if timing.restored < RESTORE_SETTLE && w.is_maximized() {
+            return Ok(Ok((w, own, timing)));
+        }
+        let why = format!(
+            "restored for {} ms (want under {} ms; both steps {} ms), maximized {}",
+            timing.restored.as_millis(),
+            RESTORE_SETTLE.as_millis(),
+            timing.took.as_millis(),
+            w.is_maximized()
+        );
+        drop(w);
+        Ok(Err(why))
+    })?;
     holds(OBSERVE, || still_tracked(&s, &w, own))
         .map_err(|e| format!("after the restore and maximize: {e}"))?;
     note(format!(
-        "restored and maximized again within {} ms",
-        restored_for.as_millis()
+        "restored for {} ms, both steps {} ms",
+        timing.restored.as_millis(),
+        timing.took.as_millis()
     ));
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
@@ -454,38 +466,56 @@ pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
 const GRACE_MARGIN: Duration = Duration::from_millis(200);
 
 /// A window shows itself and maximizes itself a moment later while it is
-/// the foreground window (an app putting back the state it remembered:
-/// here 100 ms after it first has the foreground). That is within
-/// wingspan's grace after it first saw the window, so it is left alone.
-/// Maximized by hand later, it enters as usual.
+/// the foreground window (an app the user just started, putting back the
+/// state it remembered: it takes the foreground as it shows and maximizes
+/// 100 ms after it has it). That is within wingspan's grace after it first
+/// saw the window, so it is left alone. Maximized by hand later, it enters
+/// as usual.
+///
+/// How long after it began to show the window maximized is what the
+/// helper itself measured (see [`TestWindow::maximized_after`]); a guest
+/// that stalls past the grace misses the set-up, which is then tried again
+/// with a new window (see [`set_up_tries`]).
 pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open_helper(
-        "e2e maximize right after open",
-        &Helper {
-            flags: &["--maximize-after-ms", "100"],
-            no_wait: true,
-            ..Helper::default()
-        },
-    );
-    ensure!(
-        wait_until(TIMEOUT, || w.is_maximized()),
-        "set-up: the window did not maximize itself"
-    );
-    let after = w.appeared().elapsed();
-    ensure!(
-        after + GRACE_MARGIN < OPEN_GRACE,
-        "set-up: the window maximized {} ms after it appeared, not well within wingspan's grace of {} ms",
-        after.as_millis(),
-        OPEN_GRACE.as_millis()
-    );
-    ensure!(
-        foreground() == w.hwnd(),
-        "set-up: the window is not in the foreground"
-    );
+    let (w, after) = set_up_tries(&s, || {
+        let w = TestWindow::open_helper(
+            "e2e maximize right after open",
+            &Helper {
+                flags: &["--maximize-after-ms", "100"],
+                no_wait: true,
+                takes_foreground: true,
+                ..Helper::default()
+            },
+        );
+        ensure!(
+            wait_until(TIMEOUT, || w.is_maximized()
+                && w.maximized_after().is_some()),
+            "set-up: the window did not maximize itself"
+        );
+        let after = w
+            .maximized_after()
+            .unwrap_or_else(|| w.appeared().elapsed());
+        let why = if after + GRACE_MARGIN >= OPEN_GRACE {
+            format!(
+                "the window maximized {} ms after it began to show, not well within wingspan's grace of {} ms",
+                after.as_millis(),
+                OPEN_GRACE.as_millis()
+            )
+        } else if foreground() != w.hwnd() {
+            format!(
+                "the window is not in the foreground (foreground: {})",
+                foreground_text()
+            )
+        } else {
+            return Ok(Ok((w, after)));
+        };
+        drop(w);
+        Ok(Err(why))
+    })?;
     note(format!(
-        "maximized itself at most {} ms after it appeared",
+        "maximized itself {} ms after it began to show",
         after.as_millis()
     ));
     left_alone(&s, &w, 0)?;
@@ -504,6 +534,7 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
         &Helper {
             flags: &["--maximize-after-ms", "2500"],
             no_wait: true,
+            takes_foreground: true,
             ..Helper::default()
         },
     );

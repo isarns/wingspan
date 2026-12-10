@@ -4,12 +4,12 @@
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, PoisonError, mpsc};
+use std::sync::{Mutex, Once, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -27,14 +27,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
     GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP, IDC_ARROW,
-    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
-    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP,
+    IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+    SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetForegroundWindow,
+    SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX,
+    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX,
+    WM_KEYDOWN, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -254,6 +255,10 @@ pub struct Helper<'a> {
     /// for [`OPEN_WAIT`]: for the scenarios about a window that maximizes
     /// itself as it opens.
     pub no_wait: bool,
+    /// The window takes the foreground itself (`--maximize-after-ms`): the
+    /// driver only waits for that, and clicks it only if it does not get
+    /// there within [`TIMEOUT`].
+    pub takes_foreground: bool,
 }
 
 impl TestWindow {
@@ -331,7 +336,9 @@ impl TestWindow {
             appeared: Instant::now(),
             owner: Some(Owner::Process(child)),
         };
-        window.activate();
+        if !(helper.takes_foreground && wait_until(TIMEOUT, || foreground() == window.hwnd)) {
+            window.activate();
+        }
         if !helper.no_wait {
             thread::sleep(OPEN_WAIT);
         }
@@ -364,6 +371,19 @@ impl TestWindow {
     /// When the driver first found the window on screen.
     pub fn appeared(&self) -> Instant {
         self.appeared
+    }
+
+    /// For a `--maximize-after-ms` helper's window that has maximized
+    /// itself: how long after the helper began to show it the maximize was
+    /// done, as the helper measured it: from before the `ShowWindow` call
+    /// that shows it (inside which Windows tells wingspan it shows) to
+    /// after the one that maximizes it, so at least the time wingspan sees
+    /// between the two. `None` until it says.
+    pub fn maximized_after(&self) -> Option<Duration> {
+        // SAFETY: plain query; a window property is readable from any
+        // process.
+        let value = unsafe { GetPropW(self.hwnd, MAXIMIZED_AFTER_PROP) }.0 as u64;
+        (value != 0).then(|| Duration::from_micros(value - 1))
     }
 
     /// What the maximize button does.
@@ -429,12 +449,16 @@ impl TestWindow {
 
     /// The window's own thread restores it and maximizes it again
     /// [`RESTORED_PAUSE`] later, as a program putting its window back can.
-    /// Returns how long that took on that thread: the most the window was
-    /// restored.
-    pub fn restore_and_maximize(&self) -> Duration {
+    /// Returns how long it was restored and how long both steps took, as
+    /// that thread measured them (see [`RestoreAndMaximize`]).
+    pub fn restore_and_maximize(&self) -> RestoreAndMaximize {
         // SAFETY: a window of this test; its thread is always pumping.
-        let us = unsafe { SendMessageW(self.hwnd, RESTORE_AND_MAXIMIZE, WPARAM(0), LPARAM(0)) };
-        Duration::from_micros(us.0 as u64)
+        let packed =
+            unsafe { SendMessageW(self.hwnd, RESTORE_AND_MAXIMIZE, WPARAM(0), LPARAM(0)) }.0 as u64;
+        RestoreAndMaximize {
+            restored: Duration::from_micros(packed & 0xFFFF_FFFF),
+            took: Duration::from_micros(packed >> 32),
+        }
     }
 
     /// F11, as a user presses it: a `--fullscreen-toggle` helper switches
@@ -744,9 +768,11 @@ pub fn renamed_driver(file_name: &str) -> std::path::PathBuf {
 pub struct HelperFlags {
     /// `--show-maximized`: shows the window maximized from the start.
     pub show_maximized: bool,
-    /// `--maximize-after-ms <n>`: once the window first has the foreground
-    /// (the driver clicks it), the program maximizes it itself `n` ms
-    /// later, as an app putting back the state it remembered.
+    /// `--maximize-after-ms <n>`: the window asks for the foreground
+    /// itself as it shows, as a program the user just started has it; once
+    /// it first has it, the program maximizes it itself `n` ms later, as an
+    /// app putting back the state it remembered. It says when that was
+    /// done (see [`TestWindow::maximized_after`]).
     pub maximize_after: Option<Duration>,
     /// `--fullscreen-toggle`: F11 switches the window to fullscreen and
     /// back (see [`toggle_fullscreen`]).
@@ -761,6 +787,13 @@ pub struct HelperFlags {
 
 /// `--maximize-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+/// With `--maximize-after-ms`: when the helper began to show its window
+/// (see [`SHOWING`]).
+static SHOWN: OnceLock<Instant> = OnceLock::new();
+/// The window property in which a `--maximize-after-ms` helper says how
+/// long after it began to show its window the maximize was done, in µs
+/// plus 1 (see [`TestWindow::maximized_after`]).
+const MAXIMIZED_AFTER_PROP: PCWSTR = w!("e2e-maximized-after-us");
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
 /// The helper's timers on its window: waiting for the foreground, then
@@ -776,9 +809,35 @@ pub const SELF_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// has it.
 const SELF_ACTIVATE_EVERY: Duration = Duration::from_millis(50);
 /// Sent to a test window: its thread restores it and maximizes it again
-/// (see [`TestWindow::restore_and_maximize`]); the result is how long that
-/// took, in µs.
+/// (see [`TestWindow::restore_and_maximize`]); the result is how long both
+/// steps took, in µs, in the high 32 bits, and how long it was restored,
+/// in µs, in the low 32 bits.
 const RESTORE_AND_MAXIMIZE: u32 = WM_APP + 1;
+
+/// What [`TestWindow::restore_and_maximize`] measured on the window's own
+/// thread.
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreAndMaximize {
+    /// How long the window was restored: from the `WM_SIZE` that said it
+    /// was restored to the one that said it was maximized again. Windows
+    /// sends each from inside the `ShowWindow` call that changes the state,
+    /// in the `SetWindowPos` step that moves the window (the move wingspan
+    /// hears of); the time each call spends before and after that step
+    /// does not count. If either
+    /// `WM_SIZE` did not come, all of [`RestoreAndMaximize::took`].
+    pub restored: Duration,
+    /// From before the restore to after the maximize.
+    pub took: Duration,
+}
+
+thread_local! {
+    /// When [`create_window`] on this thread last began to show a window.
+    static SHOWING: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// When this thread's test window last got `WM_SIZE` saying it is
+    /// restored, and saying it is maximized.
+    static SIZED: std::cell::Cell<(Option<Instant>, Option<Instant>)> =
+        const { std::cell::Cell::new((None, None)) };
+}
 /// How long [`TestWindow::restore_and_maximize`] leaves the window
 /// restored: longer than wingspan takes to see a restore and decide on it
 /// (1 to 8 ms in the test VM), so a second look without a pause would
@@ -797,7 +856,14 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     match create_window(title, show) {
         Ok(hwnd) => {
             if let Some(after) = flags.maximize_after {
+                if let Some(showing) = SHOWING.get() {
+                    let _ = SHOWN.set(showing);
+                }
                 MAXIMIZE_AFTER_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
+                // As a program the user just started: it asks for the
+                // foreground itself, at once, and again on the timer until
+                // it has it.
+                take_foreground(hwnd);
                 // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                 unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
             }
@@ -987,6 +1053,7 @@ fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
             None,
         )
         .map_err(|e| format!("create window: {e}"))?;
+        SHOWING.set(Some(Instant::now()));
         let _ = ShowWindow(hwnd, show);
         Ok(hwnd)
     }
@@ -1010,8 +1077,12 @@ extern "system" fn test_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_DESTROY {
-        // SAFETY: plain call on the window's own thread.
-        unsafe { PostQuitMessage(0) };
+        // SAFETY: plain calls on the window's own thread; removing a
+        // property that is not there does nothing.
+        unsafe {
+            let _ = RemovePropW(hwnd, MAXIMIZED_AFTER_PROP);
+            PostQuitMessage(0);
+        }
         return LRESULT(0);
     }
     if msg == WM_KEYDOWN
@@ -1021,7 +1092,19 @@ extern "system" fn test_window_proc(
         toggle_fullscreen(hwnd);
         return LRESULT(0);
     }
+    if msg == WM_SIZE {
+        let now = Instant::now();
+        SIZED.with(|sized| {
+            let (restored, maximized) = sized.get();
+            match wparam.0 as u32 {
+                SIZE_RESTORED => sized.set((Some(now), maximized)),
+                SIZE_MAXIMIZED => sized.set((restored, Some(now))),
+                _ => {}
+            }
+        });
+    }
     if msg == RESTORE_AND_MAXIMIZE {
+        SIZED.set((None, None));
         let started = Instant::now();
         // SAFETY: calls on this thread's own window.
         unsafe {
@@ -1029,13 +1112,23 @@ extern "system" fn test_window_proc(
             thread::sleep(RESTORED_PAUSE);
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }
-        return LRESULT(started.elapsed().as_micros() as isize);
+        let took = started.elapsed();
+        let restored = match SIZED.get() {
+            (Some(restored), Some(maximized)) if maximized >= restored => maximized - restored,
+            _ => took,
+        };
+        let us = |d: Duration| {
+            u64::try_from(d.as_micros())
+                .unwrap_or(u64::MAX)
+                .min(0xFFFF_FFFF)
+        };
+        return LRESULT(((us(took) << 32) | us(restored)) as isize);
     }
     if msg == WM_TIMER {
         // SAFETY: timers of this window, set on its own thread.
         unsafe {
             match wparam.0 {
-                FOREGROUND_TIMER if GetForegroundWindow() == hwnd => {
+                FOREGROUND_TIMER if take_foreground(hwnd) => {
                     let _ = KillTimer(hwnd, FOREGROUND_TIMER);
                     let ms = MAXIMIZE_AFTER_MS.load(Ordering::Relaxed) as u32;
                     SetTimer(hwnd, MAXIMIZE_TIMER, ms, None);
@@ -1043,6 +1136,10 @@ extern "system" fn test_window_proc(
                 MAXIMIZE_TIMER => {
                     let _ = KillTimer(hwnd, MAXIMIZE_TIMER);
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    if let Some(shown) = SHOWN.get() {
+                        let us = shown.elapsed().as_micros() as usize;
+                        let _ = SetPropW(hwnd, MAXIMIZED_AFTER_PROP, HANDLE((us + 1) as *mut _));
+                    }
                 }
                 SELF_ACTIVATE_TIMER => {
                     if take_foreground(hwnd) {
