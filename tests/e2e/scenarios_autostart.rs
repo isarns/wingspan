@@ -239,9 +239,11 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
 /// Answers the question as a user does: clicks its `Yes` (`yes`) or `No`
 /// button, which must be on screen and uncovered; waits for it to close.
 /// The click waits until the question's thread runs its message loop. If
-/// the question is still open [`TIMEOUT`] later, what the screen looked
-/// like is noted and the button clicked once more (a note says so): a
-/// second click that is needed is a finding, not a pass to overlook.
+/// the question is still open [`TIMEOUT`] later, the scenario fails: a
+/// question that needs a second click is a finding. The button is then
+/// clicked once more, only so that the question closes before the next
+/// scenario, and the failure says what the screen looked like and whether
+/// that second click closed it.
 fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     let (id, name) = if yes {
         (IDYES.0, "Yes")
@@ -294,21 +296,22 @@ fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     let _ = unsafe { GetCursorPos(&mut cursor) };
     // SAFETY: a message with no pointers.
     let state = unsafe { SendMessageW(pressed, BM_GETSTATE, WPARAM(0), LPARAM(0)) }.0;
-    note(format!(
-        "a click on {name} at ({}, {}) did nothing within {TIMEOUT:?}: foreground {}, cursor at ({}, {}), button state {state:#x}, question at {:?}; clicking again",
+    let looked = format!(
+        "a click on {name} at ({}, {}) did nothing within {TIMEOUT:?}: foreground {}, cursor at ({}, {}), button state {state:#x}, question at {:?}",
         at.x,
         at.y,
         foreground_text(),
         cursor.x,
         cursor.y,
         rect_of(dialog).map(|r| (r.left, r.top, r.right, r.bottom))
-    ));
-    click_at(at);
-    ensure!(
-        wait_until(TIMEOUT, closed),
-        "the question is still open after two clicks on {name}"
     );
-    Ok(())
+    click_at(at);
+    let second = if wait_until(TIMEOUT, closed) {
+        "a second click closed it"
+    } else {
+        "a second click did not close it either"
+    };
+    Err(format!("{looked}; {second}"))
 }
 
 /// Where a window is on screen.
