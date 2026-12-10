@@ -861,8 +861,53 @@ thread_local! {
 /// restored: longer than wingspan takes to see a restore and decide on it
 /// (1 to 8 ms in the test VM), so a second look without a pause would
 /// still find it restored; well short of
-/// [`wingspan::watch::RESTORE_SETTLE`].
+/// [`wingspan::watch::RESTORE_SETTLE`]. Waited with [`spin_for`].
 const RESTORED_PAUSE: Duration = Duration::from_millis(30);
+
+/// The longest `--maximize-after-ms` delay a helper waits with
+/// [`spin_for`] (see [`maximize_soon`]); a longer one, whose timing does
+/// not matter, uses a timer.
+const SPIN_UP_TO: Duration = Duration::from_millis(500);
+
+/// Waits `pause` on this thread without a timed sleep, spinning on the
+/// clock. Measured in the test VM: a thread woken from a 30 ms sleep ran
+/// again 31 to 185 ms later (timers alike), so a sleep cannot keep two of
+/// a set-up's steps within wingspan's limits. The VM has four processors;
+/// spinning one for a moment holds nothing up.
+fn spin_for(pause: Duration) {
+    let until = Instant::now() + pause;
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+/// A `--maximize-after-ms` helper whose delay is short (the window opening
+/// maximized within wingspan's grace): right after its window shows, the
+/// program asks for the foreground until it has it (at most [`TIMEOUT`]),
+/// waits `after`, maximizes the window and says when (see
+/// [`TestWindow::maximized_after`]), all before its message pump starts,
+/// with no timer (see [`spin_for`]).
+fn maximize_soon(hwnd: HWND, after: Duration) {
+    let asking = Instant::now();
+    while !take_foreground(hwnd) && asking.elapsed() < TIMEOUT {
+        spin_for(Duration::from_millis(5));
+    }
+    spin_for(after);
+    // SAFETY: a call on this thread's own window.
+    let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+    say_maximized(hwnd);
+}
+
+/// A `--maximize-after-ms` helper just maximized its window: says how
+/// long after it began to show it (see [`TestWindow::maximized_after`]).
+fn say_maximized(hwnd: HWND) {
+    if let Some(shown) = SHOWN.get() {
+        let us = shown.elapsed().as_micros() as usize;
+        // SAFETY: a property of this thread's own window; the value is a
+        // number, not a handle.
+        let _ = unsafe { SetPropW(hwnd, MAXIMIZED_AFTER_PROP, HANDLE((us + 1) as *mut _)) };
+    }
+}
 
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
@@ -878,13 +923,17 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                 if let Some(showing) = SHOWING.get() {
                     let _ = SHOWN.set(showing);
                 }
-                MAXIMIZE_AFTER_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
-                // As a program the user just started: it asks for the
-                // foreground itself, at once, and again on the timer until
-                // it has it.
-                take_foreground(hwnd);
-                // SAFETY: a window of this thread; WM_TIMER comes through its pump.
-                unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
+                if after <= SPIN_UP_TO {
+                    maximize_soon(hwnd, after);
+                } else {
+                    MAXIMIZE_AFTER_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
+                    // As a program the user just started: it asks for the
+                    // foreground itself, at once, and again on the timer
+                    // until it has it.
+                    take_foreground(hwnd);
+                    // SAFETY: a window of this thread; WM_TIMER comes through its pump.
+                    unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
+                }
             }
             if flags.self_activate {
                 take_foreground(hwnd);
@@ -1128,7 +1177,7 @@ extern "system" fn test_window_proc(
         // SAFETY: calls on this thread's own window.
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            thread::sleep(RESTORED_PAUSE);
+            spin_for(RESTORED_PAUSE);
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }
         let took = started.elapsed();
@@ -1155,10 +1204,7 @@ extern "system" fn test_window_proc(
                 MAXIMIZE_TIMER => {
                     let _ = KillTimer(hwnd, MAXIMIZE_TIMER);
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                    if let Some(shown) = SHOWN.get() {
-                        let us = shown.elapsed().as_micros() as usize;
-                        let _ = SetPropW(hwnd, MAXIMIZED_AFTER_PROP, HANDLE((us + 1) as *mut _));
-                    }
+                    say_maximized(hwnd);
                 }
                 SELF_ACTIVATE_TIMER => {
                     if take_foreground(hwnd) {
