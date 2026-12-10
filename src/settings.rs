@@ -309,6 +309,14 @@ pub fn load() -> Settings {
     settings
 }
 
+/// What the settings file says about start at login, read quietly (the
+/// reload logs its warnings when it reads it): `None` when there is no
+/// file, or it cannot be read.
+pub fn file_start_at_login() -> Option<bool> {
+    let bytes = fs::read(path()).ok()?;
+    Some(parse(&String::from_utf8_lossy(&bytes)).0.start_at_login)
+}
+
 /// Writes the file: creates its folder, writes a temporary file next to it
 /// and renames that over it, so no reader ever sees half of it.
 pub fn save(settings: &Settings) -> Result<(), String> {
@@ -579,13 +587,15 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) -> Settings {
 }
 
 /// `WM_TIMER` for [`RELOAD_TIMER`]: looks at the file and, when it changed
-/// and was taken, hands the new settings to `watch`. Applying them moves
-/// no window: they only change what the next decision sees.
+/// and was taken, hands the new settings to `watch`, and makes the `Run`
+/// value follow `start_at_login` (see `autostart::follow_file`). Applying
+/// them moves no window: they only change what the next decision sees.
 #[cfg(windows)]
 pub fn on_timer() {
     let changed = RELOAD.with_borrow_mut(|reload| reload.as_mut().and_then(Reload::poll));
     if let Some(settings) = changed {
         crate::watch::set_settings(&settings);
+        crate::autostart::follow_file(settings.start_at_login);
     }
 }
 

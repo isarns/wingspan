@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::settings::{self, Animation, Settings};
-use crate::{log, watch};
+use crate::{autostart, log, watch};
 
 /// The icon's callback message: Explorer posts it to wingspan's window for
 /// clicks on the icon (`lParam`'s low word says what happened, see
@@ -462,7 +462,7 @@ fn open_menu(window: HWND, at: POINT) {
     }
     let settings = settings::in_force();
     let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
-    let menu = match build_menu(&settings, &apps) {
+    let menu = match build_menu(&settings, &apps, autostart::is_enabled()) {
         Ok(menu) => menu,
         Err(e) => {
             log!("tray: no menu: {e}");
@@ -509,8 +509,13 @@ fn open_menu(window: HWND, at: POINT) {
 }
 
 /// The menu for `settings`, with `apps` (see `settings::excluded_menu`)
-/// under `Excluded apps`.
-fn build_menu(settings: &Settings, apps: &[(String, bool)]) -> windows::core::Result<HMENU> {
+/// under `Excluded apps`; `Start at login` ticked as `start_at_login`
+/// says (the registry: see `autostart::is_enabled`).
+fn build_menu(
+    settings: &Settings,
+    apps: &[(String, bool)],
+    start_at_login: bool,
+) -> windows::core::Result<HMENU> {
     // SAFETY: plain calls; every menu made here is destroyed with `menu`,
     // or with it on failure (a submenu not yet attached, on its own).
     unsafe {
@@ -568,12 +573,7 @@ fn build_menu(settings: &Settings, apps: &[(String, bool)]) -> windows::core::Re
             AppendMenuW(excluded, MF_SEPARATOR, 0, PCWSTR::null())?;
             item(excluded, CMD_EDIT_EXCLUDED, "Edit list…", false)?;
 
-            item(
-                menu,
-                CMD_START_AT_LOGIN,
-                "Start at login",
-                settings.start_at_login,
-            )?;
+            item(menu, CMD_START_AT_LOGIN, "Start at login", start_at_login)?;
             item(
                 menu,
                 CMD_CHECK_UPDATES_AUTO,
@@ -614,10 +614,7 @@ fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bool {
                 log!("menu: animation={word}");
             });
         }
-        CMD_START_AT_LOGIN => settings::change(|s| {
-            s.start_at_login = !s.start_at_login;
-            log!("menu: start_at_login={}", s.start_at_login);
-        }),
+        CMD_START_AT_LOGIN => autostart::toggle(),
         CMD_CHECK_UPDATES_AUTO => settings::change(|s| {
             s.check_for_updates = !s.check_for_updates;
             log!("menu: check_for_updates={}", s.check_for_updates);

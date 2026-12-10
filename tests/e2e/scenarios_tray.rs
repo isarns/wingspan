@@ -42,7 +42,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::settings::{Animation, RELOAD_EVERY, Settings, parse};
 use wingspan::tray::{
     CMD_ANIM_MAC, CMD_ANIM_OFF, CMD_ANIM_SLIDE, CMD_CHECK_UPDATES_AUTO, CMD_EDIT_EXCLUDED,
-    CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_LOG, CMD_QUIT, CMD_START_AT_LOGIN, ICON_ID, WM_TRAY,
+    CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_LOG, CMD_QUIT, ICON_ID, WM_TRAY,
 };
 
 use crate::checks::*;
@@ -69,7 +69,7 @@ const ICON_BACK: Duration = Duration::from_secs(30);
 
 /// Posts the menu's command `id` to wingspan's window, as the menu hands
 /// on what the user picked.
-fn command(app: &App, id: u16) -> Result<(), String> {
+pub fn command(app: &App, id: u16) -> Result<(), String> {
     let window = app.window()?;
     // SAFETY: posting to wingspan's window; no pointers.
     unsafe { PostMessageW(window, WM_COMMAND, WPARAM(usize::from(id)), LPARAM(0)) }
@@ -78,7 +78,7 @@ fn command(app: &App, id: u16) -> Result<(), String> {
 
 /// What the settings file says; an error if it cannot be read or has a
 /// line wingspan would warn about.
-fn file_settings(app: &App) -> Result<Settings, String> {
+pub fn file_settings(app: &App) -> Result<Settings, String> {
     let text = fs::read_to_string(app.settings_file())
         .map_err(|e| format!("read the settings file: {e}"))?;
     let (settings, warnings) = parse(&text);
@@ -90,7 +90,7 @@ fn file_settings(app: &App) -> Result<Settings, String> {
 }
 
 /// Waits for the settings file to say `want`.
-fn file_says(app: &App, want: &Settings) -> Result<(), String> {
+pub fn file_says(app: &App, want: &Settings) -> Result<(), String> {
     wait_for(TIMEOUT, || {
         let now = file_settings(app)?;
         ensure!(
@@ -102,12 +102,12 @@ fn file_says(app: &App, want: &Settings) -> Result<(), String> {
 }
 
 /// How many log lines are exactly `line`.
-fn count(line: &str) -> usize {
+pub fn count(line: &str) -> usize {
     log_lines().iter().filter(|l| *l == line).count()
 }
 
 /// Waits for a log line that is exactly `line`.
-fn logs(line: &str) -> Result<(), String> {
+pub fn logs(line: &str) -> Result<(), String> {
     wait_for(TIMEOUT, || {
         ensure!(count(line) > 0, "no log line {line:?}");
         Ok(())
@@ -144,7 +144,7 @@ fn icon_rect(window: HWND) -> Result<RECT, String> {
     unsafe { Shell_NotifyIconGetRect(&icon) }.map_err(|e| format!("Shell_NotifyIconGetRect: {e}"))
 }
 
-fn middle(rect: &RECT) -> POINT {
+pub fn middle(rect: &RECT) -> POINT {
     POINT {
         x: (rect.left + rect.right) / 2,
         y: (rect.top + rect.bottom) / 2,
@@ -156,7 +156,7 @@ fn middle(rect: &RECT) -> POINT {
 /// (`WM_CONTEXTMENU`, with the point: the icon's middle). The driver does
 /// the same; it gets the right to hand on the foreground with an empty
 /// input event (as wingspan's focus does). Returns the menu's window.
-fn open_menu(app: &App) -> Result<HWND, String> {
+pub fn open_menu(app: &App) -> Result<HWND, String> {
     open_menu_at(app).map(|(menu, _)| menu)
 }
 
@@ -241,7 +241,7 @@ fn menu_is_at(menu: HWND, at: POINT) -> Result<RECT, String> {
 /// Closes the tray menu (and a submenu) as a user does, with Esc. Esc
 /// reaches the menu only if wingspan took the foreground, as it must for a
 /// click elsewhere to close the menu too.
-fn close_menu(app: &App) -> Result<(), String> {
+pub fn close_menu(app: &App) -> Result<(), String> {
     for _ in 0..3 {
         let open = menus_shown(app.pid()).len();
         if open == 0 {
@@ -260,7 +260,7 @@ fn close_menu(app: &App) -> Result<(), String> {
 
 /// One item of a menu as it shows.
 #[derive(Debug)]
-struct Item {
+pub struct Item {
     /// Empty for a separator.
     text: String,
     ticked: bool,
@@ -295,7 +295,7 @@ fn items(menu: HMENU) -> Vec<Item> {
 }
 
 /// The menu shown in the menu window `menu`.
-fn shown_menu(menu: HWND) -> Result<(HMENU, Vec<Item>), String> {
+pub fn shown_menu(menu: HWND) -> Result<(HMENU, Vec<Item>), String> {
     // SAFETY: a message the menu window answers with its menu.
     let handle = HMENU(unsafe { SendMessageW(menu, MN_GETHMENU, WPARAM(0), LPARAM(0)) }.0 as _);
     ensure!(!handle.is_invalid(), "the menu window has no menu");
@@ -304,7 +304,7 @@ fn shown_menu(menu: HWND) -> Result<(HMENU, Vec<Item>), String> {
 
 /// Checks the menu against PRD section 6's order and `settings`' ticks;
 /// returns the apps it lists under `Excluded apps`, with their ticks.
-fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, bool)>, String> {
+pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, bool)>, String> {
     let texts: Vec<&str> = menu.iter().map(|i| i.text.as_str()).collect();
     let label = format!("wingspan v{}", env!("CARGO_PKG_VERSION"));
     ensure!(
@@ -421,7 +421,7 @@ fn close_editors(file_name: &str) {
 }
 
 /// The settings as the menu scenarios leave them, from the defaults.
-fn with(change: impl FnOnce(&mut Settings)) -> Settings {
+pub fn with(change: impl FnOnce(&mut Settings)) -> Settings {
     let mut settings = Settings::default();
     change(&mut settings);
     settings
@@ -673,18 +673,16 @@ pub fn menu_excludes_recent_app(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Edit list…` with no settings file: wingspan writes it (the defaults)
-/// and the user's editor for `.ini` shows it. `Open log`: the editor for
-/// `.log` shows wingspan's log. The driver closes both editors.
+/// `Edit list…` with no settings file (deleted once wingspan runs, so no
+/// first-run question shows): wingspan writes it (the defaults) and the
+/// user's editor for `.ini` shows it. `Open log`: the editor for `.log`
+/// shows wingspan's log. The driver closes both editors.
 pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
     close_editors("settings.ini");
     close_editors("wingspan.log");
-    ensure!(
-        !app.settings_file().exists(),
-        "set-up: the settings file exists"
-    );
+    fs::remove_file(app.settings_file()).map_err(|e| format!("delete the settings file: {e}"))?;
     command(&app, CMD_EDIT_EXCLUDED)?;
     file_says(&app, &Settings::default())?;
     let settings_editor = editor_shows("settings.ini")?;
@@ -705,7 +703,10 @@ pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
 /// start says so, the menu shows every tick (the excluded app listed
 /// although it has not been seen since the start), and wingspan behaves so:
 /// paused, a maximize is left alone; enabled again, the excluded app is
-/// still left alone while another enters with the slide.
+/// still left alone while another enters with the slide. Start at login is
+/// left out: turned on, it writes the user's real `Run` value and hands
+/// over to the installed copy at the next start (see
+/// `menu_toggles_start_at_login` and `registry_follows_file_at_start`).
 pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(OTHER_EXE);
     let app = App::start(&ctx.app);
@@ -726,7 +727,6 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
         CMD_EXCLUDE_FIRST,
         CMD_ENABLED,
         CMD_ANIM_SLIDE,
-        CMD_START_AT_LOGIN,
         CMD_CHECK_UPDATES_AUTO,
     ] {
         command(&app, id)?;
@@ -734,7 +734,7 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let want = Settings {
         enabled: false,
         animation: Animation::Slide,
-        start_at_login: true,
+        start_at_login: false,
         check_for_updates: false,
         exclude: vec![OTHER_EXE.to_owned()],
     };
