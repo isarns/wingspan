@@ -92,8 +92,10 @@ enum Command {
         monitor: Rect,
         asked: Instant,
     },
-    /// Take it down, two compositor frames from now.
-    Release,
+    /// Take it down: two compositor frames from now (`at_once`: now, for
+    /// a freeze-frame the engine gave up on: the instant path ran without
+    /// it).
+    Release { at_once: bool },
     /// Take it down at once and end the thread.
     Stop,
 }
@@ -161,8 +163,8 @@ impl Animator {
     /// The freeze-frame: the overlay covering `monitor`, with `hwnd`'s
     /// live thumbnail drawn exactly at `at` (its frame on screen), shown
     /// without activation. Returns once it is on screen, or after
-    /// [`FREEZE_WAIT`] at most: then it is given up (taken down if it
-    /// comes up after all) and the error says why. The thread logs
+    /// [`FREEZE_WAIT`] at most: then it is given up (taken down at once
+    /// if it comes up after all) and the error says why. The thread logs
     /// `anim: shown`; a failure or a give-up is logged here, once.
     pub fn freeze(&self, hwnd: HWND, at: Rect, monitor: Rect) -> Result<(), String> {
         let key = hwnd.0 as isize;
@@ -181,7 +183,7 @@ impl Animator {
             .and_then(|()| self.answer(seq, asked + FREEZE_WAIT));
         if let Err(why) = &outcome {
             self.wanted.store(0, Ordering::SeqCst);
-            self.release();
+            let _ = self.send(Command::Release { at_once: true });
             log!(
                 "anim: failed hwnd={key:#x} us={}: {why}; instant",
                 log::micros()
@@ -217,7 +219,7 @@ impl Animator {
     /// wait. Nothing up: nothing happens.
     pub fn release(&self) {
         // A thread that is gone took its overlay with it.
-        let _ = self.send(Command::Release);
+        let _ = self.send(Command::Release { at_once: false });
     }
 
     /// Whether the overlay is on screen.
@@ -242,7 +244,7 @@ impl Animator {
         }
         // SAFETY: plain call; it only posts to the overlay's thread.
         let _ = unsafe { ShowWindowAsync(self.overlay(), SW_HIDE) };
-        self.release();
+        let _ = self.send(Command::Release { at_once: true });
         log!(
             "anim: watchdog us={}: still up {} ms after the freeze; taken down",
             log::micros(),
@@ -367,7 +369,7 @@ fn run(
                     let outcome = overlay.freeze(seq, HWND(source as *mut _), at, monitor, asked);
                     let _ = answers.send((seq, outcome));
                 }
-                Ok(Command::Release) => overlay.release(),
+                Ok(Command::Release { at_once }) => overlay.release(at_once),
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
                     overlay.hide();
                     // SAFETY: the overlay, on the thread that made it.
@@ -458,16 +460,18 @@ impl Overlay {
         Ok(())
     }
 
-    /// Two compositor frames, then hidden and unregistered; logs
-    /// `anim: hidden` if a freeze-frame was up.
-    fn release(&mut self) {
+    /// Two compositor frames (none if `at_once`), then hidden and
+    /// unregistered; logs `anim: hidden` if a freeze-frame was up.
+    fn release(&mut self, at_once: bool) {
         let Some(shown) = self.shown_for else {
             self.hide();
             return;
         };
-        // SAFETY: plain calls; each waits for the next composed frame.
-        let _ = unsafe { DwmFlush() };
-        let _ = unsafe { DwmFlush() };
+        if !at_once {
+            // SAFETY: plain calls; each waits for the next composed frame.
+            let _ = unsafe { DwmFlush() };
+            let _ = unsafe { DwmFlush() };
+        }
         self.hide();
         log!("anim: hidden hwnd={shown:#x} us={}", log::micros());
     }
