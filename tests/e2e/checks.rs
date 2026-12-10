@@ -487,6 +487,42 @@ impl Start {
     }
 }
 
+/// How many times a scenario tries a set-up that rests on the guest's
+/// timing (see [`set_up_tries`]).
+pub const SET_UP_TRIES: u32 = 3;
+
+/// Runs a set-up that rests on the guest's timing up to [`SET_UP_TRIES`]
+/// times. `attempt` returns `Ok(Ok(made))` when the set-up came out as the
+/// scenario needs; `Ok(Err(why))` when the guest was too slow for it (it
+/// closes what it made first); `Err` when the scenario itself failed (then
+/// nothing is tried again). After a miss, the desktops must be back as at
+/// the start `s` before the next try; each miss is noted. A set-up miss
+/// says nothing about wingspan; what is checked after the set-up stays as
+/// strict as ever.
+pub fn set_up_tries<T>(
+    s: &Start,
+    mut attempt: impl FnMut() -> Result<Result<T, String>, String>,
+) -> Result<T, String> {
+    let mut missed = Vec::new();
+    for round in 1..=SET_UP_TRIES {
+        match attempt()? {
+            Ok(made) => return Ok(made),
+            Err(why) => {
+                note(format!(
+                    "set-up try {round} of {SET_UP_TRIES} missed: {why}"
+                ));
+                missed.push(why);
+                wait_for(TIMEOUT, || at_start(s))
+                    .map_err(|e| format!("after set-up try {round}: {e}"))?;
+            }
+        }
+    }
+    Err(format!(
+        "set-up: missed in all {SET_UP_TRIES} tries: {}",
+        missed.join("; ")
+    ))
+}
+
 /// Where wingspan puts a new own desktop, given the desktops just before
 /// the enter: right of `home` (Windows makes it at the end of the row; the
 /// late reorder moves it a second later).
