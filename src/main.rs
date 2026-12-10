@@ -81,6 +81,7 @@ fn run() -> u32 {
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
     // stock Windows): see `watch::start`. Then the tray icon.
     let code = match window::run(|window| {
+        autostart::set_window(window);
         watch::start(window, login);
         tray::install(window);
     }) {
