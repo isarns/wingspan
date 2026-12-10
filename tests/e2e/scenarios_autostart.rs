@@ -823,7 +823,7 @@ pub fn attach(action: Attach) -> Result<(), String> {
             question_is_plain(dialog)?;
             answer(dialog, true)?;
             let installed = autostart::installed_path();
-            let (_, pid) = wait_for(READY_TIMEOUT, || {
+            let (_, pid) = wait_for(HANDOVER_TIMEOUT, || {
                 let (window, pid) = running()?;
                 runs_from(pid, &installed)?;
                 Ok((window, pid))
