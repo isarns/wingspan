@@ -160,9 +160,10 @@ fn has_taskbar_button(window: HWND) -> bool {
 const DRAWS_NOTHING_WITHIN: Duration = WATCHDOG.saturating_add(Duration::from_millis(100));
 
 /// Whether the overlay draws nothing now, taken from what the user sees:
-/// it is hidden, or wingspan's watchdog took its thumbnail down (an
-/// `anim: watchdog` line in the log from line `since` on). The overlay has
-/// no content of its own: without its thumbnail nothing of it shows.
+/// it is hidden, or wingspan's watchdog took the thumbnail of the window
+/// logged as `id` down (an `anim: watchdog` line naming it, in the log
+/// from line `since` on). The overlay has no content of its own: without
+/// its thumbnail nothing of it shows.
 ///
 /// `IsWindowVisible` alone is not the check: when the animation thread
 /// hangs in a DWM call (seen on a CPU-starved guest), the engine's
@@ -170,11 +171,12 @@ const DRAWS_NOTHING_WITHIN: Duration = WATCHDOG.saturating_add(Duration::from_mi
 /// thread (only the thread that owns a window can hide it; the release is
 /// queued to it), so the overlay reads as visible, drawing nothing, until
 /// the thread wakes.
-fn draws_nothing(overlay: HWND, since: usize) -> bool {
+fn draws_nothing(overlay: HWND, id: &str, since: usize) -> bool {
     !visible(overlay)
-        || log_lines()
-            .get(since..)
-            .is_some_and(|new| new.iter().any(|l| l.starts_with("anim: watchdog")))
+        || log_lines().get(since..).is_some_and(|new| {
+            new.iter()
+                .any(|l| l.starts_with("anim: watchdog") && l.split(' ').any(|word| word == id))
+        })
 }
 
 /// How long [`look_until`] pauses between two looks.
@@ -712,7 +714,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         w.close();
         let died = Instant::now();
         ensure!(
-            wait_until(DRAWS_NOTHING_WITHIN, || draws_nothing(overlay, since)),
+            wait_until(DRAWS_NOTHING_WITHIN, || draws_nothing(overlay, &id, since)),
             "{what}: the overlay still draws {DRAWS_NOTHING_WITHIN:?} after the window died"
         );
         let down_ms = died.elapsed().as_millis();
