@@ -172,15 +172,24 @@ fn draws_nothing(overlay: HWND, since: usize) -> bool {
             .is_some_and(|new| new.iter().any(|l| l.starts_with("anim: watchdog")))
 }
 
-/// Polls `cond` without sleeping until it holds (true) or `timeout`
+/// How long [`look_until`] pauses between two looks.
+const LOOK_EVERY: Duration = Duration::from_millis(1);
+
+/// Polls `cond` every [`LOOK_EVERY`] until it holds (true) or `timeout`
 /// passes (false): for something that lasts only a few compositor frames.
-fn spin_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+/// It sleeps between looks instead of spinning: the guest has four
+/// processors, and a driver spinning on one of them (re-reading the whole
+/// log every turn, in [`overlay_gone_after_kill`]) takes time from
+/// wingspan's animation thread, whose latency these scenarios judge. A
+/// millisecond loses nothing: the Mac sees the guest at about 30 frames a
+/// second, and Rust's sleep uses a high-resolution timer on Windows.
+fn look_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + timeout;
     while Instant::now() < end {
         if cond() {
             return true;
         }
-        std::hint::spin_loop();
+        thread::sleep(LOOK_EVERY);
     }
     cond()
 }
@@ -491,7 +500,7 @@ pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), Stri
             w.activate();
         }
         maximize_by_api(&w);
-        if spin_until(TIMEOUT, || visible(overlay)) {
+        if look_until(TIMEOUT, || visible(overlay)) {
             // SAFETY: plain queries.
             let under = unsafe { GetAncestor(WindowFromPoint(middle), GA_ROOT) };
             let listed = alt_tab_windows().contains(&overlay);
@@ -562,7 +571,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
             w.activate();
         }
         maximize_by_api(&w);
-        let seen = spin_until(TIMEOUT, || log_text().contains(&shown));
+        let seen = look_until(TIMEOUT, || log_text().contains(&shown));
         let up = visible(overlay);
         app.terminate();
         let lines = log_lines();
