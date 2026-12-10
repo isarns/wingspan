@@ -160,11 +160,54 @@ pub fn middle(rect: &RECT) -> POINT {
 /// the same; it gets the right to hand on the foreground with an empty
 /// input event (as wingspan's focus does). Returns the menu's window.
 pub fn open_menu(app: &App) -> Result<HWND, String> {
-    open_menu_at(app).map(|(menu, _)| menu)
+    open_menu_at(app).map(|(menu, _, _)| menu)
 }
 
-/// [`open_menu`], also returning the point the icon's message gave.
-fn open_menu_at(app: &App) -> Result<(HWND, POINT), String> {
+/// How long the menu's window must stay visible with the same rectangle
+/// before the driver takes it as placed (see [`menu_settles`]).
+const MENU_STILL: Duration = Duration::from_millis(250);
+
+/// A menu window just found visible: where it is once it has stayed
+/// visible with the same rectangle for [`MENU_STILL`] (or what it is
+/// [`TIMEOUT`] after it was found), and where it was when found, if that
+/// is elsewhere.
+///
+/// Measured in the 25H2 VM (30 menus, every `#32768` window polled without
+/// pause): inside `TrackPopupMenuEx` Windows makes the menu's window at
+/// (0, 0), sizes it there, sets it visible for 0.3 to 2 ms, hides it, and
+/// only then shows it at its place, 9 to 77 ms after the icon's message
+/// (13 of 29 menus). A driver that read the rectangle in that moment saw
+/// the menu "at (0, 0)". No other `#32768` window existed.
+fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
+    let state_now = || {
+        let mut rect = RECT::default();
+        // SAFETY: plain queries; `rect` outlives them.
+        unsafe {
+            (
+                IsWindowVisible(menu).as_bool(),
+                GetWindowRect(menu, &mut rect).ok().map(|()| rect),
+            )
+        }
+    };
+    let (_, first) = state_now();
+    let mut last = state_now();
+    let mut since = Instant::now();
+    wait_until(TIMEOUT, || {
+        let now = state_now();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+        last.0 && since.elapsed() >= MENU_STILL
+    });
+    let placed = last.1;
+    (placed, first.filter(|_| first != placed))
+}
+
+/// [`open_menu`], also returning the point the icon's message gave, and
+/// where the menu's window first showed if it moved after that (see
+/// [`menu_settles`]).
+fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
     let window = app.window()?;
     let at = icon_rect(window)
         .map(|rect| middle(&rect))
@@ -189,7 +232,10 @@ fn open_menu_at(app: &App) -> Result<(HWND, POINT), String> {
             .copied()
             .ok_or_else(|| "the tray menu does not show".to_owned())
     })?;
-    Ok((menu, at))
+    // Not where Windows shows it for a moment while it opens: where it
+    // stays (see `menu_settles`).
+    let (_, moved_from) = menu_settles(menu);
+    Ok((menu, at, moved_from))
 }
 
 /// How far, in pixels, the menu's edges may be from where
@@ -458,8 +504,14 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     );
     logs("tray: installed")?;
     let rect = wait_for(TIMEOUT, || icon_rect(window))?;
-    let (menu, at) = open_menu_at(&app)?;
+    let (menu, at, moved_from) = open_menu_at(&app)?;
     let menu_window = describe(menu);
+    if let Some(first) = moved_from {
+        note(format!(
+            "the menu's window first showed at ({}, {})-({}, {}) and then moved",
+            first.left, first.top, first.right, first.bottom
+        ));
+    }
     let placed = menu_is_at(menu, at);
     let (_, shown) = shown_menu(menu)?;
     menu_shows(&shown, &Settings::default())?;
