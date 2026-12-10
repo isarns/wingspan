@@ -119,8 +119,8 @@ impl ShellDown {
         Ok(down)
     }
 
-    /// Starts Explorer again; returns how long until it was back.
-    fn start(mut self) -> Result<Duration, String> {
+    /// Starts Explorer again (see [`start_shell`]).
+    fn start(mut self) -> Result<ShellBack, String> {
         self.up = true;
         start_shell()
     }
@@ -128,17 +128,42 @@ impl ShellDown {
 
 impl Drop for ShellDown {
     fn drop(&mut self) {
-        if !self.up {
-            let _ = start_shell();
+        if !self.up
+            && let Ok(back) = start_shell()
+        {
+            note(format!("started again after the scenario: {back}"));
         }
+    }
+}
+
+/// How Explorer came back after [`start_shell`] started it.
+pub struct ShellBack {
+    /// When it was back (see [`shell_back`]).
+    pub at: Instant,
+    /// From the start until it was back.
+    pub back: Duration,
+    /// From then until it had settled (see [`shell_settled`]).
+    pub settled: Duration,
+}
+
+impl std::fmt::Display for ShellBack {
+    /// `Explorer back in N ms, settled M ms after that`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Explorer back in {} ms, settled {} ms after that",
+            self.back.as_millis(),
+            self.settled.as_millis()
+        )
     }
 }
 
 /// Starts Explorer as the shell, unless one runs already (Windows may
 /// restart it by itself; started again, it would open a folder window),
-/// and waits until it is all back (see [`shell_back`]); returns how long
-/// that took.
-fn start_shell() -> Result<Duration, String> {
+/// waits until it is all back (see [`shell_back`]) and then until it has
+/// settled (see [`shell_settled`]); returns when it was back and both
+/// durations, for the caller to report.
+fn start_shell() -> Result<ShellBack, String> {
     let started = Instant::now();
     if shell_pid().is_none() {
         // No console handles handed on: the shell outlives the driver.
@@ -150,14 +175,13 @@ fn start_shell() -> Result<Duration, String> {
             .map_err(|e| format!("start explorer.exe: {e}"))?;
     }
     wait_for(SHELL_TIMEOUT, shell_back)?;
-    let back = started.elapsed();
+    let at = Instant::now();
     let settled = shell_settled()?;
-    note(format!(
-        "Explorer back in {} ms, settled {} ms after that",
-        back.as_millis(),
-        settled.as_millis()
-    ));
-    Ok(started.elapsed())
+    Ok(ShellBack {
+        at,
+        back: at.duration_since(started),
+        settled,
+    })
 }
 
 /// Waits until Explorer has settled after a start: its taskbar answers
@@ -218,8 +242,8 @@ fn shell_back() -> Result<(), String> {
     Ok(())
 }
 
-/// Stops Explorer and starts it again; returns how long it was away.
-pub fn restart_shell() -> Result<Duration, String> {
+/// Stops Explorer and starts it again (see [`start_shell`]).
+pub fn restart_shell() -> Result<ShellBack, String> {
     ShellDown::kill()?.start()
 }
 
@@ -730,8 +754,7 @@ pub fn explorer_restart_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
         one_leave(w, &format!("leave {} reason=restore", log_id(w)))?;
     }
     note(format!(
-        "Explorer back in {} ms; on screen after it: {}",
-        away.as_millis(),
+        "{away}; on screen after it: {}",
         if on_screen == own_b {
             "B's own desktop"
         } else if on_screen == s.home {
@@ -817,10 +840,9 @@ pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
         }
     }
     note(format!(
-        "{}; {}; Explorer back in {} ms, caught up {} ms later",
+        "{}; {}; {back}; caught up when looked at {} ms after it settled",
         lines.0,
         lines.1,
-        back.as_millis(),
         took.as_millis()
     ));
     finish(&s)
@@ -882,9 +904,8 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
         "want the tooltip unavailable while idle, then plain once ready, and the icon added once the taskbar is back: {lines:?}"
     );
     note(format!(
-        "{}; Explorer back in {} ms, {ready} {} ms later",
+        "{}; {back}; `{ready}` seen {} ms after it settled",
         lines[idle[0]],
-        back.as_millis(),
         took.as_millis()
     ));
     let w = TestWindow::open("e2e after idle");
@@ -922,6 +943,6 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
             && lines[4] == "quit",
         "want `started`, `idle: …`, the tray's two lines, `quit` and nothing else: {lines:?}"
     );
-    shell.start()?;
+    note(shell.start()?.to_string());
     finish(&s)
 }
