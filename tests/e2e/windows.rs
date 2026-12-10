@@ -21,8 +21,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_F11,
-    VK_LWIN, VK_UP,
+    INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_ESCAPE,
+    VK_F11, VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
@@ -42,6 +42,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
 
 use crate::checks::*;
+use crate::driver::note;
 use crate::input::*;
 
 pub fn window_pid(hwnd: HWND) -> u32 {
@@ -650,6 +651,24 @@ impl TestWindow {
             unsafe { GetAncestor(WindowFromPoint(*point), GA_ROOT) == self.hwnd }
         };
         for _ in 0..3 {
+            // The Start menu or its search can hold the foreground (seen
+            // in the test VM: SearchHost over the window before any Win
+            // press of the scenario), and a click then only reaches it.
+            // Closed as a user does, with Esc; noted.
+            if start_menu_open() {
+                let held = foreground_text();
+                chord(&[VK_ESCAPE]);
+                let closed = wait_until(TIMEOUT, || !start_menu_open());
+                note(format!(
+                    "click {:?}: the Start menu or search held the foreground ({held}); Esc {}",
+                    self.title,
+                    if closed {
+                        "closed it"
+                    } else {
+                        "did not close it"
+                    }
+                ));
+            }
             // SAFETY: z-order change of a window of this test, no activation.
             let _ = unsafe {
                 SetWindowPos(
