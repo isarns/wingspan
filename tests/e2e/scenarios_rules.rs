@@ -492,7 +492,9 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
         ensure!(
             wait_until(TIMEOUT, || w.is_maximized()
                 && w.maximized_after().is_some()),
-            "set-up: the window did not maximize itself"
+            "set-up: the window did not maximize itself (maximized {}, foreground: {})",
+            w.is_maximized(),
+            foreground_text()
         );
         let after = w
             .maximized_after()
@@ -540,7 +542,9 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
     );
     ensure!(
         wait_until(TIMEOUT, || w.is_maximized()),
-        "set-up: the window did not maximize itself"
+        "set-up: the window did not maximize itself {TIMEOUT:?} after it had the foreground (foreground now: {}, the window visible: {})",
+        foreground_text(),
+        w.is_visible()
     );
     let after = w.appeared().elapsed();
     ensure!(
