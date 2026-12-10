@@ -60,8 +60,12 @@ use crate::motion::{self, Rect, Watchdog};
 pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 
 /// How long the engine waits for a freeze-frame to be on screen before it
-/// gives up on it and enters the instant way. Measured in the test VM
-/// from the event to the overlay on screen: 23 ms p50, 48 ms p95.
+/// gives up on it and enters the instant way. Not a comfortable margin:
+/// measured with this code in the test VM (no GPU), from the freeze call
+/// to the overlay on screen, p50 75–90 ms and p95 168–359 ms, nearly all
+/// of it the last `DwmFlush`; 4 of 30 and 3 of 11 enters went over 100 ms
+/// and took the instant way (`m4-results.md`, "Product vs spike"; the
+/// spike had 20–23 ms p50). To be judged on a real PC.
 pub const FREEZE_WAIT: Duration = Duration::from_millis(100);
 
 /// How long a freeze-frame may stay up: then it is taken down, released
