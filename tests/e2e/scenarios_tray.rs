@@ -11,6 +11,8 @@
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -62,7 +64,8 @@ const OTHER_EXE: &str = "Other App.exe";
 /// packaged Notepad starts slowly under emulation).
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long Explorer may take to be back and add the icon again.
+/// How long, once Explorer has settled after a restart, wingspan's icon
+/// may take to be back.
 const ICON_BACK: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------- helpers
@@ -972,33 +975,90 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Whether wingspan's icon is back after an Explorer restart: a second
+/// `tray: installed` line, and Explorer knows where the icon is.
+fn icon_back(window: HWND) -> Result<(), String> {
+    ensure!(
+        count("tray: installed") == 2,
+        "{} `tray: installed` lines, want 2",
+        count("tray: installed")
+    );
+    icon_rect(window).map(|_| ())
+}
+
+/// Looks for [`icon_back`] on a thread of its own while the driver waits
+/// for Explorer, and remembers when it first held. Stops when dropped.
+struct IconWatch {
+    stop: Arc<AtomicBool>,
+    seen: Arc<Mutex<Option<Instant>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl IconWatch {
+    fn start(window: HWND) -> IconWatch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(None));
+        let (stop_, seen_) = (Arc::clone(&stop), Arc::clone(&seen));
+        // A window handle is only a number; it is not sent as a pointer.
+        let window = window.0 as isize;
+        let thread = thread::spawn(move || {
+            while !stop_.load(Ordering::Relaxed) {
+                if icon_back(HWND(window as *mut _)).is_ok() {
+                    *seen_.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                    return;
+                }
+                thread::sleep(poll_interval());
+            }
+        });
+        IconWatch {
+            stop,
+            seen,
+            thread: Some(thread),
+        }
+    }
+
+    /// When the icon was first seen back, if it was.
+    fn seen(&self) -> Option<Instant> {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for IconWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Explorer restarts: once its taskbar is back, wingspan adds its icon
 /// again by itself (a second `tray: installed`), Explorer knows where it
-/// is, and the menu opens.
+/// is, and the menu opens. The note says how long the icon took after
+/// Explorer was back (watched while the driver waits for Explorer to
+/// settle; the check itself comes after that, as before).
 pub fn tray_returns_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
     let window = app.window()?;
     logs("tray: installed")?;
+    let watch = IconWatch::start(window);
     let away = restart_shell()?;
-    let back = Instant::now();
-    wait_for(ICON_BACK, || {
-        ensure!(
-            count("tray: installed") == 2,
-            "{} `tray: installed` lines, want 2",
-            count("tray: installed")
-        );
-        icon_rect(window).map(|_| ())
-    })
-    .map_err(|e| format!("after Explorer restarted: {e}"))?;
-    let took = back.elapsed();
+    wait_for(ICON_BACK, || icon_back(window))
+        .map_err(|e| format!("after Explorer restarted: {e}"))?;
+    let checked = Instant::now();
+    let icon_at = watch.seen().map_or(checked, |seen| seen.min(checked));
+    drop(watch);
+    let icon = match icon_at.checked_duration_since(away.at) {
+        Some(after) => format!("icon back {} ms after Explorer was back", after.as_millis()),
+        None => format!(
+            "icon back {} ms before Explorer was all back",
+            away.at.duration_since(icon_at).as_millis()
+        ),
+    };
     open_menu(&app)?;
     close_menu(&app)?;
-    note(format!(
-        "Explorer back in {} ms; icon back {} ms later",
-        away.as_millis(),
-        took.as_millis()
-    ));
+    note(format!("{away}; {icon}"));
     app.quit();
     finish(&s)
 }
