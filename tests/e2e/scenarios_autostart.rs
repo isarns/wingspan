@@ -403,6 +403,47 @@ pub fn first_run_yes_enables(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `Yes` to the first-run question while a window has its own desktop (the
+/// user went back home to answer): wingspan quits first, sending the window
+/// home maximized (rule 8), and only then starts the installed copy, which
+/// is then the one wingspan running (see `App::follow_handover`). The new
+/// copy leaves the window alone: it was maximized before it started.
+pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let s = Start::now();
+    let mut app = App::start_with(&ctx.app, None);
+    let dialog = question_shows(&app)?;
+    let w = TestWindow::open("e2e hand-over");
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in the foreground (foreground: {})",
+        foreground_text()
+    );
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    go_to(s.home);
+    answer(dialog, true)?;
+    let handed = app.follow_handover()?;
+    let leave = format!("leave {} reason=quit", log_id(&w));
+    let lines = log_lines();
+    let left = lines.iter().position(|l| l.starts_with(&leave));
+    let started = lines
+        .iter()
+        .position(|l| l.starts_with("hand-over: started "));
+    ensure!(
+        left.is_some() && started > left,
+        "want the window sent home (rule 8), then the installed copy started: {lines:?}"
+    );
+    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+        .map_err(|e| format!("after the hand-over: {e}"))?;
+    note(handed.join("; "));
+    app.quit();
+    finish(&s)
+}
+
 /// `No` to the first-run question is remembered: started again, no
 /// question, the tick is off and there is no `Run` value; and that holds
 /// after the settings file is edited by hand to leave `start_at_login`
