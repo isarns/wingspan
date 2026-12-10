@@ -240,10 +240,13 @@ pub struct Leftovers {
     pub marked: usize,
     /// The Start menu was open.
     pub start_menu: bool,
+    /// The user's `Run` registry value `wingspan` (real per-user state).
+    pub run_value: Option<String>,
 }
 
-/// Back to a known state: no Start menu, no wingspan running, no test
-/// windows, only the first desktop, and that desktop on screen.
+/// Back to a known state: no Start menu, no wingspan running, no `Run`
+/// value `wingspan`, no test windows, only the first desktop, and that
+/// desktop on screen.
 pub fn reset() -> Leftovers {
     let start_menu = start_menu_open();
     if start_menu {
@@ -252,12 +255,26 @@ pub fn reset() -> Leftovers {
             panic!("reset: the Start menu does not close");
         }
     }
+    // A copy a hand-over started that no scenario followed may still wait
+    // for its turn, with no window yet (only a wingspan: the id may be
+    // another program's by now).
+    let mut stray = false;
+    for pid in handed_over_pids() {
+        if process_alive(pid) && exe_name(pid).eq_ignore_ascii_case("wingspan.exe") {
+            end_process(pid, Duration::from_millis(500));
+            stray = true;
+        }
+    }
     let running = app_window();
     if let Some(window) = running {
         let pid = window_pid(window);
         // SAFETY: posting to a window; a stale handle just fails.
         let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         end_process(pid, TIMEOUT);
+    }
+    let run_value = wingspan::autostart::registered();
+    if run_value.is_some() {
+        wingspan::autostart::remove_run_value().unwrap_or_else(|e| panic!("reset: {e}"));
     }
 
     for window in test_windows() {
@@ -289,9 +306,10 @@ pub fn reset() -> Leftovers {
         );
     }
     Leftovers {
-        wingspan: running.is_some(),
+        wingspan: running.is_some() || stray,
         marked,
         start_menu,
+        run_value,
     }
 }
 

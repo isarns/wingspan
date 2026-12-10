@@ -1,0 +1,692 @@
+//! Start at login (PRD section 6): asked once, on the first run, with a
+//! plain yes/no; after that it is the tray's tick.
+//!
+//! When it is on, wingspan runs from a stable per-user folder,
+//! `%LOCALAPPDATA%\wingspan\wingspan.exe` (the installed copy: wingspan
+//! copies itself there first), and the current user's `Run` registry key
+//! has a value `wingspan` that starts that copy with `--login`. No
+//! administrator rights are needed for either.
+//!
+//! At the start, the registry is made to match the settings file. A copy
+//! that is not the installed one (the user ran a download) hands over to
+//! it when start at login is on: it puts itself in place if it is newer,
+//! starts the installed copy with `--handover` and ends. On the first run
+//! (no settings file) wingspan asks once it is ready, without holding
+//! anything up (see `ask_if_first_run`).
+//!
+//! The pure part (the `Run` value, comparing paths and versions) has no
+//! Windows imports and is tested on any host.
+
+use std::path::{Path, PathBuf};
+
+/// The name of wingspan's value under the `Run` key.
+pub const RUN_NAME: &str = "wingspan";
+
+/// The `Run` key, under `HKEY_CURRENT_USER`.
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// What the `Run` value passes: wingspan starts because the user signed
+/// in (windows already open then may still be opening: see
+/// `watch::record_existing`).
+pub const LOGIN_ARG: &str = "--login";
+
+/// What a hand-over passes to the installed copy it starts: wait for the
+/// copy that started it to end (see [`HANDOVER_WAIT`]) instead of exiting
+/// at once as a second copy does.
+pub const HANDOVER_ARG: &str = "--handover";
+
+/// How long a copy started with [`HANDOVER_ARG`] waits for the one that
+/// started it to end.
+pub const HANDOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The first-run question's title.
+pub const QUESTION_TITLE: &str = "wingspan";
+
+/// The first-run question.
+pub const QUESTION: &str =
+    "Start wingspan when you sign in?\nYou can change this later from the tray icon.";
+
+/// The `Run` value for the installed copy at `installed_exe`: the path in
+/// double quotes, then ` --login`.
+pub fn run_value(installed_exe: &str) -> String {
+    format!("\"{installed_exe}\" {LOGIN_ARG}")
+}
+
+/// The exe a `Run` value starts: the part in double quotes at its start,
+/// or, unquoted, up to the first white space. `None` if it names none.
+pub fn run_value_path(value: &str) -> Option<&str> {
+    let value = value.trim_start();
+    let path = match value.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.0,
+        None => value.split_whitespace().next()?,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// Whether two paths name the same file as Windows sees them: letter case
+/// does not matter, `/` is `\`, a separator repeated inside the path or
+/// left at its end does not count, and a `\\?\` prefix is ignored.
+pub fn same_path(a: &str, b: &str) -> bool {
+    !a.is_empty() && normalized(a) == normalized(b)
+}
+
+/// `path` as [`same_path`] compares it.
+fn normalized(path: &str) -> String {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        let c = if c == '/' { '\\' } else { c };
+        // Two separators at the very start (a network path) stay two.
+        if c == '\\' && out.len() > 1 && out.ends_with('\\') {
+            continue;
+        }
+        out.extend(c.to_lowercase());
+    }
+    while out.len() > 1 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+/// Whether this copy, running from `current_exe`, hands over to the
+/// installed copy at `installed_exe`: when start at login is on and the
+/// two are not the same file (the user ran a download, say).
+pub fn should_hand_over(start_at_login: bool, current_exe: &str, installed_exe: &str) -> bool {
+    start_at_login && !same_path(current_exe, installed_exe)
+}
+
+/// Whether version `candidate` (dotted numbers, such as `0.2.10`) is newer
+/// than `installed`. Missing parts count as 0 (`1.2` is `1.2.0`). An
+/// `installed` version that is not dotted numbers counts as older (a copy
+/// whose version cannot be read is replaced); a `candidate` that is not
+/// is never newer.
+pub fn is_newer(candidate: &str, installed: &str) -> bool {
+    let Some(candidate) = numbers(candidate) else {
+        return false;
+    };
+    let Some(installed) = numbers(installed) else {
+        return true;
+    };
+    let at = |parts: &[u64], i: usize| parts.get(i).copied().unwrap_or(0);
+    (0..candidate.len().max(installed.len()))
+        .map(|i| at(&candidate, i).cmp(&at(&installed, i)))
+        .find(|order| order.is_ne())
+        .is_some_and(std::cmp::Ordering::is_gt)
+}
+
+/// The numbers of a dotted version (`0.2.10`: 0, 2, 10); `None` unless
+/// every part is a number.
+fn numbers(version: &str) -> Option<Vec<u64>> {
+    version
+        .trim()
+        .split('.')
+        .map(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| part.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// Where the installed copy lives under a `LOCALAPPDATA` folder.
+pub fn installed_under(local_appdata: &Path) -> PathBuf {
+    local_appdata.join("wingspan").join("wingspan.exe")
+}
+
+#[cfg(windows)]
+pub use self::windows_glue::*;
+
+/// The installed copy, the `Run` value, the hand-over and the first-run
+/// question. Nothing here can break the core behaviour: every call that
+/// fails is logged and skipped (`enable` and `disable` say why to their
+/// caller, which logs it with what it was for).
+#[cfg(windows)]
+mod windows_glue {
+    use std::fs::{self, File};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW, WM_APP, WM_CLOSE,
+    };
+    use windows::core::HSTRING;
+
+    use super::{
+        HANDOVER_ARG, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME, installed_under, is_newer,
+        run_value, run_value_path, same_path, should_hand_over,
+    };
+    use crate::{log, settings};
+
+    /// The first-run question's answer, posted to wingspan's window by the
+    /// thread that asks it: `wParam` 1 for yes, 0 for no (see [`handle`]).
+    pub const WM_FIRST_RUN: u32 = WM_APP + 2;
+
+    /// `%LOCALAPPDATA%\wingspan\wingspan.exe`, from the `LOCALAPPDATA`
+    /// variable (Windows always sets it for a signed-in user; without it,
+    /// the temp folder stands in, as for the settings and the log).
+    pub fn installed_path() -> PathBuf {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        installed_under(&local)
+    }
+
+    /// The exe this process runs from.
+    fn current_exe() -> Result<PathBuf, String> {
+        std::env::current_exe().map_err(|e| format!("which exe runs: {e}"))
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Whether this process runs from the installed copy. When Windows
+    /// does not say, it counts as running from there (so nothing deletes
+    /// the copy that may be running).
+    fn runs_installed(installed: &Path) -> bool {
+        current_exe().map_or(true, |exe| same_path(&text(&exe), &text(installed)))
+    }
+
+    /// The `wingspan` value under the user's `Run` key, if there is one
+    /// (and it is a string).
+    pub fn registered() -> Option<String> {
+        let (key, name) = (HSTRING::from(RUN_KEY), HSTRING::from(RUN_NAME));
+        let mut size = 0u32;
+        // SAFETY: a size query; `size` outlives the call.
+        let asked = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &key,
+                &name,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if asked.is_err() || size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+        let mut size = (buffer.len() * 2) as u32;
+        // SAFETY: `buffer` holds `size` bytes; both outlive the call.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &key,
+                &name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if read.is_err() {
+            return None;
+        }
+        let len = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..len]))
+    }
+
+    /// Whether start at login is on: the `Run` value exists and starts the
+    /// installed copy. What the tray's tick shows.
+    pub fn is_enabled() -> bool {
+        let installed = text(&installed_path());
+        registered()
+            .as_deref()
+            .and_then(run_value_path)
+            .is_some_and(|path| same_path(path, &installed))
+    }
+
+    /// Turns start at login on: copies the running exe to the installed
+    /// copy (unless it runs from there already), then writes the `Run`
+    /// value. On failure nothing is registered.
+    pub fn enable() -> Result<(), String> {
+        let installed = installed_path();
+        let current = current_exe()?;
+        if !same_path(&text(&current), &text(&installed)) {
+            install_copy(&current, &installed)?;
+        }
+        set_run_value(&run_value(&text(&installed)))
+    }
+
+    /// Turns start at login off: deletes the `Run` value, and the installed
+    /// copy unless wingspan runs from it (with its folder, if that is then
+    /// empty). Fails only if the value is still there; a copy that cannot
+    /// be deleted is logged and left.
+    pub fn disable() -> Result<(), String> {
+        let removed = remove_run_value();
+        let installed = installed_path();
+        if !runs_installed(&installed) && installed.exists() {
+            match fs::remove_file(&installed) {
+                Ok(()) => {
+                    if let Some(folder) = installed.parent() {
+                        // Only if it is empty: anything else in it stays.
+                        let _ = fs::remove_dir(folder);
+                    }
+                }
+                Err(e) => log!(
+                    "start at login: cannot delete {}: {e}; left there",
+                    installed.display()
+                ),
+            }
+        }
+        removed
+    }
+
+    /// Writes the `Run` value.
+    fn set_run_value(value: &str) -> Result<(), String> {
+        let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        // SAFETY: `data` is a NUL-terminated UTF-16 string of the size passed.
+        let set = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(RUN_KEY),
+                &HSTRING::from(RUN_NAME),
+                REG_SZ.0,
+                Some(data.as_ptr().cast()),
+                (data.len() * 2) as u32,
+            )
+        };
+        set.ok().map_err(|e| format!("write the Run value: {e}"))
+    }
+
+    /// Deletes the `Run` value; done if there was none.
+    pub fn remove_run_value() -> Result<(), String> {
+        // SAFETY: plain call with NUL-terminated names.
+        let deleted = unsafe {
+            RegDeleteKeyValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(RUN_KEY),
+                &HSTRING::from(RUN_NAME),
+            )
+        };
+        if deleted == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        deleted
+            .ok()
+            .map_err(|e| format!("delete the Run value: {e}"))
+    }
+
+    /// Copies the exe `from` to `to` (its folder made first): into a new
+    /// file next to it, renamed over `to` once complete, so the `Run` value
+    /// never names half an exe. Only the file's content is copied, not its
+    /// other streams: a downloaded exe's "came from the internet" mark
+    /// stays with the download (Windows would otherwise warn about the
+    /// installed copy at every sign-in).
+    fn install_copy(from: &Path, to: &Path) -> Result<(), String> {
+        let folder = to
+            .parent()
+            .ok_or_else(|| format!("{} has no folder", to.display()))?;
+        fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+        let mut name = to.file_name().unwrap_or_default().to_os_string();
+        name.push(".new");
+        let temp = to.with_file_name(name);
+        let copied = (|| {
+            let mut source = File::open(from)?;
+            let mut target = File::create(&temp)?;
+            io::copy(&mut source, &mut target)?;
+            target.sync_all()
+        })();
+        let placed = copied
+            .map_err(|e| format!("copy {} to {}: {e}", from.display(), temp.display()))
+            .and_then(|()| {
+                fs::rename(&temp, to).map_err(|e| format!("replace {}: {e}", to.display()))
+            });
+        if placed.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        placed
+    }
+
+    /// The registry made to match the settings file, which says start at
+    /// login is `want`: at the start, and when a hand edit of the file is
+    /// read. Logs one line when it changes something.
+    pub fn follow_file(want: bool) {
+        if want && !is_enabled() {
+            match enable() {
+                Ok(()) => log!(
+                    "start at login: the settings file says on and the Run value was missing; registered {}",
+                    text(&installed_path())
+                ),
+                Err(e) => log!(
+                    "start at login: the settings file says on, but it cannot be turned on: {e}"
+                ),
+            }
+        } else if !want && registered().is_some() {
+            match disable() {
+                Ok(()) => {
+                    log!("start at login: the settings file says off; the Run value is removed")
+                }
+                Err(e) => {
+                    log!("start at login: the settings file says off, but the Run value stays: {e}")
+                }
+            }
+        }
+    }
+
+    /// The start, before wingspan's window and work: the registry is made
+    /// to match the settings file, if there is one; then, if start at
+    /// login is on and this is not the installed copy, the hand-over (see
+    /// [`hand_over`]). `handed_over`: this copy was started by a hand-over
+    /// (it never hands over again). Returns true if this copy handed over
+    /// and must exit.
+    pub fn at_start(handed_over: bool) -> bool {
+        if let Some(want) = settings::file_start_at_login() {
+            follow_file(want);
+        }
+        let current = match current_exe() {
+            Ok(current) => current,
+            Err(e) => {
+                log!("hand-over: not looked at: {e}");
+                return false;
+            }
+        };
+        if handed_over {
+            log!(
+                "hand-over: this copy takes over, from {}",
+                current.display()
+            );
+            return false;
+        }
+        let installed = installed_path();
+        if !should_hand_over(is_enabled(), &text(&current), &text(&installed)) {
+            return false;
+        }
+        log!(
+            "hand-over: start at login is on, and wingspan runs from {}, not from {}",
+            current.display(),
+            installed.display()
+        );
+        hand_over(&current, &installed)
+    }
+
+    /// Hands over from this copy (`current`) to the installed copy: copies
+    /// itself over it if this version is newer or it is missing (or has no
+    /// readable version), then starts it with [`HANDOVER_ARG`]. Returns
+    /// true if it started; then this copy must end, so the new one gets
+    /// the single-instance mutex. Otherwise this copy carries on.
+    fn hand_over(current: &Path, installed: &Path) -> bool {
+        let mine = env!("CARGO_PKG_VERSION");
+        let theirs = installed
+            .exists()
+            .then(|| crate::desktops::version_string(&text(installed), "FileVersion"));
+        let replace = match &theirs {
+            None => Some("it is missing".to_owned()),
+            Some(None) => Some("it has no version".to_owned()),
+            Some(Some(version)) => {
+                is_newer(mine, version).then(|| format!("it is version {version}"))
+            }
+        };
+        match replace {
+            Some(why) => {
+                if let Err(e) = install_copy(current, installed) {
+                    log!(
+                        "hand-over: cannot put version {mine} in place ({why}): {e}; carrying on from {}",
+                        current.display()
+                    );
+                    return false;
+                }
+                log!(
+                    "hand-over: copied version {mine} over {} ({why})",
+                    installed.display()
+                );
+            }
+            None => log!(
+                "hand-over: kept {} (version {}, not older than {mine})",
+                installed.display(),
+                theirs.flatten().unwrap_or_default()
+            ),
+        }
+        let started = Command::new(installed)
+            .arg(HANDOVER_ARG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match started {
+            Ok(child) => {
+                log!(
+                    "hand-over: started {} (pid {})",
+                    installed.display(),
+                    child.id()
+                );
+                true
+            }
+            Err(e) => {
+                log!(
+                    "hand-over: cannot start {}: {e}; carrying on from {}",
+                    installed.display(),
+                    current.display()
+                );
+                false
+            }
+        }
+    }
+
+    /// The first-run question, once wingspan is ready, if there is no
+    /// settings file (the first run): `Start wingspan when you sign in?`,
+    /// yes or no, in a plain message box titled `wingspan`.
+    ///
+    /// It is asked on a thread of its own: the message box's modal loop
+    /// then pumps only that thread's messages, so wingspan's thread keeps
+    /// running its own loop (the window events, the timers, the tray),
+    /// and no handler of wingspan's window ever runs inside another. The
+    /// thread touches none of wingspan's state: it posts the answer to
+    /// `window` ([`WM_FIRST_RUN`], see [`handle`]). If wingspan quits
+    /// first, the process ends with the question still open: no answer, no
+    /// settings file, and the question comes again at the next start.
+    pub fn ask_if_first_run(window: HWND) {
+        if settings::path().exists() {
+            return;
+        }
+        log!("first run: asking whether to start at sign-in");
+        let target = window.0 as isize;
+        let asked = std::thread::Builder::new()
+            .name("first-run".to_owned())
+            .spawn(move || {
+                // SAFETY: plain calls; the strings outlive them. A message
+                // box with no owner, on this thread.
+                let answer = unsafe {
+                    MessageBoxW(
+                        HWND::default(),
+                        &HSTRING::from(QUESTION),
+                        &HSTRING::from(QUESTION_TITLE),
+                        MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST,
+                    )
+                };
+                if answer.0 == 0 {
+                    log!(
+                        "first run: the question cannot be shown: {}; it comes again at the next start",
+                        windows::core::Error::from_win32()
+                    );
+                    return;
+                }
+                let yes = usize::from(answer == IDYES);
+                // SAFETY: posting to wingspan's window; no pointers. Fails
+                // harmlessly if the window is gone.
+                let _ = unsafe {
+                    PostMessageW(
+                        HWND(target as *mut _),
+                        WM_FIRST_RUN,
+                        WPARAM(yes),
+                        LPARAM(0),
+                    )
+                };
+            });
+        if let Err(e) = asked {
+            log!("first run: cannot ask: no thread: {e}; it comes again at the next start");
+        }
+    }
+
+    /// [`WM_FIRST_RUN`] to wingspan's window: the user answered. Yes turns
+    /// start at login on, no turns it off; either way the settings file is
+    /// written, so the question never comes again. After a yes, wingspan
+    /// hands over to the installed copy (it quits as `Quit` does, rule 8,
+    /// once that copy started). Returns whether the message was this.
+    pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
+        if msg != WM_FIRST_RUN {
+            return false;
+        }
+        let yes = wparam.0 == 1;
+        log!(
+            "first run: start at login? {}",
+            if yes { "yes" } else { "no" }
+        );
+        let turned = if yes {
+            enable()
+        } else if registered().is_some() {
+            disable()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = turned {
+            log!("start at login: cannot turn it {}: {e}", word(yes));
+        }
+        let on = is_enabled();
+        settings::change(|s| s.start_at_login = on);
+        if on {
+            let installed = installed_path();
+            if let Ok(current) = current_exe()
+                && should_hand_over(on, &text(&current), &text(&installed))
+                && hand_over(&current, &installed)
+            {
+                // SAFETY: posting to wingspan's own window.
+                if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+                    log!("hand-over: cannot quit: {e}");
+                }
+            }
+        }
+        true
+    }
+
+    /// `Start at login` from the tray menu: on if it is off, off if it is
+    /// on; the settings file follows what it then is.
+    pub fn toggle() {
+        let on = !is_enabled();
+        let turned = if on { enable() } else { disable() };
+        if let Err(e) = turned {
+            log!("start at login: cannot turn it {}: {e}", word(on));
+        }
+        let now = is_enabled();
+        settings::change(|s| {
+            s.start_at_login = now;
+            log!("menu: start_at_login={now}");
+        });
+    }
+
+    fn word(on: bool) -> &'static str {
+        if on { "on" } else { "off" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_value_is_quoted_and_marks_login() {
+        let exe = r"C:\Users\Ann Lee\AppData\Local\wingspan\wingspan.exe";
+        let value = run_value(exe);
+        assert_eq!(
+            value,
+            r#""C:\Users\Ann Lee\AppData\Local\wingspan\wingspan.exe" --login"#
+        );
+        assert_eq!(run_value_path(&value), Some(exe));
+    }
+
+    #[test]
+    fn run_value_path_reads_quoted_and_bare_paths() {
+        assert_eq!(
+            run_value_path(r#""C:\a b\w.exe" --login"#),
+            Some(r"C:\a b\w.exe")
+        );
+        assert_eq!(run_value_path(r"C:\w.exe --login"), Some(r"C:\w.exe"));
+        assert_eq!(run_value_path(r"C:\w.exe"), Some(r"C:\w.exe"));
+        assert_eq!(run_value_path(r#"  "C:\w.exe""#), Some(r"C:\w.exe"));
+        assert_eq!(run_value_path(""), None);
+        assert_eq!(run_value_path("   "), None);
+        assert_eq!(run_value_path(r#""C:\w.exe"#), None, "no closing quote");
+        assert_eq!(run_value_path(r#""" --login"#), None);
+    }
+
+    #[test]
+    fn paths_compare_ignoring_case_and_slashes() {
+        let installed = r"C:\Users\Dev\AppData\Local\wingspan\wingspan.exe";
+        for same in [
+            r"c:\users\dev\appdata\local\WINGSPAN\Wingspan.EXE",
+            "C:/Users/Dev/AppData/Local/wingspan/wingspan.exe",
+            r"C:\Users\Dev\AppData\Local\\wingspan\wingspan.exe",
+            r"\\?\C:\Users\Dev\AppData\Local\wingspan\wingspan.exe",
+            r"C:\Users\Dev\AppData\Local\wingspan\wingspan.exe\",
+        ] {
+            assert!(same_path(same, installed), "{same}");
+            assert!(same_path(installed, same), "{same}");
+        }
+        for other in [
+            r"C:\Users\Dev\Downloads\wingspan.exe",
+            r"C:\Users\Dev\AppData\Local\wingspan\wingspan.exe.new",
+            r"D:\Users\Dev\AppData\Local\wingspan\wingspan.exe",
+            "",
+        ] {
+            assert!(!same_path(other, installed), "{other}");
+        }
+        assert!(same_path("Ä.exe", "ä.EXE"), "letter case beyond ASCII");
+    }
+
+    #[test]
+    fn hand_over_only_when_enabled_and_elsewhere() {
+        let installed = r"C:\Users\Dev\AppData\Local\wingspan\wingspan.exe";
+        let download = r"C:\Users\Dev\Downloads\wingspan.exe";
+        assert!(should_hand_over(true, download, installed));
+        assert!(!should_hand_over(false, download, installed));
+        assert!(!should_hand_over(true, installed, installed));
+        assert!(!should_hand_over(
+            true,
+            r"c:/users/dev/appdata/local/wingspan/WINGSPAN.exe",
+            installed
+        ));
+        assert!(!should_hand_over(false, installed, installed));
+    }
+
+    #[test]
+    fn version_compares_dotted_numbers() {
+        assert!(is_newer("0.1.0", "0.0.9"));
+        assert!(is_newer("1.10.0", "1.9.0"));
+        assert!(is_newer("2.0.0", "1.99.99"));
+        assert!(is_newer("1.2.0.1", "1.2"));
+        assert!(is_newer(" 1.2.4 ", "1.2.3"));
+        assert!(!is_newer("1.2.3", "1.2.3"));
+        assert!(!is_newer("1.2", "1.2.0"));
+        assert!(!is_newer("1.2.0", "1.2"));
+        assert!(!is_newer("0.9.0", "0.10.0"));
+        assert!(!is_newer("1.2.3", "1.2.4"));
+        // An installed copy whose version cannot be read is replaced.
+        for unreadable in ["", "stub", "1.x.0", "1..2", "-1.0"] {
+            assert!(is_newer("0.0.1", unreadable), "{unreadable:?}");
+        }
+        // A candidate whose version cannot be read never replaces anything.
+        for unreadable in ["", "1.2.3-beta", "v1"] {
+            assert!(!is_newer(unreadable, "0.0.1"), "{unreadable:?}");
+            assert!(!is_newer(unreadable, "stub"), "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn installed_copy_is_in_a_wingspan_folder() {
+        assert_eq!(
+            installed_under(Path::new("/local")),
+            Path::new("/local").join("wingspan").join("wingspan.exe")
+        );
+    }
+}

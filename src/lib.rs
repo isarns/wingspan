@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod decide;
 #[cfg(windows)]
 pub mod desktops;

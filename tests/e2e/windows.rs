@@ -84,6 +84,12 @@ pub fn describe(window: HWND) -> String {
 /// The file name of a process's exe, such as `explorer.exe`; empty if
 /// Windows does not say.
 pub fn exe_name(pid: u32) -> String {
+    let path = exe_path(pid);
+    path.rsplit('\\').next().unwrap_or_default().to_owned()
+}
+
+/// The full path of a process's exe; empty if Windows does not say.
+pub fn exe_path(pid: u32) -> String {
     let mut buffer = [0u16; 1024];
     let mut len = buffer.len() as u32;
     // SAFETY: the handle is closed before returning; `len` is the buffer's
@@ -104,8 +110,7 @@ pub fn exe_name(pid: u32) -> String {
     if named.is_err() {
         return String::new();
     }
-    let path = String::from_utf16_lossy(&buffer[..len as usize]);
-    path.rsplit('\\').next().unwrap_or_default().to_owned()
+    String::from_utf16_lossy(&buffer[..len as usize])
 }
 
 /// Whether the Start menu (or its search) is open now: the foreground

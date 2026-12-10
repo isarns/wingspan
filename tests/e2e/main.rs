@@ -7,6 +7,7 @@
 //!         [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
 //! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
 //! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
+//! e2e.exe --attach maximize | answer-yes | start-at-login
 //! ```
 //!
 //! Prints `PASS <name>` or `FAIL <name>: <reason>` per scenario (indented
@@ -19,8 +20,13 @@
 //! without a usable `--app` is an error (exit 1).
 //!
 //! Every wingspan the driver starts gets fresh private folders through
-//! `APPDATA` and `TEMP` (and `TMP`), under `%TEMP%\wingspan-e2e`: its
-//! settings file and its log live there (see [`driver::App`]).
+//! `APPDATA`, `LOCALAPPDATA` and `TEMP` (and `TMP`), under
+//! `%TEMP%\wingspan-e2e`: its settings file, its installed copy and its log
+//! live there (see [`driver::App`]). The driver writes the settings file
+//! (the defaults) before it starts a wingspan, so no first-run question
+//! shows, unless a scenario asks for none. The `Run` registry value is the
+//! user's real one: a scenario that writes it removes it, and the reset
+//! after every scenario fails it if one is left (and removes it).
 //!
 //! `--pause-in-task-view <secs>` holds Task View open for that long in
 //! `maximize_by_api_enters` while the window has its own desktop, for a
@@ -30,6 +36,13 @@
 //! `Excluded apps` submenu open, `--submenu animation|excluded`), the
 //! pointer over the tray icon (its tooltip), or File Explorer showing the
 //! exe (its icon). See `scenarios_tray::show`.
+//!
+//! `--attach <action>` uses the wingspan that runs already (started at
+//! sign-in, with the user's real folders) instead of starting one, and does
+//! no reset: `maximize` checks a test window's maximize enters and its
+//! restore comes home; `answer-yes` waits for the first-run question and
+//! answers yes, then for the installed copy to run; `start-at-login`
+//! picks `Start at login` in the menu. See `scenarios_autostart::attach`.
 //!
 //! `--window <title> [--show-maximized] [--maximize-after-ms <n>]
 //! [--fullscreen-toggle] [--self-activate]` is internal: the driver starts
@@ -87,6 +100,8 @@ mod checks;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod scenarios_autostart;
+#[cfg(windows)]
 mod scenarios_core;
 #[cfg(windows)]
 mod scenarios_life;
@@ -112,13 +127,15 @@ mod driver {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
     use windows::core::{PCWSTR, w};
 
     use crate::checks::*;
     use crate::input::*;
+    use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
@@ -126,7 +143,7 @@ mod driver {
     use crate::scenarios_tray::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -313,6 +330,35 @@ mod driver {
             tray_returns_after_explorer_restart,
         ),
         ("exe_has_icon_and_version", exe_has_icon_and_version),
+        ("first_run_asks_once", first_run_asks_once),
+        ("first_run_yes_enables", first_run_yes_enables),
+        ("first_run_no_is_remembered", first_run_no_is_remembered),
+        (
+            "first_run_does_not_block_core",
+            first_run_does_not_block_core,
+        ),
+        ("first_run_quit_while_asking", first_run_quit_while_asking),
+        ("menu_toggles_start_at_login", menu_toggles_start_at_login),
+        (
+            "autostart_points_at_installed_copy",
+            autostart_points_at_installed_copy,
+        ),
+        (
+            "registry_follows_file_at_start",
+            registry_follows_file_at_start,
+        ),
+        (
+            "second_copy_still_exits_quietly",
+            second_copy_still_exits_quietly,
+        ),
+        (
+            "handover_replaces_older_installed_copy",
+            handover_replaces_older_installed_copy,
+        ),
+        (
+            "login_start_leaves_opening_windows_alone",
+            login_start_leaves_opening_windows_alone,
+        ),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -332,6 +378,8 @@ mod driver {
         show: Option<(Show, Duration)>,
         /// `--submenu`, with `--hold-menu`.
         submenu: Option<String>,
+        /// `--attach`: what to do with the wingspan that runs already.
+        attach: Option<Attach>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -407,6 +455,23 @@ mod driver {
                     }
                     options.submenu = Some(name);
                 }
+                "--attach" => {
+                    let action = value(
+                        &mut args,
+                        "--attach",
+                        "maximize, answer-yes or start-at-login",
+                    )?;
+                    options.attach = Some(match action.as_str() {
+                        "maximize" => Attach::Maximize,
+                        "answer-yes" => Attach::AnswerYes,
+                        "start-at-login" => Attach::StartAtLogin,
+                        _ => {
+                            return Err(format!(
+                                "--attach needs maximize, answer-yes or start-at-login, not {action:?}"
+                            ));
+                        }
+                    });
+                }
                 "--repeat" => {
                     let n = value(&mut args, "--repeat", "a count")?;
                     match n.parse() {
@@ -454,6 +519,24 @@ mod driver {
                 println!("{name}");
             }
             return 0;
+        }
+        if let Some(action) = options.attach {
+            record_panics();
+            if let Some(poll) = options.poll {
+                set_poll_interval(poll);
+            }
+            // No reset: the wingspan, the user's folders and the `Run`
+            // value are the real ones.
+            return match guarded(|| attach(action)) {
+                Ok(()) => {
+                    println!("e2e: attached: {action:?} done");
+                    0
+                }
+                Err(e) => {
+                    println!("e2e: attached: {action:?}: {e}");
+                    1
+                }
+            };
         }
         let Some(app) = options.app else {
             if options.only.is_some()
@@ -619,6 +702,9 @@ mod driver {
         if left.start_menu {
             problems.push("had to close the Start menu".to_owned());
         }
+        if let Some(value) = left.run_value {
+            problems.push(format!("had to remove the `wingspan` Run value {value:?}"));
+        }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));
         }
@@ -754,6 +840,7 @@ mod driver {
     /// The private folders of the wingspan the current scenario started.
     struct Folders {
         appdata: PathBuf,
+        local: PathBuf,
         temp: PathBuf,
     }
 
@@ -772,12 +859,81 @@ mod driver {
             .map(|f| wingspan::log::path_in(&f.temp))
     }
 
+    /// The `LOCALAPPDATA` of the wingspan the current scenario started (its
+    /// installed copy lives there), if any.
+    pub fn app_local() -> Option<PathBuf> {
+        FOLDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|f| f.local.clone())
+    }
+
+    /// Fresh private folders for the next wingspan the scenario starts,
+    /// with its settings file written first when `settings` is given (none:
+    /// its first run). Returns the settings file.
+    pub fn fresh_folders(settings: Option<&str>) -> PathBuf {
+        let run = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
+        let root = scratch().join(format!("app-{run}"));
+        let (appdata, local, temp) = (
+            root.join("appdata"),
+            root.join("localappdata"),
+            root.join("temp"),
+        );
+        for folder in [&appdata, &local, &temp] {
+            fs::create_dir_all(folder)
+                .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
+        }
+        let settings_file = wingspan::settings::path_under(&appdata);
+        if let Some(text) = settings {
+            if let Some(folder) = settings_file.parent() {
+                fs::create_dir_all(folder)
+                    .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
+            }
+            fs::write(&settings_file, text)
+                .unwrap_or_else(|e| panic!("write {}: {e}", settings_file.display()));
+        }
+        *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Folders {
+            appdata,
+            local,
+            temp,
+        });
+        settings_file
+    }
+
+    /// For `--attach`: the folders are the user's real ones, as the
+    /// wingspan started at sign-in has them.
+    pub fn real_folders() {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("{name} is not set"))
+        };
+        *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Folders {
+            appdata: var("APPDATA"),
+            local: var("LOCALAPPDATA"),
+            temp: var("TEMP"),
+        });
+    }
+
+    /// The settings file's text that changes nothing: the defaults, as
+    /// wingspan writes them.
+    pub fn default_settings() -> String {
+        wingspan::settings::render(&wingspan::settings::Settings::default())
+    }
+
     /// Starts wingspan.exe with the current scenario's folders, without
     /// handing it the driver's console handles: a copy that outlived the
     /// driver would otherwise hold the VM job's output file open and break
     /// every later job.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
+        launch_args(path, &[])
+    }
+
+    /// [`launch`], passing `args`.
+    pub fn launch_args(path: &Path, args: &[&str]) -> std::io::Result<Child> {
         let mut command = Command::new(path);
+        command.args(args);
         if let Some(f) = FOLDERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -786,6 +942,7 @@ mod driver {
             // TMP as well, so Windows' own temp folder agrees with TEMP.
             command
                 .env("APPDATA", &f.appdata)
+                .env("LOCALAPPDATA", &f.local)
                 .env("TEMP", &f.temp)
                 .env("TMP", &f.temp);
         }
@@ -802,29 +959,61 @@ mod driver {
     /// `wingspan::settings::Reload`), plus time for the emulated exe.
     pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(8);
 
+    /// A wingspan the driver did not start itself: the installed copy that
+    /// a wingspan it started handed over to (see [`App::follow_handover`]).
+    /// Killed on drop unless it already ended.
+    struct Adopted {
+        pid: u32,
+        process: HANDLE,
+    }
+
+    impl Adopted {
+        /// Waits up to `timeout` for it to end; whether it did.
+        fn ended_within(&self, timeout: Duration) -> bool {
+            let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: a process handle this owns.
+            unsafe { WaitForSingleObject(self.process, millis) != WAIT_TIMEOUT }
+        }
+    }
+
+    impl Drop for Adopted {
+        fn drop(&mut self) {
+            // SAFETY: a process handle this owns, closed last.
+            unsafe {
+                if WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT {
+                    let _ = TerminateProcess(self.process, 1);
+                    WaitForSingleObject(self.process, 5000);
+                }
+                let _ = CloseHandle(self.process);
+            }
+        }
+    }
+
     /// A running wingspan.exe. Killed on drop unless it already ended.
     pub struct App {
         child: Child,
         /// Its settings file.
         settings: PathBuf,
+        /// The copy it handed over to, once followed: from then on, that
+        /// is the wingspan this stands for.
+        adopted: Option<Adopted>,
     }
 
     impl App {
-        /// Starts wingspan with no settings file and waits for its `ready:`
-        /// log line.
+        /// Starts wingspan with fresh private folders and its settings file
+        /// (the defaults), and waits for its `ready:` log line.
         pub fn start(path: &Path) -> App {
-            App::start_with(path, None)
+            App::start_with(path, Some(&default_settings()))
         }
 
-        /// Starts wingspan with fresh private folders (`APPDATA`, `TEMP`),
-        /// writing its settings file there first when `settings` is given,
-        /// and waits for its `ready:` log line.
+        /// Starts wingspan with fresh private folders (`APPDATA`,
+        /// `LOCALAPPDATA`, `TEMP`), writing its settings file there first
+        /// when `settings` is given (`None`: its first run, no file), and
+        /// waits for its `ready:` log line.
         pub fn start_with(path: &Path, settings: Option<&str>) -> App {
-            let mut app = App::launch_fresh(path, settings);
-            let lines = app.settled();
-            if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
-                panic!("wingspan started idle: {idle}");
-            }
+            fresh_folders(settings);
+            let mut app = App::launch_here(path, &[]);
+            app.ready();
             app
         }
 
@@ -832,7 +1021,8 @@ mod driver {
         /// the desktop API cannot answer: waits for its `idle:` log line
         /// instead.
         pub fn start_idle(path: &Path) -> App {
-            let mut app = App::launch_fresh(path, None);
+            fresh_folders(Some(&default_settings()));
+            let mut app = App::launch_here(path, &[]);
             let lines = app.settled();
             if let Some(ready) = lines.iter().find(|l| l.starts_with("ready:")) {
                 panic!("wingspan started ready, not idle: {ready}");
@@ -844,22 +1034,46 @@ mod driver {
         /// started last (its settings file is still there; its log is
         /// cleared), and waits for its `ready:` log line.
         pub fn start_again(path: &Path) -> App {
+            App::start_again_args(path, &[])
+        }
+
+        /// [`App::start_again`], passing `args`.
+        pub fn start_again_args(path: &Path, args: &[&str]) -> App {
+            if app_log().is_none() {
+                panic!("start again: no wingspan was started before");
+            }
+            let mut app = App::launch_here(path, args);
+            app.ready();
+            app
+        }
+
+        /// Starts wingspan with `args` in the folders the scenario made
+        /// last (see [`fresh_folders`]); does not wait for anything.
+        pub fn launch_here(path: &Path, args: &[&str]) -> App {
             let appdata = FOLDERS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .map(|f| f.appdata.clone())
-                .unwrap_or_else(|| panic!("start again: no wingspan was started before"));
-            let child = launch(path).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
-            let mut app = App {
+                .unwrap_or_else(|| panic!("start: no folders made for wingspan"));
+            let child =
+                launch_args(path, args).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
+            App {
                 child,
                 settings: wingspan::settings::path_under(&appdata),
-            };
-            let lines = app.settled();
+                adopted: None,
+            }
+        }
+
+        /// Waits for a `ready:` line of a wingspan just started (panics if
+        /// it says `idle:` instead, ends, or says neither in time); returns
+        /// the log then.
+        pub fn ready(&mut self) -> Vec<String> {
+            let lines = self.settled();
             if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
                 panic!("wingspan started idle: {idle}");
             }
-            app
+            lines
         }
 
         /// Waits for the `ready:` or `idle:` line of a wingspan just
@@ -873,8 +1087,8 @@ mod driver {
                         .any(|l| l.starts_with("ready:") || l.starts_with("idle:"))
             });
             let lines = log_lines();
-            if let Ok(Some(status)) = self.child.try_wait() {
-                panic!("wingspan exited before it was ready ({status}); log: {lines:?}");
+            if !self.is_running() {
+                panic!("wingspan exited before it was ready; log: {lines:?}");
             }
             if !settled {
                 panic!("no ready line within {READY_TIMEOUT:?}; log: {lines:?}");
@@ -882,36 +1096,67 @@ mod driver {
             lines
         }
 
-        /// Starts wingspan with fresh private folders (see
-        /// [`App::start_with`]); does not wait for anything.
-        fn launch_fresh(path: &Path, settings: Option<&str>) -> App {
-            let run = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
-            let root = scratch().join(format!("app-{run}"));
-            let (appdata, temp) = (root.join("appdata"), root.join("temp"));
-            for folder in [&appdata, &temp] {
-                fs::create_dir_all(folder)
-                    .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
+        /// The wingspan started hands over to the installed copy (see
+        /// `wingspan::autostart`): waits for it to end (exit code 0) and
+        /// for the copy it started, which its log names (`hand-over:
+        /// started <path> (pid <n>)`), to log `ready:`. From then on this
+        /// stands for that copy. Returns the log's `hand-over:` lines.
+        pub fn follow_handover(&mut self) -> Result<Vec<String>, String> {
+            let status = wait_for_exit(&mut self.child, READY_TIMEOUT).ok_or_else(|| {
+                format!(
+                    "the wingspan started still runs {READY_TIMEOUT:?} later: no hand-over; log: {:?}",
+                    log_lines()
+                )
+            })?;
+            ensure!(
+                status.code() == Some(0),
+                "the wingspan that handed over ended with {status}; log: {:?}",
+                log_lines()
+            );
+            let lines = log_lines();
+            let started = lines
+                .iter()
+                .rposition(|l| l.starts_with("hand-over: started "))
+                .ok_or_else(|| format!("no `hand-over: started` line: {lines:?}"))?;
+            let pid: u32 = lines[started]
+                .rsplit_once("(pid ")
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .and_then(|pid| pid.parse().ok())
+                .ok_or_else(|| format!("no pid in {:?}", lines[started]))?;
+            // SAFETY: plain call; the handle is closed when `Adopted` drops.
+            let process = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
             }
-            let settings_file = wingspan::settings::path_under(&appdata);
-            if let Some(text) = settings {
-                if let Some(folder) = settings_file.parent() {
-                    fs::create_dir_all(folder)
-                        .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
-                }
-                fs::write(&settings_file, text)
-                    .unwrap_or_else(|e| panic!("write {}: {e}", settings_file.display()));
-            }
-            *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(Folders { appdata, temp });
-            let child = launch(path).unwrap_or_else(|e| panic!("start {}: {e}", path.display()));
-            App {
-                child,
-                settings: settings_file,
-            }
+            .map_err(|e| format!("the copy handed over to (pid {pid}): {e}"))?;
+            self.adopted = Some(Adopted { pid, process });
+            wait_for(READY_TIMEOUT, || {
+                let lines = log_lines();
+                ensure!(
+                    self.adopted
+                        .as_ref()
+                        .is_some_and(|a| !a.ended_within(Duration::ZERO)),
+                    "the copy handed over to (pid {pid}) ended; log: {lines:?}"
+                );
+                ensure!(
+                    lines[started.min(lines.len())..]
+                        .iter()
+                        .any(|l| l.starts_with("ready:")),
+                    "the copy handed over to (pid {pid}) is not ready; log: {lines:?}"
+                );
+                Ok(())
+            })?;
+            Ok(log_lines()
+                .into_iter()
+                .filter(|l| l.starts_with("hand-over:"))
+                .collect())
         }
 
         pub fn pid(&self) -> u32 {
-            self.child.id()
+            self.adopted.as_ref().map_or(self.child.id(), |a| a.pid)
         }
 
         /// Its hidden window.
@@ -952,7 +1197,18 @@ mod driver {
         }
 
         pub fn is_running(&mut self) -> bool {
-            matches!(self.child.try_wait(), Ok(None))
+            match &self.adopted {
+                Some(adopted) => !adopted.ended_within(Duration::ZERO),
+                None => matches!(self.child.try_wait(), Ok(None)),
+            }
+        }
+
+        /// Waits up to `timeout` for the process to end; whether it did.
+        fn ended_within(&mut self, timeout: Duration) -> bool {
+            match &self.adopted {
+                Some(adopted) => adopted.ended_within(timeout),
+                None => wait_for_exit(&mut self.child, timeout).is_some(),
+            }
         }
 
         /// Asks wingspan to quit (`WM_CLOSE` to its window), waits for the
@@ -965,9 +1221,9 @@ mod driver {
             // SAFETY: posting to a window that exists.
             unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) }
                 .unwrap_or_else(|e| panic!("quit: post WM_CLOSE: {e}"));
-            let ended = wait_for_exit(&mut self.child, TIMEOUT);
+            let ended = self.ended_within(TIMEOUT);
             let took = asked.elapsed();
-            if ended.is_none() {
+            if !ended {
                 panic!("quit: still running {took:?} after WM_CLOSE");
             }
             took
@@ -987,7 +1243,7 @@ mod driver {
             if !killed.success() {
                 panic!("taskkill /f /pid {pid}: {killed}");
             }
-            if wait_for_exit(&mut self.child, TIMEOUT).is_none() {
+            if !self.ended_within(TIMEOUT) {
                 panic!("still running {TIMEOUT:?} after taskkill /f");
             }
         }
@@ -996,16 +1252,33 @@ mod driver {
         /// it took, or `None` if it still runs (it is killed when dropped).
         pub fn ends_within(&mut self, timeout: Duration) -> Option<Duration> {
             let waiting = Instant::now();
-            wait_for_exit(&mut self.child, timeout).map(|_| waiting.elapsed())
+            self.ended_within(timeout).then(|| waiting.elapsed())
         }
     }
 
     impl Drop for App {
         fn drop(&mut self) {
-            if self.is_running() {
+            if matches!(self.child.try_wait(), Ok(None)) {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
+            // `adopted` is killed by its own drop.
         }
+    }
+
+    /// The wingspans that hand-overs logged in the current scenario's log
+    /// started (`hand-over: started <path> (pid <n>)`), for the reset: one
+    /// that no scenario followed may still wait for its turn, with no
+    /// window yet.
+    pub fn handed_over_pids() -> Vec<u32> {
+        log_lines()
+            .iter()
+            .filter(|l| l.starts_with("hand-over: started "))
+            .filter_map(|l| {
+                l.rsplit_once("(pid ")
+                    .and_then(|(_, rest)| rest.strip_suffix(')'))
+                    .and_then(|pid| pid.parse().ok())
+            })
+            .collect()
     }
 }

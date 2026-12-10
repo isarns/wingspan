@@ -154,6 +154,9 @@ struct State {
     /// Enters so far when the late reorder's last pass ran: it placed
     /// those windows, so the next pass places only windows entered later.
     placed: u64,
+    /// wingspan started at sign-in (`--login`): the windows that exist when
+    /// it starts watching may still be opening (see [`record_existing`]).
+    at_login: bool,
     /// The exe file names of the apps whose windows came to the foreground
     /// or were maximized, most recent first (see [`recent_apps`]).
     recent: Vec<String>,
@@ -183,9 +186,13 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(10);
 /// `window` is wingspan's own window, on this thread: its procedure passes
 /// `WM_TIMER` on to [`on_timer`] (or, for [`settings::RELOAD_TIMER`], to
 /// `settings::on_timer`). The work runs on this thread, which must run a
-/// message loop.
-pub fn start(window: HWND) {
-    STATE.with_borrow_mut(|s| s.timer_window = window);
+/// message loop. `at_login`: wingspan started at sign-in (see
+/// [`record_existing`]).
+pub fn start(window: HWND, at_login: bool) {
+    STATE.with_borrow_mut(|s| {
+        s.timer_window = window;
+        s.at_login = at_login;
+    });
     exclusive(|| {
         let idle = match desktops::api_ok() {
             Ok(count) => begin(count)
@@ -204,9 +211,11 @@ pub fn start(window: HWND) {
 
 /// The start, once the desktop API answered with `count` desktops: rule 7
 /// (leftovers removed, then the windows that exist recorded), the hooks,
-/// `ready:`, the settings. Fails, saying nothing, if the window events
-/// cannot be hooked: wingspan stays idle. A sweep that finds Explorer
-/// away or just starting is logged once and left to the look.
+/// `ready:`, the settings; then, on the first run, the question about
+/// start at login (it does not hold anything up). Fails, saying nothing,
+/// if the window events cannot be hooked: wingspan stays idle. A sweep
+/// that finds Explorer away or just starting is logged once and left to
+/// the look.
 fn begin(count: u32) -> Result<(), String> {
     let swept = desktops::sweep_leftovers(&[]);
     STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
@@ -214,7 +223,7 @@ fn begin(count: u32) -> Result<(), String> {
         log!("leftover sweep put off: {why}; Explorer is away, trying again later");
         start_probe();
     }
-    record_existing();
+    record_existing(STATE.with_borrow(|s| s.at_login));
     hook()?;
     log!("ready: {} desktops", count.saturating_sub(swept.removed));
     STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
@@ -222,6 +231,7 @@ fn begin(count: u32) -> Result<(), String> {
     // No window event is handled before this returns, so every decision
     // sees these settings.
     set_settings(&settings::start_reload(window));
+    crate::autostart::ask_if_first_run(window);
     Ok(())
 }
 
@@ -1173,17 +1183,27 @@ fn maximized_at_first_sight(hwnd: HWND) -> bool {
 
 /// Records every window that exists now, acting on none (rule 7's second
 /// half), so a window the user maximizes later is not seen for the first
-/// time already maximized. They are not opening: each counts as first seen
-/// [`OPEN_GRACE`] ago (or, if the clock cannot go back that far, as seen
-/// too long ago to be opening), so a maximize by hand right after wingspan
-/// starts gets its own desktop.
-pub fn record_existing() {
+/// time already maximized.
+///
+/// Usually they are not opening: each counts as first seen [`OPEN_GRACE`]
+/// ago (or, if the clock cannot go back that far, as seen too long ago to
+/// be opening), so a maximize by hand right after wingspan starts gets its
+/// own desktop. `at_login` (wingspan started at sign-in): each counts as
+/// first seen now, so it gets the opening grace. Other programs start
+/// alongside wingspan then and put back the maximized state they
+/// remembered within the first second; that is not a maximize by hand.
+pub fn record_existing(at_login: bool) {
+    let first_seen = if at_login {
+        Some(Instant::now())
+    } else {
+        Instant::now().checked_sub(OPEN_GRACE)
+    };
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: `collect` only runs during this call, while `found` lives.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
     for hwnd in found {
         if counts(hwnd) {
-            let state = WindowState::first_sight(hwnd, Instant::now().checked_sub(OPEN_GRACE));
+            let state = WindowState::first_sight(hwnd, first_seen);
             STATE.with_borrow_mut(|s| {
                 s.windows.entry(hwnd.0 as isize).or_insert(state);
             });
