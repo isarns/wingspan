@@ -143,10 +143,13 @@ pub use self::windows_glue::*;
 /// caller, which logs it with what it was for).
 #[cfg(windows)]
 mod windows_glue {
+    use std::cell::Cell;
     use std::fs::{self, File};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Registry::{
@@ -166,6 +169,73 @@ mod windows_glue {
     /// The first-run question's answer, posted to wingspan's window by the
     /// thread that asks it: `wParam` 1 for yes, 0 for no (see [`handle`]).
     pub const WM_FIRST_RUN: u32 = WM_APP + 2;
+
+    /// A change of start at login made on a thread of its own is done
+    /// (see [`change_in_background`]): `wParam` says what asked for it (a
+    /// [`Request`]).
+    pub const WM_AUTOSTART_DONE: u32 = WM_APP + 3;
+
+    /// What asked for a change of start at login while wingspan runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Request {
+        /// The tray menu's `Start at login`.
+        Menu = 1,
+        /// A yes to the first-run question.
+        FirstRunYes = 2,
+        /// A no to the first-run question, with a `Run` value there.
+        FirstRunNo = 3,
+        /// A hand edit of the settings file.
+        File = 4,
+    }
+
+    impl Request {
+        fn decode(code: usize) -> Option<Request> {
+            [
+                Request::Menu,
+                Request::FirstRunYes,
+                Request::FirstRunNo,
+                Request::File,
+            ]
+            .into_iter()
+            .find(|r| *r as usize == code)
+        }
+    }
+
+    thread_local! {
+        /// wingspan's window (see [`set_window`]).
+        static WINDOW: Cell<HWND> = Cell::new(HWND::default());
+        /// A change of start at login is being made on its own thread.
+        static CHANGING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// How long a file operation on an exe that a process just stopped
+    /// running from is tried again: Windows (its malware scan, say) may
+    /// still hold the file for a moment after the process ended.
+    const FILE_RETRY_FOR: Duration = Duration::from_secs(2);
+
+    /// Runs `op` until it works, for at most [`FILE_RETRY_FOR`], trying
+    /// again only when the file is in use or access is denied.
+    fn retrying<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let give_up = Instant::now() + FILE_RETRY_FOR;
+        loop {
+            match op() {
+                Err(e)
+                    if Instant::now() < give_up
+                        && (e.kind() == io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(32)) =>
+                {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// Remembers wingspan's window, on this thread, for the answers of
+    /// changes made on other threads. Call once it exists.
+    pub fn set_window(window: HWND) {
+        WINDOW.set(window);
+    }
 
     /// `%LOCALAPPDATA%\wingspan\wingspan.exe`, from the `LOCALAPPDATA`
     /// variable (Windows always sets it for a signed-in user; without it,
@@ -267,7 +337,7 @@ mod windows_glue {
         let removed = remove_run_value();
         let installed = installed_path();
         if !runs_installed(&installed) && installed.exists() {
-            match fs::remove_file(&installed) {
+            match retrying(|| fs::remove_file(&installed)) {
                 Ok(()) => {
                     if let Some(folder) = installed.parent() {
                         // Only if it is empty: anything else in it stays.
@@ -341,7 +411,8 @@ mod windows_glue {
         let placed = copied
             .map_err(|e| format!("copy {} to {}: {e}", from.display(), temp.display()))
             .and_then(|()| {
-                fs::rename(&temp, to).map_err(|e| format!("replace {}: {e}", to.display()))
+                retrying(|| fs::rename(&temp, to))
+                    .map_err(|e| format!("replace {}: {e}", to.display()))
             });
         if placed.is_err() {
             let _ = fs::remove_file(&temp);
@@ -349,11 +420,20 @@ mod windows_glue {
         placed
     }
 
-    /// The registry made to match the settings file, which says start at
-    /// login is `want`: at the start, and when a hand edit of the file is
-    /// read. Logs one line when it changes something.
-    pub fn follow_file(want: bool) {
-        if want && !is_enabled() {
+    /// Whether the registry must change to match a settings file that
+    /// says start at login is `want`.
+    fn file_differs(want: bool) -> bool {
+        if want {
+            !is_enabled()
+        } else {
+            registered().is_some()
+        }
+    }
+
+    /// Makes the registry match the settings file, which says start at
+    /// login is `want` (see [`file_differs`]); logs one line.
+    fn follow(want: bool) {
+        if want {
             match enable() {
                 Ok(()) => log!(
                     "start at login: the settings file says on and the Run value was missing; registered {}",
@@ -363,7 +443,7 @@ mod windows_glue {
                     "start at login: the settings file says on, but it cannot be turned on: {e}"
                 ),
             }
-        } else if !want && registered().is_some() {
+        } else {
             match disable() {
                 Ok(()) => {
                     log!("start at login: the settings file says off; the Run value is removed")
@@ -375,6 +455,15 @@ mod windows_glue {
         }
     }
 
+    /// A hand edit of the settings file was read, saying start at login is
+    /// `want`: the registry is made to match it, on a thread of its own
+    /// (see [`change_in_background`]), with one log line.
+    pub fn follow_file(want: bool) {
+        if file_differs(want) {
+            change_in_background(want, Request::File);
+        }
+    }
+
     /// The start, before wingspan's window and work: the registry is made
     /// to match the settings file, if there is one; then, if start at
     /// login is on and this is not the installed copy, the hand-over (see
@@ -382,8 +471,11 @@ mod windows_glue {
     /// (it never hands over again). Returns true if this copy handed over
     /// and must exit.
     pub fn at_start(handed_over: bool) -> bool {
-        if let Some(want) = settings::file_start_at_login() {
-            follow_file(want);
+        // Before wingspan's work starts: here a slow copy holds up nothing.
+        if let Some(want) = settings::file_start_at_login()
+            && file_differs(want)
+        {
+            follow(want);
         }
         let current = match current_exe() {
             Ok(current) => current,
@@ -529,60 +621,124 @@ mod windows_glue {
         }
     }
 
-    /// [`WM_FIRST_RUN`] to wingspan's window: the user answered. Yes turns
-    /// start at login on, no turns it off; either way the settings file is
-    /// written, so the question never comes again. After a yes, wingspan
-    /// hands over to the installed copy (it quits as `Quit` does, rule 8,
-    /// once that copy started). Returns whether the message was this.
-    pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
-        if msg != WM_FIRST_RUN {
-            return false;
+    /// Turns start at login `on` or off (see [`enable`], [`disable`]) on a
+    /// thread of its own, then posts [`WM_AUTOSTART_DONE`] to wingspan's
+    /// window for `request`. Copying the exe and writing the registry are
+    /// quick, but Windows may scan the new exe before it lets go of it
+    /// (once measured at 13 s in the test VM); meanwhile the event engine
+    /// keeps running. One change at a time: a request while one is being
+    /// made is logged and dropped.
+    fn change_in_background(on: bool, request: Request) {
+        if CHANGING.get() {
+            log!("start at login: a change is still being made; this one is dropped");
+            return;
         }
-        let yes = wparam.0 == 1;
-        log!(
-            "first run: start at login? {}",
-            if yes { "yes" } else { "no" }
-        );
-        let turned = if yes {
-            enable()
-        } else if registered().is_some() {
-            disable()
-        } else {
-            Ok(())
-        };
-        if let Err(e) = turned {
-            log!("start at login: cannot turn it {}: {e}", word(yes));
-        }
-        let on = is_enabled();
-        settings::change(|s| s.start_at_login = on);
-        if on {
-            let installed = installed_path();
-            if let Ok(current) = current_exe()
-                && should_hand_over(on, &text(&current), &text(&installed))
-                && hand_over(&current, &installed)
-            {
-                // SAFETY: posting to wingspan's own window.
-                if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-                    log!("hand-over: cannot quit: {e}");
+        let target = WINDOW.get().0 as isize;
+        let spawned = thread::Builder::new()
+            .name("start-at-login".to_owned())
+            .spawn(move || {
+                let began = Instant::now();
+                if request == Request::File {
+                    follow(on);
+                } else {
+                    match if on { enable() } else { disable() } {
+                        Ok(()) => log!(
+                            "start at login: turned {} in {} ms",
+                            word(on),
+                            began.elapsed().as_millis()
+                        ),
+                        Err(e) => log!("start at login: cannot turn it {}: {e}", word(on)),
+                    }
                 }
+                // SAFETY: posting to wingspan's window; no pointers. Fails
+                // harmlessly if the window is gone.
+                let _ = unsafe {
+                    PostMessageW(
+                        HWND(target as *mut _),
+                        WM_AUTOSTART_DONE,
+                        WPARAM(request as usize),
+                        LPARAM(0),
+                    )
+                };
+            });
+        match spawned {
+            Ok(_) => CHANGING.set(true),
+            Err(e) => log!("start at login: no thread to change it: {e}"),
+        }
+    }
+
+    /// wingspan's window gets the first-run question's answer
+    /// ([`WM_FIRST_RUN`]) or the end of a change made on its own thread
+    /// ([`WM_AUTOSTART_DONE`]). Returns whether the message was one of
+    /// these (then it is handled).
+    ///
+    /// The answer: the settings file is written at once with what the
+    /// user chose, so the question never comes again; then start at login
+    /// is turned on (yes) or, if a `Run` value is there, off (no), in the
+    /// background. Once a yes is done, the file follows the registry (if
+    /// turning it on failed), and wingspan hands over to the installed
+    /// copy: it quits as `Quit` does (rule 8) once that copy started.
+    pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
+        match msg {
+            WM_FIRST_RUN => {
+                let yes = wparam.0 == 1;
+                log!(
+                    "first run: start at login? {}",
+                    if yes { "yes" } else { "no" }
+                );
+                settings::change(|s| s.start_at_login = yes);
+                if yes {
+                    change_in_background(true, Request::FirstRunYes);
+                } else if registered().is_some() {
+                    change_in_background(false, Request::FirstRunNo);
+                }
+                true
+            }
+            WM_AUTOSTART_DONE => {
+                CHANGING.set(false);
+                let now = is_enabled();
+                match Request::decode(wparam.0) {
+                    Some(Request::Menu) => settings::change(|s| {
+                        s.start_at_login = now;
+                        log!("menu: start_at_login={now}");
+                    }),
+                    Some(Request::FirstRunYes) => {
+                        if !now {
+                            settings::change(|s| s.start_at_login = now);
+                        }
+                        hand_over_now(window, now);
+                    }
+                    Some(Request::FirstRunNo) if now => {
+                        settings::change(|s| s.start_at_login = now)
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// After a yes to the first-run question: if start at login is `on` and
+    /// this is not the installed copy, hands over to it and quits.
+    fn hand_over_now(window: HWND, on: bool) {
+        let installed = installed_path();
+        if let Ok(current) = current_exe()
+            && should_hand_over(on, &text(&current), &text(&installed))
+            && hand_over(&current, &installed)
+        {
+            // SAFETY: posting to wingspan's own window.
+            if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+                log!("hand-over: cannot quit: {e}");
             }
         }
-        true
     }
 
     /// `Start at login` from the tray menu: on if it is off, off if it is
-    /// on; the settings file follows what it then is.
+    /// on, in the background (see [`change_in_background`]); then the
+    /// settings file follows what it is (`menu: start_at_login=…`).
     pub fn toggle() {
-        let on = !is_enabled();
-        let turned = if on { enable() } else { disable() };
-        if let Err(e) = turned {
-            log!("start at login: cannot turn it {}: {e}", word(on));
-        }
-        let now = is_enabled();
-        settings::change(|s| {
-            s.start_at_login = now;
-            log!("menu: start_at_login={now}");
-        });
+        change_in_background(!is_enabled(), Request::Menu);
     }
 
     fn word(on: bool) -> &'static str {
