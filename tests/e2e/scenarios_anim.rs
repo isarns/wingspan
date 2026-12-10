@@ -161,9 +161,10 @@ const DRAWS_NOTHING_WITHIN: Duration = WATCHDOG.saturating_add(Duration::from_mi
 ///
 /// `IsWindowVisible` alone is not the check: when the animation thread
 /// hangs in a DWM call (seen on a CPU-starved guest), the engine's
-/// watchdog unregisters the thumbnail at once, but the hide is queued to
-/// that thread (`ShowWindowAsync`, the release), so the overlay reads as
-/// visible, drawing nothing, until the thread wakes.
+/// watchdog unregisters the thumbnail at once, but the hide waits for that
+/// thread (only the thread that owns a window can hide it; the release is
+/// queued to it), so the overlay reads as visible, drawing nothing, until
+/// the thread wakes.
 fn draws_nothing(overlay: HWND, since: usize) -> bool {
     !visible(overlay)
         || log_lines()
