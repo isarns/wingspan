@@ -47,14 +47,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST,
     IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW, RegisterClassW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    ShowWindow, ShowWindowAsync, WM_APP, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    ShowWindow, WM_APP, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::log;
-use crate::motion::Rect;
+use crate::motion::{self, Rect, Watchdog};
 
 /// The overlay's window class (the end-to-end driver looks for it).
 pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
@@ -65,9 +65,11 @@ pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 pub const FREEZE_WAIT: Duration = Duration::from_millis(100);
 
 /// How long a freeze-frame may stay up: then it is taken down, released
-/// or not, by the animation thread's guard and, should that thread hang,
-/// by the engine's watchdog (PRD section 5: the overlay is always removed
-/// within about a second).
+/// or not (PRD section 5: the overlay is always removed within about a
+/// second). By the engine's watchdog, counted from when the engine asked
+/// for it (see [`Animator::watchdog`]), whatever the animation thread is
+/// doing; and by the animation thread's guard, counted from when it came
+/// up, for while the engine is busy (see `Overlay::expire`).
 pub const WATCHDOG: Duration = Duration::from_millis(1000);
 
 /// How long [`start`] waits for the animation thread to make the overlay.
@@ -92,12 +94,28 @@ enum Command {
         monitor: Rect,
         asked: Instant,
     },
-    /// Take it down: two compositor frames from now (`at_once`: now, for
-    /// a freeze-frame the engine gave up on: the instant path ran without
-    /// it).
-    Release { at_once: bool },
+    /// Take freeze `seq`'s freeze-frame down (or an older one still up; a
+    /// newer one stays): two compositor frames from now (`at_once`: now,
+    /// for one the engine gave up on, as the instant path ran without it,
+    /// or one the watchdog took down).
+    Release { seq: u64, at_once: bool },
     /// Take it down at once and end the thread.
     Stop,
+}
+
+/// A freeze-frame's thumbnail while it is registered. Shared, so the
+/// engine's watchdog can take it down from the engine thread (thumbnails
+/// have no thread affinity); whichever side takes it out of the shared
+/// slot unregisters it, so it is unregistered once.
+#[derive(Clone, Copy)]
+struct Thumbnail {
+    /// The freeze it belongs to.
+    seq: u64,
+    /// The window it shows (an `HWND`'s value).
+    source: isize,
+    /// When the engine asked for that freeze.
+    asked: Instant,
+    handle: isize,
 }
 
 /// The engine's side of the overlay. Lives on the engine thread.
@@ -112,9 +130,8 @@ pub struct Animator {
     /// The freeze the engine still waits for (0: none). The animation
     /// thread does not show one the engine has given up on.
     wanted: Arc<AtomicU64>,
-    /// The thumbnail registered now, shared so the watchdog can take it
-    /// down from the engine thread (thumbnails have no thread affinity).
-    thumbnail: Arc<Mutex<Option<isize>>>,
+    /// The thumbnail registered now (see [`Thumbnail`]).
+    thumbnail: Arc<Mutex<Option<Thumbnail>>>,
 }
 
 /// Starts the animation thread, which makes the hidden overlay; returns
@@ -183,7 +200,7 @@ impl Animator {
             .and_then(|()| self.answer(seq, asked + FREEZE_WAIT));
         if let Err(why) = &outcome {
             self.wanted.store(0, Ordering::SeqCst);
-            let _ = self.send(Command::Release { at_once: true });
+            let _ = self.send(Command::Release { seq, at_once: true });
             log!(
                 "anim: failed hwnd={key:#x} us={}: {why}; instant",
                 log::micros()
@@ -219,7 +236,10 @@ impl Animator {
     /// wait. Nothing up: nothing happens.
     pub fn release(&self) {
         // A thread that is gone took its overlay with it.
-        let _ = self.send(Command::Release { at_once: false });
+        let _ = self.send(Command::Release {
+            seq: self.seq.get(),
+            at_once: false,
+        });
     }
 
     /// Whether the overlay is on screen.
@@ -228,28 +248,46 @@ impl Animator {
         unsafe { IsWindowVisible(self.overlay()) }.as_bool()
     }
 
-    /// The engine's watchdog, [`WATCHDOG`] after a freeze: if the overlay
-    /// is still up (or its thumbnail registered), it is taken down from
-    /// here, without waiting for the animation thread (the thumbnail
-    /// unregistered, the overlay hidden asynchronously), and logged once.
-    pub fn watchdog(&self) {
-        let thumbnail = lock(&self.thumbnail).take();
-        if !self.is_up() && thumbnail.is_none() {
-            return;
-        }
-        if let Some(thumbnail) = thumbnail {
+    /// The engine's watchdog, when its timer fires (`newest`: when the
+    /// newest freeze was asked for). A freeze-frame whose thumbnail is
+    /// still registered [`WATCHDOG`] after it was asked for is taken down
+    /// from here, without waiting for the animation thread, which may hang
+    /// in a DWM call: its thumbnail is unregistered, so the overlay, which
+    /// has no content of its own, draws nothing at once; the thread is
+    /// told to hide it (freeze `seq`'s, never a newer one). Logged once. A
+    /// younger freeze-frame is left alone (see [`motion::watchdog`]).
+    /// Returns when to look again: `None` once nothing is left to guard.
+    pub fn watchdog(&self, newest: Instant) -> Option<Duration> {
+        let verdict = |up: Option<&Thumbnail>| {
+            motion::watchdog(up.map(|t| t.asked.elapsed()), newest.elapsed(), WATCHDOG)
+        };
+        let taken = {
+            let mut slot = lock(&self.thumbnail);
+            match verdict(slot.as_ref()) {
+                Watchdog::TakeDown => slot.take(),
+                Watchdog::Wait(left) => return Some(left),
+                Watchdog::Done => return None,
+            }
+        };
+        if let Some(thumbnail) = taken {
             // SAFETY: a thumbnail of this process, taken out of the shared
             // slot, so it is unregistered once.
-            let _ = unsafe { DwmUnregisterThumbnail(thumbnail) };
+            let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
+            let _ = self.send(Command::Release {
+                seq: thumbnail.seq,
+                at_once: true,
+            });
+            log!(
+                "anim: watchdog hwnd={:#x} us={}: still up {} ms after the freeze; taken down",
+                thumbnail.source,
+                log::micros(),
+                WATCHDOG.as_millis()
+            );
         }
-        // SAFETY: plain call; it only posts to the overlay's thread.
-        let _ = unsafe { ShowWindowAsync(self.overlay(), SW_HIDE) };
-        let _ = self.send(Command::Release { at_once: true });
-        log!(
-            "anim: watchdog us={}: still up {} ms after the freeze; taken down",
-            log::micros(),
-            WATCHDOG.as_millis()
-        );
+        match verdict(None) {
+            Watchdog::Wait(left) => Some(left),
+            Watchdog::TakeDown | Watchdog::Done => None,
+        }
     }
 
     /// Ends the animation thread: the overlay is taken down and destroyed.
@@ -325,7 +363,7 @@ fn run(
     answers: Sender<(u64, Result<(), String>)>,
     made: Sender<Result<isize, String>>,
     wanted: Arc<AtomicU64>,
-    thumbnail: Arc<Mutex<Option<isize>>>,
+    thumbnail: Arc<Mutex<Option<Thumbnail>>>,
 ) {
     // Physical pixels, whatever the process was given (its manifest asks
     // for the same).
@@ -343,7 +381,7 @@ fn run(
         window,
         thumbnail,
         wanted,
-        shown_for: None,
+        shown: None,
     };
     let mut msg = MSG::default();
     // SAFETY: `msg` outlives each call; 0 is WM_QUIT, -1 an error.
@@ -369,7 +407,7 @@ fn run(
                     let outcome = overlay.freeze(seq, HWND(source as *mut _), at, monitor, asked);
                     let _ = answers.send((seq, outcome));
                 }
-                Ok(Command::Release { at_once }) => overlay.release(at_once),
+                Ok(Command::Release { seq, at_once }) => overlay.release(seq, at_once),
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
                     overlay.hide();
                     // SAFETY: the overlay, on the thread that made it.
@@ -385,10 +423,11 @@ fn run(
 /// The overlay as the animation thread keeps it.
 struct Overlay {
     window: HWND,
-    thumbnail: Arc<Mutex<Option<isize>>>,
+    thumbnail: Arc<Mutex<Option<Thumbnail>>>,
     wanted: Arc<AtomicU64>,
-    /// The window whose thumbnail is up (an `HWND`'s value).
-    shown_for: Option<isize>,
+    /// The freeze-frame up: its freeze's number and the window it shows
+    /// (an `HWND`'s value).
+    shown: Option<(u64, isize)>,
 }
 
 impl Overlay {
@@ -420,7 +459,12 @@ impl Overlay {
             .map_err(|e| format!("place the overlay: {e}"))?;
             let registered = DwmRegisterThumbnail(self.window, source)
                 .map_err(|e| format!("register the thumbnail: {e}"))?;
-            *lock(&self.thumbnail) = Some(registered);
+            *lock(&self.thumbnail) = Some(Thumbnail {
+                seq,
+                source: source.0 as isize,
+                asked,
+                handle: registered,
+            });
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION
                     | DWM_TNP_VISIBLE
@@ -442,7 +486,7 @@ impl Overlay {
                 return Err("given up".to_owned());
             }
             let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
-            self.shown_for = Some(source.0 as isize);
+            self.shown = Some((seq, source.0 as isize));
             // The guard: see `expire`. A guard that cannot be set leaves
             // the engine's watchdog.
             SetTimer(self.window, GUARD_TIMER, WATCHDOG.as_millis() as u32, None);
@@ -460,13 +504,18 @@ impl Overlay {
         Ok(())
     }
 
-    /// Two compositor frames (none if `at_once`), then hidden and
-    /// unregistered; logs `anim: hidden` if a freeze-frame was up.
-    fn release(&mut self, at_once: bool) {
-        let Some(shown) = self.shown_for else {
+    /// Freeze `seq`'s freeze-frame (or an older one) down: two compositor
+    /// frames (none if `at_once`), then hidden and unregistered; logs
+    /// `anim: hidden` if one was up. A newer one stays up: the release is
+    /// not for it.
+    fn release(&mut self, seq: u64, at_once: bool) {
+        let Some((up, shown)) = self.shown else {
             self.hide();
             return;
         };
+        if up > seq {
+            return;
+        }
         if !at_once {
             // SAFETY: plain calls; each waits for the next composed frame.
             let _ = unsafe { DwmFlush() };
@@ -481,7 +530,7 @@ impl Overlay {
     /// do that while the engine is still busy with the enter (stuck in a
     /// desktop call, say): this one can. Logs `anim: watchdog`.
     fn expire(&mut self) {
-        let Some(shown) = self.shown_for else {
+        let Some((_, shown)) = self.shown else {
             self.hide();
             return;
         };
@@ -495,14 +544,14 @@ impl Overlay {
 
     /// Hidden at once, the thumbnail unregistered.
     fn hide(&mut self) {
-        self.shown_for = None;
+        self.shown = None;
         // SAFETY: the overlay, on its own thread; a thumbnail taken out of
         // the shared slot is unregistered once.
         unsafe {
             let _ = KillTimer(self.window, GUARD_TIMER);
             let _ = ShowWindow(self.window, SW_HIDE);
             if let Some(thumbnail) = lock(&self.thumbnail).take() {
-                let _ = DwmUnregisterThumbnail(thumbnail);
+                let _ = DwmUnregisterThumbnail(thumbnail.handle);
             }
         }
     }

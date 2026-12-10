@@ -1,6 +1,8 @@
 //! The Mac-style animation's motion (PRD section 5): the timing and easing
-//! measured from the Mac, and window rectangles in between. Pure, no
-//! Windows imports.
+//! measured from the Mac, window rectangles in between, and when the
+//! watchdog takes a freeze-frame down. Pure, no Windows imports.
+
+use std::time::Duration;
 
 /// How long the Mac's grow (and shrink) takes, in ms, measured from a
 /// screen recording of the green button (both directions).
@@ -72,6 +74,39 @@ pub fn lerp_rect(from: Rect, to: Rect, p: f64) -> Rect {
         top: edge(from.top, to.top),
         right: edge(from.right, to.right),
         bottom: edge(from.bottom, to.bottom),
+    }
+}
+
+/// What the engine's watchdog does when its timer fires (PRD section 5:
+/// the overlay is always removed within about a second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watchdog {
+    /// The freeze-frame up was asked for the limit ago or longer: take it
+    /// down now.
+    TakeDown,
+    /// Look again this much later: the freeze-frame up is younger, or the
+    /// newest freeze may still come up.
+    Wait(Duration),
+    /// Nothing is up, and nothing can come up any more: stop.
+    Done,
+}
+
+/// The watchdog's verdict. `up`: how long ago the freeze-frame whose
+/// thumbnail is registered now was asked for (`None`: none is); `newest`:
+/// how long ago the newest freeze was asked for; `limit`: how long a
+/// freeze-frame may stay up.
+///
+/// Tied to the freeze-frame, not to the timer: a fire that comes early, or
+/// that was due for an earlier freeze when the next one started, never
+/// takes a younger freeze-frame down; it waits for that one's own time. A
+/// freeze handed over less than `limit` ago may still come up (the
+/// animation thread may not have got to it yet), so it is waited for too.
+pub fn watchdog(up: Option<Duration>, newest: Duration, limit: Duration) -> Watchdog {
+    match up {
+        Some(age) if age >= limit => Watchdog::TakeDown,
+        Some(age) => Watchdog::Wait(limit - age),
+        None if newest < limit => Watchdog::Wait(limit - newest),
+        None => Watchdog::Done,
     }
 }
 
@@ -177,5 +212,50 @@ mod tests {
                 bottom: 1040,
             }
         );
+    }
+
+    const LIMIT: Duration = Duration::from_millis(1000);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn watchdog_takes_an_overdue_freeze_frame_down() {
+        assert_eq!(
+            watchdog(Some(ms(1000)), ms(1000), LIMIT),
+            Watchdog::TakeDown
+        );
+        // One still up behind a newer freeze (the animation thread hangs
+        // and has not got to the newer one yet).
+        assert_eq!(watchdog(Some(ms(1300)), ms(200), LIMIT), Watchdog::TakeDown);
+    }
+
+    #[test]
+    fn watchdog_never_cuts_a_younger_freeze_frame_short() {
+        // A fire that was due for an earlier freeze, handled just after the
+        // next freeze-frame came up: that one gets its own second.
+        assert_eq!(
+            watchdog(Some(ms(30)), ms(30), LIMIT),
+            Watchdog::Wait(ms(970))
+        );
+        // A timer that fires a little early.
+        assert_eq!(
+            watchdog(Some(ms(990)), ms(990), LIMIT),
+            Watchdog::Wait(ms(10))
+        );
+    }
+
+    #[test]
+    fn watchdog_waits_for_a_freeze_that_may_still_come_up() {
+        // Nothing registered yet, but the newest freeze was handed over
+        // 80 ms ago (the animation thread is slow to get to it).
+        assert_eq!(watchdog(None, ms(80), LIMIT), Watchdog::Wait(ms(920)));
+    }
+
+    #[test]
+    fn watchdog_stops_when_nothing_is_left_to_guard() {
+        assert_eq!(watchdog(None, ms(1000), LIMIT), Watchdog::Done);
+        assert_eq!(watchdog(None, ms(5000), LIMIT), Watchdog::Done);
     }
 }
