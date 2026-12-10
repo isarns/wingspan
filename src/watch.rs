@@ -230,7 +230,7 @@ fn begin(count: u32) -> Result<(), String> {
     let window = STATE.with_borrow(|s| s.timer_window);
     // No window event is handled before this returns, so every decision
     // sees these settings.
-    set_settings(&settings::start_reload(window));
+    settings::start_reload(window);
     crate::autostart::ask_if_first_run(window);
     Ok(())
 }
