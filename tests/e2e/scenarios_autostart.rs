@@ -322,9 +322,14 @@ fn rect_of(window: HWND) -> Result<RECT, String> {
     Ok(rect)
 }
 
-/// The settings as the defaults, but start at login `on`.
+/// wingspan's own defaults, but start at login `on`: what it writes at
+/// its first run (there is no settings file, so `--animation` has no say)
+/// and what the scenarios that write their own settings file write.
 fn at_login(on: bool) -> Settings {
-    with(|s| s.start_at_login = on)
+    Settings {
+        start_at_login: on,
+        ..Settings::default()
+    }
 }
 
 /// Checks the tray menu's `Start at login` tick (and the rest against
@@ -564,9 +569,9 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
     command(&app, CMD_START_AT_LOGIN)?;
     run_value_is(Some(&wanted(&installed)))?;
     same_bytes(&installed, &ctx.app)?;
-    file_says(&app, &at_login(true))?;
+    file_says(&app, &with(|x| x.start_at_login = true))?;
     logs("menu: start_at_login=true")?;
-    tick_shows(&app, &at_login(true)).map_err(|e| format!("on: {e}"))?;
+    tick_shows(&app, &with(|x| x.start_at_login = true)).map_err(|e| format!("on: {e}"))?;
     ensure!(
         app.is_running() && app.pid() == pid,
         "on: the wingspan started is no longer running"
@@ -578,9 +583,9 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
         wait_until(TIMEOUT, || !installed.exists()),
         "off: the installed copy is still there"
     );
-    file_says(&app, &at_login(false))?;
+    file_says(&app, &with(|x| x.start_at_login = false))?;
     logs("menu: start_at_login=false")?;
-    tick_shows(&app, &at_login(false)).map_err(|e| format!("off: {e}"))?;
+    tick_shows(&app, &with(|x| x.start_at_login = false)).map_err(|e| format!("off: {e}"))?;
     app.quit();
     finish(&s)
 }
