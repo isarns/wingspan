@@ -332,6 +332,10 @@ mod driver {
         ("exe_has_icon_and_version", exe_has_icon_and_version),
         ("first_run_asks_once", first_run_asks_once),
         ("first_run_yes_enables", first_run_yes_enables),
+        (
+            "first_run_yes_hands_over_after_quit",
+            first_run_yes_hands_over_after_quit,
+        ),
         ("first_run_no_is_remembered", first_run_no_is_remembered),
         (
             "first_run_does_not_block_core",
@@ -810,6 +814,36 @@ mod driver {
         }
     }
 
+    /// The ids of the `wingspan.exe` processes that run now, as `tasklist`
+    /// lists them, without any that already ended (a process that ended
+    /// can stay listed while a handle to it is open).
+    pub fn running_wingspans() -> Result<Vec<u32>, String> {
+        let listed = Command::new("tasklist")
+            .args(["/fi", "imagename eq wingspan.exe", "/fo", "csv", "/nh"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("tasklist: {e}"))?;
+        ensure!(
+            listed.status.success(),
+            "tasklist: {}; {}",
+            listed.status,
+            String::from_utf8_lossy(&listed.stdout)
+        );
+        // `"wingspan.exe","1234","Console","1","10,000 K"` per process; a
+        // line of its own when there is none.
+        Ok(String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(',').map(|f| f.trim().trim_matches('"'));
+                let name = fields.next()?;
+                let pid = fields.next()?.parse().ok()?;
+                name.eq_ignore_ascii_case("wingspan.exe").then_some(pid)
+            })
+            .filter(|&pid| process_alive(pid))
+            .collect())
+    }
+
     /// Waits for a process to end, killing it if it has not after `timeout`.
     pub fn end_process(pid: u32, timeout: Duration) {
         let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
@@ -1118,9 +1152,12 @@ mod driver {
         /// The wingspan started hands over to the installed copy (see
         /// `wingspan::autostart`): waits for it to end (exit code 0) and
         /// for the copy it started, which its log names (`hand-over:
-        /// started <path> (pid <n>)`), to log `ready:`. From then on this
+        /// started <path> (pid <n>)`), to log `ready:`. Then the one that
+        /// handed over is gone, exactly one wingspan runs, and it is that
+        /// copy, running from the installed copy's place. From then on this
         /// stands for that copy. Returns the log's `hand-over:` lines.
         pub fn follow_handover(&mut self) -> Result<Vec<String>, String> {
+            let old = self.child.id();
             let status = wait_for_exit(&mut self.child, HANDOVER_TIMEOUT).ok_or_else(|| {
                 format!(
                     "the wingspan started still runs {HANDOVER_TIMEOUT:?} later: no hand-over; log: {:?}",
@@ -1168,6 +1205,24 @@ mod driver {
                 );
                 Ok(())
             })?;
+            ensure!(
+                !process_alive(old),
+                "the wingspan that handed over (pid {old}) still exists"
+            );
+            let running = running_wingspans()?;
+            ensure!(
+                running == [pid],
+                "wingspans running: {running:?}, want only the copy handed over to (pid {pid})"
+            );
+            let installed = app_local()
+                .map(|local| wingspan::autostart::installed_under(&local))
+                .ok_or("no wingspan was started")?;
+            let path = exe_path(pid);
+            ensure!(
+                wingspan::autostart::same_path(&path, &installed.to_string_lossy()),
+                "the copy handed over to (pid {pid}) runs from {path:?}, not the installed copy {}",
+                installed.display()
+            );
             Ok(log_lines()
                 .into_iter()
                 .filter(|l| l.starts_with("hand-over:"))

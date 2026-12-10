@@ -12,7 +12,8 @@
 //! it when start at login is on: it puts itself in place if it is newer,
 //! starts the installed copy with `--handover` and ends. On the first run
 //! (no settings file) wingspan asks once it is ready, without holding
-//! anything up (see `ask_if_first_run`).
+//! anything up (see `ask_if_first_run`); after a yes it quits and hands
+//! over the same way once its message loop has ended.
 //!
 //! The pure part (the `Run` value, comparing paths and versions) has no
 //! Windows imports and is tested on any host.
@@ -31,14 +32,11 @@ pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// `watch::record_existing`).
 pub const LOGIN_ARG: &str = "--login";
 
-/// What a hand-over passes to the installed copy it starts: wait for the
-/// copy that started it to end (see [`HANDOVER_WAIT`]) instead of exiting
-/// at once as a second copy does.
+/// What a hand-over passes to the installed copy it starts: that copy goes
+/// on with the log of the one that started it and never hands over again.
+/// It does not wait for the single-instance mutex: the copy that starts it
+/// lets go of it first (see `hand_over`).
 pub const HANDOVER_ARG: &str = "--handover";
-
-/// How long a copy started with [`HANDOVER_ARG`] waits for the one that
-/// started it to end.
-pub const HANDOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The first-run question's title.
 pub const QUESTION_TITLE: &str = "wingspan";
@@ -267,6 +265,8 @@ mod windows_glue {
     thread_local! {
         /// wingspan's window (see [`set_window`]).
         static WINDOW: Cell<HWND> = Cell::new(HWND::default());
+        /// wingspan quits to hand over (see [`quit_to_hand_over`]).
+        static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The change of start at login being made on its own thread, if any
@@ -575,11 +575,10 @@ mod windows_glue {
     }
 
     /// The start, before wingspan's window and work: the registry is made
-    /// to match the settings file, if there is one; then, if start at
-    /// login is on and this is not the installed copy, the hand-over (see
-    /// [`hand_over`]). `handed_over`: this copy was started by a hand-over
-    /// (it never hands over again). Returns true if this copy handed over
-    /// and must exit.
+    /// to match the settings file, if there is one. Returns whether this
+    /// copy hands over now (see [`hand_over`]): start at login is on and
+    /// this is not the installed copy. `handed_over`: this copy was started
+    /// by a hand-over (it never hands over again).
     pub fn at_start(handed_over: bool) -> bool {
         // Before wingspan's work starts: here a slow copy holds up nothing.
         if let Some(want) = settings::file_start_at_login()
@@ -610,17 +609,28 @@ mod windows_glue {
             current.display(),
             installed.display()
         );
-        hand_over(&current, &installed)
+        true
     }
 
-    /// Hands over from this copy (`current`) to the installed copy: copies
-    /// itself over it if this version is newer or it is missing (or has no
-    /// readable version, see [`place`]), then starts it with
-    /// [`HANDOVER_ARG`]. Returns true if it started; then this copy must
-    /// end, so the new one gets the single-instance mutex. Otherwise this
-    /// copy carries on.
-    fn hand_over(current: &Path, installed: &Path) -> bool {
-        match place(current, installed) {
+    /// Hands over from this copy to the installed copy, at the very end of
+    /// this copy (before its window exists, or after its message loop
+    /// ended): copies itself over the installed copy if that is missing,
+    /// has no readable version or is older (see [`place`]); calls
+    /// `release`, which lets go of the single-instance mutex, so the copy
+    /// started next takes it at once; then starts the installed copy with
+    /// [`HANDOVER_ARG`]. Returns true if it started (this copy must end
+    /// now). False, logged: the copy failed (nothing released) or the
+    /// start did (released).
+    pub fn hand_over(release: impl FnOnce()) -> bool {
+        let current = match current_exe() {
+            Ok(current) => current,
+            Err(e) => {
+                log!("hand-over: cannot: {e}");
+                return false;
+            }
+        };
+        let installed = installed_path();
+        match place(&current, &installed) {
             Ok(Placed::Copied(why)) => log!(
                 "hand-over: copied version {MINE} over {} ({why})",
                 installed.display()
@@ -630,14 +640,12 @@ mod windows_glue {
                 installed.display()
             ),
             Err(e) => {
-                log!(
-                    "hand-over: cannot put version {MINE} in place: {e}; carrying on from {}",
-                    current.display()
-                );
+                log!("hand-over: cannot put version {MINE} in place: {e}");
                 return false;
             }
         }
-        let started = Command::new(installed)
+        release();
+        let started = Command::new(&installed)
             .arg(HANDOVER_ARG)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -653,11 +661,7 @@ mod windows_glue {
                 true
             }
             Err(e) => {
-                log!(
-                    "hand-over: cannot start {}: {e}; carrying on from {}",
-                    installed.display(),
-                    current.display()
-                );
+                log!("hand-over: cannot start {}: {e}", installed.display());
                 false
             }
         }
@@ -778,8 +782,8 @@ mod windows_glue {
     /// is there, off (no), in the background, and the settings file is
     /// written at once with what the user chose, so the question never
     /// comes again. Once a yes is done, the file follows the registry (if
-    /// turning it on failed), and wingspan hands over to the installed
-    /// copy: it quits as `Quit` does (rule 8) once that copy started.
+    /// turning it on failed), and wingspan quits to hand over to the
+    /// installed copy (see [`quit_to_hand_over`]).
     pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
         match msg {
             WM_FIRST_RUN => {
@@ -810,7 +814,7 @@ mod windows_glue {
                         if !now {
                             settings::change(|s| s.start_at_login = now);
                         }
-                        hand_over_now(window, now);
+                        quit_to_hand_over(window, now);
                     }
                     Some(Request::FirstRunNo) if now => {
                         settings::change(|s| s.start_at_login = now)
@@ -824,18 +828,38 @@ mod windows_glue {
     }
 
     /// After a yes to the first-run question: if start at login is `on` and
-    /// this is not the installed copy, hands over to it and quits.
-    fn hand_over_now(window: HWND, on: bool) {
+    /// this is not the installed copy, wingspan quits as `Quit` does (rule
+    /// 8), and once its message loop has ended, `main` hands over (see
+    /// [`hands_over_at_quit`], [`hand_over`]). Nothing else is done here:
+    /// reading the installed copy's version and starting it happen then,
+    /// off the event engine, and the new copy starts only once this one
+    /// has stopped working, so it never has to wait for it.
+    fn quit_to_hand_over(window: HWND, on: bool) {
         let installed = installed_path();
-        if let Ok(current) = current_exe()
-            && should_hand_over(on, &text(&current), &text(&installed))
-            && hand_over(&current, &installed)
-        {
-            // SAFETY: posting to wingspan's own window.
-            if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-                log!("hand-over: cannot quit: {e}");
-            }
+        let Ok(current) = current_exe() else {
+            return;
+        };
+        if !should_hand_over(on, &text(&current), &text(&installed)) {
+            return;
         }
+        log!(
+            "hand-over: wingspan quits, then starts {} (it runs from {})",
+            installed.display(),
+            current.display()
+        );
+        HAND_OVER_AT_QUIT.set(true);
+        // SAFETY: posting to wingspan's own window.
+        if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+            HAND_OVER_AT_QUIT.set(false);
+            log!("hand-over: cannot quit: {e}; carrying on from here");
+        }
+    }
+
+    /// Whether wingspan quit to hand over to the installed copy (see
+    /// [`quit_to_hand_over`]): then `main`, once the message loop has ended,
+    /// calls [`hand_over`].
+    pub fn hands_over_at_quit() -> bool {
+        HAND_OVER_AT_QUIT.get()
     }
 
     /// `Start at login` from the tray menu: on if it is off, off if it is
