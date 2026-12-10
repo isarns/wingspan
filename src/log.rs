@@ -76,6 +76,13 @@ pub fn line(msg: &str) {
     }
 }
 
+/// Microseconds since [`init`] (0 before it), for lines that need finer
+/// times than the line's own milliseconds. On Windows the clock is
+/// `QueryPerformanceCounter` (what `Instant` uses there).
+pub fn micros() -> u128 {
+    START.get().map_or(0, |start| start.elapsed().as_micros())
+}
+
 /// Truncates (or creates) the file, then reopens it for appending, so lines
 /// written from several threads land whole and in order.
 fn open_cleared(path: &Path) -> io::Result<File> {

@@ -39,8 +39,9 @@ pub struct Settings {
 /// The animation setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Animation {
-    /// The custom-drawn Mac-style animation (`mac`). Until it exists, the
-    /// switch is instant.
+    /// The custom-drawn Mac-style animation (`mac`). For now an enter
+    /// shows a freeze-frame of the window over an instant switch (see
+    /// `anim`); a leave is instant.
     Mac,
     /// Windows' own desktop slide (`slide`).
     Slide,
