@@ -26,7 +26,7 @@ fn run() -> u32 {
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         GetThreadDpiAwarenessContext,
     };
-    use wingspan::autostart::{self, HANDOVER_ARG, HANDOVER_WAIT, LOGIN_ARG};
+    use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::{log, tray, watch};
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -34,18 +34,16 @@ fn run() -> u32 {
     let handed_over = args.iter().any(|arg| arg == HANDOVER_ARG);
 
     // One copy only (PRD section 6), checked before the log is opened, so
-    // a second copy leaves the first one's log alone. The copy a hand-over
-    // started waits for the one that started it to end.
-    if !single_instance(handed_over.then_some(HANDOVER_WAIT)) {
+    // a second copy leaves the first one's log alone. A copy that hands
+    // over lets go of the mutex before it starts the next one, which
+    // therefore does not wait.
+    let Some(mut instance) = Instance::take() else {
         if handed_over {
             log::init_appending();
-            log!(
-                "hand-over: another wingspan still runs after {} s; this copy exits",
-                HANDOVER_WAIT.as_secs()
-            );
+            log!("hand-over: another wingspan runs; this copy exits");
         }
         return 0;
-    }
+    };
 
     if handed_over {
         log::init_appending();
@@ -74,8 +72,17 @@ fn run() -> u32 {
     // Start at login: the registry follows the settings file; a copy that
     // is not the installed one hands over to it and ends here.
     if autostart::at_start(handed_over) {
-        log!("quit");
-        return 0;
+        if autostart::hand_over(|| instance.release()) {
+            log!("quit");
+            return 0;
+        }
+        // It could not: this copy carries on, as the only one again.
+        if !instance.hold() {
+            log!("hand-over: another wingspan started meanwhile; this copy exits");
+            log!("quit");
+            return 0;
+        }
+        log!("hand-over: not done; this copy carries on");
     }
     // The start (rule 7), or idle until the desktop API answers (PRD
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
@@ -94,43 +101,69 @@ fn run() -> u32 {
     // However the loop ended: nothing is watched any more (after a quit or
     // the end of the session, it was stopped already).
     watch::stop();
+    // A yes to the first-run question quit to hand over: rule 8 is done,
+    // so the installed copy is started only now, from here, not from the
+    // event engine.
+    if autostart::hands_over_at_quit() && !autostart::hand_over(|| instance.release()) {
+        log!("hand-over: not done; the installed copy starts at the next sign-in");
+    }
     log!("quit");
     code
 }
 
-/// Takes the single-instance mutex; false if another wingspan has it. With
-/// `wait`, tries again for that long first (the copy that started this one
-/// is ending).
-///
-/// The handle stays open until the process ends. Any failure, typically
-/// access denied to a copy running as administrator, also means another
-/// copy exists.
+/// The single-instance mutex (PRD section 6: one copy only). It is held
+/// until the process ends, or until a hand-over lets go of it (see
+/// [`Instance::release`]).
 #[cfg(windows)]
-fn single_instance(wait: Option<std::time::Duration>) -> bool {
-    use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::core::w;
+struct Instance(Option<windows::Win32::Foundation::HANDLE>);
 
-    let give_up = Instant::now() + wait.unwrap_or_default();
-    loop {
+#[cfg(windows)]
+impl Instance {
+    /// Takes the mutex: `None` if another wingspan has it. Any failure,
+    /// typically access denied to a copy running as administrator, also
+    /// means another copy exists.
+    fn take() -> Option<Instance> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::core::w;
+
         // SAFETY: plain call with a static name.
         let mutex = unsafe { CreateMutexW(None, false, w!(r"Local\wingspan-single-instance")) };
         // SAFETY: reads this thread's last error, set by the call above.
         let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         match mutex {
-            Ok(_) if !exists => return true,
-            // Let go of it, so it goes once the other copy ends.
-            // SAFETY: the handle just opened.
-            Ok(handle) => unsafe {
-                let _ = CloseHandle(handle);
-            },
-            Err(_) => {}
+            Ok(handle) if !exists => Some(Instance(Some(handle))),
+            Ok(handle) => {
+                // SAFETY: the handle just opened, used no more.
+                let _ = unsafe { CloseHandle(handle) };
+                None
+            }
+            Err(_) => None,
         }
-        if Instant::now() >= give_up {
-            return false;
+    }
+
+    /// Lets go of the mutex. It has no other handle, so it is gone at
+    /// once, and a copy started now takes it without waiting for this one
+    /// to end.
+    fn release(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+
+        if let Some(handle) = self.0.take() {
+            // SAFETY: the handle `take` opened, closed once.
+            let _ = unsafe { CloseHandle(handle) };
         }
-        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// Holds the mutex again after [`Instance::release`]; false if
+    /// another copy took it meanwhile.
+    fn hold(&mut self) -> bool {
+        if self.0.is_none() {
+            match Instance::take() {
+                Some(again) => *self = again,
+                None => return false,
+            }
+        }
+        true
     }
 }
 
