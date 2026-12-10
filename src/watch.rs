@@ -20,8 +20,15 @@
 //! reorder moves the own desktops of the windows entered since its last
 //! pass right of home, a moment after the last enter; the look waits for
 //! the desktop API while wingspan is idle, and for Explorer to be back
-//! after it was away (see [`PROBE_EVERY`]). The settings file's reload is
-//! the third, in `settings`.
+//! after it was away (see [`PROBE_EVERY`]); the animation's watchdog takes
+//! a freeze-frame down that is still up a second after it went up (see
+//! [`anim::WATCHDOG`]). The settings file's reload is the fourth, in
+//! `settings`.
+//!
+//! With `animation = mac`, an enter puts a freeze-frame of the window up
+//! (see [`anim`]) before any desktop work and takes it down once the
+//! switch is on screen; it keeps the animation thread for that (made when
+//! the setting first says `mac`). Leaving is instant.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -46,12 +53,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
+use crate::anim::{self, Animator};
 use crate::decide::{
     Above, Action, Bounds, Facts, OPEN_GRACE, decide, is_fullscreen, may_request_focus, opening,
     was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::log;
+use crate::motion::Rect;
 use crate::settings::{self, Animation, Settings};
 use crate::switches::REORDER_DELAY;
 use crate::tray::{self, TrayState};
@@ -87,14 +96,22 @@ struct WindowState {
     /// When wingspan first saw it (see [`opening`]); `None` when that is
     /// unknown and its opening is over (see [`record_existing`]).
     first_seen: Option<Instant>,
+    /// Its frame as last seen (see [`Frames`]).
+    frames: Frames,
 }
 
 impl WindowState {
     /// A window seen for the first time, now, recorded as first seen at
     /// `first_seen`.
     fn first_sight(hwnd: HWND, first_seen: Option<Instant>) -> WindowState {
+        let was_maximized = maximized_at_first_sight(hwnd);
+        // SAFETY: plain query.
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let restored = (!was_maximized && !minimized && !fullscreen(hwnd))
+            .then(|| anim::frame_bounds(hwnd))
+            .flatten();
         WindowState {
-            was_maximized: maximized_at_first_sight(hwnd),
+            was_maximized,
             tracked: None,
             postponed: false,
             entered: 0,
@@ -102,7 +119,51 @@ impl WindowState {
             above: desktops::runs_above(hwnd),
             above_logged: false,
             first_seen,
+            frames: Frames {
+                restored,
+                maximized: None,
+            },
         }
+    }
+}
+
+/// A window's frame on screen as DWM draws it (see [`anim::frame_bounds`]),
+/// as wingspan last saw it, for the animation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Frames {
+    /// While it was last neither maximized, minimized nor fullscreen:
+    /// where it is restored to.
+    pub restored: Option<Rect>,
+    /// While it is tracked and maximized: its frame then.
+    pub maximized: Option<Rect>,
+}
+
+/// The frames wingspan last saw of `hwnd`, if it knows the window. On the
+/// thread that runs [`start`].
+pub fn frames(hwnd: HWND) -> Option<Frames> {
+    STATE.with_borrow(|s| s.windows.get(&(hwnd.0 as isize)).map(|w| w.frames))
+}
+
+/// What to remember of `hwnd`'s frames after looking at it (`known`, found
+/// as `now`; `tracked`: it is tracked from here on): its restored frame
+/// while it is neither maximized, minimized nor fullscreen, its maximized
+/// frame while it is tracked and maximized. Where DWM does not say, the
+/// frame seen before stays.
+fn frames_after(hwnd: HWND, known: Frames, now: &Now, tracked: bool) -> Frames {
+    let shown = !now.gone && !now.minimized && !now.fullscreen;
+    let restored = if shown && !now.maximized {
+        anim::frame_bounds(hwnd).or(known.restored)
+    } else {
+        known.restored
+    };
+    let maximized = match (tracked, shown && now.maximized) {
+        (false, _) => None,
+        (true, true) => anim::frame_bounds(hwnd).or(known.maximized),
+        (true, false) => known.maximized,
+    };
+    Frames {
+        restored,
+        maximized,
     }
 }
 
@@ -160,6 +221,14 @@ struct State {
     /// The exe file names of the apps whose windows came to the foreground
     /// or were maximized, most recent first (see [`recent_apps`]).
     recent: Vec<String>,
+    /// The animation thread and its overlay, once `animation = mac` was
+    /// in force (see [`set_settings`]).
+    animator: Option<Rc<Animator>>,
+    /// The animation thread could not be started (logged once): enters
+    /// stay instant until wingspan starts again.
+    animator_failed: bool,
+    /// The animation's watchdog timer is running.
+    watchdog_set: bool,
 }
 
 thread_local! {
@@ -171,6 +240,8 @@ const REORDER_TIMER: usize = 1;
 /// The id of the look's timer (the settings reload's is 2, see
 /// [`settings::RELOAD_TIMER`]).
 const PROBE_TIMER: usize = 3;
+/// The id of the animation's watchdog timer (the tray's retry is 4).
+const WATCHDOG_TIMER: usize = 5;
 
 /// How often wingspan looks at the desktop API while it is idle, and while
 /// it waits for Explorer to be back after a step found it away (a leave
@@ -286,12 +357,28 @@ fn unhook() {
 /// into [`Facts`], `animation` chooses how the next switch is made.
 /// Applying them moves no window: a window already tracked keeps following
 /// rules 2 to 6. The tray's tooltip follows `enabled` (once wingspan is
-/// ready).
+/// ready). The first time `animation = mac` is in force, the animation
+/// thread is started (it then stays, idle, whatever the setting says
+/// later); if it cannot be, that is logged once and enters stay instant.
 pub fn set_settings(settings: &Settings) {
-    let phase = STATE.with_borrow_mut(|s| {
+    let (phase, start_animator) = STATE.with_borrow_mut(|s| {
         s.settings = settings.clone();
-        s.phase
+        let start = settings.animation == Animation::Mac
+            && s.animator.is_none()
+            && !s.animator_failed
+            && s.phase != Phase::Stopped;
+        (s.phase, start)
     });
+    if start_animator {
+        let started = anim::start();
+        STATE.with_borrow_mut(|s| match started {
+            Ok(animator) => s.animator = Some(Rc::new(animator)),
+            Err(e) => {
+                log!("anim: unavailable: {e}; enters stay instant");
+                s.animator_failed = true;
+            }
+        });
+    }
     if phase == Phase::Ready {
         tray::set_state(if settings.enabled {
             TrayState::Running
@@ -395,17 +482,69 @@ fn quit() {
 }
 
 /// Stops watching, for good, without moving anything: the hooks and
-/// wingspan's own timers go, and events still on their way are dropped.
-/// What a quit does after it; on its own, what the end of the session
-/// does (rule 8: nothing is cleaned up). Safe to call more than once.
+/// wingspan's own timers go, events still on their way are dropped, and
+/// the animation thread ends (its overlay with it). What a quit does after
+/// it; on its own, what the end of the session does (rule 8: nothing is
+/// cleaned up). Safe to call more than once.
 pub fn stop() {
     unhook();
     stop_reorder_timer();
     stop_probe();
-    STATE.with_borrow_mut(|s| {
+    stop_watchdog();
+    let animator = STATE.with_borrow_mut(|s| {
         s.phase = Phase::Stopped;
         s.queue.clear();
+        s.animator.take()
     });
+    if let Some(animator) = animator {
+        animator.stop();
+    }
+}
+
+/// (Re)starts the animation's watchdog: it fires [`anim::WATCHDOG`] from
+/// now, whatever was set before.
+fn start_watchdog() {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let ms = anim::WATCHDOG.as_millis() as u32;
+    // SAFETY: as in `start_reorder_timer`.
+    let set = unsafe { SetTimer(window, WATCHDOG_TIMER, ms, None) } != 0;
+    if !set {
+        log!(
+            "anim: no watchdog timer: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+    STATE.with_borrow_mut(|s| s.watchdog_set = set);
+}
+
+/// Stops the animation's watchdog, if it runs.
+fn stop_watchdog() {
+    let (window, set) =
+        STATE.with_borrow_mut(|s| (s.timer_window, std::mem::take(&mut s.watchdog_set)));
+    if set {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, WATCHDOG_TIMER) };
+    }
+}
+
+/// The animation's watchdog fired: a freeze-frame still up is taken down
+/// (see [`Animator::watchdog`]). The enter that put it up finished the
+/// instant way already: it ran to its end while the freeze-frame was up.
+fn on_watchdog_timer() {
+    if !STATE.with_borrow(|s| s.watchdog_set) {
+        return;
+    }
+    stop_watchdog();
+    if let Some(animator) = STATE.with_borrow(|s| s.animator.clone()) {
+        animator.watchdog();
+    }
+}
+
+/// Whether a freeze-frame is on screen.
+fn overlay_up() -> bool {
+    STATE
+        .with_borrow(|s| s.animator.clone())
+        .is_some_and(|animator| animator.is_up())
 }
 
 /// (Re)starts the late reorder's one-shot timer: it fires
@@ -463,11 +602,13 @@ fn stop_probe() {
     }
 }
 
-/// `WM_TIMER` for wingspan's window: the late reorder or the look.
+/// `WM_TIMER` for wingspan's window: the late reorder, the look or the
+/// animation's watchdog.
 pub fn on_timer(id: usize) {
     match id {
         REORDER_TIMER => on_reorder_timer(),
         PROBE_TIMER => on_probe_timer(),
+        WATCHDOG_TIMER => on_watchdog_timer(),
         _ => {}
     }
 }
@@ -475,8 +616,9 @@ pub fn on_timer(id: usize) {
 /// The late reorder, once, for the tracked windows entered since the last
 /// pass that ran, in the order they entered (see [`desktops::reorder`]).
 /// An own desktop a pass placed is never moved again, wherever the user
-/// puts it. If a window is being handled right then, the pass does not run
-/// now and is tried again after another [`REORDER_DELAY`].
+/// puts it. If a window is being handled right then, or a freeze-frame is
+/// on screen (no desktop moves under it), the pass does not run now and is
+/// tried again after another [`REORDER_DELAY`].
 ///
 /// `KillTimer` does not take back a `WM_TIMER` already posted, so one can
 /// still come after the timer was stopped: it belongs to no pending pass
@@ -486,12 +628,13 @@ fn on_reorder_timer() {
         return;
     }
     stop_reorder_timer();
-    let ran = exclusive(|| {
-        let pairs = entered_since_last_pass();
-        if !pairs.is_empty() {
-            desktops::reorder(&pairs);
-        }
-    });
+    let ran = !overlay_up()
+        && exclusive(|| {
+            let pairs = entered_since_last_pass();
+            if !pairs.is_empty() {
+                desktops::reorder(&pairs);
+            }
+        });
     if !ran {
         start_reorder_timer();
     }
@@ -763,7 +906,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
     }
     let (tracked, entered, postponed) = match (action, known.tracked) {
         (Action::Enter, _) if counts(hwnd) => {
-            let pair = enter(hwnd);
+            let pair = enter(hwnd, known.frames.restored);
             (pair, pair.is_some(), false)
         }
         (Action::Leave, Some(pair)) => {
@@ -781,6 +924,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
         (_, tracked) => (tracked, false, false),
     };
 
+    let frames = frames_after(hwnd, known.frames, &now, tracked.is_some());
     let timer_unneeded = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
             s.enters += 1;
@@ -809,6 +953,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
                     above: known.above,
                     above_logged,
                     first_seen: known.first_seen,
+                    frames,
                 },
             );
         }
@@ -855,10 +1000,59 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
 }
 
 /// Whether the next switch uses Windows' slide: `animation = slide`. Any
-/// other animation switches instantly (the Mac-style one is not built
-/// yet).
+/// other animation switches instantly (the Mac-style one under its
+/// freeze-frame, see [`freeze`]).
 fn sliding() -> bool {
     STATE.with_borrow(|s| s.settings.animation == Animation::Slide)
+}
+
+/// With `animation = mac`, the start of an enter: the freeze-frame goes
+/// up over `hwnd` (its live thumbnail exactly on its maximized frame, see
+/// [`Animator::freeze`]), so the desktop work under it does not show, and
+/// the watchdog starts. Returns whether it is up; if not, the enter goes
+/// the instant way (`anim:` says why). A window whose restored frame
+/// (`restored`) or monitor is unknown goes the instant way too.
+fn freeze(hwnd: HWND, restored: Option<Rect>) -> bool {
+    let animator = STATE.with_borrow(|s| {
+        (s.settings.animation == Animation::Mac)
+            .then(|| s.animator.clone())
+            .flatten()
+    });
+    let Some(animator) = animator else {
+        return false;
+    };
+    let key = hwnd.0 as isize;
+    let place = match (restored, anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
+        (None, ..) => Err("no restored frame"),
+        (_, None, _) => Err("no frame"),
+        (_, _, None) => Err("no monitor"),
+        (Some(_), Some(at), Some(monitor)) => Ok((at, monitor)),
+    };
+    let (at, monitor) = match place {
+        Ok(place) => place,
+        Err(why) => {
+            log!(
+                "anim: failed hwnd={key:#x} us={}: {why}; instant",
+                log::micros()
+            );
+            return false;
+        }
+    };
+    if animator.freeze(hwnd, at, monitor).is_err() {
+        return false;
+    }
+    start_watchdog();
+    true
+}
+
+/// The end of the freeze-frame, if [`freeze`] put one up (`frozen`, which
+/// is cleared): it is taken down two compositor frames from now.
+fn release(frozen: &mut bool) {
+    if std::mem::take(frozen)
+        && let Some(animator) = STATE.with_borrow(|s| s.animator.clone())
+    {
+        animator.release();
+    }
 }
 
 /// Rule 1: own desktop, go there, focus the window. Returns the desktops to
@@ -866,13 +1060,20 @@ fn sliding() -> bool {
 /// is where it was, still maximized, and the new desktop is gone (or, if
 /// Explorer was away to remove it, removed by the look later: see
 /// [`catch_up`]).
-fn enter(hwnd: HWND) -> Option<Pair> {
+///
+/// With `animation = mac`, a freeze-frame of the window (see [`freeze`])
+/// covers it all, from before the first desktop call until the switch is
+/// on screen, or until everything was undone; the focus comes after.
+/// `restored`: the window's restored frame, as last seen.
+fn enter(hwnd: HWND, restored: Option<Rect>) -> Option<Pair> {
     let key = hwnd.0 as isize;
     let slide = sliding();
+    let mut frozen = freeze(hwnd, restored);
     let app = desktops::app_name(hwnd);
     let pair = match desktops::enter(hwnd, &app) {
         Ok(pair) => pair,
         Err(failed) => {
+            release(&mut frozen);
             let undo = failed.undo.as_ref().map(ToString::to_string);
             log_enter_failed(key, &failed.error.to_string(), undo);
             if let Some(stray) = failed.stray
@@ -885,15 +1086,18 @@ fn enter(hwnd: HWND) -> Option<Pair> {
     };
     // The focus budget starts when Windows reports the switch: `switch_to`
     // returns once the own desktop is on screen (or after its wait).
-    let focused = desktops::switch_to(pair.own, slide)
-        .map_err(|e| e.to_string())
-        .and_then(|()| focus(hwnd, Instant::now()));
+    let switched = desktops::switch_to(pair.own, slide).map_err(|e| e.to_string());
+    if switched.is_ok() {
+        release(&mut frozen);
+    }
+    let focused = switched.and_then(|()| focus(hwnd, Instant::now()));
     let focused = match focused {
         Ok(focused) => focused,
         Err(error) => {
             // SAFETY: plain query.
             let alive = unsafe { IsWindow(hwnd) }.as_bool();
             let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
+            release(&mut frozen);
             // Only a desktop that may still exist is worth the look.
             if undo.shell_away && !undo.removed {
                 keep_stray(pair);

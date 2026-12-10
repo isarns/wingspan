@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub mod anim;
 pub mod autostart;
 pub mod decide;
 #[cfg(windows)]
