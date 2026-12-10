@@ -105,6 +105,10 @@ fn windows_of(pid: u32) -> Vec<HWND> {
 /// the Alt+Tab list?", with Windows 8's cloaking): visible, not cloaked
 /// (as a window of another desktop is), not a tool window unless it is an
 /// app window, and the last active visible popup of its root owner.
+///
+/// The shell's rules re-built, not observed: no public API lists what
+/// Alt+Tab shows. For the overlay this comes down to a style check (a tool
+/// window, not an app window). The same goes for [`has_taskbar_button`].
 fn in_alt_tab(window: HWND) -> bool {
     let ex = ex_style(window);
     if !visible(window)
@@ -138,7 +142,8 @@ fn alt_tab_windows() -> Vec<HWND> {
 
 /// Whether the taskbar shows a button for `window` ("Managing Taskbar
 /// Buttons": a visible window that is an app window, or that has no owner
-/// and is neither a tool window nor one that is never activated).
+/// and is neither a tool window nor one that is never activated). Re-built,
+/// like [`in_alt_tab`]: for the overlay, a style check.
 fn has_taskbar_button(window: HWND) -> bool {
     let ex = ex_style(window);
     // SAFETY: plain query.
@@ -472,6 +477,11 @@ pub fn freeze_frame_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
 /// taskbar button (see [`in_alt_tab`], [`has_taskbar_button`]; the same
 /// rules find the test window in both). It is caught on screen by watching
 /// it from the maximize on, up to five enters.
+///
+/// `WindowFromPoint` is the real check: it asks Windows what a click there
+/// would hit. The Alt+Tab and taskbar checks are style checks (a tool
+/// window that is never activated, not an app window), the rules re-built:
+/// no public API lists what Alt+Tab or the taskbar shows.
 pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), String> {
     const TRIES: u32 = 5;
     let app = App::start_with(&ctx.app, Some(MAC));
@@ -648,11 +658,15 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
 /// late, and an enter that went through is followed by its leave. At least
 /// one freeze must have been under way.
 ///
-/// A failed registration itself is not provoked: the window would have to
+/// Despite its name, no registration fails here: a failed registration
+/// could not be provoked from outside wingspan. The window would have to
 /// die between wingspan's look at it and the registration, about a
 /// millisecond apart, and the guest's timing wanders more than that (48
 /// tries of a search for that moment in the VM: none landed). Where one
 /// lands, the checks above cover it (one `anim: failed` line, instant).
+/// The transition itself (registration `Err` → overlay hidden → one
+/// `anim: failed` line → the instant enter) has no pure part in Task 1; it
+/// is left to the unit tests of Task 2's animation state machine (`step`).
 pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
     /// How a try's window ends: destroyed by its own thread this many µs
     /// after its maximize, or closed by the driver this many ms after.
