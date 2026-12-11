@@ -37,10 +37,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 use wingspan::settings::Settings;
 use wingspan::tray::{CMD_CHECK_NOW, CMD_UPDATE};
 use wingspan::update::{
-    MAX_EXE_BYTES, MAX_REDIRECTS, NotReady, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
+    Failure, MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
 };
 
 use crate::checks::*;
@@ -171,13 +173,26 @@ struct AppFolder {
 
 impl AppFolder {
     fn new(fx: &Fixtures) -> AppFolder {
+        AppFolder::of(fx, "wingspan.exe")
+    }
+
+    /// A folder with the fixture `name` in it as `wingspan.exe`.
+    fn of(fx: &Fixtures, name: &str) -> AppFolder {
         let n = APP_FOLDERS.fetch_add(1, Ordering::Relaxed);
         let dir = scratch().join(format!("update-app-{n}"));
         fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
         let folder = AppFolder { dir };
-        fs::copy(fx.app(), folder.exe())
-            .unwrap_or_else(|e| panic!("copy the app to {}: {e}", folder.dir.display()));
+        fs::copy(fx.path(name), folder.exe())
+            .unwrap_or_else(|e| panic!("copy {name} to {}: {e}", folder.dir.display()));
         folder
+    }
+
+    /// The Mark-of-the-Web of the exe (its `Zone.Identifier` stream, as a
+    /// browser writes for a download).
+    fn mark(&self) -> PathBuf {
+        let mut path = self.exe().into_os_string();
+        path.push(":Zone.Identifier");
+        PathBuf::from(path)
     }
 
     /// The exe that runs.
@@ -566,9 +581,20 @@ fn checking() -> Settings {
 /// `settings` ([`checking`] when `None`) and its update source the server
 /// at `base`, and waits for it to be ready.
 fn start_app(fx: &Fixtures, base: &str, settings: Option<&Settings>) -> (App, AppFolder) {
+    start_app_after(fx, base, settings, |_| {})
+}
+
+/// [`start_app`], with `prepare` done to the folder before the start.
+fn start_app_after(
+    fx: &Fixtures,
+    base: &str,
+    settings: Option<&Settings>,
+    prepare: impl FnOnce(&AppFolder),
+) -> (App, AppFolder) {
     set_update_url(Some(base.to_owned()));
     let text = wingspan::settings::render(&settings.cloned().unwrap_or_else(checking));
     let folder = AppFolder::new(fx);
+    prepare(&folder);
     (App::start_with(&folder.exe(), Some(&text)), folder)
 }
 
@@ -697,11 +723,21 @@ struct Offered {
 
 /// [`Offered`]; `change` sets up how the server serves the download.
 fn offered_newer(ctx: &Ctx, change: impl FnOnce(&Fixtures, &mut Plan)) -> Result<Offered, String> {
+    offered_newer_after(ctx, change, |_| {})
+}
+
+/// [`offered_newer`], with `prepare` done to the app's folder before the
+/// start.
+fn offered_newer_after(
+    ctx: &Ctx,
+    change: impl FnOnce(&Fixtures, &mut Plan),
+    prepare: impl FnOnce(&AppFolder),
+) -> Result<Offered, String> {
     let fx = Fixtures::of(ctx)?;
     let mut plan = fx.plan(Latest::Tag(NEWER));
     change(&fx, &mut plan);
     let server = Server::start(plan);
-    let (app, folder) = start_app(&fx, &server.base(), None);
+    let (app, folder) = start_app_after(&fx, &server.base(), None, prepare);
     let s = Start::now();
     let found = outcome(1)?;
     ensure!(
@@ -1295,7 +1331,10 @@ pub fn redirect_to_other_host_is_refused(ctx: &Ctx) -> Result<(), String> {
 /// path, with the exe's bytes (`newer.exe`'s), and the version before
 /// (`wingspan.old.exe`) is gone within [`OLD_GONE_WITHIN`]. The settings
 /// file is as it was, the new version's tray icon is there and says it
-/// was updated, and a maximize enters.
+/// was updated, and a maximize enters. The exe the user started carried a
+/// Mark-of-the-Web (as a download does); the installed one carries none
+/// (wingspan writes its bytes itself), so Windows asks nothing when it
+/// starts.
 pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1303,7 +1342,18 @@ pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
         mut app,
         s,
         folder,
-    } = offered_newer(ctx, |_, _| {})?;
+    } = offered_newer_after(
+        ctx,
+        |_, _| {},
+        |folder| {
+            fs::write(folder.mark(), "[ZoneTransfer]\r\nZoneId=3\r\n")
+                .unwrap_or_else(|e| panic!("mark the exe as downloaded: {e}"));
+        },
+    )?;
+    ensure!(
+        fs::read_to_string(folder.mark()).is_ok_and(|mark| mark.contains("ZoneId=3")),
+        "set-up: the exe carries no Mark-of-the-Web"
+    );
     let settings = fs::read(app.settings_file()).map_err(|e| format!("read the settings: {e}"))?;
     let old_pid = app.pid();
     update_to(&mut app, NEWER, &folder.exe())?;
@@ -1323,6 +1373,10 @@ pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
         exe.sent
     );
     same_bytes(&folder.exe(), &fx.path("newer.exe"))?;
+    ensure!(
+        fs::metadata(folder.mark()).is_err(),
+        "the installed exe carries a Mark-of-the-Web"
+    );
     let want = [("wingspan.exe".to_owned(), fx.read("newer.exe").len() as u64)];
     ensure!(
         folder.listing() == want,
@@ -1714,21 +1768,76 @@ pub fn second_update_after_first(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `SetErrorMode`'s "no message box for a critical error": a program that
+/// cannot load a DLL then just ends, with no box waiting for a click.
+const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    /// Sets the driver's error mode, which the processes it starts inherit.
+    fn SetErrorMode(mode: u32) -> u32;
+}
+
+/// The planted `winhttp.dll` of `planted_dll_is_ignored`.
+const PLANTED_DLL: &str = "not a DLL: a planted winhttp.dll that wingspan must never load\n";
+
 /// A file named `winhttp.dll` that is no DLL lies next to the exe (as one
 /// planted in a downloads folder would): wingspan loads the DLLs it
 /// imports from System32 only, so it starts as ever, and its checks, which
-/// go through WinHTTP, work (the planted file, loaded, would end it before
-/// its first line).
+/// go through WinHTTP, work.
+///
+/// So that this can fail: `winhttp.dll` must not be one of Windows' known
+/// DLLs (those are never looked for next to an exe), and the control, the
+/// same build linked without that search order (`nodllflag.exe`), next to
+/// the same planted file, must not start at all (the loader takes the
+/// planted file and gives up before wingspan's first line).
 pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
+    let known = Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("set-up: reg query: {e}"))?;
+    let known = String::from_utf8_lossy(&known.stdout).to_ascii_lowercase();
+    ensure!(
+        known.contains("kernel32.dll") && !known.contains("winhttp.dll"),
+        "set-up: winhttp.dll is one of the known DLLs, or they cannot be read: {known:?}"
+    );
+
+    let control = AppFolder::of(&fx, "nodllflag.exe");
+    fs::write(control.file("winhttp.dll"), PLANTED_DLL)
+        .map_err(|e| format!("set-up: plant winhttp.dll: {e}"))?;
+    fresh_folders(Some(&wingspan::settings::render(&defaults())));
+    // SAFETY: plain calls; the mode is put back right after the start.
+    let before = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let started = launch(&control.exe());
+    // SAFETY: as above.
+    unsafe { SetErrorMode(before) };
+    let mut child = started.map_err(|e| format!("set-up: start the control: {e}"))?;
+    let ended = wait_for_exit(&mut child, patient(READY_TIMEOUT));
+    if ended.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let control_log = log_lines();
+    ensure!(
+        ended.is_some_and(|status| !status.success()) && control_log.is_empty(),
+        "set-up: the control (no DLL search order) started next to the planted winhttp.dll, so this scenario would prove nothing: ended {ended:?}, log {control_log:?}"
+    );
+    note(format!(
+        "the control ended before its first line: {}",
+        ended.map_or_else(String::new, |status| status.to_string())
+    ));
+
     let server = Server::start(fx.plan(Latest::Tag(NEWER)));
     set_update_url(Some(server.base()));
     let folder = AppFolder::new(&fx);
-    fs::write(
-        folder.file("winhttp.dll"),
-        "not a DLL: a planted winhttp.dll that wingspan must never load\n",
-    )
-    .map_err(|e| format!("set-up: plant winhttp.dll: {e}"))?;
+    fs::write(folder.file("winhttp.dll"), PLANTED_DLL)
+        .map_err(|e| format!("set-up: plant winhttp.dll: {e}"))?;
     fresh_folders(Some(&wingspan::settings::render(&checking())));
     let mut app = App::launch_here(&folder.exe(), &[]);
     app.ready();
@@ -1740,6 +1849,101 @@ pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
     let got = outcome(2)?;
     ensure!(got == want, "check now: {got:?}");
     ensure!(app.is_running(), "wingspan stopped");
+    app.quit();
+    finish(&s)
+}
+
+/// Posts `WM_CLOSE` to `app`'s window, as the tray's `Quit` does, without
+/// waiting for anything.
+fn ask_to_quit(app: &App) -> Result<(), String> {
+    let window = app.window()?;
+    // SAFETY: posting to wingspan's window; no pointers.
+    unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) }
+        .map_err(|e| format!("post WM_CLOSE: {e}"))
+}
+
+/// A quit right after `Update to v9.9.9…` waits for the update (it is put
+/// off, said in the log and a notification), so it never cuts a swap or a
+/// roll-back short. With a new version that cannot start (`broken.exe`):
+/// the version before goes back in its place, and only then wingspan
+/// quits; its exe is its own again, nothing else is in its folder, and no
+/// wingspan runs. With one that says it runs and crashes before it is ready
+/// (`crashes.exe`): the step that watches it still runs, and the version
+/// before runs again from the same path.
+pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
+    let put_off = "quit: put off until the update under way is done";
+    let Offered {
+        fx,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |fx, plan| {
+        plan.exe = fx.read("broken.exe");
+        plan.sig = fx.read("broken.exe.minisig");
+    })?;
+    let pid = app.pid();
+    command(&app, CMD_UPDATE)?;
+    ask_to_quit(&app)?;
+    logs(put_off)?;
+    logs(&notified(
+        "wingspan quits once the update under way is done.",
+    ))?;
+    app.ends_within(patient(UPDATE_HANDOVER_TIMEOUT))
+        .ok_or("broken: wingspan still runs long after the quit")?;
+    let lines = log_lines();
+    let at = |want: &str| lines.iter().position(|l| l == want);
+    let (waited, back, quits) = (
+        at(put_off),
+        at(&format!(
+            "update: rolled back: wingspan.exe is v{APP_VERSION} again"
+        )),
+        at("quit: the update is done; wingspan quits now"),
+    );
+    ensure!(
+        waited.is_some()
+            && back > waited
+            && quits > back
+            && lines.last().map(String::as_str) == Some("quit"),
+        "broken: want the quit put off, the roll-back, then the quit: {lines:?}"
+    );
+    same_bytes(&folder.exe(), &fx.app()).map_err(|e| format!("broken: {e}"))?;
+    ensure!(
+        folder.listing().len() == 1,
+        "broken: the app's folder holds {:?}",
+        folder.listing()
+    );
+    ensure!(
+        !process_alive(pid) && running_wingspans()?.is_empty(),
+        "broken: a wingspan still runs"
+    );
+
+    let Offered {
+        mut app, folder, ..
+    } = offered_newer(ctx, |fx, plan| {
+        plan.exe = fx.read("crashes.exe");
+        plan.sig = fx.read("crashes.exe.minisig");
+    })?;
+    command(&app, CMD_UPDATE)?;
+    ask_to_quit(&app)?;
+    logs(put_off).map_err(|e| format!("crashes: {e}"))?;
+    app.follow(
+        "update: started the version before again: ",
+        &folder.exe(),
+        UPDATE_HANDOVER_TIMEOUT,
+    )
+    .map_err(|e| format!("crashes: {e}"))?;
+    let refusal = Failure::Ended(Some(CRASH_EXIT)).refusal();
+    logs(&notified(&failed_text(&refusal, APP_VERSION))).map_err(|e| format!("crashes: {e}"))?;
+    same_bytes(&folder.exe(), &fx.app()).map_err(|e| format!("crashes: {e}"))?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            folder.listing().len() == 1,
+            "crashes: the app's folder holds {:?}",
+            folder.listing()
+        );
+        Ok(())
+    })?;
     app.quit();
     finish(&s)
 }
@@ -1778,8 +1982,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         )
         .map_err(|e| format!("the roll-back: {e}"))?;
     ensure!(pid != old_pid, "the same process runs");
-    let not_ready = NotReady::Ended(Some(CRASH_EXIT));
-    let refusal = not_ready.refusal();
+    let refusal = Failure::Ended(Some(CRASH_EXIT)).refusal();
     // It passed the first step, and failed the second.
     let about_it = lines_starting_with(&format!("update: v{NEWER} (pid "));
     let not_ready_line = format!(
@@ -1803,7 +2006,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         log_lines()
     );
     logs(&format!(
-        "update: v{NEWER} was not ready ({}): {}; this copy, v{APP_VERSION}, runs again",
+        "update: v{NEWER} failed ({}): {}; this copy, v{APP_VERSION}, runs again",
         refusal.code(),
         refusal.sentence()
     ))?;
