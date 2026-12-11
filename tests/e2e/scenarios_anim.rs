@@ -372,6 +372,13 @@ impl Told {
         self.cause() == "Abort"
     }
 
+    /// It did not run its course: it was over before the overlay went by
+    /// itself (aborted, given up, or ended by the engine's own step
+    /// finding the window gone: `released/Ended`).
+    fn cut_short(&self) -> bool {
+        !self.how().is_empty() && !self.done()
+    }
+
     /// How long its overlay was up, as the animation thread says.
     fn up_ms(&self) -> Option<u64> {
         self.end
@@ -400,24 +407,34 @@ impl Told {
 }
 
 /// The animations of the window logged as `id` in `lines`, in the order
-/// they were asked for.
+/// they were asked for. Lines are tied to their animation by `seq=`,
+/// whatever their order: the animation thread can log `anim: shown`
+/// before the engine, descheduled after handing the animation over, gets
+/// to log `anim: asked`.
 fn told(lines: &[String], id: &str) -> Vec<Told> {
-    let mut all: Vec<Told> = Vec::new();
-    let about = |l: &String| l.split(' ').any(|word| word == id);
-    for line in lines.iter().filter(|l| l.starts_with("anim: ") && about(l)) {
-        let Some(seq) = field(line, "seq").and_then(|v| v.parse::<u64>().ok()) else {
+    let about = |l: &&String| l.starts_with("anim: ") && l.split(' ').any(|word| word == id);
+    let seq_of = |l: &String| field(l, "seq").and_then(|v| v.parse::<u64>().ok());
+    let mut all: Vec<Told> = lines
+        .iter()
+        .filter(about)
+        .filter(|l| l.starts_with("anim: asked "))
+        .filter_map(|l| {
+            Some(Told {
+                seq: seq_of(l)?,
+                what: field(l, "what").unwrap_or("").to_owned(),
+                asked: l.clone(),
+                ..Told::default()
+            })
+        })
+        .collect();
+    for line in lines.iter().filter(about) {
+        let Some(seq) = seq_of(line) else {
             continue;
         };
         if line.starts_with("anim: asked ") {
-            all.push(Told {
-                seq,
-                what: field(line, "what").unwrap_or("").to_owned(),
-                asked: line.clone(),
-                ..Told::default()
-            });
             continue;
         }
-        let Some(one) = all.iter_mut().rev().find(|t| t.seq == seq) else {
+        let Some(one) = all.iter_mut().find(|t| t.seq == seq) else {
             continue;
         };
         let slot = if line.starts_with("anim: shown ") {
@@ -1191,17 +1208,21 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// The window is closed at moments from the overlay's first frame to
-/// 300 ms after it, while its enter is animated: the animation ends at
-/// once (`anim: abort … closed`, the rest the instant way), the overlay
-/// goes, and the end state is the instant path's: nothing left over, the
-/// user on home. At least one close must land while the animation is
-/// under way (the guest's timing may let some come after it).
+/// 300 ms after it, while its enter is animated: the animation ends
+/// early, the overlay goes, and the end state is the instant path's:
+/// nothing left over, the user on home. It ends one of two ways: with the
+/// engine waiting for the animation thread, at once (`anim: abort …
+/// closed`, the rest the instant way); with the engine in the middle of
+/// a step (the move, the switch), when that step finds the window gone
+/// and undoes the enter (`released/Ended`). At least one close must land
+/// while the animation is under way (the guest's timing may let some come
+/// after it).
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
     let mut outcomes = Vec::new();
-    let mut aborted = 0;
+    let mut cut = 0;
     for delay in [0, 25, 50, 100, 200, 300] {
         let mut w = TestWindow::open(&format!("e2e close during animation {delay}"));
         let id = log_id(&w);
@@ -1217,15 +1238,15 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
             wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
             "closed {delay} ms after: the overlay is still up"
         );
-        if all.iter().any(Told::aborted) {
-            aborted += 1;
+        if all.iter().any(Told::cut_short) {
+            cut += 1;
         }
         let how: Vec<String> = all.iter().map(Told::outcome).collect();
         outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}"));
     }
     note(outcomes.join("; "));
     ensure!(
-        aborted > 0,
+        cut > 0,
         "no close landed while an animation was under way: {:?}",
         anim_lines()
     );
@@ -1607,32 +1628,30 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window B opens and maximizes itself 100 ms later (as an app putting
+/// A window B opens and maximizes itself 150 ms later (as an app putting
 /// back the state it remembered while the user works in another window,
-/// see [`TestWindow::open_maximizing`]) while window A's animated enter is
-/// under way, so B's events wait behind it: B is left alone (no enter
-/// line, no desktop of its own) and A's enter ends as ever (A on its own
-/// desktop, tracked).
+/// see [`TestWindow::open_maximizing`]); right after B opens, the user
+/// maximizes window A, whose animated enter then holds wingspan's turn,
+/// so B's maximize waits behind it. B is left alone (no enter line, no
+/// desktop of its own) and A's enter ends as ever (A on its own desktop,
+/// tracked). If wingspan saw B open before A's enter began, B's maximize
+/// is judged by the opening grace (`opened maximized` in the log), by
+/// when it happened, however late its turn came; that is noted.
 ///
-/// The set-up: A is maximized; once wingspan has asked for its grow
-/// (`anim: asked`), B opens. It wants B maximized before A's animation was
-/// over (`anim: over`) and well within the grace; else it is a miss,
-/// tried again (at most six times: in the test VM, with Explorer slowed
-/// by the overlay, even B's own maximize took 1 to 3 s in about half the
-/// tries). B lives on a thread of the
-/// driver: a helper process (the constraints' `--maximize-after-ms 100`
-/// helper) starts too slowly in the test VM to land inside the animation
-/// (seen: 6 of 6 misses), and one that asks for the foreground fights the
-/// driver's click for it.
+/// The set-up wants B maximized after A's enter was asked for (`anim:
+/// asked`), before A's animation was over (`anim: over`), and well within
+/// the grace; else it is a miss, tried again (at most six times: in the
+/// test VM, with Explorer slowed by the overlay, B's own maximize took
+/// 0.6 to 1.7 s in many tries). B lives on a thread of the driver: a
+/// helper process (the constraints' `--maximize-after-ms 100` helper)
+/// starts too slowly in the test VM to land inside the animation, and one
+/// that asks for the foreground fights the driver's click for it.
 ///
-/// What this proves is the mix: an opening window's events waiting
-/// behind an animation never make it enter, nor disturb the animated
-/// enter. It cannot isolate the grace: B's first event and its maximize
-/// wait in the same turn, so wingspan first sees B already maximized (an
-/// app's own state, left alone by rule); and after A's switch B is not in
-/// the foreground. That wingspan judges the grace by when the events
-/// happened, however late their turn, is unit-tested in `wingspan::decide`
-/// (`opening_at`, `ticks_ago`).
+/// Whether B was left alone for the grace or because it was not in the
+/// foreground (after A's switch it is on a desktop not on screen) cannot
+/// always be told apart here; that wingspan judges the grace by when the
+/// events happened is unit-tested in `wingspan::decide` (`opening_at`,
+/// `ticks_ago`).
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1644,7 +1663,6 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             a.activate();
         }
         let since = log_lines().len();
-        maximize_by_api(&a);
         let asked = format!("anim: asked {a_id} ");
         let over = format!("anim: over {a_id} ");
         let a_said = |what: &str| {
@@ -1652,18 +1670,15 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
                 .get(since..)
                 .is_some_and(|new| new.iter().any(|l| l.starts_with(what)))
         };
-        ensure!(
-            look_until(TIMEOUT, || a_said(&asked)),
-            "A's enter was never animated: {:?}",
-            log_lines().get(since..)
-        );
         let b = TestWindow::open_maximizing(
             "e2e opens maximized during animation",
-            Duration::from_millis(100),
+            Duration::from_millis(150),
         );
-        let mut over_first = false;
+        maximize_by_api(&a);
+        let (mut asked_first, mut over_first) = (false, false);
         // The helper says when it maximized just after it did.
         let maximized = wait_until(TIMEOUT, || {
+            asked_first |= a_said(&asked);
             over_first |= a_said(&over);
             b.is_maximized() && b.maximized_after().is_some()
         });
@@ -1680,6 +1695,8 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
                 b_after.unwrap_or(OPEN_GRACE).as_millis(),
                 OPEN_GRACE.as_millis()
             ))
+        } else if !asked_first {
+            Some("B maximized itself before A's enter was asked for".to_owned())
         } else if over_first {
             Some("A's animation was over before B maximized itself".to_owned())
         } else {
@@ -1728,12 +1745,18 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             "on home"
         };
         let b_maximized = b.is_maximized();
+        let grace = log_lines()
+            .into_iter()
+            .find(|l| l.starts_with(&format!("opened maximized {b_id} ")));
         drop(b);
         restore_by_api(&a);
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A restored: {e}"))?;
         Ok(Ok(format!(
-            "B maximized itself {} ms after it began to show, while A's animation was under way; left alone {b_where}, maximized {b_maximized}",
-            b_after.unwrap_or_default().as_millis()
+            "B maximized itself {} ms after it began to show, while A's animation was under way; left alone {b_where}, maximized {b_maximized}; by the grace: {}",
+            b_after.unwrap_or_default().as_millis(),
+            grace
+                .as_deref()
+                .unwrap_or("no (first seen maximized, or in the background)")
         )))
     })?;
     note(note_of);
