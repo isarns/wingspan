@@ -253,6 +253,33 @@ pub fn grows_stale(class: &str) -> bool {
     class.starts_with("Chrome_WidgetWin_")
 }
 
+/// Why an enter with `animation = mac` is not grown at all, but done the
+/// instant way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// Windows' animation effects are off (Settings, Accessibility, Visual
+    /// effects). Windows then maximizes a window in one jump: it is full
+    /// size before wingspan hears of the maximize, so a grow would show
+    /// the real window behind its small copy (seen on the owner's PC). It
+    /// is also what the user asked Windows for, as macOS's "Reduce motion".
+    WindowsAnimationsOff,
+    /// A Chromium window (see [`grows_stale`]).
+    Stale,
+}
+
+/// Whether an enter of a window of the window class `class` skips the
+/// grow, and why. `windows_animates`: Windows' animation effects are on
+/// now (read at each enter, so a change applies at once).
+pub fn skip(windows_animates: bool, class: &str) -> Option<Skip> {
+    if !windows_animates {
+        Some(Skip::WindowsAnimationsOff)
+    } else if grows_stale(class) {
+        Some(Skip::Stale)
+    } else {
+        None
+    }
+}
+
 /// Whether an enter's grow can start from `from`, the window's restored
 /// frame, on `monitor`, the monitor the overlay covers (only the window's
 /// monitor is animated): it is not empty, and at least half of it lies on
@@ -796,6 +823,22 @@ mod tests {
         ] {
             assert!(!grows_stale(class), "{class:?}");
         }
+    }
+
+    #[test]
+    fn an_enter_skips_the_grow_while_windows_does_not_animate() {
+        // Windows' animation effects off: every window, whatever its class.
+        for class in ["Notepad", "CabinetWClass", "Chrome_WidgetWin_1", ""] {
+            assert_eq!(
+                skip(false, class),
+                Some(Skip::WindowsAnimationsOff),
+                "{class:?}"
+            );
+        }
+        // On: only Chromium's windows skip it.
+        assert_eq!(skip(true, "Chrome_WidgetWin_1"), Some(Skip::Stale));
+        assert_eq!(skip(true, "Notepad"), None);
+        assert_eq!(skip(true, "CASCADIA_HOSTING_WINDOW_CLASS"), None);
     }
 
     #[test]

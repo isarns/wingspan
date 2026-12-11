@@ -72,7 +72,7 @@ use crate::decide::{
 };
 use crate::desktops::{self, Pair};
 use crate::log;
-use crate::motion::{self, Effect, Event, Rect, Stage, Watchdog};
+use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
 use crate::switches::REORDER_DELAY;
 use crate::tray::{self, TrayState};
@@ -1595,8 +1595,10 @@ fn sliding() -> bool {
 /// with the time the animator stamped on it. A window whose restored frame
 /// or monitor is unknown, or whose restored frame is mostly off its
 /// monitor, enters the instant way (`anim: failed … ; instant`), as it
-/// does when the animation thread is not ready; so does a Chromium window
-/// (`anim: skipped …`, see [`motion::grows_stale`]).
+/// does when the animation thread is not ready; so does every window
+/// while Windows' animation effects are off, read at each enter, and a
+/// Chromium window (`anim: skipped …`, see [`motion::skip`]). A leave
+/// stays the freeze-frame hand-over either way: it adds no motion.
 ///
 /// The instant way: see [`enter_now`].
 fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
@@ -1611,14 +1613,23 @@ fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
     };
     let animator = animator.filter(|_| {
         let class = anim::class_of(hwnd);
-        let stale = motion::grows_stale(&class);
-        if stale {
-            log!(
-                "anim: skipped hwnd={key:#x} us={} class={class}: its thumbnail goes stale on its own desktop; instant",
-                log::micros()
-            );
+        match motion::skip(anim::windows_animates(), &class) {
+            None => true,
+            Some(Skip::WindowsAnimationsOff) => {
+                log!(
+                    "anim: skipped hwnd={key:#x} us={}: Windows' animation effects are off; instant",
+                    log::micros()
+                );
+                false
+            }
+            Some(Skip::Stale) => {
+                log!(
+                    "anim: skipped hwnd={key:#x} us={} class={class}: its thumbnail goes stale on its own desktop; instant",
+                    log::micros()
+                );
+                false
+            }
         }
-        !stale
     });
     if let Some(animator) = animator {
         let asked = enter_place(hwnd, known.frames.restored)

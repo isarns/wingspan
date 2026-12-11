@@ -20,8 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW, IsWindowVisible,
-    OBJID_WINDOW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
+    OBJID_WINDOW, PostThreadMessageW, SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{GUID, PCWSTR};
 use wingspan::anim::{OVERLAY_CLASS, WATCHDOG};
@@ -1526,6 +1528,157 @@ pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
     drop(w);
+    finish(&s)
+}
+
+/// Whether Windows' animation effects are on (Settings, Accessibility,
+/// Visual effects: `SPI_GETCLIENTAREAANIMATION`).
+fn animation_effects() -> Result<bool, String> {
+    let mut on = TRUE;
+    // SAFETY: plain query into a BOOL that outlives it.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut on as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .map_err(|e| format!("read Windows' animation effects: {e}"))?;
+    Ok(on.as_bool())
+}
+
+/// Turns Windows' animation effects on or off, in this session's memory
+/// only: not written to the user's profile (no `SPIF_UPDATEINIFILE`) and
+/// not announced to other programs (no `SPIF_SENDCHANGE`).
+fn set_animation_effects(on: bool) -> Result<(), String> {
+    // SAFETY: plain call; for this action Windows takes the BOOL itself in
+    // the pointer's place.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETCLIENTAREAANIMATION,
+            0,
+            Some(usize::from(on) as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .map_err(|e| format!("set Windows' animation effects: {e}"))
+}
+
+/// Windows' animation effects as the driver set them for one scenario:
+/// what they were is put back when this is dropped, whether the scenario
+/// passes, fails or panics. The change lives in this session's memory
+/// only (see [`set_animation_effects`]), so even a driver killed
+/// meanwhile leaves it only until the next sign-in. wingspan itself never
+/// changes the setting.
+struct AnimationEffects {
+    found: bool,
+}
+
+impl AnimationEffects {
+    /// Turns them `on` (or off), noting what they were.
+    fn set(on: bool) -> Result<AnimationEffects, String> {
+        let effects = AnimationEffects {
+            found: animation_effects()?,
+        };
+        effects.turn(on)?;
+        Ok(effects)
+    }
+
+    /// Turns them `on` (or off), and checks that Windows says so.
+    fn turn(&self, on: bool) -> Result<(), String> {
+        set_animation_effects(on)?;
+        let now = animation_effects()?;
+        ensure!(
+            now == on,
+            "set-up: Windows' animation effects read {now} after turning them {on}"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for AnimationEffects {
+    fn drop(&mut self) {
+        let put_back = set_animation_effects(self.found)
+            .and_then(|()| animation_effects())
+            .and_then(|now| {
+                ensure!(now == self.found, "they read {now}");
+                Ok(())
+            });
+        if let Err(e) = put_back {
+            note(format!(
+                "could not put Windows' animation effects back to {}: {e}",
+                self.found
+            ));
+        }
+    }
+}
+
+/// With Windows' animation effects off (the driver turns them off for this
+/// scenario, and puts back what it found whatever happens, see
+/// [`AnimationEffects`]), an enter with `animation = mac` takes the
+/// instant path: one `anim: skipped … Windows' animation effects are off;
+/// instant` line, no enter animation asked for, and it ends as any enter
+/// does. The leave stays the freeze-frame hand-over: its animation is
+/// asked for. wingspan reads the setting at each enter: turned on again,
+/// the next enter is animated (asked for), with no such line.
+pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let _overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e animations off");
+    let id = log_id(&w);
+    let rect = w.rect();
+    let effects = AnimationEffects::set(false)?;
+    let mut notes = vec![format!(
+        "Windows' animation effects were {} before",
+        if effects.found { "on" } else { "off" }
+    )];
+    for on in [false, true] {
+        let what = if on { "on" } else { "off" };
+        if on {
+            effects.turn(true)?;
+        }
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, Some(rect))
+            .map_err(|e| format!("{what}, after the restore: {e}"))?;
+        let all = all_over(&id, since).map_err(|e| format!("{what}: {e}"))?;
+        let lines = log_lines().split_off(since);
+        let skipped: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with(&format!("anim: skipped {id} ")))
+            .collect();
+        let count = |kind: &str| all.iter().filter(|t| t.what == kind).count();
+        if on {
+            ensure!(
+                skipped.is_empty() && count("enter") == 1,
+                "on: want the enter animated and no `anim: skipped` line: skipped {skipped:?}, animations {all:?}"
+            );
+        } else {
+            ensure!(
+                skipped.len() == 1
+                    && skipped[0].ends_with(": Windows' animation effects are off; instant")
+                    && count("enter") == 0,
+                "off: want one `anim: skipped … Windows' animation effects are off; instant` line and no enter animation: skipped {skipped:?}, animations {all:?}"
+            );
+            notes.push(format!("off: {}", skipped[0]));
+        }
+        ensure!(
+            count("leave") == 1,
+            "{what}: want the leave's freeze-frame asked for: {all:?}"
+        );
+        notes.push(format!("{what}: {}", tally(&all)));
+    }
+    drop(effects);
+    for line in notes {
+        note(line);
+    }
     finish(&s)
 }
 
