@@ -632,10 +632,9 @@ fn offered_newer(
 }
 
 /// Picks `Update to v9.9.9…` and waits for the `n`-th download outcome;
-/// checks it is the refusal `code` with its sentence, said in a
-/// notification, that no download path outside `paths` was asked for
-/// since `from` requests, and that the same wingspan runs on. Returns the
-/// paths asked for.
+/// checks it is the refusal `code` with its sentence, said in a new
+/// notification, and that the same wingspan runs on. Returns the paths
+/// asked for since the pick.
 fn refused(
     app: &mut App,
     server: &Server,
