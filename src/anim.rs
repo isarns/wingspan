@@ -60,12 +60,12 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST,
-    IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_QUIT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetMessageW,
+    HWND_TOPMOST, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_DPICHANGED,
+    WM_GETDPISCALEDSIZE, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -377,6 +377,14 @@ pub fn cloaked(hwnd: HWND) -> bool {
         )
     };
     asked.is_err() || cloaked != 0
+}
+
+/// The window's class name (empty if Windows does not say).
+pub fn class_of(hwnd: HWND) -> String {
+    let mut name = [0u16; 256];
+    // SAFETY: plain query into a buffer that outlives it.
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    String::from_utf16_lossy(&name[..usize::try_from(len).unwrap_or(0)])
 }
 
 /// The monitor the window is on (the nearest one), in physical pixels.

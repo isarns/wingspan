@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock, PoisonError, mpsc};
+use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,11 @@ pub fn is_start_menu(window: HWND) -> bool {
 
 const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 
+/// The window class of Chromium's windows (Edge, Chrome, Electron apps),
+/// which wingspan does not animate (see `wingspan::motion::grows_stale`):
+/// [`TestWindow::open_chromium`] opens a test window of that class.
+pub const CHROMIUM_CLASS: PCWSTR = w!("Chrome_WidgetWin_1");
+
 /// How long a new window is left alone before a scenario uses it: a
 /// maximize within [`OPEN_GRACE`] of wingspan first seeing a window counts
 /// as the window opening maximized (never rule 1), and wingspan hears of a
@@ -266,10 +271,23 @@ impl TestWindow {
     /// Opens the window on a thread of the driver and brings it to the
     /// foreground the way a user would: by clicking it.
     pub fn open(title: &str) -> TestWindow {
+        TestWindow::open_of(title, TEST_CLASS)
+    }
+
+    /// [`TestWindow::open`], with the window class Chromium's windows have
+    /// ([`CHROMIUM_CLASS`]). The driver's reset does not know this class:
+    /// the scenario closes the window itself (it is closed when dropped).
+    pub fn open_chromium(title: &str) -> TestWindow {
+        TestWindow::open_of(title, CHROMIUM_CLASS)
+    }
+
+    fn open_of(title: &str, class: PCWSTR) -> TestWindow {
         let (sent, received) = mpsc::channel();
         let owned = title.to_owned();
+        // A PCWSTR is not Send; its static text is.
+        let class = class.0 as usize;
         let pump = thread::spawn(move || {
-            let created = create_window(&owned, SW_SHOWNORMAL);
+            let created = create_window_of(PCWSTR(class as *const u16), &owned, SW_SHOWNORMAL);
             let ok = created.is_ok();
             let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
             if ok {
@@ -1154,26 +1172,31 @@ fn toggle_fullscreen(hwnd: HWND) {
 /// Each new one opens a little lower and to the right of the last, so
 /// they are told apart on screen.
 fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
-    static REGISTER: Once = Once::new();
+    create_window_of(TEST_CLASS, title, show)
+}
+
+/// [`create_window`] with the window class `class` (a static name),
+/// registered on first use.
+fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     static OFFSET: AtomicI32 = AtomicI32::new(0);
     // SAFETY: static class name; `test_window_proc` matches WNDPROC.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
-        REGISTER.call_once(|| {
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(test_window_proc),
-                hInstance: instance.into(),
-                hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
-                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
-                lpszClassName: TEST_CLASS,
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-        });
+        // Registered again for every window: a class that exists already
+        // just fails.
+        let registration = WNDCLASSW {
+            lpfnWndProc: Some(test_window_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&registration);
         let step = OFFSET.fetch_add(1, Ordering::Relaxed) % 8;
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            TEST_CLASS,
+            class,
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
             160 + 40 * step,

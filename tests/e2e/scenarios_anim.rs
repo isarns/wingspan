@@ -1492,6 +1492,43 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A Chromium window (class `Chrome_WidgetWin_1`, as Edge's, Chrome's and
+/// Electron apps' windows are) maximized by hand enters the instant way,
+/// with one `anim: skipped … class=Chrome_WidgetWin_1: …; instant` line and
+/// no animation asked for, and ends as any enter does: such a window's
+/// thumbnail goes stale on its own desktop (M4 Task 3, see
+/// `wingspan::motion::grows_stale`).
+pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let _overlay = overlay(&app)?;
+    let w = TestWindow::open_chromium("e2e chromium");
+    let id = log_id(&w);
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    let since = log_lines().len();
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    let lines = log_lines().split_off(since);
+    let about: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("anim:") && l.split(' ').any(|word| word == id))
+        .collect();
+    ensure!(
+        about.len() == 1
+            && about[0].starts_with(&format!("anim: skipped {id} "))
+            && about[0].contains("class=Chrome_WidgetWin_1:")
+            && about[0].ends_with("; instant"),
+        "want one `anim: skipped … class=Chrome_WidgetWin_1: …; instant` line and no animation: {about:?}"
+    );
+    note(about[0]);
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    drop(w);
+    finish(&s)
+}
+
 /// Fifty animated round trips (maximize, restore), each waited for by its
 /// enter and leave lines: every animation asked for says the watchdog was
 /// armed (`anim: asked … watchdog=armed`) and, once over, that it was
