@@ -1277,7 +1277,10 @@ mod driver {
                 panic!("wingspan exited before it was ready; log: {lines:?}");
             }
             if !settled {
-                panic!("no ready line within {READY_TIMEOUT:?}; log: {lines:?}");
+                panic!(
+                    "no ready line within {:?}; log: {lines:?}",
+                    patient(READY_TIMEOUT)
+                );
             }
             lines
         }
@@ -1453,7 +1456,7 @@ mod driver {
                 panic!("taskkill /f /pid {pid}: {killed}");
             }
             if !self.ended_within(patient(TIMEOUT)) {
-                panic!("still running {TIMEOUT:?} after taskkill /f");
+                panic!("still running {:?} after taskkill /f", patient(TIMEOUT));
             }
         }
 
@@ -1466,7 +1469,10 @@ mod driver {
                 panic!("terminate wingspan: {e}");
             }
             if !self.ended_within(patient(TIMEOUT)) {
-                panic!("still running {TIMEOUT:?} after TerminateProcess");
+                panic!(
+                    "still running {:?} after TerminateProcess",
+                    patient(TIMEOUT)
+                );
             }
         }
 
