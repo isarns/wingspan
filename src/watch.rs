@@ -1264,7 +1264,11 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
 /// [`Effect::Instant`]). An enter whose window closed or hid before
 /// anything was done for it is not done at all: the instant path does not
 /// enter a window it finds gone, and the event that said so has its turn
-/// next (the window is forgotten then).
+/// next (the window is forgotten then). One whose window closed or hid
+/// during the grow, once it was on its own desktop, is undone without
+/// going there (see [`roll_back`]): the user, still on home under the
+/// overlay, never sees that desktop empty, and the end is the instant
+/// path's for open, maximize, close (home on screen, nothing left over).
 fn rest(flight: &mut Flight, from: Stage) {
     let hwnd = flight.hwnd;
     match (from, &mut flight.job) {
@@ -1287,6 +1291,10 @@ fn rest(flight: &mut Flight, from: Stage) {
             },
         ) => {
             *outcome = Some(match *pair {
+                Some(placed) if read(hwnd, false).gone => {
+                    roll_back(hwnd, placed, "switch: the window is gone");
+                    None
+                }
                 Some(placed) => switch_and_focus(hwnd, placed, app, false, || {}),
                 None => None,
             });
@@ -1746,18 +1754,27 @@ fn switch_and_focus(
             Some(pair)
         }
         Err(error) => {
-            // SAFETY: plain query.
-            let alive = unsafe { IsWindow(hwnd) }.as_bool();
-            let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
-            // Only a desktop that may still exist is worth the look.
-            if undo.shell_away && !undo.removed {
-                keep_stray(pair);
-            }
-            let failed = (!undo.failed.is_empty()).then(|| undo.failed.join("; "));
-            log_enter_failed(key, &error, failed);
+            roll_back(hwnd, pair, &error);
             None
         }
     }
+}
+
+/// Undoes the enter of `hwnd`, which is on its own desktop (`pair`), after
+/// its step `error` failed: the window back home if it still exists, home
+/// on screen if the own desktop was, the own desktop removed (by the look
+/// later if Explorer is away), and `enter failed …` logged. A user on any
+/// other desktop stays there.
+fn roll_back(hwnd: HWND, pair: Pair, error: &str) {
+    // SAFETY: plain query.
+    let alive = unsafe { IsWindow(hwnd) }.as_bool();
+    let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
+    // Only a desktop that may still exist is worth the look.
+    if undo.shell_away && !undo.removed {
+        keep_stray(pair);
+    }
+    let failed = (!undo.failed.is_empty()).then(|| undo.failed.join("; "));
+    log_enter_failed(hwnd.0 as isize, error, failed);
 }
 
 /// With `animation = mac`, the start of a restore's leave as a freeze-frame
