@@ -1718,30 +1718,31 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window B opens and maximizes itself 150 ms later (as an app putting
-/// back the state it remembered while the user works in another window,
-/// see [`TestWindow::open_maximizing`]); right after B opens, the user
-/// maximizes window A, whose animated enter then holds wingspan's turn,
-/// so B's maximize waits behind it. B is left alone (no enter line, no
-/// desktop of its own) and A's enter ends as ever (A on its own desktop,
-/// tracked). If wingspan saw B open before A's enter began, B's maximize
-/// is judged by the opening grace (`opened maximized` in the log), by
-/// when it happened, however late its turn came; that is noted.
+/// A window B opens; a moment later ([`FIRST_SIGHT`]) the user maximizes
+/// window A, whose animated enter then holds wingspan's turn; right after
+/// that, B maximizes itself (as an app putting back the state it
+/// remembered while the user works in another window, see
+/// [`TestWindow::open_maximizing`]), so B's maximize, which comes after
+/// A's in wingspan's queue, waits behind A's enter. A's enter ends as ever (A on its own desktop, tracked). B is
+/// left alone (no enter line, no desktop of its own), and wingspan judged
+/// it by the opening grace: `opened maximized` for B in the log, after
+/// A's enter line (B's turn came after A's enter, as it must).
 ///
-/// The set-up wants B maximized after A's enter was asked for (`anim:
-/// asked`), before A's animation was over (`anim: over`), and well within
-/// the grace; else it is a miss, tried again (at most six times: in the
-/// test VM, with Explorer slowed by the overlay, B's own maximize took
-/// 0.6 to 1.7 s in many tries). B lives on a thread of the driver: a
-/// helper process (the constraints' `--maximize-after-ms 100` helper)
-/// starts too slowly in the test VM to land inside the animation, and one
-/// that asks for the foreground fights the driver's click for it.
+/// The grace has to be judged by when B's maximize happened, not by when
+/// its turn came. In the test VM A's enter holds the turn for about a
+/// second, so B's turn comes more than [`OPEN_GRACE`] after wingspan first
+/// saw it (noted), while B maximized itself well within the grace. Judged
+/// by the time its turn came (as before the event times were used), B's
+/// opening would be over by then: no `opened maximized` line. B itself is
+/// not in the foreground by then (A's switch took the user to A's own
+/// desktop), so without that line nothing would tell the two apart.
 ///
-/// Whether B was left alone for the grace or because it was not in the
-/// foreground (after A's switch it is on a desktop not on screen) cannot
-/// always be told apart here; that wingspan judges the grace by when the
-/// events happened is unit-tested in `wingspan::decide` (`opening_at`,
-/// `ticks_ago`).
+/// The set-up wants A's enter animated (`anim: asked`; a build that logs
+/// no ask: `anim: shown`), B maximized before A's enter line, and well
+/// within the grace; else it is a miss, tried again (at most six times). B lives on a thread of the driver: a helper process (the
+/// constraints' `--maximize-after-ms 100` helper) starts too slowly in the
+/// test VM to land inside the animation, and one that asks for the
+/// foreground fights the driver's click for it.
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1753,29 +1754,34 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             a.activate();
         }
         let since = log_lines().len();
-        let asked = format!("anim: asked {a_id} ");
-        let over = format!("anim: over {a_id} ");
-        let a_said = |what: &str| {
-            log_lines()
-                .get(since..)
-                .is_some_and(|new| new.iter().any(|l| l.starts_with(what)))
+        let began = [
+            format!("anim: asked {a_id} "),
+            format!("anim: shown {a_id} "),
+        ];
+        let entered = format!("enter {a_id} ");
+        let a_said = |what: &[String]| {
+            log_lines().get(since..).is_some_and(|new| {
+                new.iter()
+                    .any(|l| what.iter().any(|w| l.starts_with(w.as_str())))
+            })
         };
-        let b = TestWindow::open_maximizing(
-            "e2e opens maximized during animation",
-            Duration::from_millis(150),
-        );
+        let (go, told) = mpsc::channel();
+        let b = TestWindow::open_maximizing("e2e opens maximized during animation", told);
+        thread::sleep(FIRST_SIGHT);
         maximize_by_api(&a);
-        let (mut asked_first, mut over_first) = (false, false);
-        // The helper says when it maximized just after it did.
+        // A's maximize is in wingspan's queue now: B's comes after it, so
+        // its turn comes after A's enter.
+        let _ = go.send(());
+        let mut entered_first = false;
+        // The window says when it maximized just after it did.
         let maximized = wait_until(TIMEOUT, || {
-            asked_first |= a_said(&asked);
-            over_first |= a_said(&over);
+            entered_first |= a_said(std::slice::from_ref(&entered));
             b.is_maximized() && b.maximized_after().is_some()
         });
+        let animated = maximized && wait_until(TIMEOUT, || a_said(&began));
         let b_id = log_id(&b);
         // Only a B that maximized itself well within wingspan's grace is
-        // the case at hand; one the guest made slower than that may be
-        // entered by right (if it had the foreground), and is a miss.
+        // the case at hand.
         let b_after = b.maximized_after();
         let miss = if !maximized {
             Some("B did not maximize itself".to_owned())
@@ -1785,10 +1791,10 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
                 b_after.unwrap_or(OPEN_GRACE).as_millis(),
                 OPEN_GRACE.as_millis()
             ))
-        } else if !asked_first {
-            Some("B maximized itself before A's enter was asked for".to_owned())
-        } else if over_first {
-            Some("A's animation was over before B maximized itself".to_owned())
+        } else if !animated {
+            Some("A's enter was not animated (no `anim: asked` or `anim: shown` for A)".to_owned())
+        } else if entered_first {
+            Some("A's enter was done before B maximized itself".to_owned())
         } else {
             None
         };
@@ -1829,26 +1835,61 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             Ok(())
         })
         .map_err(|e| format!("B: {e}"))?;
+        // ... by the grace, judged by when its maximize happened.
+        let b_after = b_after.unwrap_or_default().as_millis();
+        let raw: Vec<String> = log_text().lines().skip(since).map(str::to_owned).collect();
+        let at = |prefix: &str| {
+            raw.iter().find_map(|l| {
+                let (ms, msg) = l.trim_start().split_once(' ')?;
+                msg.starts_with(prefix)
+                    .then(|| ms.parse::<u64>().ok())
+                    .flatten()
+                    .map(|ms| (ms, msg.to_owned()))
+            })
+        };
+        let grace_prefix = format!("opened maximized {b_id} ");
+        let (grace_ms, grace) = at(&grace_prefix).ok_or_else(|| {
+            format!(
+                "B maximized itself {b_after} ms after it began to show, while A's enter held the turn, yet wingspan did not judge it by the opening grace (no `opened maximized` line for B): {:?}",
+                log_lines().split_off(since.min(log_lines().len()))
+            )
+        })?;
+        let (began_ms, _) = began
+            .iter()
+            .find_map(|prefix| at(prefix))
+            .ok_or("A's `anim: asked` is gone from the log")?;
+        let line_of = |prefix: &str| {
+            raw.iter().position(|l| {
+                l.trim_start()
+                    .split_once(' ')
+                    .is_some_and(|(_, m)| m.starts_with(prefix))
+            })
+        };
+        ensure!(
+            line_of(&grace_prefix) > line_of(&entered),
+            "B's maximize had its turn before A's enter was done: A's enter did not hold the turn"
+        );
         let b_where = if desktop_of(b.hwnd()) == Some(own) {
             "on A's own desktop"
         } else {
             "on home"
         };
         let b_maximized = b.is_maximized();
-        let grace = log_lines()
-            .into_iter()
-            .find(|l| l.starts_with(&format!("opened maximized {b_id} ")));
         drop(b);
         restore_by_api(&a);
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A restored: {e}"))?;
         Ok(Ok(format!(
-            "B maximized itself {} ms after it began to show, while A's animation was under way; left alone {b_where}, maximized {b_maximized}; by the grace: {}",
-            b_after.unwrap_or_default().as_millis(),
-            grace
-                .as_deref()
-                .unwrap_or("no (first seen maximized, or in the background)")
+            "B maximized itself {b_after} ms after it began to show, while A's enter held the turn; its turn came {} ms or more after B opened; left alone {b_where}, maximized {b_maximized}; by the grace: {grace}",
+            FIRST_SIGHT.as_millis() + u128::from(grace_ms.saturating_sub(began_ms))
         )))
     })?;
     note(note_of);
     finish(&s)
 }
+
+/// How long after B opens [`open_maximized_during_animation_is_left_alone`]
+/// maximizes A: wingspan has seen B open by then, and A's enter, which
+/// holds the turn for most of a second in the test VM, ends after the
+/// grace that began when B opened; B, maximizing itself right after A,
+/// still does so well within it.
+const FIRST_SIGHT: Duration = Duration::from_millis(300);

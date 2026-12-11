@@ -296,13 +296,15 @@ impl TestWindow {
     }
 
     /// A window that opens on a thread of the driver without being
-    /// clicked or activated (shown with `SW_SHOWNOACTIVATE`) and, `after`
-    /// it began to show, maximizes itself on that thread (as an app
+    /// clicked or activated (shown with `SW_SHOWNOACTIVATE`) and, once
+    /// told through `go`, maximizes itself on that thread (as an app
     /// putting back the state it remembered while the user works in
     /// another window); then it says when (see
-    /// [`TestWindow::maximized_after`]) and pumps messages. Returns as soon
-    /// as the window exists, without waiting for any of that.
-    pub fn open_maximizing(title: &str, after: Duration) -> TestWindow {
+    /// [`TestWindow::maximized_after`]) and pumps messages. If `go` is
+    /// dropped, or nothing comes through it within [`TIMEOUT`] (made
+    /// [`patient`]), it does not maximize. Returns as soon as the window
+    /// exists, without waiting for any of that.
+    pub fn open_maximizing(title: &str, go: mpsc::Receiver<()>) -> TestWindow {
         let (sent, received) = mpsc::channel();
         let owned = title.to_owned();
         let pump = thread::spawn(move || {
@@ -312,14 +314,15 @@ impl TestWindow {
             let Some(hwnd) = hwnd else {
                 return;
             };
-            spin_for(after);
-            // SAFETY: calls on this thread's own window; the property is a
-            // number, not a handle.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                if let Some(showing) = SHOWING.get() {
-                    let us = showing.elapsed().as_micros() as usize;
-                    let _ = SetPropW(hwnd, MAXIMIZED_AFTER_PROP, HANDLE((us + 1) as *mut _));
+            if go.recv_timeout(patient(TIMEOUT)).is_ok() {
+                // SAFETY: calls on this thread's own window; the property
+                // is a number, not a handle.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    if let Some(showing) = SHOWING.get() {
+                        let us = showing.elapsed().as_micros() as usize;
+                        let _ = SetPropW(hwnd, MAXIMIZED_AFTER_PROP, HANDLE((us + 1) as *mut _));
+                    }
                 }
             }
             pump_messages();
