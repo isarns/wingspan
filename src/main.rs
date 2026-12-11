@@ -28,7 +28,7 @@ fn run() -> u32 {
         GetThreadDpiAwarenessContext,
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
-    use wingspan::{log, tray, watch};
+    use wingspan::{log, tray, update, watch};
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
@@ -51,7 +51,11 @@ fn run() -> u32 {
     } else {
         log::init();
     }
-    log!("wingspan {} started", env!("CARGO_PKG_VERSION"));
+    // A test build cannot be taken for a release (see `update`).
+    if update::TEST_BUILD {
+        log!("{}", update::TEST_BUILD_LINE);
+    }
+    log!("wingspan {} started", update::VERSION);
     if login {
         log!("at sign-in: the windows open now may still be opening");
     }
@@ -87,11 +91,13 @@ fn run() -> u32 {
     }
     // The start (rule 7), or idle until the desktop API answers (PRD
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
-    // stock Windows): see `watch::start`. Then the tray icon.
+    // stock Windows): see `watch::start`. Then the tray icon, then the
+    // update checks (the first one a while later).
     let code = match window::run(|window| {
         autostart::set_window(window);
         watch::start(window, login);
         tray::install(window);
+        update::start(window);
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -291,6 +297,15 @@ mod window {
             // `watch::on_timer`).
             WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
                 wingspan::settings::on_timer();
+                LRESULT(0)
+            }
+            // The update checks' timer, and the news of their thread.
+            WM_TIMER if wparam.0 == wingspan::update::UPDATE_TIMER => {
+                wingspan::update::on_timer();
+                LRESULT(0)
+            }
+            wingspan::update::WM_UPDATE => {
+                wingspan::update::on_news();
                 LRESULT(0)
             }
             WM_TIMER => {

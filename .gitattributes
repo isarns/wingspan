@@ -1,0 +1,5 @@
+# Signed bytes and keys: a checkout must never change their line ends (Git
+# for Windows turns LF into CRLF by default), or the signatures no longer
+# match what they sign.
+tests/data/update/** -text
+keys/*.pub -text
