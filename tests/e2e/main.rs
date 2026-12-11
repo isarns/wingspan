@@ -421,6 +421,10 @@ mod driver {
             "chromium_window_is_not_animated",
             chromium_window_is_not_animated,
         ),
+        (
+            "windows_animations_off_goes_instant",
+            windows_animations_off_goes_instant,
+        ),
         ("watchdog_is_armed_every_time", watchdog_is_armed_every_time),
         (
             "animation_survives_explorer_restart",
