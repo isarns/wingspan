@@ -557,10 +557,19 @@ fn notifications_are(want: &[String]) -> Result<(), String> {
 
 /// The tray menu's item texts, read from the open menu (which is closed
 /// again).
+///
+/// A window of the driver's own takes the foreground first, with a click:
+/// a notification an earlier scenario left on screen (Windows keeps one up
+/// until it sees real input, which the test VM never gives) can hold the
+/// foreground, and the driver could then not hand it on to wingspan for
+/// its menu (seen in the VM: Esc then went to `ShellExperienceHost`, 2 of
+/// 3 runs). A user's click on the icon has Explorer hand it on instead.
 fn menu_texts(app: &App) -> Result<Vec<String>, String> {
+    let mut w = TestWindow::open("e2e update menu");
     let menu = open_menu(app)?;
     let shown = shown_menu(menu).map(|(_, items)| items);
     close_menu(app)?;
+    w.close();
     Ok(shown?.into_iter().map(|item| item.text).collect())
 }
 
