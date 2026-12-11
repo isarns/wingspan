@@ -8,8 +8,9 @@
 //! trusted comment must say `wingspan vX.Y.Z wingspan.exe
 //! x86_64-pc-windows-msvc` for exactly the version offered, which must be
 //! newer than the running one. Only then is the exe swapped and the new
-//! version started, with the previous exe kept until the new one says it
-//! runs, and put back if it does not (see `install`).
+//! version started, with the previous exe kept until the new one has
+//! started (it says so twice: once it runs, and once its full start is
+//! done), and put back and started again if it does not (see `install`).
 //!
 //! Where it looks (it never sends anything about the user or the machine):
 //! `https://github.com/isarns/wingspan/releases/latest`, whose redirect is
@@ -37,10 +38,12 @@ use minisign_verify::{Error as SignatureError, PublicKey, Signature};
 mod install;
 
 pub use self::install::{
-    MUTEX_WITHIN, READY_WITHIN, SwapNames, UPDATED_ARG, event_name, ready_event, restored_name,
+    FAILED_ARG, MUTEX_WITHIN, NotReady, READY_WITHIN, RUNS_WITHIN, SwapNames, UPDATED_ARG,
+    event_stem, exit_code_text, failed_args, failed_from, ready_event, restored_name, runs_event,
+    stem_pid, updated_from,
 };
 #[cfg(windows)]
-pub use self::install::{install, say_ready, tidy_at_start};
+pub use self::install::{HandOver, install, say_runs, tidy_at_start};
 #[cfg(windows)]
 pub use glue::*;
 
@@ -594,10 +597,11 @@ mod glue {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP, WM_CLOSE};
 
+    use super::install::{delete_old, say_ready, wait_until_ready};
     use super::{
-        EXE_NAME, MAX_EXE_BYTES, MAX_SIG_BYTES, RELEASES, Refusal, SIG_NAME, TEST_BUILD,
-        TRUSTED_KEYS, VERSION, Version, download_url, failed_text, install, latest_from_answer,
-        latest_url, offer, running, verify,
+        EXE_NAME, HandOver, MAX_EXE_BYTES, MAX_SIG_BYTES, NotReady, RELEASES, Refusal, SIG_NAME,
+        TEST_BUILD, TRUSTED_KEYS, VERSION, Version, download_url, failed_text, install,
+        latest_from_answer, latest_url, offer, running, stem_pid, verify,
     };
     use crate::{http, log, settings, tray};
 
@@ -639,11 +643,12 @@ mod glue {
         /// The download was refused; nothing was installed.
         Refused { version: Version, refusal: Refusal },
         /// The verified download was installed and the new version says it
-        /// runs (`Ok`), or it was not, and the version before it is in its
-        /// place, running as before (`Err`).
+        /// runs (`Ok`: its readiness is still to come), or it was not, and
+        /// the version before it is in its place, running as before
+        /// (`Err`).
         Installed {
             version: Version,
-            result: Result<(), Refusal>,
+            result: Result<HandOver, Refusal>,
         },
     }
 
@@ -670,6 +675,9 @@ mod glue {
         static STATE: RefCell<State> = RefCell::new(State::default());
         /// wingspan quits for the new version (see [`hands_over_at_quit`]).
         static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
+        /// The new version wingspan quits for, whose readiness is still to
+        /// come (see [`finish_hand_over`]).
+        static HAND_OVER: RefCell<Option<HandOver>> = const { RefCell::new(None) };
     }
 
     /// Starts the worker and the timer of the first automatic check, for
@@ -844,10 +852,43 @@ mod glue {
         HAND_OVER_AT_QUIT.get()
     }
 
-    /// The new version an update started, once it has its tray icon, says
-    /// so (`wingspan was updated to vX.Y.Z`).
-    pub fn announce_updated() {
-        tray::notify(&format!("wingspan was updated to v{VERSION}"));
+    /// Once wingspan's start is done (its work started, its tray icon
+    /// added): the new version an update started (`updated`, the stem of
+    /// its events) says it is ready and tells the user (`wingspan was
+    /// updated to vX.Y.Z`); the version before, started again because the
+    /// new one was not ready (`failed`), tells the user that (`Update
+    /// failed: …`, and no automatic check announces that version again);
+    /// and the copy of the version before this one
+    /// (`wingspan.old.exe`) is deleted, once the copy that started this one
+    /// has ended (see `install::delete_old`).
+    pub fn started(updated: Option<&str>, failed: Option<(Version, NotReady)>) {
+        if let Some(stem) = updated {
+            say_ready(stem);
+            tray::notify(&format!("wingspan was updated to v{VERSION}"));
+        }
+        if let Some((version, not_ready)) = failed {
+            // Still offered (the menu's item can try again), but an
+            // automatic check does not announce it once more.
+            STATE.with_borrow_mut(|s| s.notified = Some(version));
+            let refusal = not_ready.refusal();
+            log!(
+                "update: v{version} was not ready ({}): {}; this copy, v{VERSION}, runs again",
+                refusal.code(),
+                refusal.sentence()
+            );
+            tray::notify(&failed_text(&refusal, VERSION));
+        }
+        delete_old(updated.and_then(stem_pid));
+    }
+
+    /// After the message loop of a wingspan that quit for the new version
+    /// an update started: waits for that version to say it is ready, and
+    /// puts the version before back and starts it again if it does not
+    /// (see `install::wait_until_ready`). Does nothing otherwise.
+    pub fn finish_hand_over() {
+        if let Some(hand_over) = HAND_OVER.take() {
+            wait_until_ready(hand_over);
+        }
     }
 
     /// [`WM_UPDATE`]: handles the worker's news.
@@ -929,15 +970,17 @@ mod glue {
     /// The verified `version` was installed and runs: wingspan quits for
     /// it as Quit does (rule 8: every tracked window goes home first, see
     /// `watch::shutdown`), lets go of the single-instance mutex (see
-    /// [`hands_over_at_quit`]) and ends. Or it could not be installed: the
-    /// version before it is in its place, this wingspan runs on, and the
-    /// user is told.
-    fn installed(version: Version, result: Result<(), Refusal>) {
+    /// [`hands_over_at_quit`]), and once its window is gone waits for the
+    /// new version to be ready (see [`finish_hand_over`]). Or it could not
+    /// be installed: the version before it is in its place, this wingspan
+    /// runs on, and the user is told.
+    fn installed(version: Version, result: Result<HandOver, Refusal>) {
         match result {
-            Ok(()) => {
+            Ok(hand_over) => {
                 log!(
                     "update: v{version} runs; wingspan quits for it, every tracked window going home first (rule 8)"
                 );
+                HAND_OVER.set(Some(hand_over));
                 HAND_OVER_AT_QUIT.set(true);
                 let window = STATE.with_borrow(|s| s.window);
                 // SAFETY: posting to wingspan's own window.
