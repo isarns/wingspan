@@ -1776,11 +1776,16 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
 /// A's own desktop), so without that line nothing would tell the two
 /// apart.
 ///
-/// The set-up wants A's enter animated (`anim: asked`; a build that logs
-/// no ask: `anim: shown`), B maximized before A's enter line, and B's turn
-/// late enough (above); else it is a miss, tried again (at most
-/// [`SET_UP_TRIES`] times). Whether B maximized within the grace is B's
-/// own measure (from before it showed to after it maximized: never
+/// The set-up wants A's enter animated (`anim: asked`; a build that logs no
+/// ask: `anim: shown`) and B's turn late enough (above); else it is a miss,
+/// tried again (at most [`SET_UP_TRIES`] times). B's turn must come after
+/// A's enter line (a check). Whether B's maximize came before A's enter was
+/// over is not asked: in the test VM B's own maximize often lands just
+/// after A's enter line (A's enter is short when the overlay is late, as
+/// the catch-up then starts the grow at its end), while A's flight still
+/// holds the turn; and a B that maximized after the flight has its turn at
+/// once, too soon for the bound above. Whether B maximized within the grace
+/// is B's own measure (from before it showed to after it maximized: never
 /// shorter than the time between the two events wingspan judges).
 /// Maximizing itself makes B the foreground window, so a B whose maximize
 /// came after the grace is rightly entered: a B entered or not judged by
@@ -1818,10 +1823,8 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         // A's maximize is in wingspan's queue now: B's comes after it, so
         // its turn comes after A's enter.
         let _ = go.send(());
-        let mut entered_first = false;
         // The window says when it maximized just after it did.
         let maximized = wait_until(TIMEOUT, || {
-            entered_first |= a_said(std::slice::from_ref(&entered));
             b.is_maximized() && b.maximized_after().is_some()
         });
         let animated = maximized && wait_until(TIMEOUT, || a_said(&began));
@@ -1834,8 +1837,6 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             Some("B did not maximize itself".to_owned())
         } else if !animated {
             Some("A's enter was not animated (no `anim: asked` or `anim: shown` for A)".to_owned())
-        } else if entered_first {
-            Some("A's enter was done before B maximized itself".to_owned())
         } else {
             None
         };
@@ -1969,8 +1970,7 @@ const FIRST_SIGHT: Duration = Duration::from_millis(300);
 /// How many times [`open_maximized_during_animation_is_left_alone`] tries
 /// its set-up. Since the catch-up counts the overlay's put-up (M4 Task 3),
 /// A's enter in the test VM often starts at its end and is over quickly:
-/// many tries end before B has maximized itself, or with B's turn within
-/// the grace (both misses), about half on a calm guest.
+/// many tries end with B's turn within the grace (a miss).
 const SET_UP_TRIES: u32 = 12;
 
 /// How long wingspan may take to handle B's first event while it has
