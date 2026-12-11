@@ -625,7 +625,9 @@ mod glue {
     }
 
     /// Where releases come from: [`RELEASES`], or in a test build the
-    /// source `WINGSPAN_UPDATE_URL` names (see `override_base`). Logged.
+    /// source `WINGSPAN_UPDATE_URL` names (see `override_base`). Only a
+    /// source given that way is logged: a release build adds no line to
+    /// the start's log.
     fn source() -> String {
         #[cfg(feature = "update-test-key")]
         if let Some(text) = std::env::var_os("WINGSPAN_UPDATE_URL") {
@@ -639,7 +641,6 @@ mod glue {
                 ),
             }
         }
-        log!("update: source {RELEASES}");
         RELEASES.to_owned()
     }
 
