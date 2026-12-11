@@ -19,6 +19,9 @@
 #   crashes.exe               tests/fixtures/broken-updates, exits-once-it-runs:
 #                             says it runs, then ends before it is ready (a
 #                             new version that crashes in its own start)
+#   slow-broken.exe           tests/fixtures/broken-updates, exits-later: ends
+#                             5 s after it was started with --handover,
+#                             never saying it runs
 #   nodllflag.exe             wingspan.exe's build linked with
 #                             /DEPENDENTLOADFLAG:0x0, so the loader looks for
 #                             the DLLs it imports next to it first (the
@@ -30,6 +33,7 @@
 #   newest.exe.minisig        newest.exe, test key, "wingspan v10.0.0 wingspan.exe x86_64-pc-windows-msvc"
 #   broken.exe.minisig        broken.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #   crashes.exe.minisig       crashes.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
+#   slow-broken.exe.minisig   slow-broken.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #
 # tests/data/update gets the vectors src/update.rs tests with (public key,
 # signatures and the signed text only):
@@ -135,6 +139,7 @@ build 0.0.1 nodllflag.exe "$build_dir/no-dll-flag" \
 )
 cp "$build_dir/broken-updates/$target/release/exits-at-handover.exe" "$out/broken.exe"
 cp "$build_dir/broken-updates/$target/release/exits-once-it-runs.exe" "$out/crashes.exe"
+cp "$build_dir/broken-updates/$target/release/exits-later.exe" "$out/slow-broken.exe"
 
 sign test "$out/newer.exe" "$out/newer.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 sign test "$out/newer.exe" "$out/newer.wrong-file.minisig" "$(comment 9.9.9 other.exe)"
@@ -143,6 +148,7 @@ sign test "$out/older.exe" "$out/older.exe.minisig" "$(comment 0.0.0 wingspan.ex
 sign test "$out/newest.exe" "$out/newest.exe.minisig" "$(comment 10.0.0 wingspan.exe)"
 sign test "$out/broken.exe" "$out/broken.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 sign test "$out/crashes.exe" "$out/crashes.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
+sign test "$out/slow-broken.exe" "$out/slow-broken.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 
 # The wingspan builds must say what they are (a build that ignored the
 # feature or the version would make every scenario meaningless).
