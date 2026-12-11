@@ -2,13 +2,16 @@
 //! (PRD section 6), on wingspan's hidden window:
 //!
 //! ```text
-//! wingspan vX.Y.Z                    (label only)
+//! wingspan vX.Y.Z                    (label only; a test build adds
+//!                                    "(test build)")
 //! Enabled                            tick: run, or pause
 //! Animation ▸                        Mac-style / Windows slide / Off
 //! Excluded apps ▸                    apps seen recently, tick to exclude;
 //!                                    Edit list…
 //! Start at login                     tick
 //! Check for updates automatically    tick
+//! Check for updates now
+//! Update to vX.Y.Z…                  only while a newer version is offered
 //! Open log
 //! Quit                               rule 8
 //! ```
@@ -16,7 +19,9 @@
 //! A left or right click on the icon opens the menu at the cursor. A
 //! change from the menu applies at once and is saved (see
 //! `settings::change`). While the menu is open, the event engine keeps
-//! working: the menu's own message loop hands it its events.
+//! working: the menu's own message loop hands it its events. The updater
+//! (see `update`) tells the user what it found with the icon's
+//! notifications (see [`notify`]).
 //!
 //! Nothing here can break the core behaviour: every call that fails is
 //! logged and skipped. An icon that cannot be added (no taskbar yet, or
@@ -37,8 +42,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuRadioItem, CreatePopupMenu, DestroyIcon,
@@ -52,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::settings::{self, Animation, Settings};
+use crate::update::{self, Version};
 use crate::{autostart, log, watch};
 
 /// The icon's callback message: Explorer posts it to wingspan's window for
@@ -73,6 +80,9 @@ pub const CMD_CHECK_UPDATES_AUTO: u16 = 105;
 pub const CMD_EDIT_EXCLUDED: u16 = 106;
 pub const CMD_OPEN_LOG: u16 = 107;
 pub const CMD_QUIT: u16 = 108;
+pub const CMD_CHECK_NOW: u16 = 109;
+/// `Update to vX.Y.Z…`: does something only while a version is offered.
+pub const CMD_UPDATE: u16 = 110;
 /// `CMD_EXCLUDE_FIRST + n` ticks or unticks the n-th app (from 0) of the
 /// `Excluded apps` menu (see `settings::excluded_menu`).
 pub const CMD_EXCLUDE_FIRST: u16 = 200;
@@ -275,6 +285,30 @@ pub fn set_state(state: TrayState) {
     }
 }
 
+/// Shows `text` in a notification from the icon (a toast on Windows 11),
+/// titled `wingspan`; logs `tray: notify "…"`, or why it could not.
+pub fn notify(text: &str) {
+    let (window, installed) = TRAY.with_borrow(|t| (t.window, t.installed));
+    if !installed {
+        log!("tray: cannot notify {text:?}: the icon is not there");
+        return;
+    }
+    let mut data = icon_data(window);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    copy_text(&mut data.szInfoTitle, "wingspan");
+    copy_text(&mut data.szInfo, text);
+    // SAFETY: the data outlives the call.
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        log!("tray: notify {text:?}");
+    } else {
+        log!(
+            "tray: cannot notify {text:?}: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+}
+
 /// The tray's messages to wingspan's window: clicks on the icon
 /// ([`WM_TRAY`]), the menu's commands (`WM_COMMAND`), a new taskbar, and
 /// [`RETRY_TIMER`]. Returns whether the message was the tray's (then it is
@@ -462,7 +496,7 @@ fn open_menu(window: HWND, at: POINT) {
     }
     let settings = settings::in_force();
     let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
-    let menu = match build_menu(&settings, &apps, autostart::is_enabled()) {
+    let menu = match build_menu(&settings, &apps, autostart::is_enabled(), update::offered()) {
         Ok(menu) => menu,
         Err(e) => {
             log!("tray: no menu: {e}");
@@ -508,13 +542,26 @@ fn open_menu(window: HWND, at: POINT) {
     }
 }
 
+/// The version label: `wingspan vX.Y.Z`, and ` (test build)` after it in
+/// a test build (see `update`).
+pub fn label() -> String {
+    let test = if update::TEST_BUILD {
+        " (test build)"
+    } else {
+        ""
+    };
+    format!("wingspan v{}{test}", update::VERSION)
+}
+
 /// The menu for `settings`, with `apps` (see `settings::excluded_menu`)
 /// under `Excluded apps`; `Start at login` ticked as `start_at_login`
-/// says (the registry: see `autostart::is_enabled`).
+/// says (the registry: see `autostart::is_enabled`); `Update to vX.Y.Z…`
+/// for the version `offered`, if any (see `update::offered`).
 fn build_menu(
     settings: &Settings,
     apps: &[(String, bool)],
     start_at_login: bool,
+    offered: Option<Version>,
 ) -> windows::core::Result<HMENU> {
     // SAFETY: plain calls; every menu made here is destroyed with `menu`,
     // or with it on failure (a submenu not yet attached, on its own).
@@ -530,8 +577,7 @@ fn build_menu(
                     &HSTRING::from(text),
                 )
             };
-            let label = format!("wingspan v{}", env!("CARGO_PKG_VERSION"));
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(label))?;
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(label()))?;
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
             item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
 
@@ -580,6 +626,10 @@ fn build_menu(
                 "Check for updates automatically",
                 settings.check_for_updates,
             )?;
+            item(menu, CMD_CHECK_NOW, "Check for updates now", false)?;
+            if let Some(version) = offered {
+                item(menu, CMD_UPDATE, &format!("Update to v{version}…"), false)?;
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
             item(menu, CMD_OPEN_LOG, "Open log", false)?;
             item(menu, CMD_QUIT, "Quit", false)
@@ -619,6 +669,14 @@ fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bool {
             s.check_for_updates = !s.check_for_updates;
             log!("menu: check_for_updates={}", s.check_for_updates);
         }),
+        CMD_CHECK_NOW => {
+            log!("menu: check for updates now");
+            update::check_now();
+        }
+        CMD_UPDATE => {
+            log!("menu: update");
+            update::update_now();
+        }
         CMD_EDIT_EXCLUDED => open(settings::ensure_file()),
         CMD_OPEN_LOG => open(log::path()),
         CMD_QUIT => {
