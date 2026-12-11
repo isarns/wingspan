@@ -417,6 +417,10 @@ mod driver {
             enter_then_leave_back_to_back,
         ),
         ("no_start_rect_goes_instant", no_start_rect_goes_instant),
+        (
+            "chromium_window_is_not_animated",
+            chromium_window_is_not_animated,
+        ),
         ("watchdog_is_armed_every_time", watchdog_is_armed_every_time),
         (
             "animation_survives_explorer_restart",

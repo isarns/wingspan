@@ -241,6 +241,18 @@ impl Grow {
     }
 }
 
+/// Whether a window of the window class `class` is left out of the grow
+/// (its enter is instant): Chromium's windows (Edge, Chrome and other
+/// Chromium browsers, Electron apps), class `Chrome_WidgetWin_<n>`. Such a
+/// window stops drawing while it is cloaked, and the grow moves it to its
+/// own desktop right after its maximize, before it has drawn itself at the
+/// new size: its thumbnail then shows a stale picture of mixed old and new
+/// layouts, with holes, until the switch (seen in the test VM for about
+/// 300 ms, against one frame for Edge's own maximize without wingspan).
+pub fn grows_stale(class: &str) -> bool {
+    class.starts_with("Chrome_WidgetWin_")
+}
+
 /// Whether an enter's grow can start from `from`, the window's restored
 /// frame, on `monitor`, the monitor the overlay covers (only the window's
 /// monitor is animated): it is not empty, and at least half of it lies on
@@ -763,6 +775,27 @@ mod tests {
             after >= before && after - before < 0.05,
             "{before} -> {after}"
         );
+    }
+
+    #[test]
+    fn chromium_windows_are_left_out_of_the_grow() {
+        // Edge, Chrome, Electron apps; the number varies.
+        assert!(grows_stale("Chrome_WidgetWin_1"));
+        assert!(grows_stale("Chrome_WidgetWin_0"));
+        assert!(grows_stale("Chrome_WidgetWin_2"));
+        // Everything else grows: Notepad, File Explorer, Terminal, our own.
+        for class in [
+            "Notepad",
+            "CabinetWClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "wingspan-e2e",
+            "",
+            "chrome_widgetwin_1",
+            "Chrome_WidgetWin",
+            "MozillaWindowClass",
+        ] {
+            assert!(!grows_stale(class), "{class:?}");
+        }
     }
 
     #[test]

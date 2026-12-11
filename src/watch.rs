@@ -1595,7 +1595,8 @@ fn sliding() -> bool {
 /// with the time the animator stamped on it. A window whose restored frame
 /// or monitor is unknown, or whose restored frame is mostly off its
 /// monitor, enters the instant way (`anim: failed … ; instant`), as it
-/// does when the animation thread is not ready.
+/// does when the animation thread is not ready; so does a Chromium window
+/// (`anim: skipped …`, see [`motion::grows_stale`]).
 ///
 /// The instant way: see [`enter_now`].
 fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
@@ -1608,6 +1609,17 @@ fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
             return Begun::Over(None);
         }
     };
+    let animator = animator.filter(|_| {
+        let class = anim::class_of(hwnd);
+        let stale = motion::grows_stale(&class);
+        if stale {
+            log!(
+                "anim: skipped hwnd={key:#x} us={} class={class}: its thumbnail goes stale on its own desktop; instant",
+                log::micros()
+            );
+        }
+        !stale
+    });
     if let Some(animator) = animator {
         let asked = enter_place(hwnd, known.frames.restored)
             .and_then(|(from, to, monitor)| animator.enter(hwnd, from, to, monitor, event_at));
