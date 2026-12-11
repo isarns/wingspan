@@ -1254,7 +1254,10 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
 }
 
 /// The rest of `flight`, from stage `from` on, the instant way (see
-/// [`Effect::Instant`]).
+/// [`Effect::Instant`]). An enter whose window closed or hid before
+/// anything was done for it is not done at all: the instant path does not
+/// enter a window it finds gone, and the event that said so has its turn
+/// next (the window is forgotten then).
 fn rest(flight: &mut Flight, from: Stage) {
     let hwnd = flight.hwnd;
     match (from, &mut flight.job) {
@@ -1264,7 +1267,11 @@ fn rest(flight: &mut Flight, from: Stage) {
                 home, app, outcome, ..
             },
         ) => {
-            *outcome = Some(enter_now(hwnd, *home, app, false));
+            *outcome = Some(if read(hwnd, false).gone {
+                None
+            } else {
+                enter_now(hwnd, *home, app, false)
+            });
         }
         (
             Stage::EnterMoved,
