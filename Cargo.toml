@@ -7,6 +7,20 @@ description = "Mac-style maximize-to-own-desktop for Windows 11"
 repository = "https://github.com/isarns/wingspan"
 publish = false
 
+[features]
+# Test builds only, never a release (CI's build job fails if the exe says it
+# is one): wingspan trusts the one minisign key given in WINGSPAN_TEST_PUBKEY
+# at build time instead of keys/release.pub, reports the version given in
+# WINGSPAN_TEST_VERSION, takes its update source from WINGSPAN_UPDATE_URL at
+# run time, checks 2 s after it is ready instead of 30 s, and says it is a
+# test build (first log line, tray label). See tests/update-fixtures.sh.
+update-test-key = []
+
+[dependencies]
+# Verifies the signature of a downloaded update against the key built into
+# wingspan (PRD section 7); no dependencies of its own.
+minisign-verify = "0.3"
+
 [target.'cfg(windows)'.dependencies]
 # The undocumented virtual-desktop API (PRD section 8).
 # unreleased upstream: adds move_desktop (reorder), needed for 'right next to home'
@@ -18,6 +32,8 @@ windows = { version = "0.58", features = [
     # bounds); the end-to-end driver (is the Start menu on screen).
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    # Updates: HTTPS through WinHTTP (no HTTP or TLS crate).
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     # The tray opens the settings file and the log in a COM apartment of

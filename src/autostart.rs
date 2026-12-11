@@ -224,8 +224,9 @@ mod windows_glue {
     };
     use crate::{log, settings};
 
-    /// This wingspan's version.
-    const MINE: &str = env!("CARGO_PKG_VERSION");
+    /// This wingspan's version (a test build's may be another, see
+    /// build.rs).
+    const MINE: &str = crate::update::VERSION;
 
     /// The first-run question's answer, posted to wingspan's window by the
     /// thread that asks it: `wParam` 1 for yes, 0 for no (see [`handle`]).
