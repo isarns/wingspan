@@ -80,8 +80,8 @@ pub fn lerp_rect(from: Rect, to: Rect, p: f64) -> Rect {
     }
 }
 
-/// The share of the way (0 to 1) from time share `t` back: the smallest
-/// time share whose [`ease`] reaches `p` (clamped to 0..1). Found by
+/// [`ease`] backwards: the earliest time share (0 to 1) at which the curve
+/// reaches the share of the way `p` (`p` clamped to 0..1). Found by
 /// halving, as [`ease`] never decreases.
 pub fn ease_inverse(p: f64) -> f64 {
     let p = p.clamp(0.0, 1.0);
