@@ -19,12 +19,16 @@
 //! The exit code is the number of failures. `--animation` sets the
 //! `animation` line of the settings file the driver writes for every
 //! scenario that does not write its own (default `off`, as wingspan's own
-//! default). `--fresh-explorer` restarts Explorer before every scenario
-//! and waits until it has settled (as the scenarios that restart it do),
-//! so each starts on a calm Explorer: in the test VM, which has no GPU,
-//! a shown overlay leaves Explorer burning CPU on every later desktop
-//! change until it restarts (M4 Task 1, F6; not seen on a real PC). Off
-//! by default; each restart costs about half a minute. `--patience <n>`
+//! default). `--fresh-explorer` restarts Explorer and waits until it has
+//! settled (as the scenarios that restart it do) before the first
+//! scenario, and before every scenario after one whose wingspan showed
+//! its overlay (its log has `anim: shown`, or `anim: asked`, which comes
+//! first: an overlay can be on screen before its `shown` line, or without
+//! one when wingspan is killed then), so each starts on a calm Explorer:
+//! in the test VM, which has no GPU, a shown overlay leaves Explorer
+//! burning CPU on every later desktop change until it restarts (M4 Task 1,
+//! F6; not seen on a real PC). Off by default; each restart costs about
+//! half a minute. `--patience <n>`
 //! (a whole number, at least 1, default 1) makes every wait for an
 //! outcome (an end state, a window appearing, a ready line) `n` times as
 //! long, for a guest too starved to keep to the usual timeouts; how long
@@ -711,6 +715,9 @@ mod driver {
         }
         let (mut passed, mut failed) = (0usize, 0usize);
         let total = rounds as usize * chosen.len();
+        // `--fresh-explorer`: before the first scenario, then after any
+        // that showed the overlay.
+        let mut restart = options.fresh_explorer;
         'rounds: for round in 1..=rounds {
             for &&(name, scenario) in &chosen {
                 let name = if rounds > 1 {
@@ -718,10 +725,15 @@ mod driver {
                 } else {
                     name.to_owned()
                 };
-                if options.fresh_explorer {
+                if restart {
                     fresh_explorer();
+                } else if options.fresh_explorer {
+                    note("fresh Explorer: kept (no overlay shown since the last restart)");
                 }
-                match run_one(&ctx, &name, scenario) {
+                let started = STARTED.load(Ordering::Relaxed);
+                let ran = run_one(&ctx, &name, scenario);
+                restart = options.fresh_explorer && overlay_shown_since(started);
+                match ran {
                     Ran::Passed => passed += 1,
                     Ran::Failed => failed += 1,
                     Ran::ShellRestarted => {
@@ -740,6 +752,37 @@ mod driver {
         println!("e2e: {passed} passed, {failed} failed");
         failed as i32
     }
+
+    /// Whether a wingspan started after the first `started` ones showed its
+    /// overlay, by its log (see [`log_shows_overlay`]), or by the log of
+    /// one started again in the same folders, which the new one replaced
+    /// (see [`App::launch_here`]).
+    fn overlay_shown_since(started: u32) -> bool {
+        let replaced = OVERLAY_IN_REPLACED_LOG.swap(false, Ordering::Relaxed);
+        replaced
+            || (started + 1..=STARTED.load(Ordering::Relaxed)).any(|run| {
+                let temp = scratch().join(format!("app-{run}")).join("temp");
+                log_shows_overlay(&wingspan::log::path_in(&temp))
+            })
+    }
+
+    /// Whether the wingspan log at `path` says the overlay was shown:
+    /// `anim: shown`, or `anim: asked`, which comes first (an overlay can
+    /// be on screen before its `shown` line, and without one if wingspan
+    /// is killed then). A log that cannot be read says no.
+    fn log_shows_overlay(path: &Path) -> bool {
+        fs::read_to_string(path).is_ok_and(|text| {
+            text.lines().any(|line| {
+                let line = line.trim_start();
+                let msg = line.split_once(' ').map_or(line, |(_, msg)| msg);
+                msg.starts_with("anim: shown ") || msg.starts_with("anim: asked ")
+            })
+        })
+    }
+
+    /// A log that [`App::launch_here`] deleted said the overlay was shown
+    /// (for `--fresh-explorer`, see [`overlay_shown_since`]).
+    static OVERLAY_IN_REPLACED_LOG: AtomicBool = AtomicBool::new(false);
 
     /// `--fresh-explorer`: Explorer restarted and settled before the next
     /// scenario (see [`restart_shell`]), noted under it. A restart that
@@ -1006,7 +1049,8 @@ mod driver {
     /// The current scenario's wingspan folders; none until it starts one.
     static FOLDERS: Mutex<Option<Folders>> = Mutex::new(None);
 
-    /// Wingspans started so far, for their folder names.
+    /// Wingspans started so far, for their folder names (`app-<n>`, see
+    /// [`fresh_folders`]).
     static STARTED: AtomicU32 = AtomicU32::new(0);
 
     /// The log of the wingspan the current scenario started, if any.
@@ -1235,6 +1279,9 @@ mod driver {
                 .map(|f| f.appdata.clone())
                 .unwrap_or_else(|| panic!("start: no folders made for wingspan"));
             if let Some(log) = app_log() {
+                if log_shows_overlay(&log) {
+                    OVERLAY_IN_REPLACED_LOG.store(true, Ordering::Relaxed);
+                }
                 match fs::remove_file(&log) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         panic!("start: delete the old log {}: {e}", log.display())
