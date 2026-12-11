@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use wingspan::settings::Settings;
 use wingspan::tray::{CMD_CHECK_NOW, CMD_UPDATE};
 use wingspan::update::{
-    MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
+    MAX_EXE_BYTES, MAX_REDIRECTS, NotReady, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
 };
 
 use crate::checks::*;
@@ -65,8 +65,12 @@ const OLDER: &str = "0.0.0";
 const NEWEST: &str = "10.0.0";
 
 /// The exit code of `broken.exe` in the fixtures, which ends at once when
-/// it is started with `--handover` (see `tests/fixtures/exits-at-handover`).
+/// it is started with `--handover` (see `tests/fixtures/broken-updates`).
 const BROKEN_EXIT: i32 = 3;
+
+/// The exit code of `crashes.exe` in the fixtures, which says it runs and
+/// then ends before it is ready (see `tests/fixtures/broken-updates`).
+const CRASH_EXIT: i32 = 4;
 
 /// How long the copy an update started has, once it runs, to have
 /// deleted the version before it (`wingspan.old.exe`).
@@ -774,10 +778,10 @@ fn line_starting(start: &str, timeout: Duration) -> Result<String, String> {
 }
 
 /// Picks `Update to v<version>…` and follows the hand-over: the wingspan
-/// that ran ends, the new version runs from `exe` (see `App::follow`),
-/// said `wingspan <version> started`, and its folder holds no
-/// `wingspan.old.exe` within [`OLD_GONE_WITHIN`]. Returns the new
-/// version's process id.
+/// that ran ends once the new version said it is ready, the new version
+/// runs from `exe` (see `App::follow`), said `wingspan <version> started`,
+/// and its folder holds no `wingspan.old.exe` within [`OLD_GONE_WITHIN`].
+/// Returns the new version's process id.
 fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     let before = count(&format!("wingspan {version} started"));
     command(app, CMD_UPDATE)?;
@@ -788,6 +792,12 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     ensure!(
         count(&started) == before + 1,
         "want one more {started:?} line: {:?}",
+        log_lines()
+    );
+    let ready = format!("update: v{version} (pid {pid}) is ready; this copy ends");
+    ensure!(
+        count(&ready) == 1,
+        "the wingspan that ended did not say it saw the new version ready ({ready:?}): {:?}",
         log_lines()
     );
     let folder = exe.parent().ok_or("the exe has no folder")?;
@@ -1426,7 +1436,7 @@ pub fn declining_changes_nothing(ctx: &Ctx) -> Result<(), String> {
 
 /// The "newer" exe is signed as it should be but cannot start: it ends at
 /// once when it is started with `--handover` (`broken.exe`, see
-/// `tests/fixtures/exits-at-handover`). The update says it failed and that
+/// `tests/fixtures/broken-updates`). The update says it failed and that
 /// v0.0.1 still runs; the same wingspan runs on, from an exe with its own
 /// bytes again, nothing else is left in its folder, and its work never
 /// stopped: a window that had its own desktop before the click still has
@@ -1730,6 +1740,86 @@ pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
     let got = outcome(2)?;
     ensure!(got == want, "check now: {got:?}");
     ensure!(app.is_running(), "wingspan stopped");
+    app.quit();
+    finish(&s)
+}
+
+/// The "newer" exe is signed as it should be, says it runs, and then
+/// crashes in its own start, before it is ready (`crashes.exe`, see
+/// `tests/fixtures/broken-updates`). The wingspan that ran has already sent
+/// its tracked window home (rule 8) and let go of the mutex; it puts the
+/// version before back under its name, starts it again and ends. So the
+/// version before runs again, from the same path, with its own bytes, no
+/// `wingspan.old.exe` (nor anything else) is left in its folder, the window
+/// is home and still maximized, the user is told by the version that runs
+/// again, and that version works (a maximize enters).
+pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        fx,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |fx, plan| {
+        plan.exe = fx.read("crashes.exe");
+        plan.sig = fx.read("crashes.exe.minisig");
+    })?;
+    let w = TestWindow::open("e2e update crashed");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    let old_pid = app.pid();
+    let started_before = count(&format!("wingspan {APP_VERSION} started"));
+    command(&app, CMD_UPDATE)?;
+    let pid = app
+        .follow(
+            "update: started the version before again: ",
+            &folder.exe(),
+            UPDATE_HANDOVER_TIMEOUT,
+        )
+        .map_err(|e| format!("the roll-back: {e}"))?;
+    ensure!(pid != old_pid, "the same process runs");
+    let not_ready = NotReady::Ended(Some(CRASH_EXIT));
+    let refusal = not_ready.refusal();
+    // It passed the first step, and failed the second.
+    let about_it = lines_starting_with(&format!("update: v{NEWER} (pid "));
+    let not_ready_line = format!(
+        "is not ready ({}): {}; the version before goes back in its place",
+        refusal.code(),
+        refusal.sentence()
+    );
+    ensure!(
+        about_it.len() == 2
+            && about_it[0].ends_with(") says it runs")
+            && about_it[1].ends_with(&not_ready_line),
+        "want the new version to have said it runs, then not to be ready: {about_it:?}"
+    );
+    logs(&format!(
+        "update: rolled back: wingspan.exe is v{APP_VERSION} again"
+    ))?;
+    let started = format!("wingspan {APP_VERSION} started");
+    ensure!(
+        count(&started) == started_before + 1,
+        "want the version before started once more: {:?}",
+        log_lines()
+    );
+    logs(&format!(
+        "update: v{NEWER} was not ready ({}): {}; this copy, v{APP_VERSION}, runs again",
+        refusal.code(),
+        refusal.sentence()
+    ))?;
+    logs(&notified(&failed_text(&refusal, APP_VERSION)))?;
+    same_bytes(&folder.exe(), &fx.app())?;
+    wait_for(TIMEOUT, || {
+        let left = folder.listing();
+        ensure!(
+            left.len() == 1 && left[0].0 == "wingspan.exe",
+            "the app's folder holds {left:?}, want only wingspan.exe"
+        );
+        Ok(())
+    })?;
+    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+        .map_err(|e| format!("after the roll-back: {e}"))?;
+    still_enters(&s, &w).map_err(|e| format!("with the version before again: {e}"))?;
     app.quit();
     finish(&s)
 }

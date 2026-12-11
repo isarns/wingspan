@@ -1,7 +1,8 @@
-# A stand-in for a new wingspan that cannot start (see src/main.rs). Built
-# and signed by tests/update-fixtures.sh as broken.exe; never shipped.
+# Stand-ins for new wingspans that fail to start (see src/bin/). Built and
+# signed by tests/update-fixtures.sh as broken.exe and crashes.exe; never
+# shipped.
 [package]
-name = "exits-at-handover"
+name = "broken-updates"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
