@@ -38,6 +38,11 @@
 //! at once the instant way, overlay down, and the event then has its turn.
 //! Closing, hiding, a quit's leaves and leaves postponed while Explorer
 //! was away are instant.
+//!
+//! For a few seconds after each enter, at moments it handles anyway (a
+//! foreground change, a window cloaked or uncloaked, the late reorder, the
+//! look), wingspan reads the desktop on screen and logs a change it did
+//! not make (see [`desktops::look_at_screen`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -417,10 +422,8 @@ pub fn start(window: HWND, at_login: bool) {
 
 /// The start, once the desktop API answered with `count` desktops: rule 7
 /// (leftovers removed, then the windows that exist recorded), the hooks,
-/// the log of desktop changes wingspan does not make (see
-/// [`desktops::watch_changes`]), `ready:`, the settings; then, on the
-/// first run, the question about start at login (it does not hold
-/// anything up). Fails, saying nothing, if the window events cannot be
+/// `ready:`, the settings; then, on the first run, the question about
+/// start at login (it does not hold anything up). Fails, saying nothing, if the window events cannot be
 /// hooked: wingspan stays idle. A sweep that finds Explorer away or just
 /// starting is logged once and left to the look.
 fn begin(count: u32) -> Result<(), String> {
@@ -432,7 +435,6 @@ fn begin(count: u32) -> Result<(), String> {
     }
     record_existing(STATE.with_borrow(|s| s.at_login));
     hook()?;
-    desktops::watch_changes();
     log!("ready: {} desktops", count.saturating_sub(swept.removed));
     STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
     let window = STATE.with_borrow(|s| s.timer_window);
@@ -626,15 +628,13 @@ fn quit() {
     }
 }
 
-/// Stops watching, for good, without moving anything: changes of the
-/// current desktop are no longer logged; an animated action under way ends
-/// first, the instant way, its overlay down; then the hooks and wingspan's
-/// own timers go, events still on their way are dropped, and the animation
-/// thread ends (its overlay with it). What a quit does after it; on its
-/// own, what the end of the session does (rule 8: nothing is cleaned up).
-/// Safe to call more than once.
+/// Stops watching, for good, without moving anything: an animated action
+/// under way ends first, the instant way, its overlay down; then the hooks
+/// and wingspan's own timers go, events still on their way are dropped,
+/// and the animation thread ends (its overlay with it). What a quit does
+/// after it; on its own, what the end of the session does (rule 8: nothing
+/// is cleaned up). Safe to call more than once.
 pub fn stop() {
-    desktops::stop_watching();
     abort_flight("wingspan stops");
     unhook();
     stop_reorder_timer();
@@ -823,6 +823,7 @@ fn on_reorder_timer() {
             if !pairs.is_empty() {
                 desktops::reorder(&pairs);
             }
+            desktops::look_at_screen();
         });
     if !ran {
         start_reorder_timer();
@@ -850,6 +851,7 @@ fn on_probe_timer() {
             }
         }
         Phase::Ready => {
+            desktops::look_at_screen();
             if desktops::api_ok().is_ok() {
                 catch_up();
             }
@@ -939,6 +941,12 @@ unsafe extern "system" fn on_event(
     if hwnd.is_invalid() || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
+    ) {
+        look_at_screen();
+    }
     if event == EVENT_SYSTEM_FOREGROUND {
         // Not in exclusive(): it decides nothing, only reads the state and notes the app as seen.
         if STATE.with_borrow(|s| s.phase == Phase::Ready) {
@@ -947,6 +955,21 @@ unsafe extern "system" fn on_event(
         return;
     }
     observe(hwnd, event == EVENT_OBJECT_DESTROY, happened(time));
+}
+
+/// A moment to look at the desktop on screen for a change wingspan did not
+/// make (see [`desktops::look_at_screen`], which reads only for a while
+/// after an enter): a foreground change, or a window cloaked or uncloaked
+/// (what a desktop switch does to the windows of both desktops). Only
+/// while wingspan is ready and between actions: never in the middle of an
+/// action's work, nor while an animated action is under way (the read is
+/// a call into Explorer, and the animation's steps must not wait on it).
+fn look_at_screen() {
+    let between =
+        STATE.with_borrow(|s| s.phase == Phase::Ready && !s.working && s.flight.is_none());
+    if between {
+        desktops::look_at_screen();
+    }
 }
 
 /// When an event Windows stamped `time` (`dwmsEventTime`, on the tick
@@ -1553,6 +1576,7 @@ fn record(pending: Pending, outcome: Outcome) {
     if entered {
         // Counted from the last enter: restarted on every one.
         start_reorder_timer();
+        desktops::watch_after_enter();
     } else if timer_unneeded {
         // Nothing is tracked any more, so there is nothing to put in place.
         stop_reorder_timer();
