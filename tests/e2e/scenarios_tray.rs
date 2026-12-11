@@ -136,7 +136,7 @@ fn menus_shown(pid: u32) -> Vec<HWND> {
 }
 
 /// Where wingspan's icon is on screen, as Explorer says.
-fn icon_rect(window: HWND) -> Result<RECT, String> {
+pub fn icon_rect(window: HWND) -> Result<RECT, String> {
     let icon = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
         hWnd: window,
@@ -161,6 +161,18 @@ pub fn middle(rect: &RECT) -> POINT {
 /// input event (as wingspan's focus does). Returns the menu's window.
 pub fn open_menu(app: &App) -> Result<HWND, String> {
     open_menu_at(app).map(|(menu, _, _)| menu)
+}
+
+/// When none of the driver's test windows has the foreground, one opens
+/// and is clicked, so the driver can hand the foreground on to wingspan
+/// for its menu; it closes when dropped. A notification left on screen
+/// (Windows keeps one up until it sees real input, which the test VM never
+/// gives) can hold the foreground otherwise: seen in the VM, Esc then went
+/// to `ShellExperienceHost` and the menu stayed open, 2 of 3 runs. A
+/// user's click on the icon has Explorer hand the foreground on instead.
+fn foreground_for_the_menu() -> Option<TestWindow> {
+    let now = foreground();
+    (!test_windows().contains(&now)).then(|| TestWindow::open("e2e menu focus"))
 }
 
 /// How long the menu's window must stay visible with the same rectangle
@@ -209,6 +221,7 @@ fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
 /// [`menu_settles`]).
 fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
     let window = app.window()?;
+    let focus = foreground_for_the_menu();
     let at = icon_rect(window)
         .map(|rect| middle(&rect))
         .unwrap_or_else(|_| {
@@ -235,6 +248,7 @@ fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
     // Not where Windows shows it for a moment while it opens: where it
     // stays (see `menu_settles`).
     let (_, moved_from) = menu_settles(menu);
+    drop(focus);
     Ok((menu, at, moved_from))
 }
 
@@ -766,7 +780,10 @@ pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
 /// `menu_toggles_start_at_login` and `registry_follows_file_at_start`).
 pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(OTHER_EXE);
-    let app = App::start(&ctx.app);
+    // Checking on at first (as wingspan's own default), so the menu turns
+    // it off: the wingspan started again does not check (see `defaults`).
+    let checking = wingspan::settings::render(&with(|x| x.check_for_updates = true));
+    let app = App::start_with(&ctx.app, Some(&checking));
     let s = Start::now();
     ensure!(
         s.desktops == [s.home],

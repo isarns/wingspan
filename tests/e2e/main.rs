@@ -157,8 +157,8 @@ mod driver {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        TerminateProcess, WaitForSingleObject,
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
     use windows::core::{PCWSTR, w};
@@ -456,7 +456,21 @@ mod driver {
         ("offline_check_is_quiet", offline_check_is_quiet),
         ("auto_check_respects_setting", auto_check_respects_setting),
         ("prerelease_is_not_offered", prerelease_is_not_offered),
-        ("update_click_verifies", update_click_verifies),
+        ("update_installs_and_restarts", update_installs_and_restarts),
+        ("update_keeps_start_at_login", update_keeps_start_at_login),
+        ("declining_changes_nothing", declining_changes_nothing),
+        ("failed_start_rolls_back", failed_start_rolls_back),
+        (
+            "read_only_folder_changes_nothing",
+            read_only_folder_changes_nothing,
+        ),
+        (
+            "update_during_tracking_sends_windows_home",
+            update_during_tracking_sends_windows_home,
+        ),
+        ("power_loss_repair", power_loss_repair),
+        ("second_update_after_first", second_update_after_first),
+        ("planted_dll_is_ignored", planted_dll_is_ignored),
         ("bad_signature_is_refused", bad_signature_is_refused),
         ("wrong_file_is_refused", wrong_file_is_refused),
         ("downgrade_is_refused", downgrade_is_refused),
@@ -1186,10 +1200,17 @@ mod driver {
     static ANIMATION: Mutex<Animation> = Mutex::new(Animation::Off);
 
     /// The driver's settings: wingspan's defaults, with the animation
-    /// `--animation` chose (by default `off`, wingspan's own default).
+    /// `--animation` chose (by default `off`, wingspan's own default), and
+    /// `check_for_updates = false`: a wingspan that runs half a minute
+    /// would otherwise ask GitHub for the latest release, and once one is
+    /// newer than the build under test, its notification would be on the
+    /// screen for every later scenario (the test VM never gives the input
+    /// that takes one away). The update scenarios check against their own
+    /// release server, with the setting as each of them needs it.
     pub fn defaults() -> Settings {
         Settings {
             animation: *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner),
+            check_for_updates: false,
             ..Settings::default()
         }
     }
@@ -1260,6 +1281,13 @@ mod driver {
     /// end: copying the exe there can wait for Windows to scan the new
     /// file (seen in the test VM: 13 s under load).
     pub const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// How long a wingspan that installs an update may take to end: the
+    /// download and the swap, up to `wingspan::update::READY_WITHIN` for
+    /// the new version to say it runs, then rule 8, then its end (which in
+    /// the test VM has taken 10 to 20 s after its last line while Explorer
+    /// was starved).
+    pub const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(90);
 
     /// A wingspan the driver did not start itself: the installed copy that
     /// a wingspan it started handed over to (see [`App::follow_handover`]).
@@ -1415,37 +1443,57 @@ mod driver {
         }
 
         /// The wingspan started hands over to the installed copy (see
-        /// `wingspan::autostart`): waits for it to end (exit code 0) and
-        /// for the copy it started, which its log names (`hand-over:
-        /// started <path> (pid <n>)`), to log `ready:`. Then the one that
-        /// handed over is gone, exactly one wingspan runs, and it is that
-        /// copy, running from the installed copy's place. From then on this
-        /// stands for that copy. Returns the log's `hand-over:` lines.
+        /// `wingspan::autostart`): see [`App::follow`], for the copy its
+        /// log names (`hand-over: started <path> (pid <n>)`), which must run
+        /// from the installed copy's place. Returns the log's `hand-over:`
+        /// lines.
         pub fn follow_handover(&mut self) -> Result<Vec<String>, String> {
-            let old = self.child.id();
-            let status =
-                wait_for_exit(&mut self.child, patient(HANDOVER_TIMEOUT)).ok_or_else(|| {
-                    format!(
-                        "the wingspan started still runs {:?} later: no hand-over; log: {:?}",
-                        patient(HANDOVER_TIMEOUT),
-                        log_lines()
-                    )
-                })?;
+            let installed = app_local()
+                .map(|local| wingspan::autostart::installed_under(&local))
+                .ok_or("no wingspan was started")?;
+            self.follow("hand-over: started ", &installed, HANDOVER_TIMEOUT)?;
+            Ok(log_lines()
+                .into_iter()
+                .filter(|l| l.starts_with("hand-over:"))
+                .collect())
+        }
+
+        /// The wingspan this stands for ends by itself within `timeout`
+        /// (exit code 0) once it has started another, which its log names
+        /// on its last line that starts with `started` and ends with `(pid
+        /// <n>)`; that one logs `ready:` after that line. Then the one that
+        /// ended is gone, exactly one wingspan runs, and it is the one
+        /// started, running from `exe`. From then on this stands for it.
+        /// Returns its process id.
+        pub fn follow(
+            &mut self,
+            started: &str,
+            exe: &Path,
+            timeout: Duration,
+        ) -> Result<u32, String> {
+            let old = self.pid();
             ensure!(
-                status.code() == Some(0),
-                "the wingspan that handed over ended with {status}; log: {:?}",
+                self.ended_within(patient(timeout)),
+                "the wingspan started (pid {old}) still runs {:?} later; log: {:?}",
+                patient(timeout),
+                log_lines()
+            );
+            let code = self.exit_code();
+            ensure!(
+                code == Some(0),
+                "the wingspan that ended (pid {old}) ended with {code:?}; log: {:?}",
                 log_lines()
             );
             let lines = log_lines();
-            let started = lines
+            let at = lines
                 .iter()
-                .rposition(|l| l.starts_with("hand-over: started "))
-                .ok_or_else(|| format!("no `hand-over: started` line: {lines:?}"))?;
-            let pid: u32 = lines[started]
+                .rposition(|l| l.starts_with(started))
+                .ok_or_else(|| format!("no `{started}` line: {lines:?}"))?;
+            let pid: u32 = lines[at]
                 .rsplit_once("(pid ")
-                .and_then(|(_, rest)| rest.strip_suffix(')'))
-                .and_then(|pid| pid.parse().ok())
-                .ok_or_else(|| format!("no pid in {:?}", lines[started]))?;
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .and_then(|(pid, _)| pid.parse().ok())
+                .ok_or_else(|| format!("no pid in {:?}", lines[at]))?;
             // SAFETY: plain call; the handle is closed when `Adopted` drops.
             let process = unsafe {
                 OpenProcess(
@@ -1454,7 +1502,7 @@ mod driver {
                     pid,
                 )
             }
-            .map_err(|e| format!("the copy handed over to (pid {pid}): {e}"))?;
+            .map_err(|e| format!("the wingspan started (pid {pid}): {e}"))?;
             self.adopted = Some(Adopted { pid, process });
             wait_for(READY_TIMEOUT, || {
                 let lines = log_lines();
@@ -1462,38 +1510,47 @@ mod driver {
                     self.adopted
                         .as_ref()
                         .is_some_and(|a| !a.ended_within(Duration::ZERO)),
-                    "the copy handed over to (pid {pid}) ended; log: {lines:?}"
+                    "the wingspan started (pid {pid}) ended; log: {lines:?}"
                 );
                 ensure!(
-                    lines[started.min(lines.len())..]
+                    lines[at.min(lines.len())..]
                         .iter()
                         .any(|l| l.starts_with("ready:")),
-                    "the copy handed over to (pid {pid}) is not ready; log: {lines:?}"
+                    "the wingspan started (pid {pid}) is not ready; log: {lines:?}"
                 );
                 Ok(())
             })?;
             ensure!(
                 !process_alive(old),
-                "the wingspan that handed over (pid {old}) still exists"
+                "the wingspan that ended (pid {old}) still exists"
             );
             let running = running_wingspans()?;
             ensure!(
                 running == [pid],
-                "wingspans running: {running:?}, want only the copy handed over to (pid {pid})"
+                "wingspans running: {running:?}, want only the one started (pid {pid})"
             );
-            let installed = app_local()
-                .map(|local| wingspan::autostart::installed_under(&local))
-                .ok_or("no wingspan was started")?;
             let path = exe_path(pid);
             ensure!(
-                wingspan::autostart::same_path(&path, &installed.to_string_lossy()),
-                "the copy handed over to (pid {pid}) runs from {path:?}, not the installed copy {}",
-                installed.display()
+                wingspan::autostart::same_path(&path, &exe.to_string_lossy()),
+                "the wingspan started (pid {pid}) runs from {path:?}, not {}",
+                exe.display()
             );
-            Ok(log_lines()
-                .into_iter()
-                .filter(|l| l.starts_with("hand-over:"))
-                .collect())
+            Ok(pid)
+        }
+
+        /// The exit code of the wingspan this stands for, once it ended.
+        fn exit_code(&mut self) -> Option<i32> {
+            match &self.adopted {
+                Some(adopted) => {
+                    let mut code = 0u32;
+                    // SAFETY: a process handle `Adopted` owns, opened with
+                    // the right to query it; `code` outlives the call.
+                    unsafe { GetExitCodeProcess(adopted.process, &mut code) }
+                        .ok()
+                        .map(|()| code as i32)
+                }
+                None => self.child.try_wait().ok().flatten().and_then(|s| s.code()),
+            }
         }
 
         pub fn pid(&self) -> u32 {
@@ -1623,18 +1680,18 @@ mod driver {
         }
     }
 
-    /// The wingspans that hand-overs logged in the current scenario's log
-    /// started (`hand-over: started <path> (pid <n>)`), for the reset: one
-    /// that no scenario followed may still wait for its turn, with no
-    /// window yet.
+    /// The wingspans that hand-overs and updates logged in the current
+    /// scenario's log started (`hand-over: started <path> (pid <n>)`,
+    /// `update: started <path> (pid <n>); …`), for the reset: one that no
+    /// scenario followed may still wait for its turn, with no window yet.
     pub fn handed_over_pids() -> Vec<u32> {
         log_lines()
             .iter()
-            .filter(|l| l.starts_with("hand-over: started "))
+            .filter(|l| l.starts_with("hand-over: started ") || l.starts_with("update: started "))
             .filter_map(|l| {
                 l.rsplit_once("(pid ")
-                    .and_then(|(_, rest)| rest.strip_suffix(')'))
-                    .and_then(|pid| pid.parse().ok())
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .and_then(|(pid, _)| pid.parse().ok())
             })
             .collect()
     }
