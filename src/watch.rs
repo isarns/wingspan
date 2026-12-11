@@ -247,24 +247,28 @@ struct State {
     watchdog_set: bool,
 }
 
-/// When the events about a window that are handled in one turn happened
-/// (as Windows stamped them, see [`on_event`]): the first and the last,
-/// and whether one of them said the window was destroyed.
+/// The events about a window that are handled in one turn: when the
+/// first of them happened (as Windows stamped it, see [`on_event`]), and
+/// whether one of them said the window was destroyed.
+///
+/// The first, not the last: the window's change came at or after it, and
+/// what wingspan judges by it errs toward leaving a window alone (the
+/// opening grace) and toward a grow that starts ahead (the catch-up).
+/// Later events in the same turn are often wingspan's own doing (the
+/// window cloaked by another window's switch), and say nothing of when
+/// the window changed.
 #[derive(Debug, Clone, Copy)]
 struct Seen {
     destroyed: bool,
     first: Instant,
-    last: Instant,
 }
 
 impl Seen {
     /// A turn no event asked for (a postponed leave tried again), now.
     fn now() -> Seen {
-        let now = Instant::now();
         Seen {
             destroyed: false,
-            first: now,
-            last: now,
+            first: Instant::now(),
         }
     }
 }
@@ -973,7 +977,6 @@ fn observe(hwnd: HWND, destroyed: bool, at: Instant) {
     let seen = Seen {
         destroyed,
         first: at,
-        last: at,
     };
     if exclusive(|| handle(hwnd, seen)) {
         return;
@@ -983,7 +986,6 @@ fn observe(hwnd: HWND, destroyed: bool, at: Instant) {
         Some((_, queued)) => {
             queued.destroyed |= destroyed;
             queued.first = queued.first.min(at);
-            queued.last = queued.last.max(at);
         }
         None => s.queue.push_back((key, seen)),
     });
@@ -1333,8 +1335,8 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 
 /// One window, for events that happened as `seen` says: record it on
 /// first sight (as first seen when the first of them happened), or while
-/// it is still opening (judged by when the last of them happened, see
-/// [`opening_at`]); otherwise decide and act. A tracked window seen restored
+/// it is still opening (judged by when the first of them happened, see
+/// [`opening_at`] and [`Seen`]); otherwise decide and act. A tracked window seen restored
 /// (still there, not closed or hidden) is looked at again
 /// [`RESTORE_SETTLE`] later, and only that second answer is acted on. An
 /// animated action (see [`enter`], [`start_leave`]) is recorded once it is
@@ -1358,7 +1360,7 @@ fn handle(hwnd: HWND, seen: Seen) {
     let opening_since = known
         .first_seen
         .filter(|_| known.tracked.is_none())
-        .and_then(|first| opening_at(first, seen.last));
+        .and_then(|first| opening_at(first, seen.first));
     let mut action = if let Some(since_seen) = opening_since {
         // Still opening (the note "By hand only"): an app that shows its
         // window and then puts back the maximized state it remembered.
