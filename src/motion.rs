@@ -230,6 +230,11 @@ impl Grow {
         }
     }
 
+    /// Whether the window is on its own desktop (see [`Grow::moved`]).
+    pub fn is_moved(&self) -> bool {
+        self.moved
+    }
+
     /// Whether the grow has reached the maximized frame.
     pub fn ended(&self) -> bool {
         self.last >= 1.0
@@ -734,7 +739,9 @@ mod tests {
         let first = ms(10);
         let mut grow = Grow::new(first, F);
         let start = grow.at(first);
+        assert!(!grow.is_moved());
         grow.moved(first);
+        assert!(grow.is_moved());
         let t0 = ease_inverse(start);
         let half = Duration::from_secs_f64((1.0 - t0) * f64::from(DURATION_MS) / 2000.0);
         let want = ease(t0 + (1.0 - t0) / 2.0);
