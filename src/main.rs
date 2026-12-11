@@ -6,9 +6,10 @@
 //! rule 8 sends every tracked window home first) or `WM_ENDSESSION` (the
 //! session ends: it exits without cleaning up).
 
-/// A plain return is enough: measured in the test VM, the process is gone
-/// well within a second of its last log line (`ExitProcess` and
-/// `TerminateProcess` were not needed).
+/// A plain return. Nothing of wingspan's own waits after its last log line
+/// (no thread is joined, nothing dropped then waits), but the process is
+/// not always gone soon after it: in the test VM it has stayed alive
+/// 10–20 s after that line while Explorer was starved for CPU (M4 Task 2).
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let code = run();
