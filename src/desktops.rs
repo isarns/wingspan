@@ -118,26 +118,31 @@ fn remove(desktop: GUID, fallback: GUID) -> Result<(), StepError> {
     }
 }
 
-/// Gives `hwnd` its own desktop: creates it (Windows puts it at the end of
-/// the row; [`reorder`] moves it right of home a moment later), names it
-/// after `app` with the wingspan marker, and moves the window there. Does
-/// not switch to it.
+/// The desktop `hwnd` is on now: its home, for an enter (the step "find
+/// home"). The first desktop call after a pause can take tens of ms; an
+/// enter asks once, before anything else (see [`enter`]).
+pub fn home_of(hwnd: HWND) -> Result<GUID, StepError> {
+    step(
+        "find home",
+        winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id()),
+    )
+}
+
+/// Gives `hwnd`, which is on `home` (see [`home_of`]), its own desktop:
+/// creates it (Windows puts it at the end of the row; [`reorder`] moves it
+/// right of home a moment later), names it after `app` with the wingspan
+/// marker, and moves the window there. Does not switch to it.
 ///
 /// If any step after the create fails, the new desktop is removed again
 /// (anything on it falls back to the window's desktop, home), and the
 /// error names the step. If that removal fails too, the new desktop is
 /// handed back as a stray when its GUID is known.
-pub fn enter(hwnd: HWND, app: &str) -> Result<Pair, EnterFailed> {
+pub fn enter(hwnd: HWND, app: &str, home: GUID) -> Result<Pair, EnterFailed> {
     let failed = |error: StepError| EnterFailed {
         error,
         undo: None,
         stray: None,
     };
-    let home = step(
-        "find home",
-        winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id()),
-    )
-    .map_err(failed)?;
     let created = step("create", winvd::create_desktop()).map_err(failed)?;
     let own = match step("create", created.get_id()) {
         Ok(own) => own,

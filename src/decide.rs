@@ -159,8 +159,22 @@ pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 /// opening: an app that shows its window and then puts back the maximized
 /// state it remembered does so within [`OPEN_GRACE`]. Such a maximize is
 /// the note "By hand only": recorded, never acted on.
+///
+/// Both ends are the times the events happened (see [`ticks_ago`]), not
+/// when wingspan got to them: while it is busy (an animation runs) the
+/// events of other windows wait, and an app's own maximize must not pass
+/// for one by hand because it was handled after the grace ran out.
 pub fn opening(since_first_seen: Duration) -> bool {
     since_first_seen < OPEN_GRACE
+}
+
+/// How long ago an event happened that Windows stamped `then` (a window
+/// event's `dwmsEventTime`), the tick count being `now` now: both on the
+/// `GetTickCount` clock, in ms, which wraps every 49.7 days (the
+/// difference is taken across the wrap). The clock's steps are about
+/// 16 ms.
+pub fn ticks_ago(now: u32, then: u32) -> Duration {
+    Duration::from_millis(u64::from(now.wrapping_sub(then)))
 }
 
 /// The most times wingspan asks Windows to give a window the foreground
@@ -354,6 +368,16 @@ pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticks_ago_counts_across_the_wrap() {
+        let ms = Duration::from_millis;
+        assert_eq!(ticks_ago(1_000, 1_000), ms(0));
+        assert_eq!(ticks_ago(1_600, 1_000), ms(600));
+        // The tick count wrapped between the event and now.
+        assert_eq!(ticks_ago(100, u32::MAX - 99), ms(200));
+        assert_eq!(ticks_ago(0, u32::MAX), ms(1));
+    }
 
     /// A maximize the user just performed on an ordinary window.
     const MAXIMIZE: Facts = Facts {
