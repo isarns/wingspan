@@ -1607,58 +1607,43 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window B opens and maximizes itself (a helper started with
-/// `--maximize-after-ms`, as an app putting back the state it remembered)
-/// while window A's animated enter is under way, so B's events wait
-/// behind it: B is left alone (no enter line, no desktop of its own) and
-/// A's enter ends as ever (A on its own desktop, tracked). wingspan judges
-/// B's opening grace by when B's events happened, not by when their turn
-/// came.
+/// A window B opens and maximizes itself 100 ms later (as an app putting
+/// back the state it remembered while the user works in another window,
+/// see [`TestWindow::open_maximizing`]) while window A's animated enter is
+/// under way, so B's events wait behind it: B is left alone (no enter
+/// line, no desktop of its own) and A's enter ends as ever (A on its own
+/// desktop, tracked).
 ///
-/// The set-up: B is started and, once it has shown and taken the
-/// foreground, the driver clicks A and maximizes it; B maximizes itself
-/// [`B_MAXIMIZES_AFTER`] after it had the foreground, by when A's enter is
-/// asked for. It wants A's animation asked for before B maximized itself
-/// and over (`anim: over`) only after; else it is a miss, tried again (at
-/// most `SET_UP_TRIES` times). (With the constraints' 100 ms the helper's
-/// maximize comes before the driver can have clicked A: a guest's click
-/// takes longer than that.)
+/// The set-up: A is maximized; once wingspan has asked for its grow
+/// (`anim: asked`), B opens. It wants B maximized before A's animation was
+/// over (`anim: over`) and well within the grace; else it is a miss,
+/// tried again (at most six times: in the test VM, with Explorer slowed
+/// by the overlay, even B's own maximize took 1 to 3 s in about half the
+/// tries). B lives on a thread of the
+/// driver: a helper process (the constraints' `--maximize-after-ms 100`
+/// helper) starts too slowly in the test VM to land inside the animation
+/// (seen: 6 of 6 misses), and one that asks for the foreground fights the
+/// driver's click for it.
 ///
-/// After A's switch B is no longer on the desktop on screen and so not in
-/// the foreground; a maximize of it would be left alone for that as well.
-/// The judging by the events' own times is unit-tested in
-/// `wingspan::decide` (`ticks_ago`); what this proves is the mix: an
-/// opening window's events waiting behind an animation never make it
-/// enter, nor disturb the animated enter.
+/// What this proves is the mix: an opening window's events waiting
+/// behind an animation never make it enter, nor disturb the animated
+/// enter. It cannot isolate the grace: B's first event and its maximize
+/// wait in the same turn, so wingspan first sees B already maximized (an
+/// app's own state, left alone by rule); and after A's switch B is not in
+/// the foreground. That wingspan judges the grace by when the events
+/// happened, however late their turn, is unit-tested in `wingspan::decide`
+/// (`opening_at`, `ticks_ago`).
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
-    /// How long after it has the foreground B maximizes itself: time for
-    /// the driver to click A and maximize it (B's maximize must come
-    /// after A's enter is asked for), well within wingspan's grace.
-    const B_MAXIMIZES_AFTER: Duration = Duration::from_millis(300);
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let _overlay = overlay(&app)?;
     let a = TestWindow::open("e2e animated while B opens");
     let a_id = log_id(&a);
-    // Right and below of where a helper's window opens, so a corner of A
-    // stays free to click while B is up.
-    let monitor = a.monitor();
-    a.place(monitor.right - 660, monitor.top + 260, 640, 420);
-    let note_of = set_up_tries(&s, || {
-        let b = TestWindow::open_helper(
-            "e2e opens maximized during animation",
-            &Helper {
-                flags: &[
-                    "--maximize-after-ms",
-                    &B_MAXIMIZES_AFTER.as_millis().to_string(),
-                ],
-                no_wait: true,
-                takes_foreground: true,
-                ..Helper::default()
-            },
-        );
+    let note_of = set_up_tries_n(&s, 6, || {
+        if foreground() != a.hwnd() {
+            a.activate();
+        }
         let since = log_lines().len();
-        a.activate();
         maximize_by_api(&a);
         let asked = format!("anim: asked {a_id} ");
         let over = format!("anim: over {a_id} ");
@@ -1667,11 +1652,20 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
                 .get(since..)
                 .is_some_and(|new| new.iter().any(|l| l.starts_with(what)))
         };
-        let (mut asked_first, mut over_first) = (false, false);
+        ensure!(
+            look_until(TIMEOUT, || a_said(&asked)),
+            "A's enter was never animated: {:?}",
+            log_lines().get(since..)
+        );
+        let b = TestWindow::open_maximizing(
+            "e2e opens maximized during animation",
+            Duration::from_millis(100),
+        );
+        let mut over_first = false;
+        // The helper says when it maximized just after it did.
         let maximized = wait_until(TIMEOUT, || {
-            asked_first |= a_said(&asked);
             over_first |= a_said(&over);
-            b.is_maximized()
+            b.is_maximized() && b.maximized_after().is_some()
         });
         let b_id = log_id(&b);
         // Only a B that maximized itself well within wingspan's grace is
@@ -1686,8 +1680,6 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
                 b_after.unwrap_or(OPEN_GRACE).as_millis(),
                 OPEN_GRACE.as_millis()
             ))
-        } else if !asked_first {
-            Some("B maximized itself before A's enter was asked for".to_owned())
         } else if over_first {
             Some("A's animation was over before B maximized itself".to_owned())
         } else {

@@ -527,16 +527,24 @@ pub const SET_UP_TRIES: u32 = 3;
 /// strict as ever.
 pub fn set_up_tries<T>(
     s: &Start,
+    attempt: impl FnMut() -> Result<Result<T, String>, String>,
+) -> Result<T, String> {
+    set_up_tries_n(s, SET_UP_TRIES, attempt)
+}
+
+/// [`set_up_tries`], with up to `tries` tries: for a set-up the test VM
+/// misses more often than not.
+pub fn set_up_tries_n<T>(
+    s: &Start,
+    tries: u32,
     mut attempt: impl FnMut() -> Result<Result<T, String>, String>,
 ) -> Result<T, String> {
     let mut missed = Vec::new();
-    for round in 1..=SET_UP_TRIES {
+    for round in 1..=tries {
         match attempt()? {
             Ok(made) => return Ok(made),
             Err(why) => {
-                note(format!(
-                    "set-up try {round} of {SET_UP_TRIES} missed: {why}"
-                ));
+                note(format!("set-up try {round} of {tries} missed: {why}"));
                 missed.push(why);
                 wait_for(TIMEOUT, || at_start(s))
                     .map_err(|e| format!("after set-up try {round}: {e}"))?;
@@ -544,7 +552,7 @@ pub fn set_up_tries<T>(
         }
     }
     Err(format!(
-        "set-up: missed in all {SET_UP_TRIES} tries: {}",
+        "set-up: missed in all {tries} tries: {}",
         missed.join("; ")
     ))
 }
