@@ -44,7 +44,8 @@ pub use self::install::{
 };
 #[cfg(windows)]
 pub use self::install::{
-    HandOver, UNDO_AT_SESSION_END_WITHIN, install, say_runs, stop_swap, tidy_at_start,
+    HandOver, UNDO_AT_SESSION_END_WITHIN, close_swaps, install, say_runs, stop_swap, swap_handled,
+    tidy_at_start,
 };
 #[cfg(windows)]
 pub use glue::*;
@@ -612,8 +613,8 @@ mod glue {
     use super::{
         EXE_NAME, Failure, HandOver, MAX_EXE_BYTES, MAX_SIG_BYTES, RELEASES, Refusal, SIG_NAME,
         SwapNames, TEST_BUILD, TRUSTED_KEYS, UNDO_AT_SESSION_END_WITHIN, VERSION, Version,
-        download_url, failed_text, install, latest_from_answer, latest_url, offer, restored_name,
-        running, stem_pid, stop_swap, verify,
+        close_swaps, download_url, failed_text, install, latest_from_answer, latest_url, offer,
+        restored_name, running, stem_pid, stop_swap, swap_handled, verify,
     };
     use crate::{http, log, settings, tray};
 
@@ -681,10 +682,7 @@ mod glue {
         /// An update is under way (from the click until it is refused, has
         /// failed, or wingspan quits for the new version).
         updating: bool,
-        /// The worker has an update in hand (from the click until its news
-        /// is handled): a quit waits for it (see [`puts_off_quit`]).
-        in_hand: bool,
-        /// A quit came while the worker had an update in hand.
+        /// A quit came while a swap was under way (see [`puts_off_quit`]).
         quit_put_off: bool,
     }
 
@@ -867,10 +865,7 @@ mod glue {
             return;
         }
         if send(Job::Update(version)) {
-            STATE.with_borrow_mut(|s| {
-                s.updating = true;
-                s.in_hand = true;
-            });
+            STATE.with_borrow_mut(|s| s.updating = true);
             log!("update: downloading v{version}");
             tray::notify(&format!("Updating to v{version}…"));
         } else {
@@ -886,34 +881,33 @@ mod glue {
         HAND_OVER_AT_QUIT.get()
     }
 
-    /// A quit (`WM_CLOSE`: the tray's `Quit`, or any other) while the
-    /// worker has an update in hand waits for it: quitting then would end
-    /// the worker wherever it is, between two renames, say, or after it
-    /// started the new version but before anything watches it. Returns true
-    /// if the quit is put off (said once, in the log and a notification);
-    /// it comes once the update's news is handled (see [`refused`],
+    /// A quit (`WM_CLOSE`: the tray's `Quit`, or any other) once a swap has
+    /// begun waits for it: quitting then would end the worker wherever it
+    /// is, between two renames, say, or after it started the new version
+    /// but before anything watches it. Before that (the download, the
+    /// signature check: only memory holds the update) it goes ahead at
+    /// once, and no swap begins any more (see `install::close_swaps`).
+    /// Returns true if the quit is put off (said once, in the log and a
+    /// notification); it comes once the swap's news is handled (see
     /// [`installed`]: a hand-over quits anyway).
     pub fn puts_off_quit() -> bool {
-        let (in_hand, first) = STATE.with_borrow_mut(|s| {
-            let first = s.in_hand && !s.quit_put_off;
-            s.quit_put_off |= s.in_hand;
-            (s.in_hand, first)
-        });
+        if close_swaps() {
+            return false;
+        }
+        let first = STATE.with_borrow_mut(|s| !std::mem::replace(&mut s.quit_put_off, true));
         if first {
             log!("quit: put off until the update under way is done");
             tray::notify("wingspan quits once the update under way is done.");
         }
-        in_hand
+        true
     }
 
-    /// The update's news is handled: no quit waits for it any more. If one
-    /// did and wingspan does not quit for the update itself (`quits`), it
-    /// quits now.
-    fn done_in_hand(quits: bool) {
-        let put_off = STATE.with_borrow_mut(|s| {
-            s.in_hand = false;
-            std::mem::take(&mut s.quit_put_off)
-        });
+    /// What came of the swap is handled: no quit waits for it any more
+    /// (see `install::swap_handled`). If one did and wingspan does not quit
+    /// for the update itself (`quits`), it quits now.
+    fn swap_done(quits: bool) {
+        swap_handled();
+        let put_off = STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_put_off));
         if put_off && !quits {
             log!("quit: the update is done; wingspan quits now");
             post_close();
@@ -1083,7 +1077,6 @@ mod glue {
             "wingspan v{version} was refused. {} You still have v{VERSION}.",
             refusal.sentence()
         ));
-        done_in_hand(false);
     }
 
     /// The verified `version` was installed and runs: wingspan quits for
@@ -1101,7 +1094,7 @@ mod glue {
                 log!(
                     "update: v{version} runs; wingspan quits for it, every tracked window going home first (rule 8)"
                 );
-                done_in_hand(true);
+                swap_done(true);
                 AFTER_QUIT.set(Some(AfterQuit::Wait(hand_over)));
                 HAND_OVER_AT_QUIT.set(true);
                 if !post_close() {
@@ -1126,7 +1119,7 @@ mod glue {
                     "update: v{version} not installed (not-back): {}",
                     Refusal::NotBack(failure).sentence()
                 );
-                done_in_hand(true);
+                swap_done(true);
                 match old_copy() {
                     Some(old) => restart_after_quit(old, version, failure),
                     None => {
@@ -1142,7 +1135,7 @@ mod glue {
                     refusal.sentence()
                 );
                 tray::notify(&failed_text(&refusal, VERSION));
-                done_in_hand(false);
+                swap_done(false);
             }
         }
     }
