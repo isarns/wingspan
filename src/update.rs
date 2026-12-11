@@ -7,8 +7,9 @@
 //! signature must be made with a key built into wingspan, and its signed
 //! trusted comment must say `wingspan vX.Y.Z wingspan.exe
 //! x86_64-pc-windows-msvc` for exactly the version offered, which must be
-//! newer than the running one. (Nothing is installed yet: that comes with
-//! the next step of the updater.)
+//! newer than the running one. Only then is the exe swapped and the new
+//! version started, with the previous exe kept until the new one says it
+//! runs, and put back if it does not (see `install`).
 //!
 //! Where it looks (it never sends anything about the user or the machine):
 //! `https://github.com/isarns/wingspan/releases/latest`, whose redirect is
@@ -18,9 +19,10 @@
 //! [`redirect_allowed`]).
 //!
 //! The pure part (versions, the release address, URLs and the redirect
-//! policy, the signature check) has no Windows imports and is tested on any
-//! host. The worker thread, the timer and the tray's side are Windows glue
-//! (see `glue`); the HTTPS client is `http`.
+//! policy, the signature check, the swap's file names) has no Windows
+//! imports and is tested on any host. The worker thread, the timer and the
+//! tray's side are Windows glue (see `glue`), and so are the swap and the
+//! hand-over (see `install`); the HTTPS client is `http`.
 //!
 //! A test build (the cargo feature `update-test-key`, never a release)
 //! trusts only the key given in `WINGSPAN_TEST_PUBKEY` at build time, may
@@ -32,6 +34,13 @@ use std::fmt;
 
 use minisign_verify::{Error as SignatureError, PublicKey, Signature};
 
+mod install;
+
+pub use self::install::{
+    MUTEX_WITHIN, READY_WITHIN, SwapNames, UPDATED_ARG, event_name, ready_event, restored_name,
+};
+#[cfg(windows)]
+pub use self::install::{install, say_ready, tidy_at_start};
 #[cfg(windows)]
 pub use glue::*;
 
@@ -57,7 +66,7 @@ pub const SIG_NAME: &str = "wingspan.exe.minisig";
 /// The target a release is built for, as signed.
 pub const TARGET: &str = "x86_64-pc-windows-msvc";
 
-/// The largest exe wingspan downloads (20 MB; today's is about 1 MB).
+/// The largest exe wingspan downloads (20 MiB; today's is about 1 MiB).
 pub const MAX_EXE_BYTES: usize = 20 * 1024 * 1024;
 
 /// The largest signature file wingspan downloads.
@@ -224,15 +233,30 @@ pub enum Refusal {
     UnsupportedSignature,
     /// The signature is for another file, target or version.
     WrongComment,
-    /// The download is larger than allowed.
-    TooLarge,
+    /// The download is larger than the cap it is downloaded with (in
+    /// bytes: [`MAX_EXE_BYTES`] or [`MAX_SIG_BYTES`]).
+    TooLarge(usize),
     /// The download ended before all of it arrived.
     Truncated,
     /// The download was redirected to an address wingspan does not fetch
-    /// from, or redirected too often.
+    /// from; its host (see [`redirect_host`]).
     Redirect(String),
+    /// The download was redirected more than [`MAX_REDIRECTS`] times.
+    TooManyRedirects,
     /// The download did not work: no connection, a timeout, an HTTP error.
     Network(String),
+    /// The folder the exe runs from cannot be written to (see `install`).
+    NotWritable,
+    /// An earlier update is not finished: its copy of the version before
+    /// (`wingspan.old.exe`) is still there and cannot be deleted, or this
+    /// is that copy.
+    Unfinished,
+    /// The verified exe could not be written next to the running one, or
+    /// renamed into its place; why.
+    NotPlaced(String),
+    /// The new version did not start, or did not say it runs in time
+    /// (see `install`); why. The version before it is back in its place.
+    DidNotStart(String),
 }
 
 impl Refusal {
@@ -245,10 +269,15 @@ impl Refusal {
             Refusal::UntrustedKey => "untrusted-key",
             Refusal::UnsupportedSignature => "unsupported-signature",
             Refusal::WrongComment => "wrong-file",
-            Refusal::TooLarge => "too-large",
+            Refusal::TooLarge(_) => "too-large",
             Refusal::Truncated => "truncated",
             Refusal::Redirect(_) => "redirect",
+            Refusal::TooManyRedirects => "too-many-redirects",
             Refusal::Network(_) => "network",
+            Refusal::NotWritable => "not-writable",
+            Refusal::Unfinished => "unfinished",
+            Refusal::NotPlaced(_) => "not-placed",
+            Refusal::DidNotStart(_) => "did-not-start",
         }
     }
 
@@ -263,16 +292,66 @@ impl Refusal {
                 "Its signature is of a kind wingspan does not accept.".to_owned()
             }
             Refusal::WrongComment => "Its signature is for another file or version.".to_owned(),
-            Refusal::TooLarge => format!(
-                "The download is larger than {} MB.",
-                MAX_EXE_BYTES / (1024 * 1024)
-            ),
+            Refusal::TooLarge(cap) => {
+                format!("The download is larger than {}.", size_text(*cap))
+            }
             Refusal::Truncated => "The download was cut off.".to_owned(),
-            Refusal::Redirect(to) => {
-                format!("The download was sent on to an address wingspan does not trust ({to}).")
+            Refusal::Redirect(host) => {
+                format!("The download was sent on to an address wingspan does not trust ({host}).")
+            }
+            Refusal::TooManyRedirects => {
+                format!("The download was sent on more than {MAX_REDIRECTS} times.")
             }
             Refusal::Network(why) => format!("It could not be downloaded ({why})."),
+            Refusal::NotWritable => {
+                "The folder wingspan runs from cannot be written to.".to_owned()
+            }
+            Refusal::Unfinished => {
+                "An earlier update is not finished (its copy of the version before is still there)."
+                    .to_owned()
+            }
+            Refusal::NotPlaced(why) => {
+                format!("The new version could not be put in place ({why}).")
+            }
+            Refusal::DidNotStart(why) => format!("The new version did not start ({why})."),
         }
+    }
+}
+
+/// What the user is told when an update that was verified could not be
+/// installed: `Update failed: <the refusal's sentence>. Still running
+/// v<running>.`
+pub fn failed_text(refusal: &Refusal, running: &str) -> String {
+    let sentence = refusal.sentence();
+    let sentence = sentence.strip_suffix('.').unwrap_or(&sentence);
+    let mut chars = sentence.chars();
+    let clause: String = match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    format!("Update failed: {clause}. Still running v{running}.")
+}
+
+/// A cap in bytes as the user reads it: `20 MiB`, `4 KiB`, `100 bytes`.
+pub fn size_text(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// What the user is told about a redirect wingspan does not follow: the
+/// host of the address it names, or that it cannot be read (the address
+/// itself is the server's, of any length, and is not shown).
+pub fn redirect_host(location: &str) -> String {
+    match Url::parse(location) {
+        Some(url) => url.host,
+        None => "no readable host".to_owned(),
     }
 }
 
@@ -495,14 +574,17 @@ pub const TRUSTED_KEYS: &[&str] = &[match option_env!("WINGSPAN_TEST_PUBKEY") {
 /// window, and what the tray shows (`Update to vX.Y.Z…`) and runs
 /// (`Check for updates now`, the update itself).
 ///
-/// The work that waits on the network runs on one worker thread, a job at
-/// a time; its news comes back to wingspan's window as [`WM_UPDATE`], and
-/// everything else happens on the window's thread. Nothing here can touch
-/// the core behaviour: a check or a download that fails is logged (and,
-/// when the user asked, said in a notification), and wingspan carries on.
+/// The work that waits on the network or the disk runs on one worker
+/// thread, a job at a time: a check, or an update (the download, the
+/// signature check, then the swap and the hand-over, see `install`). Its
+/// news comes back to wingspan's window as [`WM_UPDATE`], and everything
+/// else (the state, the notifications, the quit once the new version
+/// runs) happens on the window's thread. Nothing here can touch the core
+/// behaviour: a check or an update that fails is logged (and, when the
+/// user asked, said in a notification), and wingspan carries on.
 #[cfg(windows)]
 mod glue {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, PoisonError};
@@ -510,12 +592,12 @@ mod glue {
     use std::time::Duration;
 
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP, WM_CLOSE};
 
     use super::{
         EXE_NAME, MAX_EXE_BYTES, MAX_SIG_BYTES, RELEASES, Refusal, SIG_NAME, TEST_BUILD,
-        TRUSTED_KEYS, VERSION, Version, download_url, latest_from_answer, latest_url, offer,
-        running, verify,
+        TRUSTED_KEYS, VERSION, Version, download_url, failed_text, install, latest_from_answer,
+        latest_url, offer, running, verify,
     };
     use crate::{http, log, settings, tray};
 
@@ -544,8 +626,8 @@ mod glue {
     enum Job {
         /// Ask which release is the latest; `asked`: the user asked.
         Check { asked: bool },
-        /// Download this version and verify it.
-        Fetch(Version),
+        /// Download this version, verify it, and install it.
+        Update(Version),
     }
 
     /// What the worker found.
@@ -554,9 +636,14 @@ mod glue {
             asked: bool,
             latest: Result<Option<Version>, String>,
         },
-        Fetched {
+        /// The download was refused; nothing was installed.
+        Refused { version: Version, refusal: Refusal },
+        /// The verified download was installed and the new version says it
+        /// runs (`Ok`), or it was not, and the version before it is in its
+        /// place, running as before (`Err`).
+        Installed {
             version: Version,
-            verdict: Result<(), Refusal>,
+            result: Result<(), Refusal>,
         },
     }
 
@@ -574,12 +661,15 @@ mod glue {
         /// The last version an automatic check notified about: each one is
         /// notified once.
         notified: Option<Version>,
-        /// A download is under way.
-        fetching: bool,
+        /// An update is under way (from the click until it is refused, has
+        /// failed, or wingspan quits for the new version).
+        updating: bool,
     }
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
+        /// wingspan quits for the new version (see [`hands_over_at_quit`]).
+        static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Starts the worker and the timer of the first automatic check, for
@@ -652,17 +742,24 @@ mod glue {
                 latest: http::get_location(&latest_url(base))
                     .and_then(|answer| latest_from_answer(base, answer.as_deref())),
             },
-            Job::Fetch(version) => News::Fetched {
-                version,
-                verdict: fetch(base, &version),
+            Job::Update(version) => match fetch(base, &version) {
+                Ok(exe) => {
+                    log!("update: verified v{version}");
+                    News::Installed {
+                        version,
+                        result: install(&exe, &version),
+                    }
+                }
+                Err(refusal) => News::Refused { version, refusal },
             },
         }
     }
 
     /// Downloads the signature, then the exe, of `version` into memory and
-    /// verifies them (see `verify`). The version is checked first as well,
-    /// so a version that would be refused is never downloaded.
-    fn fetch(base: &str, version: &Version) -> Result<(), Refusal> {
+    /// verifies them (see `verify`); returns the exe's bytes, exactly those
+    /// verified. The version is checked first as well, so a version that
+    /// would be refused is never downloaded.
+    fn fetch(base: &str, version: &Version) -> Result<Vec<u8>, Refusal> {
         // Never: build.rs checks the version.
         let running = running().ok_or(Refusal::NotNewer)?;
         if version.is_prerelease() {
@@ -674,7 +771,8 @@ mod glue {
         let signature = http::download(&download_url(base, version, SIG_NAME), MAX_SIG_BYTES)?;
         let signature = String::from_utf8(signature).map_err(|_| Refusal::BadSignature)?;
         let exe = http::download(&download_url(base, version, EXE_NAME), MAX_EXE_BYTES)?;
-        verify(&exe, &signature, version, &running, TRUSTED_KEYS)
+        verify(&exe, &signature, version, &running, TRUSTED_KEYS)?;
+        Ok(exe)
     }
 
     /// Hands `job` to the worker; false if there is none.
@@ -717,23 +815,39 @@ mod glue {
         STATE.with_borrow(|s| s.offered)
     }
 
-    /// `Update to vX.Y.Z…`: downloads and verifies the offered version.
+    /// `Update to vX.Y.Z…`: downloads, verifies and installs the offered
+    /// version (`Updating to vX.Y.Z…`).
     pub fn update_now() {
-        let (offered, fetching) = STATE.with_borrow(|s| (s.offered, s.fetching));
+        let (offered, updating) = STATE.with_borrow(|s| (s.offered, s.updating));
         let Some(version) = offered else {
             log!("update: nothing is offered");
             return;
         };
-        if fetching {
-            log!("update: a download is under way; this one is dropped");
+        if updating {
+            log!("update: an update is under way; this one is dropped");
             return;
         }
-        if send(Job::Fetch(version)) {
-            STATE.with_borrow_mut(|s| s.fetching = true);
+        if send(Job::Update(version)) {
+            STATE.with_borrow_mut(|s| s.updating = true);
             log!("update: downloading v{version}");
+            tray::notify(&format!("Updating to v{version}…"));
         } else {
             log!("update: cannot download v{version}: no thread for checks");
         }
+    }
+
+    /// Whether wingspan quits for the new version an update started (see
+    /// [`on_news`]): then the single-instance mutex is let go of as soon as
+    /// every window is home (rule 8), before anything that may be slow, so
+    /// the new version can take it.
+    pub fn hands_over_at_quit() -> bool {
+        HAND_OVER_AT_QUIT.get()
+    }
+
+    /// The new version an update started, once it has its tray icon, says
+    /// so (`wingspan was updated to vX.Y.Z`).
+    pub fn announce_updated() {
+        tray::notify(&format!("wingspan was updated to v{VERSION}"));
     }
 
     /// [`WM_UPDATE`]: handles the worker's news.
@@ -745,7 +859,8 @@ mod glue {
                 .pop_front();
             match news {
                 Some(News::Checked { asked, latest }) => checked(asked, latest),
-                Some(News::Fetched { version, verdict }) => fetched(version, verdict),
+                Some(News::Refused { version, refusal }) => refused(version, &refusal),
+                Some(News::Installed { version, result }) => installed(version, result),
                 None => return,
             }
         }
@@ -756,6 +871,9 @@ mod glue {
     /// user asked for always says what it found.
     fn checked(asked: bool, latest: Result<Option<Version>, String>) {
         let Some(running) = running() else {
+            // Never in a release (build.rs checks the version); a test
+            // build's own version may slip through its laxer check.
+            log!("update: cannot compare: this wingspan's version {VERSION:?} is not X.Y.Z");
             return;
         };
         match latest {
@@ -794,24 +912,47 @@ mod glue {
         }
     }
 
-    /// A download of `version` ended with `verdict`.
-    fn fetched(version: Version, verdict: Result<(), Refusal>) {
-        STATE.with_borrow_mut(|s| s.fetching = false);
-        match verdict {
+    /// The download of `version` was refused: nothing was installed.
+    fn refused(version: Version, refusal: &Refusal) {
+        STATE.with_borrow_mut(|s| s.updating = false);
+        log!(
+            "update: refused v{version} ({}): {}",
+            refusal.code(),
+            refusal.sentence()
+        );
+        tray::notify(&format!(
+            "wingspan v{version} was refused. {} You still have v{VERSION}.",
+            refusal.sentence()
+        ));
+    }
+
+    /// The verified `version` was installed and runs: wingspan quits for
+    /// it as Quit does (rule 8: every tracked window goes home first, see
+    /// `watch::shutdown`), lets go of the single-instance mutex (see
+    /// [`hands_over_at_quit`]) and ends. Or it could not be installed: the
+    /// version before it is in its place, this wingspan runs on, and the
+    /// user is told.
+    fn installed(version: Version, result: Result<(), Refusal>) {
+        match result {
             Ok(()) => {
-                log!("update: verified v{version}");
-                tray::notify(&format!("wingspan v{version} is downloaded and verified."));
+                log!(
+                    "update: v{version} runs; wingspan quits for it, every tracked window going home first (rule 8)"
+                );
+                HAND_OVER_AT_QUIT.set(true);
+                let window = STATE.with_borrow(|s| s.window);
+                // SAFETY: posting to wingspan's own window.
+                if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+                    log!("update: cannot quit for v{version}: {e}");
+                }
             }
             Err(refusal) => {
+                STATE.with_borrow_mut(|s| s.updating = false);
                 log!(
-                    "update: refused v{version} ({}): {}",
+                    "update: v{version} not installed ({}): {}",
                     refusal.code(),
                     refusal.sentence()
                 );
-                tray::notify(&format!(
-                    "wingspan v{version} was refused. {} You still have v{VERSION}.",
-                    refusal.sentence()
-                ));
+                tray::notify(&failed_text(&refusal, VERSION));
             }
         }
     }
@@ -1179,10 +1320,15 @@ mod tests {
             Refusal::UntrustedKey,
             Refusal::UnsupportedSignature,
             Refusal::WrongComment,
-            Refusal::TooLarge,
+            Refusal::TooLarge(MAX_EXE_BYTES),
             Refusal::Truncated,
-            Refusal::Redirect("http://example.com/x".to_owned()),
+            Refusal::Redirect(redirect_host("http://example.com/x?a=b")),
+            Refusal::TooManyRedirects,
             Refusal::Network("timed out".to_owned()),
+            Refusal::NotWritable,
+            Refusal::Unfinished,
+            Refusal::NotPlaced("rename: access denied".to_owned()),
+            Refusal::DidNotStart("it ended with exit code 3".to_owned()),
         ];
         let mut codes: Vec<&str> = all.iter().map(Refusal::code).collect();
         for refusal in &all {
@@ -1198,14 +1344,60 @@ mod tests {
                 .sentence()
                 .contains("timed out")
         );
-        assert!(
-            Refusal::Redirect("http://example.com/x".to_owned())
-                .sentence()
-                .contains("example.com")
-        );
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn too_large_names_the_cap_that_tripped() {
+        assert_eq!(
+            Refusal::TooLarge(MAX_EXE_BYTES).sentence(),
+            "The download is larger than 20 MiB."
+        );
+        assert_eq!(
+            Refusal::TooLarge(MAX_SIG_BYTES).sentence(),
+            "The download is larger than 4 KiB."
+        );
+        assert_eq!(size_text(1536), "1536 bytes");
+        assert_eq!(size_text(3 * 1024), "3 KiB");
+    }
+
+    #[test]
+    fn a_refused_redirect_names_only_the_host() {
+        let long = format!(
+            "https://evil.example.com:8443/{}?token=secret",
+            "x".repeat(5000)
+        );
+        let sentence = Refusal::Redirect(redirect_host(&long)).sentence();
+        assert_eq!(
+            sentence,
+            "The download was sent on to an address wingspan does not trust (evil.example.com)."
+        );
+        assert_eq!(
+            redirect_host("http://localhost:8080/cdn/wingspan.exe"),
+            "localhost"
+        );
+        assert_eq!(redirect_host("not an address at all"), "no readable host");
+        assert_eq!(
+            Refusal::TooManyRedirects.sentence(),
+            "The download was sent on more than 2 times."
+        );
+    }
+
+    #[test]
+    fn a_failed_update_says_so_and_what_still_runs() {
+        assert_eq!(
+            failed_text(
+                &Refusal::DidNotStart("it ended with exit code 3".to_owned()),
+                "0.0.1"
+            ),
+            "Update failed: the new version did not start (it ended with exit code 3). Still running v0.0.1."
+        );
+        assert_eq!(
+            failed_text(&Refusal::NotWritable, "1.2.3"),
+            "Update failed: the folder wingspan runs from cannot be written to. Still running v1.2.3."
+        );
     }
 
     #[test]

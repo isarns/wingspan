@@ -6,7 +6,9 @@
 //! `/releases/latest` answers with, and [`download`] follows at most
 //! `update::MAX_REDIRECTS` by itself, each one checked against
 //! `update::redirect_allowed`. Connecting (with the name lookup) may take
-//! [`CONNECT_TIMEOUT`], a whole call [`TOTAL_TIMEOUT`]. Cookies are off,
+//! [`CONNECT_TIMEOUT`], a whole call [`TOTAL_TIMEOUT`]: that bound is hard,
+//! since the call runs on a thread of its own that its caller stops
+//! waiting for then (see [`within`]). Cookies are off,
 //! nothing is cached, and the only header wingspan adds is its user agent,
 //! `wingspan/<version>`: nothing about the user or the machine is sent.
 //! The system's and the user's proxy settings apply; so do Windows' own
@@ -14,6 +16,8 @@
 //! ever relaxed.
 
 use std::ffi::c_void;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Networking::WinHttp::{
@@ -28,7 +32,9 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
-use crate::update::{MAX_REDIRECTS, Refusal, Url, VERSION, network_error_text, redirect_allowed};
+use crate::update::{
+    MAX_REDIRECTS, Refusal, Url, VERSION, network_error_text, redirect_allowed, redirect_host,
+};
 
 /// How long looking up the server's name, and then connecting to it, may
 /// each take.
@@ -47,12 +53,41 @@ fn is_redirect(status: u32) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// What `call` returns, given its deadline, if it returns by then. It runs
+/// on a thread of its own: WinHTTP's timeouts bound each step of a call,
+/// not the whole of it (a server that sends a byte at a time can stretch a
+/// step), and WinHTTP lets no other thread stop a call it is in. A call
+/// still running at the deadline is left to end by itself (its own
+/// timeouts end it soon after: none is longer than what was left), and
+/// what it returns then is dropped. `None` at the deadline, or if there
+/// is no thread for it.
+fn within<T: Send + 'static>(call: impl FnOnce(Instant) -> T + Send + 'static) -> Option<T> {
+    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    let (sent, received) = mpsc::channel();
+    thread::Builder::new()
+        .name("https".to_owned())
+        .spawn(move || {
+            let _ = sent.send(call(deadline));
+        })
+        .ok()?;
+    received
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
 /// The `Location` of the redirect that `url` answers with (WinHTTP does
 /// not follow it); `None` if it answers 404, as GitHub does for a
-/// repository it does not show. Any other answer is an error. Blocking.
+/// repository it does not show. Any other answer is an error. Blocking,
+/// for [`TOTAL_TIMEOUT`] at most.
 pub fn get_location(url: &str) -> Result<Option<String>, String> {
     let url = Url::parse(url).ok_or_else(|| format!("not an address wingspan fetches: {url:?}"))?;
-    let response = Response::get(&url, Instant::now() + TOTAL_TIMEOUT)?;
+    within(move |deadline| location_of(&url, deadline))
+        .unwrap_or_else(|| Err(network_error_text(12002).unwrap_or("timed out").to_owned()))
+}
+
+/// [`get_location`], until `deadline`.
+fn location_of(url: &Url, deadline: Instant) -> Result<Option<String>, String> {
+    let response = Response::get(url, deadline)?;
     match response.status {
         status if is_redirect(status) => response.location().map(Some),
         404 => Ok(None),
@@ -66,11 +101,19 @@ pub fn get_location(url: &str) -> Result<Option<String>, String> {
 /// A body that is larger, or would be, is [`Refusal::TooLarge`] (as soon
 /// as its `Content-Length` says so, or once that many bytes have come);
 /// one that ends before its `Content-Length` is [`Refusal::Truncated`].
-/// Blocking.
+/// Blocking, for [`TOTAL_TIMEOUT`] at most.
 pub fn download(url: &str, max_bytes: usize) -> Result<Vec<u8>, Refusal> {
     let first = Url::parse(url)
         .ok_or_else(|| Refusal::Network(format!("not an address wingspan fetches: {url:?}")))?;
-    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    within(move |deadline| body_of(first, max_bytes, deadline)).unwrap_or_else(|| {
+        Err(Refusal::Network(
+            network_error_text(12002).unwrap_or("timed out").to_owned(),
+        ))
+    })
+}
+
+/// [`download`], from `first`, until `deadline`.
+fn body_of(first: Url, max_bytes: usize, deadline: Instant) -> Result<Vec<u8>, Refusal> {
     let mut at = first.clone();
     let mut redirects = 0;
     loop {
@@ -80,13 +123,11 @@ pub fn download(url: &str, max_bytes: usize) -> Result<Vec<u8>, Refusal> {
             status if is_redirect(status) => {
                 let location = response.location().map_err(Refusal::Network)?;
                 if redirects == MAX_REDIRECTS {
-                    return Err(Refusal::Redirect(format!(
-                        "{location}, after {MAX_REDIRECTS} redirects"
-                    )));
+                    return Err(Refusal::TooManyRedirects);
                 }
                 at = Url::parse(&location)
                     .filter(|next| redirect_allowed(&first, next))
-                    .ok_or(Refusal::Redirect(location))?;
+                    .ok_or_else(|| Refusal::Redirect(redirect_host(&location)))?;
                 redirects += 1;
             }
             status => return Err(Refusal::Network(format!("HTTP {status}"))),
@@ -149,11 +190,12 @@ struct Response {
 
 impl Response {
     /// Sends `GET` for `url` and waits for the answer's status and headers,
-    /// until `deadline` at most.
+    /// until `deadline` (each step's timeout is at most what is left).
     fn get(url: &Url, deadline: Instant) -> Result<Response, String> {
         let agent = HSTRING::from(format!("wingspan/{VERSION}"));
-        let connect = CONNECT_TIMEOUT.as_millis() as i32;
         let left = left_ms(deadline)?;
+        let connect =
+            i32::try_from(left.min(CONNECT_TIMEOUT.as_millis() as u32)).unwrap_or(i32::MAX);
         let send = i32::try_from(left).unwrap_or(i32::MAX);
         // SAFETY: plain calls on handles made here, which outlive them;
         // every buffer outlives the call it is passed to.
@@ -245,7 +287,7 @@ impl Response {
     fn body(&self, max: usize, deadline: Instant) -> Result<Vec<u8>, Refusal> {
         let declared = query_u64(&self.request, WINHTTP_QUERY_CONTENT_LENGTH);
         if declared.is_some_and(|length| length > max as u64) {
-            return Err(Refusal::TooLarge);
+            return Err(Refusal::TooLarge(max));
         }
         let mut body = Vec::with_capacity(declared.map_or(0, |length| length as usize));
         let mut chunk = vec![0u8; 64 * 1024];
@@ -276,7 +318,7 @@ impl Response {
                 break;
             }
             if body.len() + read > max {
-                return Err(Refusal::TooLarge);
+                return Err(Refusal::TooLarge(max));
             }
             body.extend_from_slice(&chunk[..read]);
         }

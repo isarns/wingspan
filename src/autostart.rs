@@ -49,7 +49,8 @@ pub const LOGIN_ARG: &str = "--login";
 /// What a hand-over passes to the installed copy it starts: that copy goes
 /// on with the log of the one that started it and never hands over again.
 /// It does not wait for the single-instance mutex: the copy that starts it
-/// lets go of it first (see `hand_over`).
+/// lets go of it first (see `hand_over`). An update starts the new version
+/// with it too, followed by `update::UPDATED_ARG`: that copy does wait.
 pub const HANDOVER_ARG: &str = "--handover";
 
 /// The `Run` value for the installed copy at `installed_exe`: the path in
@@ -179,7 +180,8 @@ mod windows_glue {
     use std::fs::{self, File};
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::OnceLock;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -207,8 +209,9 @@ mod windows_glue {
     const FILE_RETRY_FOR: Duration = Duration::from_secs(2);
 
     /// Runs `op` until it works, for at most [`FILE_RETRY_FOR`], trying
-    /// again only when the file is in use or access is denied.
-    fn retrying<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    /// again only when the file is in use or access is denied. (The update
+    /// renames its files with it too: see `update`.)
+    pub(crate) fn retrying<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         let give_up = Instant::now() + FILE_RETRY_FOR;
         loop {
             match op() {
@@ -234,9 +237,25 @@ mod windows_glue {
         installed_under(&local)
     }
 
-    /// The exe this process runs from.
-    pub(super) fn current_exe() -> Result<PathBuf, String> {
+    /// Where this process runs from, once it was renamed while it ran
+    /// (see [`moved_to`]).
+    static MOVED_TO: OnceLock<PathBuf> = OnceLock::new();
+
+    /// The exe this process runs from: the file it was started from, or
+    /// the name startup repair gave that file since (see [`moved_to`]).
+    pub fn current_exe() -> Result<PathBuf, String> {
+        if let Some(moved) = MOVED_TO.get() {
+            return Ok(moved.clone());
+        }
         std::env::current_exe().map_err(|e| format!("which exe runs: {e}"))
+    }
+
+    /// The exe this process runs from was renamed to `path` (an update's
+    /// startup repair put `wingspan.old.exe` back as `wingspan.exe`): from
+    /// now on [`current_exe`] says so. Windows goes on naming the file the
+    /// process was started from, which no longer exists.
+    pub fn moved_to(path: PathBuf) {
+        let _ = MOVED_TO.set(path);
     }
 
     pub(super) fn text(path: &Path) -> String {
@@ -556,13 +575,7 @@ mod windows_glue {
             }
         }
         release();
-        let started = Command::new(&installed)
-            .arg(HANDOVER_ARG)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match started {
+        match start_handover(&installed, &[]) {
             Ok(child) => {
                 log!(
                     "hand-over: started {} (pid {})",
@@ -576,6 +589,20 @@ mod windows_glue {
                 false
             }
         }
+    }
+
+    /// Starts the wingspan at `exe` to take over from this one: with
+    /// [`HANDOVER_ARG`], then `extra`, and none of this process's console
+    /// handles. The copy a hand-over starts and the new version an update
+    /// starts (see `update`) are both started so.
+    pub fn start_handover(exe: &Path, extra: &[&str]) -> io::Result<Child> {
+        Command::new(exe)
+            .arg(HANDOVER_ARG)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
     }
 
     /// wingspan's window gets the first-run question's answer
