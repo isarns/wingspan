@@ -1,7 +1,7 @@
 //! Waiting, the desktops, the app's log, and the checks scenarios share.
 
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -56,32 +56,57 @@ pub fn poll_interval() -> Duration {
     Duration::from_millis(POLL_MS.load(Ordering::Relaxed))
 }
 
-/// Polls `cond` until it holds (true) or `timeout` passes (false).
+/// `--patience`: how many times longer the driver waits for something to
+/// happen than its timeouts say (1: as they say).
+static PATIENCE: AtomicU32 = AtomicU32::new(1);
+
+/// Sets `--patience` (at least 1).
+pub fn set_patience(factor: u32) {
+    PATIENCE.store(factor.max(1), Ordering::Relaxed);
+}
+
+/// How long the driver waits for something to happen whose timeout is
+/// `timeout`: `timeout` times `--patience`. Every wait for an outcome (an
+/// end state, a window appearing, a ready line) goes through here; how
+/// long something must keep holding ([`holds`]) and the clock windows of
+/// the timing set-ups do not: they are what is being checked.
+pub fn patient(timeout: Duration) -> Duration {
+    timeout.saturating_mul(PATIENCE.load(Ordering::Relaxed))
+}
+
+/// Polls `cond` until it holds (true) or `timeout` (made [`patient`])
+/// passes (false). The last look starts after the deadline, so a driver
+/// thread that was not run for a while in the middle of a look never
+/// fails a condition that held by then.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + timeout;
+    let end = Instant::now() + patient(timeout);
     loop {
+        let late = Instant::now() >= end;
         if cond() {
             return true;
         }
-        if Instant::now() >= end {
+        if late {
             return false;
         }
         thread::sleep(poll_interval());
     }
 }
 
-/// Polls `check` until it passes or `timeout` passes; then the error is
-/// its last complaint.
+/// Polls `check` until it passes or `timeout` (made [`patient`]) passes;
+/// then the error is its last complaint. As in [`wait_until`], the last
+/// look starts after the deadline.
 pub fn wait_for<T>(
     timeout: Duration,
     mut check: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
-    let end = Instant::now() + timeout;
+    let waited = patient(timeout);
+    let end = Instant::now() + waited;
     loop {
+        let late = Instant::now() >= end;
         match check() {
             Ok(value) => return Ok(value),
-            Err(e) if Instant::now() >= end => {
-                return Err(format!("{e} (still, after {timeout:?})"));
+            Err(e) if late => {
+                return Err(format!("{e} (still, after {waited:?})"));
             }
             Err(_) => thread::sleep(poll_interval()),
         }
@@ -142,9 +167,10 @@ pub fn log_goes_quiet() -> Result<Duration, String> {
         } else if last_new.elapsed() >= LOG_QUIET {
             return Ok(started.elapsed());
         }
-        if started.elapsed() >= LOG_QUIET_TIMEOUT {
+        if started.elapsed() >= patient(LOG_QUIET_TIMEOUT) {
             return Err(format!(
-                "wingspan's log still got new lines after {LOG_QUIET_TIMEOUT:?} (the last {} ms ago)",
+                "wingspan's log still got new lines after {:?} (the last {} ms ago)",
+                patient(LOG_QUIET_TIMEOUT),
                 last_new.elapsed().as_millis()
             ));
         }
@@ -270,7 +296,7 @@ pub fn reset() -> Leftovers {
         let pid = window_pid(window);
         // SAFETY: posting to a window; a stale handle just fails.
         let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        end_process(pid, TIMEOUT);
+        end_process(pid, patient(TIMEOUT));
     }
     let run_value = wingspan::autostart::registered();
     if run_value.is_some() {
@@ -365,7 +391,7 @@ impl ForegroundLog {
             // SAFETY: the hook this thread set.
             let _ = unsafe { UnhookWinEvent(hook) };
         });
-        match received.recv_timeout(TIMEOUT) {
+        match received.recv_timeout(patient(TIMEOUT)) {
             Ok((thread, true)) => ForegroundLog {
                 thread,
                 pump: Some(pump),

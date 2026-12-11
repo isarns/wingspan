@@ -183,7 +183,8 @@ fn draws_nothing(overlay: HWND, id: &str, since: usize) -> bool {
 const LOOK_EVERY: Duration = Duration::from_millis(1);
 
 /// Polls `cond` every [`LOOK_EVERY`] until it holds (true) or `timeout`
-/// passes (false): for something that lasts only a few compositor frames.
+/// (made [`patient`]) passes (false): for something that lasts only a few
+/// compositor frames.
 /// It sleeps between looks instead of spinning: the guest has four
 /// processors, and a driver spinning on one of them (re-reading the whole
 /// log every turn, in [`overlay_gone_after_kill`]) takes time from
@@ -191,7 +192,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(1);
 /// millisecond loses nothing: the Mac sees the guest at about 30 frames a
 /// second, and Rust's sleep uses a high-resolution timer on Windows.
 fn look_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + timeout;
+    let end = Instant::now() + patient(timeout);
     while Instant::now() < end {
         if cond() {
             return true;
@@ -265,7 +266,7 @@ impl WindowEvents {
                 let _ = unsafe { UnhookWinEvent(hook) };
             }
         });
-        match received.recv_timeout(TIMEOUT) {
+        match received.recv_timeout(patient(TIMEOUT)) {
             Ok((thread, true)) => WindowEvents {
                 thread,
                 pump: Some(pump),

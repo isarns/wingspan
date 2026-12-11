@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
-//!         [--animation off|slide|mac] [--fresh-explorer] [--poll-ms <ms>]
-//!         [--pause-in-task-view <secs>] [--list]
+//!         [--animation off|slide|mac] [--fresh-explorer] [--patience <n>]
+//!         [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
 //! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
 //! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
 //! e2e.exe --attach maximize | answer-yes | start-at-login
@@ -24,10 +24,14 @@
 //! so each starts on a calm Explorer: in the test VM, which has no GPU,
 //! a shown overlay leaves Explorer burning CPU on every later desktop
 //! change until it restarts (M4 Task 1, F6; not seen on a real PC). Off
-//! by default; each restart costs about half a minute. Run with no
-//! arguments at all, as
-//! a plain `cargo test` does, it runs nothing and exits 0; any other run
-//! without a usable `--app` is an error (exit 1).
+//! by default; each restart costs about half a minute. `--patience <n>`
+//! (a whole number, at least 1, default 1) makes every wait for an
+//! outcome (an end state, a window appearing, a ready line) `n` times as
+//! long, for a guest too starved to keep to the usual timeouts; how long
+//! something must keep holding, and the clock windows of the timing
+//! set-ups, stay as they are (see `checks::patient`). Run with no
+//! arguments at all, as a plain `cargo test` does, it runs nothing and
+//! exits 0; any other run without a usable `--app` is an error (exit 1).
 //!
 //! Every wingspan the driver starts gets fresh private folders through
 //! `APPDATA`, `LOCALAPPDATA` and `TEMP` (and `TMP`), under
@@ -157,7 +161,7 @@ mod driver {
     use crate::scenarios_tray::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -413,6 +417,8 @@ mod driver {
         animation: Option<Animation>,
         /// `--fresh-explorer`: restart Explorer before every scenario.
         fresh_explorer: bool,
+        /// `--patience`: how many times longer to wait for outcomes.
+        patience: Option<u32>,
         /// `--hold-menu`, `--hover-icon` or `--show-exe`.
         show: Option<(Show, Duration)>,
         /// `--submenu`, with `--hold-menu`.
@@ -532,6 +538,17 @@ mod driver {
                         }
                     });
                 }
+                "--patience" => {
+                    let n = value(&mut args, "--patience", "a factor")?;
+                    match n.parse() {
+                        Ok(n) if n > 0 => options.patience = Some(n),
+                        _ => {
+                            return Err(format!(
+                                "--patience needs a whole number above 0, not {n:?}"
+                            ));
+                        }
+                    }
+                }
                 "--poll-ms" => {
                     let ms = value(&mut args, "--poll-ms", "milliseconds")?;
                     match ms.parse() {
@@ -578,6 +595,9 @@ mod driver {
             if let Some(poll) = options.poll {
                 set_poll_interval(poll);
             }
+            if let Some(patience) = options.patience {
+                set_patience(patience);
+            }
             // No reset: the wingspan, the user's folders and the `Run`
             // value are the real ones.
             return match guarded(|| attach(action)) {
@@ -598,6 +618,7 @@ mod driver {
                 || options.poll.is_some()
                 || options.animation.is_some()
                 || options.fresh_explorer
+                || options.patience.is_some()
                 || options.show.is_some()
             {
                 println!("e2e: no --app given");
@@ -624,6 +645,10 @@ mod driver {
         record_panics();
         if let Some(poll) = options.poll {
             set_poll_interval(poll);
+        }
+        if let Some(patience) = options.patience {
+            set_patience(patience);
+            println!("e2e: patience {patience}: waits for outcomes are {patience} times as long");
         }
         if let Some(animation) = options.animation {
             *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner) = animation;
@@ -1241,12 +1266,14 @@ mod driver {
         /// stands for that copy. Returns the log's `hand-over:` lines.
         pub fn follow_handover(&mut self) -> Result<Vec<String>, String> {
             let old = self.child.id();
-            let status = wait_for_exit(&mut self.child, HANDOVER_TIMEOUT).ok_or_else(|| {
-                format!(
-                    "the wingspan started still runs {HANDOVER_TIMEOUT:?} later: no hand-over; log: {:?}",
-                    log_lines()
-                )
-            })?;
+            let status =
+                wait_for_exit(&mut self.child, patient(HANDOVER_TIMEOUT)).ok_or_else(|| {
+                    format!(
+                        "the wingspan started still runs {:?} later: no hand-over; log: {:?}",
+                        patient(HANDOVER_TIMEOUT),
+                        log_lines()
+                    )
+                })?;
             ensure!(
                 status.code() == Some(0),
                 "the wingspan that handed over ended with {status}; log: {:?}",
@@ -1378,7 +1405,7 @@ mod driver {
             // SAFETY: posting to a window that exists.
             unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) }
                 .unwrap_or_else(|e| panic!("quit: post WM_CLOSE: {e}"));
-            let ended = self.ended_within(TIMEOUT);
+            let ended = self.ended_within(patient(TIMEOUT));
             let took = asked.elapsed();
             if !ended {
                 panic!("quit: still running {took:?} after WM_CLOSE");
@@ -1400,7 +1427,7 @@ mod driver {
             if !killed.success() {
                 panic!("taskkill /f /pid {pid}: {killed}");
             }
-            if !self.ended_within(TIMEOUT) {
+            if !self.ended_within(patient(TIMEOUT)) {
                 panic!("still running {TIMEOUT:?} after taskkill /f");
             }
         }
@@ -1413,7 +1440,7 @@ mod driver {
             if let Err(e) = self.child.kill() {
                 panic!("terminate wingspan: {e}");
             }
-            if !self.ended_within(TIMEOUT) {
+            if !self.ended_within(patient(TIMEOUT)) {
                 panic!("still running {TIMEOUT:?} after TerminateProcess");
             }
         }
