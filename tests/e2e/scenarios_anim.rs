@@ -675,6 +675,41 @@ fn no_enter_after_closed_abort(id: &str, since: usize) -> Result<bool, String> {
     Ok(true)
 }
 
+/// An enter of the window logged as `id` that wingspan ended because the
+/// window closed while it grew on its own desktop (`anim: abort …
+/// stage=EnterMoved: the window closed or hid`, from log line `since` on)
+/// is undone without a switch, as the instant path ends open, maximize,
+/// close: no `switch to=` line follows the abort (the user never sees the
+/// empty own desktop), and the enter is logged as failed. Returns whether
+/// such an abort came.
+fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, String> {
+    let lines = log_lines().split_off(since.min(log_lines().len()));
+    let abort = format!("anim: abort {id} ");
+    let Some(at) = lines.iter().position(|l| {
+        l.starts_with(&abort)
+            && field(l, "stage") == Some("EnterMoved")
+            && l.contains("the window closed or hid")
+    }) else {
+        return Ok(false);
+    };
+    let after = &lines[at..];
+    let switches: Vec<&String> = after
+        .iter()
+        .filter(|l| l.starts_with("switch to="))
+        .collect();
+    ensure!(
+        switches.is_empty(),
+        "closed during the grow, yet wingspan switched desktops: {switches:?}"
+    );
+    ensure!(
+        after
+            .iter()
+            .any(|l| l.starts_with(&format!("enter failed {id} "))),
+        "closed during the grow, but no `enter failed` line: {after:?}"
+    );
+    Ok(true)
+}
+
 /// Waits until the log has `anim: shown` for the window logged as `id`
 /// from log line `since` on (looking every [`LOOK_EVERY`]); whether it
 /// came.
@@ -1386,15 +1421,19 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
 /// a step (the move, the switch), when that step finds the window gone
 /// and undoes the enter (`released/Ended`). An enter aborted before
 /// anything was done for it (the overlay not up yet) is dropped, not
-/// carried out on the dead window (see [`no_enter_after_closed_abort`]).
+/// carried out on the dead window (see [`no_enter_after_closed_abort`]);
+/// one aborted during the grow, once the window was on its own desktop,
+/// is undone without a switch (see [`no_switch_after_moved_close_abort`]).
 /// At least one close must land while the animation is under way (the
-/// guest's timing may let some come after it).
+/// guest's timing may let some come after it). The stage each abort came
+/// in is noted.
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
     let mut outcomes = Vec::new();
     let mut cut = 0;
+    let mut during_grow = 0;
     for delay in [0, 25, 50, 100, 200, 300] {
         let mut w = TestWindow::open(&format!("e2e close during animation {delay}"));
         let id = log_id(&w);
@@ -1415,11 +1454,34 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
         }
         let dropped = no_enter_after_closed_abort(&id, since)
             .map_err(|e| format!("closed {delay} ms after: {e}"))?;
-        let how: Vec<String> = all.iter().map(Told::outcome).collect();
+        let undone = no_switch_after_moved_close_abort(&id, since)
+            .map_err(|e| format!("closed {delay} ms after: {e}"))?;
+        if undone {
+            during_grow += 1;
+        }
+        let how: Vec<String> = all
+            .iter()
+            .map(
+                |t| match t.abort.as_deref().and_then(|l| field(l, "stage")) {
+                    Some(stage) => format!("{} at {stage}", t.outcome()),
+                    None => t.outcome(),
+                },
+            )
+            .collect();
         let dropped = if dropped { ", enter dropped" } else { "" };
-        outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}{dropped}"));
+        let undone = if undone {
+            ", undone without a switch"
+        } else {
+            ""
+        };
+        outcomes.push(format!(
+            "{delay} ms (shown seen {seen}): {how:?}{dropped}{undone}"
+        ));
     }
     note(outcomes.join("; "));
+    note(format!(
+        "closed during the grow, on its own desktop: {during_grow} of 6"
+    ));
     ensure!(
         cut > 0,
         "no close landed while an animation was under way: {:?}",
