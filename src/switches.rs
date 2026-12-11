@@ -1,8 +1,8 @@
 //! How wingspan switches desktops with Windows' own slide (PRD section 5,
 //! "Windows slide, how": `animation = slide`): which way the target lies
 //! and the plan for the keys pressed for the user. Also the late reorder's
-//! delay, and which changes of the current desktop wingspan asked for
-//! ([`claim`]). Pure, no Windows imports.
+//! delay, and when to look for changes of the current desktop wingspan
+//! did not make ([`OnScreen`]). Pure, no Windows imports.
 
 use std::time::{Duration, Instant};
 
@@ -178,26 +178,74 @@ pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, 
     keys
 }
 
-/// How long a switch wingspan asked for may wait for Windows to report
-/// the change of the current desktop (see [`claim`]). Windows reports it
-/// within milliseconds; the test VM, starved, has been seen to stall for
-/// up to ten seconds.
-pub const ASKED_FOR: Duration = Duration::from_secs(10);
+/// How long after an enter wingspan watches for changes of the current
+/// desktop it did not make (see [`OnScreen`]). On the owner's PC the jumps
+/// back to the first desktop came 0.1 to 3 s after an enter.
+pub const WATCH_AFTER_ENTER: Duration = Duration::from_secs(5);
 
-/// Whether a change of the current desktop to `to`, reported at `now`, is
-/// one wingspan asked for: `asked` holds the desktops wingspan switched to,
-/// each with when it asked, and loses the one that matches. Asks older
-/// than [`ASKED_FOR`] are dropped first: such a switch was never reported
-/// (it failed, or the desktop was on screen already), and must not pass a
-/// later change for wingspan's.
-pub fn claim<T: PartialEq>(asked: &mut Vec<(T, Instant)>, to: &T, now: Instant) -> bool {
-    asked.retain(|(_, at)| now.saturating_duration_since(*at) < ASKED_FOR);
-    match asked.iter().position(|(desktop, _)| desktop == to) {
-        Some(at) => {
-            asked.remove(at);
-            true
+/// How many times at most wingspan reads the current desktop during one
+/// watch after an enter (see [`OnScreen`]): the cost stays bounded even if
+/// the moments it looks at come thick and fast. A desktop switch cloaks or
+/// uncloaks every window of both desktops, each a moment to look at, so a
+/// jump away and back on a busy desktop takes a few dozen; each read is
+/// one short call into Explorer.
+pub const LOOKS_PER_WATCH: u32 = 100;
+
+/// What wingspan knows of the desktop on screen, to log the changes it
+/// did not make (by Windows, or by the user): the desktop it last put on
+/// screen itself or last read there, and the watch after the last enter.
+/// It never reads on its own: the caller asks at moments it handles anyway
+/// ([`OnScreen::look`]), then hands it what it read ([`OnScreen::read`]).
+#[derive(Debug, Clone, Copy)]
+pub struct OnScreen<T> {
+    known: Option<T>,
+    /// When the watch after the last enter began.
+    since: Option<Instant>,
+    /// Reads during that watch.
+    looks: u32,
+}
+
+impl<T> Default for OnScreen<T> {
+    fn default() -> Self {
+        OnScreen {
+            known: None,
+            since: None,
+            looks: 0,
         }
-        None => false,
+    }
+}
+
+impl<T: Copy + PartialEq> OnScreen<T> {
+    /// wingspan put `desktop` on screen itself (its own switch).
+    pub fn put(&mut self, desktop: T) {
+        self.known = Some(desktop);
+    }
+
+    /// An enter is over, `now`: the watch begins again, for
+    /// [`WATCH_AFTER_ENTER`] and [`LOOKS_PER_WATCH`] reads.
+    pub fn watch(&mut self, now: Instant) {
+        self.since = Some(now);
+        self.looks = 0;
+    }
+
+    /// Whether to read the current desktop `now`: within the watch after
+    /// the last enter and its reads (this one is counted). Returns how long
+    /// after the enter it is.
+    pub fn look(&mut self, now: Instant) -> Option<Duration> {
+        let after = now.saturating_duration_since(self.since?);
+        if after >= WATCH_AFTER_ENTER || self.looks >= LOOKS_PER_WATCH {
+            return None;
+        }
+        self.looks += 1;
+        Some(after)
+    }
+
+    /// The desktop read on screen: `(from, to)` if it is not the one
+    /// wingspan knew, a change it did not make. It is known from here on,
+    /// so the same change is told once, and a change back is told again.
+    pub fn read(&mut self, current: T) -> Option<(T, T)> {
+        let before = self.known.replace(current)?;
+        (before != current).then_some((before, current))
     }
 }
 
@@ -213,47 +261,51 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_wingspan_asked_for_is_claimed_once() {
+    fn nothing_is_read_outside_the_watch_after_an_enter() {
         let start = Instant::now();
-        let mut asked = vec![("own", start)];
-        let soon = start + Duration::from_millis(5);
-        assert!(claim(&mut asked, &"own", soon));
-        assert!(asked.is_empty());
-        // Windows switching there again by itself is not wingspan's.
-        assert!(!claim(&mut asked, &"own", soon));
+        let mut seen = OnScreen::<&str>::default();
+        assert_eq!(seen.look(start), None, "no enter yet");
+        seen.watch(start);
+        let soon = start + Duration::from_millis(100);
+        assert_eq!(seen.look(soon), Some(Duration::from_millis(100)));
+        let last = start + WATCH_AFTER_ENTER - Duration::from_millis(1);
+        assert!(seen.look(last).is_some());
+        assert_eq!(seen.look(start + WATCH_AFTER_ENTER), None, "watch over");
+        // The next enter watches again.
+        let later = start + Duration::from_secs(60);
+        seen.watch(later);
+        assert!(seen.look(later + Duration::from_secs(1)).is_some());
     }
 
     #[test]
-    fn a_change_to_another_desktop_is_not_wingspans() {
+    fn a_watch_reads_at_most_so_often() {
         let start = Instant::now();
-        let mut asked = vec![("own", start)];
-        let soon = start + Duration::from_millis(5);
-        assert!(!claim(&mut asked, &"home", soon));
-        // The ask still waits for its own change.
-        assert!(claim(&mut asked, &"own", soon));
+        let mut seen = OnScreen::<&str>::default();
+        seen.watch(start);
+        for _ in 0..LOOKS_PER_WATCH {
+            assert!(seen.look(start).is_some());
+        }
+        assert_eq!(seen.look(start), None);
+        // A new enter gives a new allowance.
+        seen.watch(start);
+        assert!(seen.look(start).is_some());
     }
 
     #[test]
-    fn every_ask_claims_one_change_in_any_order() {
-        let start = Instant::now();
-        let mut asked = vec![("own", start), ("home", start), ("own", start)];
-        let soon = start + Duration::from_millis(5);
-        assert!(claim(&mut asked, &"home", soon));
-        assert!(claim(&mut asked, &"own", soon));
-        assert!(claim(&mut asked, &"own", soon));
-        assert!(!claim(&mut asked, &"own", soon));
-    }
-
-    #[test]
-    fn an_ask_never_reported_does_not_claim_a_later_change() {
-        let start = Instant::now();
-        let mut asked = vec![("home", start)];
-        assert!(!claim(&mut asked, &"home", start + ASKED_FOR));
-        assert!(asked.is_empty(), "the stale ask is dropped");
-        // Just within the bound it still counts.
-        let mut asked = vec![("home", start)];
-        let within = start + ASKED_FOR - Duration::from_millis(1);
-        assert!(claim(&mut asked, &"home", within));
+    fn wingspans_own_switch_is_not_told_another_is_once() {
+        let mut seen = OnScreen::default();
+        // Nothing known yet: the first read only learns.
+        assert_eq!(seen.read("home"), None);
+        seen.put("own");
+        assert_eq!(seen.read("own"), None, "wingspan's own switch");
+        // Windows (or the user) goes home: told once.
+        assert_eq!(seen.read("home"), Some(("own", "home")));
+        assert_eq!(seen.read("home"), None);
+        // And back: told again.
+        assert_eq!(seen.read("own"), Some(("home", "own")));
+        // wingspan's own leave home is not told.
+        seen.put("home");
+        assert_eq!(seen.read("home"), None);
     }
 
     #[test]
