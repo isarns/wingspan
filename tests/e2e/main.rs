@@ -267,6 +267,7 @@ mod driver {
             "late_reorder_leaves_placed_desktops_alone",
             late_reorder_leaves_placed_desktops_alone,
         ),
+        ("unasked_switch_is_logged", unasked_switch_is_logged),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (

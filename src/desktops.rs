@@ -1,11 +1,13 @@
 //! Virtual-desktop steps on top of `winvd`: give a window its own desktop
-//! next to home, and take it away again.
+//! next to home, and take it away again. Also the log of the changes of
+//! the current desktop that wingspan did not make ([`watch_changes`]).
 //!
 //! Desktops are always named by GUID: indexes shift whenever a desktop is
 //! created, moved or removed. Every `winvd` call is a blocking call into
 //! Explorer on the calling thread.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -342,13 +344,125 @@ fn arrives(desktop: GUID, timeout: Duration) -> bool {
     }
 }
 
+/// The switches wingspan asked Windows for whose change of the current
+/// desktop has not been reported yet, each with when it was asked for (see
+/// [`watch_changes`]).
+static ASKED: Mutex<Vec<(GUID, Instant)>> = Mutex::new(Vec::new());
+
+/// Whether changes of the current desktop that wingspan did not make are
+/// logged (see [`watch_changes`]). Held while one is logged, so none is
+/// logged once [`stop_watching`] has returned (a quit's last line stays
+/// `quit`).
+static WATCHING: Mutex<bool> = Mutex::new(false);
+
+/// winvd's desktop-change listener was started (once per process).
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Logs every change of the current desktop that wingspan did not ask
+/// for (Windows' own, or the user's), from now until [`stop_watching`]:
+/// `desktop changed to=<desktop> at=<place> name=<name> from=<desktop>
+/// us=<µs>: not by wingspan`, the place counted from 1 (a desktop with no
+/// name shows as "Desktop <place>"), `us` when the change was reported.
+/// wingspan's own switches ([`switch_to`]) are claimed by the change they
+/// cause (see [`switches::claim`]) and say nothing.
+///
+/// winvd's desktop-change events: Explorer calls the listener of winvd's
+/// thread (which registers it again after Explorer restarts), and a thread
+/// of wingspan's takes the events off the channel and logs them. Both
+/// threads live until wingspan exits; neither is ever waited for. Started
+/// once; a later call only takes up the logging again.
+pub fn watch_changes() {
+    *lock(&WATCHING) = true;
+    if LISTENING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (sender, events) = mpsc::channel::<winvd::DesktopEvent>();
+    let listener = match winvd::listen_desktop_events(sender) {
+        Ok(listener) => listener,
+        Err(e) => {
+            log!("desktop changes not watched: {e:?}");
+            return;
+        }
+    };
+    let spawned = thread::Builder::new()
+        .name("desktop changes".to_owned())
+        .spawn(move || {
+            // Kept as long as this thread runs, which is until wingspan
+            // exits: dropping it would wait for winvd's thread.
+            let _listener = listener;
+            for event in events {
+                if let winvd::DesktopEvent::DesktopChanged { new, old } = event {
+                    changed(&new, &old);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log!("desktop changes not watched: no thread: {e}");
+    }
+}
+
+/// Stops logging changes of the current desktop: none is logged once this
+/// has returned.
+pub fn stop_watching() {
+    *lock(&WATCHING) = false;
+}
+
+/// Windows reported that the current desktop changed from `old` to `new`:
+/// logged unless wingspan asked for it (see [`watch_changes`]).
+fn changed(new: &winvd::Desktop, old: &winvd::Desktop) {
+    let us = log::micros();
+    let Ok(to) = new.get_id() else {
+        return;
+    };
+    if switches::claim(&mut lock(&ASKED), &to, Instant::now()) {
+        return;
+    }
+    let from = old
+        .get_id()
+        .map_or_else(|_| "?".to_owned(), |id| format!("{id:?}"));
+    let at = new
+        .get_index()
+        .map_or_else(|_| "?".to_owned(), |i| (i + 1).to_string());
+    let name = new.get_name().unwrap_or_default();
+    let name = name.trim_end_matches(decide::MARKER);
+    // Held while the line is written (see `WATCHING`).
+    let watching = lock(&WATCHING);
+    if *watching {
+        log!(
+            "desktop changed to={to:?} at={at} name={name:?} from={from} us={us}: not by wingspan"
+        );
+    }
+}
+
+/// wingspan is about to switch to `desktop`: the change of the current
+/// desktop it causes is wingspan's (see [`watch_changes`]).
+fn ask(desktop: GUID) {
+    let mut asked = lock(&ASKED);
+    asked.retain(|(_, at)| at.elapsed() < switches::ASKED_FOR);
+    asked.push((desktop, Instant::now()));
+}
+
+/// wingspan's switch to `desktop` failed: no change comes of it.
+fn unask(desktop: GUID) {
+    let mut asked = lock(&ASKED);
+    if let Some(at) = asked.iter().rposition(|(d, _)| *d == desktop) {
+        asked.remove(at);
+    }
+}
+
 /// Makes `desktop` the one on screen: with Windows' own slide if `slide`
 /// and it is right next to the current one (see [`slide_to`]), otherwise,
 /// or if the slide does not arrive in time, instantly. Logs which way it
-/// went and how long it took.
+/// went and how long it took. The change it causes is wingspan's: it is
+/// not logged as one wingspan did not make (see [`watch_changes`]).
 pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), StepError> {
     let started = Instant::now();
     let mut why_not = String::new();
+    ask(desktop);
     if slide {
         match slide_to(desktop) {
             Ok(()) => {
@@ -362,6 +476,9 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), StepError> {
         }
     }
     let switched = step("switch", winvd::switch_desktop(desktop));
+    if switched.is_err() {
+        unask(desktop);
+    }
     // Nothing that follows a switch (the focus, removing the own desktop)
     // starts before Windows reports it, or a bounded while has passed: it
     // closes the race of removing a desktop Windows is still switching

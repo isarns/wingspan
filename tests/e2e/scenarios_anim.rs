@@ -456,7 +456,8 @@ fn told(lines: &[String], id: &str) -> Vec<Told> {
 }
 
 /// A count of how `all` ended, and the times they took, for a note:
-/// `N animations: D done, G gave up, A aborted; enter ms […], up_ms […]`.
+/// `N animations: D done, G gave up, A aborted; enter ms […], up_ms […];
+/// move_ms […]; composed/refreshes […]`.
 fn tally(all: &[Told]) -> String {
     let count = |f: fn(&Told) -> bool| all.iter().filter(|t| f(t)).count();
     let totals: Vec<String> = all
@@ -469,14 +470,26 @@ fn tally(all: &[Told]) -> String {
         .filter_map(|t| t.up_ms())
         .map(|ms| ms.to_string())
         .collect();
+    let of_end = |name: &str| -> Vec<String> {
+        all.iter()
+            .filter_map(|t| field(t.end.as_deref()?, name).map(str::to_owned))
+            .collect()
+    };
+    let composed: Vec<String> = of_end("composed")
+        .iter()
+        .zip(of_end("refreshes"))
+        .map(|(c, r)| format!("{c}/{r}"))
+        .collect();
     format!(
-        "{} animations: {} done, {} gave up, {} aborted; enter ms (maximize to the grow's end) [{}]; overlay up_ms [{}]",
+        "{} animations: {} done, {} gave up, {} aborted; enter ms (maximize to the grow's end) [{}]; overlay up_ms [{}]; move_ms [{}]; composed/refreshes [{}]",
         all.len(),
         count(Told::done),
         count(Told::gave_up),
         count(Told::aborted),
         totals.join(","),
-        ups.join(",")
+        ups.join(","),
+        of_end("move_ms").join(","),
+        composed.join(",")
     )
 }
 
@@ -529,6 +542,12 @@ fn ran_its_course(
         ensure!(
             field(end, "monotonic") == Some("true") && field(end, "reached") == Some("true"),
             "the grow did not go one way to the maximized frame: {end}"
+        );
+        ensure!(
+            field(end, "move_ms").is_some_and(|v| v.parse::<u64>().is_ok())
+                && field(end, "composed").is_some()
+                && field(end, "refreshes").is_some(),
+            "the grow's last line does not say how long the move took and what DWM composed (`move_ms=`, `composed=`, `refreshes=`): {end}"
         );
     }
     let at = |line: &Option<String>| {

@@ -1,9 +1,10 @@
 //! How wingspan switches desktops with Windows' own slide (PRD section 5,
 //! "Windows slide, how": `animation = slide`): which way the target lies
 //! and the plan for the keys pressed for the user. Also the late reorder's
-//! delay. Pure, no Windows imports.
+//! delay, and which changes of the current desktop wingspan asked for
+//! ([`claim`]). Pure, no Windows imports.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long after the last enter the late reorder moves the new own
 /// desktops right of home. Windows always creates a desktop at the end of
@@ -177,6 +178,29 @@ pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, 
     keys
 }
 
+/// How long a switch wingspan asked for may wait for Windows to report
+/// the change of the current desktop (see [`claim`]). Windows reports it
+/// within milliseconds; the test VM, starved, has been seen to stall for
+/// up to ten seconds.
+pub const ASKED_FOR: Duration = Duration::from_secs(10);
+
+/// Whether a change of the current desktop to `to`, reported at `now`, is
+/// one wingspan asked for: `asked` holds the desktops wingspan switched to,
+/// each with when it asked, and loses the one that matches. Asks older
+/// than [`ASKED_FOR`] are dropped first: such a switch was never reported
+/// (it failed, or the desktop was on screen already), and must not pass a
+/// later change for wingspan's.
+pub fn claim<T: PartialEq>(asked: &mut Vec<(T, Instant)>, to: &T, now: Instant) -> bool {
+    asked.retain(|(_, at)| now.saturating_duration_since(*at) < ASKED_FOR);
+    match asked.iter().position(|(desktop, _)| desktop == to) {
+        Some(at) => {
+            asked.remove(at);
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +210,50 @@ mod tests {
     #[test]
     fn the_late_reorder_waits_a_second() {
         assert_eq!(REORDER_DELAY, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_switch_wingspan_asked_for_is_claimed_once() {
+        let start = Instant::now();
+        let mut asked = vec![("own", start)];
+        let soon = start + Duration::from_millis(5);
+        assert!(claim(&mut asked, &"own", soon));
+        assert!(asked.is_empty());
+        // Windows switching there again by itself is not wingspan's.
+        assert!(!claim(&mut asked, &"own", soon));
+    }
+
+    #[test]
+    fn a_change_to_another_desktop_is_not_wingspans() {
+        let start = Instant::now();
+        let mut asked = vec![("own", start)];
+        let soon = start + Duration::from_millis(5);
+        assert!(!claim(&mut asked, &"home", soon));
+        // The ask still waits for its own change.
+        assert!(claim(&mut asked, &"own", soon));
+    }
+
+    #[test]
+    fn every_ask_claims_one_change_in_any_order() {
+        let start = Instant::now();
+        let mut asked = vec![("own", start), ("home", start), ("own", start)];
+        let soon = start + Duration::from_millis(5);
+        assert!(claim(&mut asked, &"home", soon));
+        assert!(claim(&mut asked, &"own", soon));
+        assert!(claim(&mut asked, &"own", soon));
+        assert!(!claim(&mut asked, &"own", soon));
+    }
+
+    #[test]
+    fn an_ask_never_reported_does_not_claim_a_later_change() {
+        let start = Instant::now();
+        let mut asked = vec![("home", start)];
+        assert!(!claim(&mut asked, &"home", start + ASKED_FOR));
+        assert!(asked.is_empty(), "the stale ask is dropped");
+        // Just within the bound it still counts.
+        let mut asked = vec![("home", start)];
+        let within = start + ASKED_FOR - Duration::from_millis(1);
+        assert!(claim(&mut asked, &"home", within));
     }
 
     #[test]

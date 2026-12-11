@@ -32,10 +32,12 @@
 //!
 //! The thread logs `anim: shown` when an animation is on screen and one
 //! line when it ends: `anim: enter done` with what it drew (frames, times,
-//! whether every edge went one way, see [`motion::monotonic`]),
-//! `anim: leave done`, or `… cut` when it was taken down early. Every
-//! line carries `us=`, the time in µs since wingspan started (see
-//! [`log::micros`]).
+//! how long the engine's create, name and move took, `move_ms`, the frames
+//! DWM composed over the grow against the display's refreshes, `composed`
+//! and `refreshes`, whether every edge went one way, see
+//! [`motion::monotonic`]), `anim: leave done`, or `… cut` when it was
+//! taken down early. Every line carries `us=`, the time in µs since
+//! wingspan started (see [`log::micros`]).
 
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -141,8 +143,9 @@ enum Command {
         monitor: Rect,
         asked: Instant,
     },
-    /// The window of enter `seq` is on its own desktop.
-    Moved { seq: u64 },
+    /// The window of enter `seq` is on its own desktop; its desktop's
+    /// create, name and the move took `took`.
+    Moved { seq: u64, took: Duration },
     /// The switch of `seq` is made: down two compositor frames from now.
     Switched { seq: u64 },
     /// The engine ended `seq` (or anything older still up): down at once.
@@ -292,9 +295,11 @@ impl Animator {
     }
 
     /// `MOVED`: the window of enter `seq` is on its own desktop (cloaked):
-    /// the grow need no longer stay ahead of Windows' own maximize.
-    pub fn moved(&self, seq: u64) {
-        let _ = self.send(Command::Moved { seq });
+    /// the grow need no longer stay ahead of Windows' own maximize. Its
+    /// desktop's create, name and the move took `took` (for the enter's
+    /// last line).
+    pub fn moved(&self, seq: u64, took: Duration) {
+        let _ = self.send(Command::Moved { seq, took });
     }
 
     /// `SWITCHED`: the switch of `seq` is made; the overlay goes two
@@ -551,6 +556,50 @@ enum Kind {
     Leave { at: Rect },
 }
 
+/// DWM's running counts of the frames it composed and of the display's
+/// refreshes. Over a grow, a compositor that keeps up composes a frame at
+/// every refresh; one that stalls composes fewer (the owner's recording
+/// could not tell a stalled screen from a stalled recorder).
+#[derive(Debug, Clone, Copy)]
+struct Counts {
+    composed: u64,
+    refreshes: u64,
+}
+
+/// DWM's composition timing now, if it says.
+fn timing() -> Option<DWM_TIMING_INFO> {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query into a struct that outlives it; the window must
+    // be null (Windows 8.1 and later).
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.ok()?;
+    Some(info)
+}
+
+/// DWM's counts now (see [`Counts`]), if it says.
+fn counts() -> Option<Counts> {
+    timing().map(|info| Counts {
+        composed: info.cFrame,
+        refreshes: info.cRefresh,
+    })
+}
+
+/// For a grow's last line: the frames DWM composed and the refreshes
+/// between `up` and `end`, `composed=… refreshes=…` (`?` if DWM did not
+/// say).
+fn composed_between(up: Option<Counts>, end: Option<Counts>) -> String {
+    match (up, end) {
+        (Some(up), Some(end)) => format!(
+            "composed={} refreshes={}",
+            end.composed.saturating_sub(up.composed),
+            end.refreshes.saturating_sub(up.refreshes)
+        ),
+        _ => "composed=? refreshes=?".to_owned(),
+    }
+}
+
 impl Kind {
     /// The animation `plan` asks for, its first rectangle worked out now:
     /// for an enter, the grow counted from the maximize's event, with the
@@ -590,15 +639,9 @@ impl Kind {
 /// The compositor's frame interval, as DWM says (its refresh rate), or
 /// [`FRAME_GUESS`].
 fn frame_interval() -> Duration {
-    let mut info = DWM_TIMING_INFO {
-        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain query into a struct that outlives it; the window must
-    // be null (Windows 8.1 and later).
-    if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.is_err() {
+    let Some(info) = timing() else {
         return FRAME_GUESS;
-    }
+    };
     let rate = info.rateRefresh;
     let (per, seconds) = (rate.uiNumerator, rate.uiDenominator);
     if per == 0 || seconds == 0 {
@@ -616,6 +659,14 @@ struct Running {
     /// When it came up.
     shown: Instant,
     kind: Kind,
+    /// An enter's: how long the engine took to create and name the
+    /// window's own desktop and move the window there (`MOVED`), once it
+    /// has.
+    moved_in: Option<Duration>,
+    /// An enter's: DWM's counts just before the overlay was shown, and
+    /// when the grow reached its end (see [`Counts`]).
+    counts_up: Option<Counts>,
+    counts_end: Option<Counts>,
 }
 
 impl Running {
@@ -646,8 +697,13 @@ impl Running {
                     ),
                     None => String::new(),
                 };
+                let move_ms = self
+                    .moved_in
+                    .map_or_else(|| "?".to_owned(), |d| d.as_millis().to_string());
+                // A grow cut short: what was composed until now.
+                let composed = composed_between(self.counts_up, self.counts_end.or_else(counts));
                 format!(
-                    "frames={}{times} up_ms={up_ms} monotonic={} reached={} from={} to={}",
+                    "frames={}{times} up_ms={up_ms} move_ms={move_ms} {composed} monotonic={} reached={} from={} to={}",
                     frames.len(),
                     motion::monotonic(frames, *from, *to),
                     frames.last() == Some(to),
@@ -767,12 +823,13 @@ impl Overlay {
                 monitor,
                 asked,
             } => self.begin(seq, source, monitor, asked, Plan::Leave { at }),
-            Command::Moved { seq } => {
+            Command::Moved { seq, took } => {
                 if let Some(running) = self.running.as_mut()
                     && running.seq == seq
                     && let Kind::Enter { grow, event_at, .. } = &mut running.kind
                 {
                     grow.moved(event_at.elapsed());
+                    running.moved_in = Some(took);
                 }
             }
             Command::Switched { seq } => {
@@ -830,6 +887,7 @@ impl Overlay {
             self.hide();
             return;
         }
+        let counts_up = matches!(kind, Kind::Enter { .. }).then(counts).flatten();
         let shown = Instant::now();
         // SAFETY: the overlay, on its own thread.
         unsafe {
@@ -860,6 +918,9 @@ impl Overlay {
             monitor,
             shown,
             kind,
+            moved_in: None,
+            counts_up,
+            counts_end: None,
         });
         if let Err(e) = self.composed() {
             self.cut(&format!("wait for the compositor: {e}"), true);
@@ -1050,6 +1111,7 @@ impl Overlay {
             && reached.is_none()
         {
             *reached = Some(Instant::now());
+            running.counts_end = counts();
             let seq = running.seq;
             self.tell(AT_END, seq);
         }
