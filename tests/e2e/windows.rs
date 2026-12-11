@@ -31,12 +31,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetForegroundWindow,
-    SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX,
-    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX,
-    WM_KEYDOWN, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos,
+    SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -293,6 +293,49 @@ impl TestWindow {
         window.activate();
         thread::sleep(OPEN_WAIT);
         window
+    }
+
+    /// A window that opens on a thread of the driver without being
+    /// clicked or activated (shown with `SW_SHOWNOACTIVATE`) and, `after`
+    /// it began to show, maximizes itself on that thread (as an app
+    /// putting back the state it remembered while the user works in
+    /// another window); then it says when (see
+    /// [`TestWindow::maximized_after`]) and pumps messages. Returns as soon
+    /// as the window exists, without waiting for any of that.
+    pub fn open_maximizing(title: &str, after: Duration) -> TestWindow {
+        let (sent, received) = mpsc::channel();
+        let owned = title.to_owned();
+        let pump = thread::spawn(move || {
+            let created = create_window(&owned, SW_SHOWNOACTIVATE);
+            let hwnd = created.as_ref().ok().copied();
+            let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
+            let Some(hwnd) = hwnd else {
+                return;
+            };
+            spin_for(after);
+            // SAFETY: calls on this thread's own window; the property is a
+            // number, not a handle.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                if let Some(showing) = SHOWING.get() {
+                    let us = showing.elapsed().as_micros() as usize;
+                    let _ = SetPropW(hwnd, MAXIMIZED_AFTER_PROP, HANDLE((us + 1) as *mut _));
+                }
+            }
+            pump_messages();
+        });
+        let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
+            Ok(Ok(raw)) => HWND(raw as *mut _),
+            Ok(Err(e)) => panic!("open {title:?}: {e}"),
+            Err(e) => panic!("open {title:?}: {e}"),
+        };
+        TestWindow {
+            hwnd,
+            title: title.to_owned(),
+            app: test_app_name(),
+            appeared: Instant::now(),
+            owner: Some(Owner::Thread(pump)),
+        }
     }
 
     /// Like [`TestWindow::open`], but the window lives in another
