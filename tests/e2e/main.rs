@@ -386,8 +386,12 @@ mod driver {
             login_start_leaves_opening_windows_alone,
         ),
         (
-            "freeze_frame_enter_matches_instant",
-            freeze_frame_enter_matches_instant,
+            "animated_enter_matches_instant",
+            animated_enter_matches_instant,
+        ),
+        (
+            "animated_leave_matches_instant",
+            animated_leave_matches_instant,
         ),
         (
             "overlay_is_click_through_and_not_in_alt_tab",
@@ -395,8 +399,29 @@ mod driver {
         ),
         ("overlay_gone_after_kill", overlay_gone_after_kill),
         (
+            "kill_during_animation_leaves_no_overlay",
+            kill_during_animation_leaves_no_overlay,
+        ),
+        (
             "thumbnail_failure_goes_instant",
             thumbnail_failure_goes_instant,
+        ),
+        ("close_during_animation", close_during_animation),
+        ("restore_during_animation", restore_during_animation),
+        (
+            "enter_then_leave_back_to_back",
+            enter_then_leave_back_to_back,
+        ),
+        ("no_start_rect_goes_instant", no_start_rect_goes_instant),
+        ("watchdog_is_armed_every_time", watchdog_is_armed_every_time),
+        (
+            "animation_survives_explorer_restart",
+            animation_survives_explorer_restart,
+        ),
+        ("quit_during_animation", quit_during_animation),
+        (
+            "open_maximized_during_animation_is_left_alone",
+            open_maximized_during_animation_is_left_alone,
         ),
     ];
 

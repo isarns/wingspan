@@ -479,7 +479,7 @@ pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
 /// How long before the end of wingspan's grace a window that is to
 /// maximize within it must have done so, as the driver sees it: the driver
 /// finds a new window a little after wingspan does.
-const GRACE_MARGIN: Duration = Duration::from_millis(200);
+pub const GRACE_MARGIN: Duration = Duration::from_millis(200);
 
 /// A `--maximize-after-ms` helper's window had the foreground but was not
 /// maximized [`TIMEOUT`] later. Seen twice in M3's runs (once in each
