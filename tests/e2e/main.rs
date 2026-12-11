@@ -460,6 +460,7 @@ mod driver {
         ("update_keeps_start_at_login", update_keeps_start_at_login),
         ("declining_changes_nothing", declining_changes_nothing),
         ("failed_start_rolls_back", failed_start_rolls_back),
+        ("crash_after_start_rolls_back", crash_after_start_rolls_back),
         (
             "read_only_folder_changes_nothing",
             read_only_folder_changes_nothing,
@@ -1283,11 +1284,13 @@ mod driver {
     pub const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// How long a wingspan that installs an update may take to end: the
-    /// download and the swap, up to `wingspan::update::READY_WITHIN` for
-    /// the new version to say it runs, then rule 8, then its end (which in
-    /// the test VM has taken 10 to 20 s after its last line while Explorer
-    /// was starved).
-    pub const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(90);
+    /// download and the swap, up to `wingspan::update::RUNS_WITHIN` for the
+    /// new version to say it runs, rule 8, up to
+    /// `wingspan::update::READY_WITHIN` for it to say it is ready (or, if it
+    /// is not, the roll-back and the version before started again), then
+    /// its end (which in the test VM has taken 10 to 20 s after its last
+    /// line while Explorer was starved).
+    pub const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(120);
 
     /// A wingspan the driver did not start itself: the installed copy that
     /// a wingspan it started handed over to (see [`App::follow_handover`]).
