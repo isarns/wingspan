@@ -545,9 +545,12 @@ pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     ensure!(allowed.0 != 0, "wingspan refused the end of the session");
     // SAFETY: as above.
     unsafe { SendMessageW(window, WM_ENDSESSION, WPARAM(1), LPARAM(ENDSESSION_LOGOFF)) };
-    let took = app
-        .ends_within(patient(TIMEOUT))
-        .ok_or_else(|| format!("wingspan still runs {TIMEOUT:?} after WM_ENDSESSION"))?;
+    let took = app.ends_within(patient(TIMEOUT)).ok_or_else(|| {
+        format!(
+            "wingspan still runs {:?} after WM_ENDSESSION",
+            patient(TIMEOUT)
+        )
+    })?;
     ensure!(
         marked() == [own] && desktop_of(w.hwnd()) == Some(own) && current() == own,
         "something was cleaned up: marked {}, window on its own desktop {}, user there {}",

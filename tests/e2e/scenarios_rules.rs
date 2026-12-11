@@ -497,13 +497,15 @@ fn not_maximized(w: &TestWindow) -> Result<String, String> {
     let enters = logged("enter", &log_id(w));
     ensure!(
         enters.is_empty(),
-        "wingspan entered the window, which is not maximized {TIMEOUT:?} after it had the foreground (foreground now: {held}): {enters:?}"
+        "wingspan entered the window, which is not maximized {:?} after it had the foreground (foreground now: {held}): {enters:?}",
+        patient(TIMEOUT)
     );
     let said = said.map_or("not yet".to_owned(), |after| {
         format!("{} ms after it began to show", after.as_millis())
     });
     Ok(format!(
-        "the window did not maximize itself {TIMEOUT:?} after it had the foreground (foreground now: {held}; the window visible: {visible}; the helper says it maximized: {said})"
+        "the window did not maximize itself {:?} after it had the foreground (foreground now: {held}; the window visible: {visible}; the helper says it maximized: {said})",
+        patient(TIMEOUT)
     ))
 }
 
