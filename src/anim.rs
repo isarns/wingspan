@@ -38,7 +38,7 @@
 //! [`log::micros`]).
 
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -451,6 +451,7 @@ fn run(engine: isize, commands: Receiver<Command>, shared: Arc<Shared>) {
         engine: HWND(engine as *mut _),
         shared,
         running: None,
+        flusher: Flusher::start(),
     };
     let mut msg = MSG::default();
     loop {
@@ -639,6 +640,46 @@ struct Overlay {
     engine: HWND,
     shared: Arc<Shared>,
     running: Option<Running>,
+    /// Waits for the compositor on a thread of its own (see
+    /// [`Overlay::composed`]); `None` if that thread could not be started.
+    flusher: Option<Flusher>,
+}
+
+/// A thread that waits for the compositor (`DwmFlush`) when asked, so the
+/// animation thread can go on placing the thumbnail meanwhile (see
+/// [`Overlay::composed`]). It ends when the animation thread drops it.
+struct Flusher {
+    /// Asks for one wait; the number comes back with its answer.
+    ask: Sender<u64>,
+    answers: Receiver<(u64, Result<(), String>)>,
+    /// The last wait asked for.
+    asked: u64,
+}
+
+impl Flusher {
+    fn start() -> Option<Flusher> {
+        let (ask, asks) = mpsc::channel::<u64>();
+        let (answer, answers) = mpsc::channel();
+        thread::Builder::new()
+            .name("compositor wait".to_owned())
+            .spawn(move || {
+                for n in asks {
+                    // SAFETY: plain call; it waits for the next composed
+                    // frame, which shows what this process placed before.
+                    let done = unsafe { DwmFlush() }.map_err(|e| e.to_string());
+                    if answer.send((n, done)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .inspect_err(|e| log!("anim: no compositor-wait thread: {e}; waits block"))
+            .ok()?;
+        Some(Flusher {
+            ask,
+            answers,
+            asked: 0,
+        })
+    }
 }
 
 impl Overlay {
@@ -793,8 +834,7 @@ impl Overlay {
             shown,
             kind,
         });
-        // SAFETY: plain call; it waits for the next composed frame.
-        if let Err(e) = unsafe { DwmFlush() } {
+        if let Err(e) = self.composed() {
             self.cut(&format!("wait for the compositor: {e}"), true);
             return;
         }
@@ -804,9 +844,90 @@ impl Overlay {
             asked.elapsed().as_micros()
         );
         self.tell(UP, seq);
-        if ended {
+        if ended || self.grow_ended() {
             self.reached();
         }
+    }
+
+    /// Whether the grow under way has reached the maximized frame.
+    fn grow_ended(&self) -> bool {
+        matches!(
+            &self.running,
+            Some(Running { kind: Kind::Enter { grow, .. }, .. }) if grow.ended()
+        )
+    }
+
+    /// Waits until the compositor has shown what was placed (`DwmFlush`).
+    ///
+    /// While an enter's window can still show (it is not on its own
+    /// desktop yet), the thumbnail is kept where the grow is meanwhile,
+    /// once per compositor frame: every rectangle is worked out for the
+    /// next composition (see [`motion::Grow`]), but a compositor that
+    /// stalls (seen in the test VM: half a second before an overlay
+    /// showed) would otherwise show it late, behind Windows' own
+    /// maximize, as a double image. The wait itself is made on the
+    /// [`Flusher`]'s thread; without it, or for anything else, here.
+    fn composed(&mut self) -> Result<(), String> {
+        let keep = match &self.running {
+            Some(Running {
+                kind: Kind::Enter { grow, frame, .. },
+                ..
+            }) if !grow.is_moved() => Some(*frame),
+            _ => None,
+        };
+        let (Some(every), Some(flusher)) = (keep, self.flusher.as_mut()) else {
+            // SAFETY: plain call; it waits for the next composed frame.
+            return unsafe { DwmFlush() }.map_err(|e| e.to_string());
+        };
+        flusher.asked += 1;
+        let n = flusher.asked;
+        if flusher.ask.send(n).is_err() {
+            self.flusher = None;
+            // SAFETY: as above.
+            return unsafe { DwmFlush() }.map_err(|e| e.to_string());
+        }
+        loop {
+            let Some(flusher) = self.flusher.as_ref() else {
+                return Ok(());
+            };
+            match flusher.answers.recv_timeout(every) {
+                // An answer to an earlier wait (cut short): not this one.
+                Ok((m, _)) if m != n => {}
+                Ok((_, done)) => return done,
+                Err(RecvTimeoutError::Timeout) => self.keep_ahead()?,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.flusher = None;
+                    // SAFETY: as above.
+                    return unsafe { DwmFlush() }.map_err(|e| e.to_string());
+                }
+            }
+        }
+    }
+
+    /// The thumbnail where the grow is now (for the next composition), if
+    /// that is somewhere else; an error if it cannot be placed.
+    fn keep_ahead(&mut self) -> Result<(), String> {
+        let Some(running) = self.running.as_mut() else {
+            return Ok(());
+        };
+        let monitor = running.monitor;
+        let Kind::Enter {
+            grow,
+            from,
+            to,
+            event_at,
+            frames,
+            ..
+        } = &mut running.kind
+        else {
+            return Ok(());
+        };
+        let rect = motion::lerp_rect(*from, *to, grow.at(event_at.elapsed()));
+        if frames.last() == Some(&rect) {
+            return Ok(());
+        }
+        frames.push(rect);
+        self.place(rect, monitor, false)
     }
 
     /// The overlay over `monitor` (topmost), `source`'s thumbnail
@@ -886,12 +1007,11 @@ impl Overlay {
             self.cut(&format!("move the thumbnail: {e}"), true);
             return;
         }
-        // SAFETY: plain call; it waits for the next composed frame.
-        if unsafe { DwmFlush() }.is_err() {
+        if self.composed().is_err() {
             // No compositor clock to keep to: about a frame at 60 Hz.
             thread::sleep(Duration::from_millis(16));
         }
-        if ended {
+        if ended || self.grow_ended() {
             self.reached();
         }
     }
