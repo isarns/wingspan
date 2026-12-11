@@ -1,6 +1,6 @@
 # Stand-ins for new wingspans that fail to start (see src/bin/). Built and
-# signed by tests/update-fixtures.sh as broken.exe and crashes.exe; never
-# shipped.
+# signed by tests/update-fixtures.sh as broken.exe, crashes.exe and
+# slow-broken.exe; never shipped.
 [package]
 name = "broken-updates"
 version = "0.0.0"

@@ -466,6 +466,10 @@ mod driver {
             quit_during_update_waits_for_it,
         ),
         (
+            "quit_during_download_quits_at_once",
+            quit_during_download_quits_at_once,
+        ),
+        (
             "read_only_folder_changes_nothing",
             read_only_folder_changes_nothing,
         ),
