@@ -28,7 +28,7 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
-use crate::update::{MAX_REDIRECTS, Refusal, Url, VERSION, redirect_allowed};
+use crate::update::{MAX_REDIRECTS, Refusal, Url, VERSION, network_error_text, redirect_allowed};
 
 /// How long looking up the server's name, and then connecting to it, may
 /// each take.
@@ -91,6 +91,18 @@ pub fn download(url: &str, max_bytes: usize) -> Result<Vec<u8>, Refusal> {
             }
             status => return Err(Refusal::Network(format!("HTTP {status}"))),
         }
+    }
+}
+
+/// What failed when `what` failed with `e`: WinHTTP's own errors in words
+/// (Windows has no text for them outside winhttp.dll, and would say only
+/// the code), any other as Windows says it.
+fn failed(what: &str, e: &windows::core::Error) -> String {
+    let code = e.code().0 as u32;
+    let win32 = (code & 0xFFFF_0000 == 0x8007_0000).then_some(code & 0xFFFF);
+    match win32.and_then(network_error_text) {
+        Some(text) => text.to_owned(),
+        None => format!("{what}: {e}"),
     }
 }
 
@@ -193,10 +205,10 @@ impl Response {
                 Some(&no_cookies),
             )
             .map_err(|e| format!("cookies off: {e}"))?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| format!("send: {e}"))?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| failed("send", &e))?;
             set_receive_timeout(&request, deadline)?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-                .map_err(|e| format!("receive: {e}"))?;
+                .map_err(|e| failed("receive", &e))?;
             let status = query_u32(&request, WINHTTP_QUERY_STATUS_CODE)
                 .ok_or_else(|| "no status code".to_owned())?;
             Ok(Response {
@@ -256,7 +268,7 @@ impl Response {
                 } else if declared.is_some() {
                     Refusal::Truncated
                 } else {
-                    Refusal::Network(format!("read: {e}"))
+                    Refusal::Network(failed("read", &e))
                 });
             }
             let read = read as usize;
