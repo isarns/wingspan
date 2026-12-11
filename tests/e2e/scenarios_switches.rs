@@ -598,10 +598,10 @@ fn unasked_changes() -> Vec<String> {
 /// `wingspan::desktops::look_at_screen`). A window is maximized; the moment
 /// its enter is over (its line logged, and its animation over if it had
 /// one: wingspan's own switch, which has no such line), the driver
-/// switches home and back to the window's own desktop, as a user would
-/// with Ctrl+Win+arrow, well within that while: two lines, to home from
-/// the own desktop and back, in that order. The restore's switch home,
-/// wingspan's own again, adds none.
+/// switches home, as a user would with Ctrl+Win+arrow, waits for that
+/// line, and switches back to the window's own desktop, well within that
+/// while: two lines, to home from the own desktop and back, in that order.
+/// The restore's switch home, wingspan's own again, adds none.
 pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -631,6 +631,17 @@ pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
     })?;
     let since_enter = Instant::now();
     go_to(s.home);
+    // wingspan reads the desktop when it handles the window's events, not
+    // as they happen: the switch back waits for its first line, or a read
+    // after it would see the own desktop twice.
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !unasked_changes().is_empty(),
+            "no `desktop changed` line for the switch home ({} ms after the enter line)",
+            since_enter.elapsed().as_millis()
+        );
+        Ok(())
+    })?;
     go_to(own);
     let switched_ms = since_enter.elapsed().as_millis();
     let want = [(s.home, own), (own, s.home)];
