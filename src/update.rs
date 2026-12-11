@@ -38,12 +38,14 @@ use minisign_verify::{Error as SignatureError, PublicKey, Signature};
 mod install;
 
 pub use self::install::{
-    FAILED_ARG, MUTEX_WITHIN, NotReady, READY_WITHIN, RUNS_WITHIN, SwapNames, UPDATED_ARG,
+    FAILED_ARG, Failure, MUTEX_WITHIN, READY_WITHIN, RUNS_WITHIN, SwapNames, UPDATED_ARG,
     event_stem, exit_code_text, failed_args, failed_from, ready_event, restored_name, runs_event,
     stem_pid, updated_from,
 };
 #[cfg(windows)]
-pub use self::install::{HandOver, install, say_runs, tidy_at_start};
+pub use self::install::{
+    HandOver, UNDO_AT_SESSION_END_WITHIN, install, say_runs, stop_swap, tidy_at_start,
+};
 #[cfg(windows)]
 pub use glue::*;
 
@@ -260,6 +262,10 @@ pub enum Refusal {
     /// The new version did not start, or did not say it runs in time
     /// (see `install`); why. The version before it is back in its place.
     DidNotStart(String),
+    /// The new version failed so, and the version before it could not be
+    /// put back under its name: it is still `wingspan.old.exe`, and must
+    /// be started again to put itself back (see `install::start_old`).
+    NotBack(Failure),
 }
 
 impl Refusal {
@@ -281,6 +287,7 @@ impl Refusal {
             Refusal::Unfinished => "unfinished",
             Refusal::NotPlaced(_) => "not-placed",
             Refusal::DidNotStart(_) => "did-not-start",
+            Refusal::NotBack(_) => "not-back",
         }
     }
 
@@ -317,6 +324,10 @@ impl Refusal {
                 format!("The new version could not be put in place ({why}).")
             }
             Refusal::DidNotStart(why) => format!("The new version did not start ({why})."),
+            Refusal::NotBack(failure) => format!(
+                "{} The version before is not back in its place yet.",
+                failure.refusal().sentence()
+            ),
         }
     }
 }
@@ -597,11 +608,12 @@ mod glue {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP, WM_CLOSE};
 
-    use super::install::{delete_old, say_ready, wait_until_ready};
+    use super::install::{abandon, delete_old, say_ready, start_old, wait_until_ready};
     use super::{
-        EXE_NAME, HandOver, MAX_EXE_BYTES, MAX_SIG_BYTES, NotReady, RELEASES, Refusal, SIG_NAME,
-        TEST_BUILD, TRUSTED_KEYS, VERSION, Version, download_url, failed_text, install,
-        latest_from_answer, latest_url, offer, running, stem_pid, verify,
+        EXE_NAME, Failure, HandOver, MAX_EXE_BYTES, MAX_SIG_BYTES, RELEASES, Refusal, SIG_NAME,
+        SwapNames, TEST_BUILD, TRUSTED_KEYS, UNDO_AT_SESSION_END_WITHIN, VERSION, Version,
+        download_url, failed_text, install, latest_from_answer, latest_url, offer, restored_name,
+        running, stem_pid, stop_swap, verify,
     };
     use crate::{http, log, settings, tray};
 
@@ -669,15 +681,34 @@ mod glue {
         /// An update is under way (from the click until it is refused, has
         /// failed, or wingspan quits for the new version).
         updating: bool,
+        /// The worker has an update in hand (from the click until its news
+        /// is handled): a quit waits for it (see [`puts_off_quit`]).
+        in_hand: bool,
+        /// A quit came while the worker had an update in hand.
+        quit_put_off: bool,
+    }
+
+    /// What wingspan does once its window is gone after quitting for an
+    /// update (see [`finish_hand_over`]).
+    enum AfterQuit {
+        /// Wait for the new version to be ready (step 2).
+        Wait(HandOver),
+        /// Start the version before, still `wingspan.old.exe`, again: it
+        /// puts itself back (see `install::start_old`).
+        Restart {
+            old: std::path::PathBuf,
+            version: Version,
+            failure: Failure,
+        },
     }
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
         /// wingspan quits for the new version (see [`hands_over_at_quit`]).
         static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
-        /// The new version wingspan quits for, whose readiness is still to
-        /// come (see [`finish_hand_over`]).
-        static HAND_OVER: RefCell<Option<HandOver>> = const { RefCell::new(None) };
+        /// What is left to do once wingspan's window is gone (see
+        /// [`finish_hand_over`]).
+        static AFTER_QUIT: RefCell<Option<AfterQuit>> = const { RefCell::new(None) };
     }
 
     /// Starts the worker and the timer of the first automatic check, for
@@ -836,7 +867,10 @@ mod glue {
             return;
         }
         if send(Job::Update(version)) {
-            STATE.with_borrow_mut(|s| s.updating = true);
+            STATE.with_borrow_mut(|s| {
+                s.updating = true;
+                s.in_hand = true;
+            });
             log!("update: downloading v{version}");
             tray::notify(&format!("Updating to v{version}…"));
         } else {
@@ -852,6 +886,68 @@ mod glue {
         HAND_OVER_AT_QUIT.get()
     }
 
+    /// A quit (`WM_CLOSE`: the tray's `Quit`, or any other) while the
+    /// worker has an update in hand waits for it: quitting then would end
+    /// the worker wherever it is, between two renames, say, or after it
+    /// started the new version but before anything watches it. Returns true
+    /// if the quit is put off (said once, in the log and a notification);
+    /// it comes once the update's news is handled (see [`refused`],
+    /// [`installed`]: a hand-over quits anyway).
+    pub fn puts_off_quit() -> bool {
+        let (in_hand, first) = STATE.with_borrow_mut(|s| {
+            let first = s.in_hand && !s.quit_put_off;
+            s.quit_put_off |= s.in_hand;
+            (s.in_hand, first)
+        });
+        if first {
+            log!("quit: put off until the update under way is done");
+            tray::notify("wingspan quits once the update under way is done.");
+        }
+        in_hand
+    }
+
+    /// The update's news is handled: no quit waits for it any more. If one
+    /// did and wingspan does not quit for the update itself (`quits`), it
+    /// quits now.
+    fn done_in_hand(quits: bool) {
+        let put_off = STATE.with_borrow_mut(|s| {
+            s.in_hand = false;
+            std::mem::take(&mut s.quit_put_off)
+        });
+        if put_off && !quits {
+            log!("quit: the update is done; wingspan quits now");
+            post_close();
+        }
+    }
+
+    /// Posts `WM_CLOSE` to wingspan's window; false (logged) if it fails.
+    fn post_close() -> bool {
+        let window = STATE.with_borrow(|s| s.window);
+        // SAFETY: posting to wingspan's own window.
+        match unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+            Ok(()) => true,
+            Err(e) => {
+                log!("update: cannot post WM_CLOSE: {e}");
+                false
+            }
+        }
+    }
+
+    /// The session ends (`WM_ENDSESSION`): a swap under way is undone first
+    /// (see `install::stop_swap`), and so is a hand-over whose new version
+    /// is not ready yet (it cannot be waited for now): the version before
+    /// goes back in its place, for the next sign-in.
+    pub fn session_ends() {
+        stop_swap(UNDO_AT_SESSION_END_WITHIN);
+        if let Some(AfterQuit::Wait(hand_over)) = AFTER_QUIT.take() {
+            let version = hand_over.version();
+            log!(
+                "update: the session ends before v{version} is ready; the version before goes back in its place"
+            );
+            let _ = abandon(hand_over);
+        }
+    }
+
     /// Once wingspan's start is done (its work started, its tray icon
     /// added): the new version an update started (`updated`, the stem of
     /// its events) says it is ready and tells the user (`wingspan was
@@ -861,33 +957,55 @@ mod glue {
     /// and the copy of the version before this one
     /// (`wingspan.old.exe`) is deleted, once the copy that started this one
     /// has ended (see `install::delete_old`).
-    pub fn started(updated: Option<&str>, failed: Option<(Version, NotReady)>) {
+    pub fn started(updated: Option<&str>, failed: Option<(Version, Failure)>) {
         if let Some(stem) = updated {
             say_ready(stem);
             tray::notify(&format!("wingspan was updated to v{VERSION}"));
         }
-        if let Some((version, not_ready)) = failed {
+        if let Some((version, failure)) = failed {
             // Still offered (the menu's item can try again), but an
             // automatic check does not announce it once more.
             STATE.with_borrow_mut(|s| s.notified = Some(version));
-            let refusal = not_ready.refusal();
+            let refusal = failure.refusal();
             log!(
-                "update: v{version} was not ready ({}): {}; this copy, v{VERSION}, runs again",
+                "update: v{version} failed ({}): {}; this copy, v{VERSION}, runs again",
                 refusal.code(),
                 refusal.sentence()
             );
-            tray::notify(&failed_text(&refusal, VERSION));
+            let mut told = failed_text(&refusal, VERSION);
+            // Its startup repair could not put it back (see
+            // `install::tidy_at_start`): the user is not told all is well.
+            let running = crate::autostart::current_exe().ok().and_then(|exe| {
+                exe.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            });
+            if let Some(proper) = running.as_deref().and_then(restored_name) {
+                told.push_str(&format!(
+                    " It could not be put back as {proper}: it runs as {}.",
+                    running.as_deref().unwrap_or_default()
+                ));
+            }
+            tray::notify(&told);
         }
         delete_old(updated.and_then(stem_pid));
     }
 
-    /// After the message loop of a wingspan that quit for the new version
-    /// an update started: waits for that version to say it is ready, and
-    /// puts the version before back and starts it again if it does not
-    /// (see `install::wait_until_ready`). Does nothing otherwise.
+    /// After the message loop of a wingspan that quit for an update: waits
+    /// for the new version to say it is ready, and puts the version before
+    /// back and starts it again if it does not (see
+    /// `install::wait_until_ready`); or, if the update failed and the
+    /// version before is not back under its name, starts it again (see
+    /// `install::start_old`). Does nothing otherwise.
     pub fn finish_hand_over() {
-        if let Some(hand_over) = HAND_OVER.take() {
-            wait_until_ready(hand_over);
+        match AFTER_QUIT.take() {
+            Some(AfterQuit::Wait(hand_over)) => wait_until_ready(hand_over),
+            Some(AfterQuit::Restart {
+                old,
+                version,
+                failure,
+            }) => start_old(&old, &version, failure),
+            None => {}
         }
     }
 
@@ -965,6 +1083,7 @@ mod glue {
             "wingspan v{version} was refused. {} You still have v{VERSION}.",
             refusal.sentence()
         ));
+        done_in_hand(false);
     }
 
     /// The verified `version` was installed and runs: wingspan quits for
@@ -973,19 +1092,46 @@ mod glue {
     /// [`hands_over_at_quit`]), and once its window is gone waits for the
     /// new version to be ready (see [`finish_hand_over`]). Or it could not
     /// be installed: the version before it is in its place, this wingspan
-    /// runs on, and the user is told.
+    /// runs on, and the user is told; or, if the version before could not
+    /// be put back under its name, wingspan quits the same way and starts
+    /// it again, and it tells the user.
     fn installed(version: Version, result: Result<HandOver, Refusal>) {
         match result {
             Ok(hand_over) => {
                 log!(
                     "update: v{version} runs; wingspan quits for it, every tracked window going home first (rule 8)"
                 );
-                HAND_OVER.set(Some(hand_over));
+                done_in_hand(true);
+                AFTER_QUIT.set(Some(AfterQuit::Wait(hand_over)));
                 HAND_OVER_AT_QUIT.set(true);
-                let window = STATE.with_borrow(|s| s.window);
-                // SAFETY: posting to wingspan's own window.
-                if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-                    log!("update: cannot quit for v{version}: {e}");
+                if !post_close() {
+                    // No quit to wait behind: the new version is given up
+                    // on at once, as when it does not start.
+                    HAND_OVER_AT_QUIT.set(false);
+                    if let Some(AfterQuit::Wait(hand_over)) = AFTER_QUIT.take() {
+                        let failure =
+                            Refusal::DidNotStart("wingspan could not quit for it".to_owned());
+                        match abandon(hand_over) {
+                            Ok(_) => {
+                                STATE.with_borrow_mut(|s| s.updating = false);
+                                tray::notify(&failed_text(&failure, VERSION));
+                            }
+                            Err(old) => restart_after_quit(old, version, Failure::Unwatched),
+                        }
+                    }
+                }
+            }
+            Err(Refusal::NotBack(failure)) => {
+                log!(
+                    "update: v{version} not installed (not-back): {}",
+                    Refusal::NotBack(failure).sentence()
+                );
+                done_in_hand(true);
+                match old_copy() {
+                    Some(old) => restart_after_quit(old, version, failure),
+                    None => {
+                        log!("update: the version before cannot be named; nothing is started again")
+                    }
                 }
             }
             Err(refusal) => {
@@ -996,7 +1142,36 @@ mod glue {
                     refusal.sentence()
                 );
                 tray::notify(&failed_text(&refusal, VERSION));
+                done_in_hand(false);
             }
+        }
+    }
+
+    /// The path of `wingspan.old.exe` next to the exe this wingspan was
+    /// started from (it runs from that file now).
+    fn old_copy() -> Option<std::path::PathBuf> {
+        let exe = crate::autostart::current_exe().ok()?;
+        let name = exe.file_name()?.to_str()?;
+        Some(exe.with_file_name(SwapNames::of(name).old))
+    }
+
+    /// The version before could not be put back under its name (it is
+    /// `old`): wingspan quits as for a hand-over (rule 8, the mutex let go
+    /// of), and once its window is gone starts `old` again, which puts
+    /// itself back and tells the user (see `install::start_old`).
+    fn restart_after_quit(old: std::path::PathBuf, version: Version, failure: Failure) {
+        log!(
+            "update: wingspan quits, every tracked window going home first (rule 8), then starts {} again",
+            old.display()
+        );
+        AFTER_QUIT.set(Some(AfterQuit::Restart {
+            old,
+            version,
+            failure,
+        }));
+        HAND_OVER_AT_QUIT.set(true);
+        if !post_close() {
+            log!("update: it is started again at the next quit");
         }
     }
 }
@@ -1372,6 +1547,7 @@ mod tests {
             Refusal::Unfinished,
             Refusal::NotPlaced("rename: access denied".to_owned()),
             Refusal::DidNotStart("it ended with exit code 3".to_owned()),
+            Refusal::NotBack(Failure::Late),
         ];
         let mut codes: Vec<&str> = all.iter().map(Refusal::code).collect();
         for refusal in &all {

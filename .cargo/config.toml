@@ -3,5 +3,12 @@
 # (winhttp.dll among them, which is not a KnownDLL) load from System32 only, never
 # from the exe's folder, where a planted copy could wait (a Downloads folder, say).
 # Both MSVC's link.exe and lld-link take it.
+# /IGNORE:4099: the static C runtime's libraries name debug files (.pdb) that
+# are not shipped with them; the linker's note about each says nothing about
+# wingspan's own build, and would otherwise fill the gates' output.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+    "-C", "link-arg=/IGNORE:4099",
+]
