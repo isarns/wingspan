@@ -462,6 +462,10 @@ mod driver {
         ("failed_start_rolls_back", failed_start_rolls_back),
         ("crash_after_start_rolls_back", crash_after_start_rolls_back),
         (
+            "quit_during_update_waits_for_it",
+            quit_during_update_waits_for_it,
+        ),
+        (
             "read_only_folder_changes_nothing",
             read_only_folder_changes_nothing,
         ),
