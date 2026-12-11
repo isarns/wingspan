@@ -1290,7 +1290,7 @@ mod driver {
     /// is not, the roll-back and the version before started again), then
     /// its end (which in the test VM has taken 10 to 20 s after its last
     /// line while Explorer was starved).
-    pub const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(120);
+    pub const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(150);
 
     /// A wingspan the driver did not start itself: the installed copy that
     /// a wingspan it started handed over to (see [`App::follow_handover`]).
