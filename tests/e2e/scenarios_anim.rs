@@ -21,13 +21,13 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+    ANIMATIONINFO, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW, IsWindowVisible,
-    OBJID_WINDOW, PostThreadMessageW, SPI_GETCLIENTAREAANIMATION, SPI_SETCLIENTAREAANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WindowFromPoint,
+    OBJID_WINDOW, PostThreadMessageW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION,
+    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{GUID, PCWSTR};
 use wingspan::anim::{OVERLAY_CLASS, WATCHDOG};
@@ -1676,97 +1676,128 @@ pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Whether Windows' animation effects are on (Settings, Accessibility,
-/// Visual effects: `SPI_GETCLIENTAREAANIMATION`).
-fn animation_effects() -> Result<bool, String> {
-    let mut on = TRUE;
-    // SAFETY: plain query into a BOOL that outlives it.
+/// Whether Windows animates, by its two settings (see
+/// `wingspan::motion::WindowsAnimates`): `(effects, min_max)`.
+fn windows_animation() -> Result<(bool, bool), String> {
+    let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let mut effects = TRUE;
+    let size = size_of::<ANIMATIONINFO>() as u32;
+    let mut min_max = ANIMATIONINFO {
+        cbSize: size,
+        iMinAnimate: 1,
+    };
+    // SAFETY: plain queries into a BOOL and an ANIMATIONINFO that outlive
+    // them, the latter's size given as Windows asks.
     unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
-            Some((&mut on as *mut BOOL).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            Some((&mut effects as *mut BOOL).cast()),
+            none,
         )
+        .map_err(|e| format!("read Windows' animation effects: {e}"))?;
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            size,
+            Some((&mut min_max as *mut ANIMATIONINFO).cast()),
+            none,
+        )
+        .map_err(|e| format!("read Windows' minimize and maximize animation: {e}"))?;
     }
-    .map_err(|e| format!("read Windows' animation effects: {e}"))?;
-    Ok(on.as_bool())
+    Ok((effects.as_bool(), min_max.iMinAnimate != 0))
 }
 
-/// Turns Windows' animation effects on or off, in this session's memory
-/// only: not written to the user's profile (no `SPIF_UPDATEINIFILE`) and
-/// not announced to other programs (no `SPIF_SENDCHANGE`).
-fn set_animation_effects(on: bool) -> Result<(), String> {
-    // SAFETY: plain call; for this action Windows takes the BOOL itself in
-    // the pointer's place.
+/// Sets Windows' two animation settings (see [`windows_animation`]), in
+/// this session's memory only: not written to the user's profile (no
+/// `SPIF_UPDATEINIFILE`) and not announced to other programs (no
+/// `SPIF_SENDCHANGE`).
+fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String> {
+    let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let size = size_of::<ANIMATIONINFO>() as u32;
+    let mut info = ANIMATIONINFO {
+        cbSize: size,
+        iMinAnimate: i32::from(min_max),
+    };
+    // SAFETY: plain calls. For the animation effects Windows takes the
+    // BOOL itself in the pointer's place; the ANIMATIONINFO outlives its
+    // call, its size given as Windows asks.
     unsafe {
         SystemParametersInfoW(
             SPI_SETCLIENTAREAANIMATION,
             0,
-            Some(usize::from(on) as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            Some(usize::from(effects) as *mut core::ffi::c_void),
+            none,
         )
+        .map_err(|e| format!("set Windows' animation effects: {e}"))?;
+        SystemParametersInfoW(
+            SPI_SETANIMATION,
+            size,
+            Some((&mut info as *mut ANIMATIONINFO).cast()),
+            none,
+        )
+        .map_err(|e| format!("set Windows' minimize and maximize animation: {e}"))
     }
-    .map_err(|e| format!("set Windows' animation effects: {e}"))
 }
 
-/// Windows' animation effects as the driver set them for one scenario:
-/// what they were is put back when this is dropped, whether the scenario
-/// passes, fails or panics. The change lives in this session's memory
-/// only (see [`set_animation_effects`]), so even a driver killed
+/// Windows' two animation settings as the driver set them for one
+/// scenario: what they were is put back when this is dropped, whether the
+/// scenario passes, fails or panics. The change lives in this session's
+/// memory only (see [`set_windows_animation`]), so even a driver killed
 /// meanwhile leaves it only until the next sign-in. wingspan itself never
-/// changes the setting.
-struct AnimationEffects {
-    found: bool,
+/// changes either setting.
+struct WindowsAnimation {
+    found: (bool, bool),
 }
 
-impl AnimationEffects {
-    /// Turns them `on` (or off), noting what they were.
-    fn set(on: bool) -> Result<AnimationEffects, String> {
-        let effects = AnimationEffects {
-            found: animation_effects()?,
-        };
-        effects.turn(on)?;
-        Ok(effects)
+impl WindowsAnimation {
+    /// Notes what they are now; changes nothing yet.
+    fn hold() -> Result<WindowsAnimation, String> {
+        Ok(WindowsAnimation {
+            found: windows_animation()?,
+        })
     }
 
-    /// Turns them `on` (or off), and checks that Windows says so.
-    fn turn(&self, on: bool) -> Result<(), String> {
-        set_animation_effects(on)?;
-        let now = animation_effects()?;
+    /// Sets them to `want` (`(effects, min_max)`), and checks that Windows
+    /// says so.
+    fn set(&self, want: (bool, bool)) -> Result<(), String> {
+        set_windows_animation(want)?;
+        let now = windows_animation()?;
         ensure!(
-            now == on,
-            "set-up: Windows' animation effects read {now} after turning them {on}"
+            now == want,
+            "set-up: Windows' animation settings (effects, minimize and maximize) read {now:?} after setting {want:?}"
         );
         Ok(())
     }
 }
 
-impl Drop for AnimationEffects {
+impl Drop for WindowsAnimation {
     fn drop(&mut self) {
-        let put_back = set_animation_effects(self.found)
-            .and_then(|()| animation_effects())
+        let put_back = set_windows_animation(self.found)
+            .and_then(|()| windows_animation())
             .and_then(|now| {
-                ensure!(now == self.found, "they read {now}");
+                ensure!(now == self.found, "they read {now:?}");
                 Ok(())
             });
         if let Err(e) = put_back {
             note(format!(
-                "could not put Windows' animation effects back to {}: {e}",
+                "could not put Windows' animation settings (effects, minimize and maximize) back to {:?}: {e}",
                 self.found
             ));
         }
     }
 }
 
-/// With Windows' animation effects off (the driver turns them off for this
+/// With one of Windows' animations off (the driver sets them for this
 /// scenario, and puts back what it found whatever happens, see
-/// [`AnimationEffects`]), an enter with `animation = mac` takes the
-/// instant path: one `anim: skipped … Windows' animation effects are off;
-/// instant` line, no enter animation asked for, and it ends as any enter
-/// does. The leave stays the freeze-frame hand-over: its animation is
-/// asked for. wingspan reads the setting at each enter: turned on again,
-/// the next enter is animated (asked for), with no such line.
+/// [`WindowsAnimation`]), an enter with `animation = mac` takes the
+/// instant path: one `anim: skipped …; instant` line naming the setting
+/// that is off, no enter animation asked for, and it ends as any enter
+/// does. First the animation effects alone are off (`Windows' animation
+/// effects are off`), then the minimize and maximize animation alone
+/// (`Windows' minimize and maximize animation is off`). The leave stays
+/// the freeze-frame hand-over: its animation is asked for each time.
+/// wingspan reads the settings at each enter: with both on again, the
+/// next enter is animated (asked for), with no such line.
 pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1774,16 +1805,26 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e animations off");
     let id = log_id(&w);
     let rect = w.rect();
-    let effects = AnimationEffects::set(false)?;
+    let windows = WindowsAnimation::hold()?;
     let mut notes = vec![format!(
-        "Windows' animation effects were {} before",
-        if effects.found { "on" } else { "off" }
+        "Windows' animation settings before (effects, minimize and maximize): {:?}",
+        windows.found
     )];
-    for on in [false, true] {
-        let what = if on { "on" } else { "off" };
-        if on {
-            effects.turn(true)?;
-        }
+    let rounds = [
+        (
+            "effects off",
+            (false, true),
+            Some("Windows' animation effects are off"),
+        ),
+        (
+            "minimize and maximize off",
+            (true, false),
+            Some("Windows' minimize and maximize animation is off"),
+        ),
+        ("both on", (true, true), None),
+    ];
+    for (what, want, reason) in rounds {
+        windows.set(want)?;
         if foreground() != w.hwnd() {
             w.activate();
         }
@@ -1800,19 +1841,20 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
             .filter(|l| l.starts_with(&format!("anim: skipped {id} ")))
             .collect();
         let count = |kind: &str| all.iter().filter(|t| t.what == kind).count();
-        if on {
-            ensure!(
+        match reason {
+            None => ensure!(
                 skipped.is_empty() && count("enter") == 1,
-                "on: want the enter animated and no `anim: skipped` line: skipped {skipped:?}, animations {all:?}"
-            );
-        } else {
-            ensure!(
-                skipped.len() == 1
-                    && skipped[0].ends_with(": Windows' animation effects are off; instant")
-                    && count("enter") == 0,
-                "off: want one `anim: skipped … Windows' animation effects are off; instant` line and no enter animation: skipped {skipped:?}, animations {all:?}"
-            );
-            notes.push(format!("off: {}", skipped[0]));
+                "{what}: want the enter animated and no `anim: skipped` line: skipped {skipped:?}, animations {all:?}"
+            ),
+            Some(reason) => {
+                ensure!(
+                    skipped.len() == 1
+                        && skipped[0].ends_with(&format!(": {reason}; instant"))
+                        && count("enter") == 0,
+                    "{what}: want one `anim: skipped …: {reason}; instant` line and no enter animation: skipped {skipped:?}, animations {all:?}"
+                );
+                notes.push(format!("{what}: {}", skipped[0]));
+            }
         }
         ensure!(
             count("leave") == 1,
@@ -1820,7 +1862,7 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
         );
         notes.push(format!("{what}: {}", tally(&all)));
     }
-    drop(effects);
+    drop(windows);
     for line in notes {
         note(line);
     }
