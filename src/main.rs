@@ -20,7 +20,9 @@ fn main() -> std::process::ExitCode {
 ///
 /// Arguments (only wingspan itself passes them): `--login`, from the `Run`
 /// value (wingspan starts because the user signed in), and `--handover`,
-/// from a copy that handed over to the installed one (see `autostart`).
+/// from a copy that handed over to the installed one (see `autostart`),
+/// or, followed by `--updated <event>`, from the copy that installed this
+/// version (see `update`).
 #[cfg(windows)]
 fn run() -> u32 {
     use windows::Win32::UI::HiDpi::{
@@ -33,32 +35,57 @@ fn run() -> u32 {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
     let handed_over = args.iter().any(|arg| arg == HANDOVER_ARG);
+    let updated = update::ready_event(&args).filter(|_| handed_over);
 
-    // One copy only (PRD section 6), checked before the log is opened, so
-    // a second copy leaves the first one's log alone. A copy that hands
-    // over lets go of the mutex before it starts the next one, which
-    // therefore does not wait.
-    let Some(mut instance) = Instance::take() else {
-        if handed_over {
+    match &updated {
+        // The new version an update started: it says it runs first (the
+        // copy that started it holds the mutex until every window is home,
+        // and rolls the update back if this copy says nothing in time),
+        // then waits for the mutex.
+        Some(event) => {
             log::init_appending();
-            log!("hand-over: another wingspan runs; this copy exits");
+            announce();
+            update::say_ready(event);
+            match Instance::take_within(update::MUTEX_WITHIN) {
+                Some(instance) => hold(instance),
+                None => {
+                    log!(
+                        "hand-over: the copy that started this one still holds the single-instance mutex after {} s; this copy exits",
+                        update::MUTEX_WITHIN.as_secs()
+                    );
+                    log!("quit");
+                    return 0;
+                }
+            }
+            log!("hand-over: this copy has the single-instance mutex");
         }
-        return 0;
-    };
-
-    if handed_over {
-        log::init_appending();
-    } else {
-        log::init();
+        // One copy only (PRD section 6), checked before the log is opened,
+        // so a second copy leaves the first one's log alone. A copy that
+        // hands over lets go of the mutex before it starts the next one,
+        // which therefore does not wait.
+        None => {
+            let Some(instance) = Instance::take() else {
+                if handed_over {
+                    log::init_appending();
+                    log!("hand-over: another wingspan runs; this copy exits");
+                }
+                return 0;
+            };
+            hold(instance);
+            if handed_over {
+                log::init_appending();
+            } else {
+                log::init();
+            }
+            announce();
+        }
     }
-    // A test build cannot be taken for a release (see `update`).
-    if update::TEST_BUILD {
-        log!("{}", update::TEST_BUILD_LINE);
-    }
-    log!("wingspan {} started", update::VERSION);
     if login {
         log!("at sign-in: the windows open now may still be opening");
     }
+    // What an update left next to the exe (see `update::tidy_at_start`),
+    // before anything looks at where wingspan runs from.
+    update::tidy_at_start();
     // Real pixels: the exe's manifest makes wingspan per-monitor DPI aware
     // before its first instruction. Without it (an exe built with no
     // resources), on a display scaled to 125 % or 150 % Windows would hand
@@ -77,12 +104,12 @@ fn run() -> u32 {
     // Start at login: the registry follows the settings file; a copy that
     // is not the installed one hands over to it and ends here.
     if autostart::at_start(handed_over) {
-        if autostart::hand_over(|| instance.release()) {
+        if autostart::hand_over(release) {
             log!("quit");
             return 0;
         }
         // It could not: this copy carries on, as the only one again.
-        if !instance.hold() {
+        if !hold_again() {
             log!("hand-over: another wingspan started meanwhile; this copy exits");
             log!("quit");
             return 0;
@@ -92,12 +119,16 @@ fn run() -> u32 {
     // The start (rule 7), or idle until the desktop API answers (PRD
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
     // stock Windows): see `watch::start`. Then the tray icon, then the
-    // update checks (the first one a while later).
+    // update checks (the first one a while later); the new version an
+    // update started says so once its icon is there.
     let code = match window::run(|window| {
         autostart::set_window(window);
         watch::start(window, login);
         tray::install(window);
         update::start(window);
+        if updated.is_some() {
+            update::announce_updated();
+        }
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -111,11 +142,51 @@ fn run() -> u32 {
     // A yes to the first-run question quit to hand over: rule 8 is done,
     // so the installed copy is started only now, from here, not from the
     // event engine.
-    if autostart::hands_over_at_quit() && !autostart::hand_over(|| instance.release()) {
+    if autostart::hands_over_at_quit() && !autostart::hand_over(release) {
         log!("hand-over: not done; the installed copy starts at the next sign-in");
     }
+    log!("quit: wingspan's window is gone");
     log!("quit");
     code
+}
+
+/// The first log lines: a test build says it is one (see `update`), then
+/// the version that started.
+#[cfg(windows)]
+fn announce() {
+    use wingspan::{log, update};
+
+    if update::TEST_BUILD {
+        log!("{}", update::TEST_BUILD_LINE);
+    }
+    log!("wingspan {} started", update::VERSION);
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The single-instance mutex this copy holds (see [`Instance`]).
+    static INSTANCE: std::cell::RefCell<Instance> = const { std::cell::RefCell::new(Instance(None)) };
+}
+
+/// From now on this copy holds `instance`.
+#[cfg(windows)]
+fn hold(instance: Instance) {
+    INSTANCE.set(instance);
+}
+
+/// Lets go of the single-instance mutex (see [`Instance::release`]): a
+/// hand-over does, just before it starts the next copy, and so does a
+/// quit for the new version an update started, once every window is home.
+#[cfg(windows)]
+fn release() {
+    INSTANCE.with_borrow_mut(Instance::release);
+}
+
+/// Holds the single-instance mutex again after [`release`]; false if
+/// another copy took it meanwhile.
+#[cfg(windows)]
+fn hold_again() -> bool {
+    INSTANCE.with_borrow_mut(Instance::hold)
 }
 
 /// The single-instance mutex (PRD section 6: one copy only). It is held
@@ -171,6 +242,23 @@ impl Instance {
             }
         }
         true
+    }
+
+    /// Takes the mutex as soon as no other wingspan has it, looking again
+    /// every 100 ms, for `limit` at most: for the new version an update
+    /// started, whose predecessor lets go of it once every window is home
+    /// (or ends, which lets go of it too).
+    fn take_within(limit: std::time::Duration) -> Option<Instance> {
+        let give_up = std::time::Instant::now() + limit;
+        loop {
+            if let Some(instance) = Instance::take() {
+                return Some(instance);
+            }
+            if std::time::Instant::now() >= give_up {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
@@ -270,6 +358,16 @@ mod window {
             // right after it and posts `WM_CLOSE` again.
             WM_CLOSE => {
                 if wingspan::watch::shutdown() {
+                    // Quitting for the new version an update started: the
+                    // mutex goes first, before the window and the icon go
+                    // (Explorer may be slow to take the icon away), and
+                    // before the process ends (which can take a while).
+                    if wingspan::update::hands_over_at_quit() {
+                        wingspan::log!(
+                            "update: hand-over: letting go of the single-instance mutex"
+                        );
+                        super::release();
+                    }
                     // SAFETY: our own window, on its own thread.
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }

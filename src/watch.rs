@@ -619,6 +619,7 @@ fn quit() {
     // Newest first: a window maximized on another one's own desktop goes
     // to it before that desktop goes.
     tracked.sort_by_key(|&(entered, _, _)| std::cmp::Reverse(entered));
+    let leaves = tracked.len();
     for (_, key, pair) in tracked {
         let hwnd = HWND(key as *mut _);
         // SAFETY: plain queries; a stale handle just answers false.
@@ -628,6 +629,9 @@ fn quit() {
     if let Some(why) = desktops::sweep_leftovers(&[]).put_off {
         log!("leftover sweep put off: {why}; Explorer is away, left for the next start");
     }
+    // After the last leave: what comes after it until the process is gone
+    // (the window and the icon go, the process ends) has its own lines.
+    log!("quit: rule 8 done ({leaves} leaves)");
 }
 
 /// Stops watching, for good, without moving anything: an animated action
