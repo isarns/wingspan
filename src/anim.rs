@@ -63,18 +63,19 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetMessageW,
-    HWND_TOPMOST, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_DPICHANGED, WM_GETDPISCALEDSIZE,
-    WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ANIMATIONINFO, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
+    GetMessageW, HWND_TOPMOST, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+    PostMessageW, RegisterClassW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP,
+    WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::log;
-use crate::motion::{self, Event, Grow, Rect};
+use crate::motion::{self, Event, Grow, Rect, WindowsAnimates};
 
 /// The compositor's frame interval when DWM does not say: 60 Hz, the
 /// longest usual one (a longer guess only puts the grow further ahead).
@@ -386,21 +387,42 @@ pub fn cloaked(hwnd: HWND) -> bool {
     asked.is_err() || cloaked != 0
 }
 
-/// Whether Windows' animation effects are on (Settings, Accessibility,
-/// Visual effects, Animation effects: `SPI_GETCLIENTAREAANIMATION`); on
-/// if Windows does not say. A cheap query, made at each enter.
-pub fn windows_animates() -> bool {
-    let mut on = TRUE;
-    // SAFETY: plain query into a BOOL that outlives it; nothing is changed.
-    let asked = unsafe {
+/// Whether Windows animates now (see [`WindowsAnimates`]): its animation
+/// effects (`SPI_GETCLIENTAREAANIMATION`) and its animation of windows
+/// when minimizing and maximizing (`SPI_GETANIMATION`). A setting Windows
+/// does not say counts as on. Two cheap queries, made at each enter;
+/// nothing is changed.
+pub fn windows_animates() -> WindowsAnimates {
+    let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let mut effects = TRUE;
+    // SAFETY: plain query into a BOOL that outlives it.
+    let effects_asked = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
-            Some((&mut on as *mut BOOL).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            Some((&mut effects as *mut BOOL).cast()),
+            none,
         )
     };
-    asked.is_err() || on.as_bool()
+    let size = size_of::<ANIMATIONINFO>() as u32;
+    let mut min_max = ANIMATIONINFO {
+        cbSize: size,
+        iMinAnimate: 1,
+    };
+    // SAFETY: plain query into an ANIMATIONINFO that outlives it, its size
+    // given as Windows asks.
+    let min_max_asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            size,
+            Some((&mut min_max as *mut ANIMATIONINFO).cast()),
+            none,
+        )
+    };
+    WindowsAnimates {
+        effects: effects_asked.is_err() || effects.as_bool(),
+        min_max: min_max_asked.is_err() || min_max.iMinAnimate != 0,
+    }
 }
 
 /// The window's class name (empty if Windows does not say).

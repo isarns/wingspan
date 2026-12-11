@@ -1611,8 +1611,9 @@ fn sliding() -> bool {
 /// or monitor is unknown, or whose restored frame is mostly off its
 /// monitor, enters the instant way (`anim: failed … ; instant`), as it
 /// does when the animation thread is not ready; so does every window
-/// while Windows' animation effects are off, read at each enter, and a
-/// Chromium window (`anim: skipped …`, see [`motion::skip`]). A leave
+/// while Windows' animation effects or its minimize and maximize animation
+/// are off, read at each enter, and a Chromium window (`anim: skipped …`,
+/// see [`motion::skip`]). A leave
 /// stays the freeze-frame hand-over either way: it adds no motion.
 ///
 /// The instant way: see [`enter_now`].
@@ -1630,17 +1631,19 @@ fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
         let class = anim::class_of(hwnd);
         match motion::skip(anim::windows_animates(), &class) {
             None => true,
-            Some(Skip::WindowsAnimationsOff) => {
+            Some(skip @ Skip::WindowsStill(_)) => {
                 log!(
-                    "anim: skipped hwnd={key:#x} us={}: Windows' animation effects are off; instant",
-                    log::micros()
+                    "anim: skipped hwnd={key:#x} us={}: {}; instant",
+                    log::micros(),
+                    skip.reason()
                 );
                 false
             }
-            Some(Skip::Stale) => {
+            Some(skip @ Skip::Stale) => {
                 log!(
-                    "anim: skipped hwnd={key:#x} us={} class={class}: its thumbnail goes stale on its own desktop; instant",
-                    log::micros()
+                    "anim: skipped hwnd={key:#x} us={} class={class}: {}; instant",
+                    log::micros(),
+                    skip.reason()
                 );
                 false
             }
