@@ -13,15 +13,19 @@
 #   newer.exe                 the same build at version 9.9.9
 #   older.exe                 the same build at version 0.0.0
 #   newest.exe                the same build at version 10.0.0
-#   broken.exe                tests/fixtures/exits-at-handover: ends at once
-#                             when started with --handover (a new version
-#                             that cannot start)
+#   broken.exe                tests/fixtures/broken-updates, exits-at-handover:
+#                             ends at once when started with --handover (a
+#                             new version that cannot start)
+#   crashes.exe               tests/fixtures/broken-updates, exits-once-it-runs:
+#                             says it runs, then ends before it is ready (a
+#                             new version that crashes in its own start)
 #   newer.exe.minisig         newer.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #   newer.wrong-file.minisig  newer.exe, test key, "wingspan v9.9.9 other.exe x86_64-pc-windows-msvc"
 #   newer.other-key.minisig   newer.exe, another key, the right comment
 #   older.exe.minisig         older.exe, test key, "wingspan v0.0.0 wingspan.exe x86_64-pc-windows-msvc"
 #   newest.exe.minisig        newest.exe, test key, "wingspan v10.0.0 wingspan.exe x86_64-pc-windows-msvc"
 #   broken.exe.minisig        broken.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
+#   crashes.exe.minisig       crashes.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #
 # tests/data/update gets the vectors src/update.rs tests with (public key,
 # signatures and the signed text only):
@@ -105,14 +109,15 @@ build 9.9.9 newer.exe
 build 0.0.0 older.exe
 build 10.0.0 newest.exe
 
-# The new version that cannot start: a package of its own (no wingspan
-# code in it), signed as wingspan v9.9.9.
+# The new versions that fail to start: a package of its own (no wingspan
+# code in it), each signed as wingspan v9.9.9.
 (
-    cd "$repo/tests/fixtures/exits-at-handover"
-    CARGO_TARGET_DIR="$build_dir/exits-at-handover" XWIN_ACCEPT_LICENSE=1 \
-        cargo xwin build --release --locked --target "$target"
+    cd "$repo/tests/fixtures/broken-updates"
+    CARGO_TARGET_DIR="$build_dir/broken-updates" XWIN_ACCEPT_LICENSE=1 \
+        cargo xwin build --release --locked --target "$target" --bins
 )
-cp "$build_dir/exits-at-handover/$target/release/exits-at-handover.exe" "$out/broken.exe"
+cp "$build_dir/broken-updates/$target/release/exits-at-handover.exe" "$out/broken.exe"
+cp "$build_dir/broken-updates/$target/release/exits-once-it-runs.exe" "$out/crashes.exe"
 
 sign test "$out/newer.exe" "$out/newer.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 sign test "$out/newer.exe" "$out/newer.wrong-file.minisig" "$(comment 9.9.9 other.exe)"
@@ -120,6 +125,7 @@ sign other "$out/newer.exe" "$out/newer.other-key.minisig" "$(comment 9.9.9 wing
 sign test "$out/older.exe" "$out/older.exe.minisig" "$(comment 0.0.0 wingspan.exe)"
 sign test "$out/newest.exe" "$out/newest.exe.minisig" "$(comment 10.0.0 wingspan.exe)"
 sign test "$out/broken.exe" "$out/broken.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
+sign test "$out/crashes.exe" "$out/crashes.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 
 # The wingspan builds must say what they are (a build that ignored the
 # feature or the version would make every scenario meaningless).
