@@ -629,6 +629,33 @@ fn random_seed() -> u64 {
         | 1
 }
 
+/// An enter of the window logged as `id` that wingspan ended because the
+/// window closed before anything was done for it (`anim: abort …
+/// stage=EnterAsked: the window closed or hid`, from log line `since` on)
+/// is not carried out on the dead window: no `enter` line of any kind
+/// (`enter …`, `enter failed …`) about it follows the abort. Returns
+/// whether such an abort came.
+fn no_enter_after_closed_abort(id: &str, since: usize) -> Result<bool, String> {
+    let lines = log_lines().split_off(since.min(log_lines().len()));
+    let abort = format!("anim: abort {id} ");
+    let Some(at) = lines.iter().position(|l| {
+        l.starts_with(&abort)
+            && field(l, "stage") == Some("EnterAsked")
+            && l.contains("the window closed or hid")
+    }) else {
+        return Ok(false);
+    };
+    let enters: Vec<&String> = lines[at..]
+        .iter()
+        .filter(|l| l.split(' ').next() == Some("enter") && l.split(' ').any(|w| w == id))
+        .collect();
+    ensure!(
+        enters.is_empty(),
+        "aborted before anything was done, because the window closed, yet entered: {enters:?}"
+    );
+    Ok(true)
+}
+
 /// Waits until the log has `anim: shown` for the window logged as `id`
 /// from log line `since` on (looking every [`LOOK_EVERY`]); whether it
 /// came.
@@ -1091,8 +1118,10 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
 /// the overlay, if Windows reported it shown, was hidden again (or its
 /// thumbnail taken down by the engine, see [`overlay_down`]), the desktops
 /// are as at the start, at most one `anim: failed` line names the window,
-/// and an enter that went through is followed by its leave. At least one
-/// animation must have been under way.
+/// an enter aborted because the window died before anything was done for
+/// it is dropped (see [`no_enter_after_closed_abort`]), and an enter that
+/// went through is followed by its leave. At least one animation must have
+/// been under way.
 ///
 /// Despite its name, no registration fails here: a failed registration
 /// could not be provoked from outside wingspan. The window would have to
@@ -1162,6 +1191,8 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
             describe_events(&events, overlay, w.hwnd())
         );
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("{what}: {e}"))?;
+        let dropped =
+            no_enter_after_closed_abort(&id, since).map_err(|e| format!("{what}: {e}"))?;
         let about = anim_about(&id);
         let failed: Vec<&String> = about
             .iter()
@@ -1196,7 +1227,12 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
             Some(false) => "overlay drawing nothing",
             None => "overlay never up",
         };
-        outcomes.push(format!("{what}: {outcome} ({up}, {down_ms} ms)"));
+        let dropped = if dropped {
+            ", enter dropped: the window closed before it began"
+        } else {
+            ""
+        };
+        outcomes.push(format!("{what}: {outcome} ({up}, {down_ms} ms{dropped})"));
     }
     note(outcomes.join("; "));
     ensure!(
@@ -1214,9 +1250,11 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
 /// engine waiting for the animation thread, at once (`anim: abort …
 /// closed`, the rest the instant way); with the engine in the middle of
 /// a step (the move, the switch), when that step finds the window gone
-/// and undoes the enter (`released/Ended`). At least one close must land
-/// while the animation is under way (the guest's timing may let some come
-/// after it).
+/// and undoes the enter (`released/Ended`). An enter aborted before
+/// anything was done for it (the overlay not up yet) is dropped, not
+/// carried out on the dead window (see [`no_enter_after_closed_abort`]).
+/// At least one close must land while the animation is under way (the
+/// guest's timing may let some come after it).
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1241,8 +1279,11 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
         if all.iter().any(Told::cut_short) {
             cut += 1;
         }
+        let dropped = no_enter_after_closed_abort(&id, since)
+            .map_err(|e| format!("closed {delay} ms after: {e}"))?;
         let how: Vec<String> = all.iter().map(Told::outcome).collect();
-        outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}"));
+        let dropped = if dropped { ", enter dropped" } else { "" };
+        outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}{dropped}"));
     }
     note(outcomes.join("; "));
     ensure!(
