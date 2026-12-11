@@ -923,8 +923,8 @@ fn switches_to(to: GUID) -> Vec<String> {
 /// applies without a restart: with the driver's settings (`off` unless
 /// `--animation` says otherwise) the enter and the leave switch instantly
 /// without trying the slide; with `animation = slide` both slide; with
-/// `animation = mac` both are instant again (the enter under a
-/// freeze-frame). Home is the only desktop, so the own desktop is made
+/// `animation = mac` both are instant again (under the Mac-style
+/// animation's overlay). Home is the only desktop, so the own desktop is made
 /// right next to it, where the slide reaches it.
 pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);

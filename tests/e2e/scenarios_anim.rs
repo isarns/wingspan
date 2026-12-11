@@ -880,7 +880,7 @@ pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
-/// wingspan is killed while a freeze-frame is on screen (the real enter,
+/// wingspan is killed while an enter's grow is on screen (the real enter,
 /// killed the moment the log says `anim: shown`, while the overlay is
 /// seen up; tried again until a kill lands so, at most ten times): no
 /// window of the dead process is left, the overlay with them. The next
@@ -889,7 +889,7 @@ pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), Stri
 pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     const TRIES: u32 = 10;
     let s = Start::now();
-    let w = TestWindow::open("e2e kill during freeze-frame");
+    let w = TestWindow::open("e2e kill during the grow");
     let id = log_id(&w);
     let shown = format!("anim: shown {id} ");
     let mut missed = Vec::new();
@@ -902,6 +902,10 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
             );
+            // wingspan logs nothing when it sees an untracked window
+            // restored; a maximize before it has seen that would be no
+            // change to it.
+            thread::sleep(OPEN_WAIT);
         }
         if foreground() != w.hwnd() {
             w.activate();
@@ -958,7 +962,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
         again.quit();
         if landed {
             note(format!(
-                "round {round}: killed with the freeze-frame up (last `anim:` line {:?}); the killed wingspan's windows gone {gone_ms} ms later (missed in rounds {missed:?})",
+                "round {round}: killed with the overlay up (last `anim:` line {:?}); the killed wingspan's windows gone {gone_ms} ms later (missed in rounds {missed:?})",
                 last.unwrap_or_default()
             ));
             return finish(&s);
@@ -966,7 +970,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
         missed.push(round);
     }
     Err(format!(
-        "no kill landed while the freeze-frame was up in {TRIES} tries"
+        "no kill landed while the overlay was up in {TRIES} tries"
     ))
 }
 
@@ -1380,13 +1384,18 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
 /// Fifty animated round trips (maximize, restore), each waited for by its
 /// enter and leave lines: every animation asked for says the watchdog was
 /// armed (`anim: asked … watchdog=armed`) and, once over, that it was
-/// disarmed (`anim: over … watchdog=disarmed`), and its overlay was up
-/// for about a second at most (`up_ms` in the animation thread's last
-/// line; no more than twice [`WATCHDOG`]: in this VM a starved thread may
-/// be late to its own guard, see the module doc). How many were taken down
-/// by a watchdog or guard, and the overlay times, are noted. A stuck
-/// animation cannot be provoked from outside the product; the watchdog's
-/// transitions themselves are unit-tested (`wingspan::motion::step`).
+/// disarmed (`anim: over … watchdog=disarmed`). An animation that ran its
+/// course had its overlay up for about a second at most (`up_ms` in the
+/// animation thread's last line: no more than twice [`WATCHDOG`]); one
+/// that stayed up longer must have been taken down by a guard (the
+/// animation thread's, `… cut …: watchdog`) or the engine's watchdog,
+/// which is noted with how long it was up: in the test VM a guest stall
+/// can keep both threads from running for seconds (seen: the engine 10 s
+/// in one desktop call, the animation thread 8 s in one `DwmFlush`), and
+/// each guard then fires the moment its thread runs again; nothing can act
+/// sooner. A stuck animation cannot be provoked from outside the product;
+/// the watchdog's transitions themselves are unit-tested
+/// (`wingspan::motion::step`).
 pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
     const CYCLES: usize = 50;
     let app = App::start_with(&ctx.app, Some(MAC));
@@ -1447,9 +1456,11 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
         );
         if let Some(up) = t.up_ms() {
             longest = longest.max(up);
+            let guarded = t.watchdog.is_some()
+                || t.end.as_deref().is_some_and(|l| l.contains(": watchdog: "));
             ensure!(
-                u128::from(up) <= 2 * WATCHDOG.as_millis(),
-                "animation {}'s overlay was up {up} ms: {t:?}",
+                guarded || u128::from(up) <= 2 * WATCHDOG.as_millis(),
+                "animation {}'s overlay was up {up} ms and no guard took it down: {t:?}",
                 t.seq
             );
         }
@@ -1462,8 +1473,18 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
         })
         .map(|up| up.to_string())
         .collect();
+    let slowest = all
+        .iter()
+        .filter_map(|t| {
+            t.over
+                .as_deref()
+                .and_then(|l| field(l, "ms"))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0);
     note(format!(
-        "{}; overlay up a second or more: [{}] ms; longest {longest} ms",
+        "{}; overlay up a second or more: [{}] ms; longest overlay {longest} ms; longest from ask to over {slowest} ms",
         tally(&all),
         late.join(",")
     ));
@@ -1653,6 +1674,32 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             b.is_maximized()
         });
         let b_id = log_id(&b);
+        // Only a B that maximized itself well within wingspan's grace is
+        // the case at hand; one the guest made slower than that may be
+        // entered by right (if it had the foreground), and is a miss.
+        let b_after = b.maximized_after();
+        let miss = if !maximized {
+            Some("B did not maximize itself".to_owned())
+        } else if b_after.unwrap_or(OPEN_GRACE) + GRACE_MARGIN >= OPEN_GRACE {
+            Some(format!(
+                "B maximized {} ms after it began to show, not well within wingspan's grace of {} ms",
+                b_after.unwrap_or(OPEN_GRACE).as_millis(),
+                OPEN_GRACE.as_millis()
+            ))
+        } else if !asked_first {
+            Some("B maximized itself before A's enter was asked for".to_owned())
+        } else if over_first {
+            Some("A's animation was over before B maximized itself".to_owned())
+        } else {
+            None
+        };
+        if let Some(why) = miss {
+            drop(b);
+            if a.is_maximized() {
+                restore_by_api(&a);
+            }
+            return Ok(Err(why));
+        }
         // A's enter ends as ever: on its own desktop, tracked.
         let own = wait_for(TIMEOUT, || {
             let enters = logged("enter", &a_id);
@@ -1689,33 +1736,12 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             "on home"
         };
         let b_maximized = b.is_maximized();
-        let b_after = b.maximized_after();
         drop(b);
         restore_by_api(&a);
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A restored: {e}"))?;
-        if !maximized {
-            return Ok(Err("B did not maximize itself".to_owned()));
-        }
-        let after = b_after.unwrap_or(OPEN_GRACE);
-        if after + GRACE_MARGIN >= OPEN_GRACE {
-            return Ok(Err(format!(
-                "B maximized {} ms after it began to show, not well within wingspan's grace of {} ms",
-                after.as_millis(),
-                OPEN_GRACE.as_millis()
-            )));
-        }
-        if !asked_first {
-            return Ok(Err(
-                "B maximized itself before A's enter was asked for".to_owned()
-            ));
-        }
-        if over_first {
-            return Ok(Err(
-                "A's animation was over before B maximized itself".to_owned()
-            ));
-        }
         Ok(Ok(format!(
-            "B maximized itself while A's animation was under way; left alone {b_where}, maximized {b_maximized}"
+            "B maximized itself {} ms after it began to show, while A's animation was under way; left alone {b_where}, maximized {b_maximized}",
+            b_after.unwrap_or_default().as_millis()
         )))
     })?;
     note(note_of);
