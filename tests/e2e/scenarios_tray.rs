@@ -311,11 +311,11 @@ pub fn close_menu(app: &App) -> Result<(), String> {
 #[derive(Debug)]
 pub struct Item {
     /// Empty for a separator.
-    text: String,
-    ticked: bool,
-    grayed: bool,
+    pub text: String,
+    pub ticked: bool,
+    pub grayed: bool,
     /// The items of its submenu.
-    sub: Vec<Item>,
+    pub sub: Vec<Item>,
 }
 
 /// The items of `menu` (of any process).
@@ -366,6 +366,7 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
                 "Excluded apps",
                 "Start at login",
                 "Check for updates automatically",
+                "Check for updates now",
                 "",
                 "Open log",
                 "Quit",
