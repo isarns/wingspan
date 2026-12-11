@@ -1,0 +1,15 @@
+# A stand-in for a new wingspan that cannot start (see src/main.rs). Built
+# and signed by tests/update-fixtures.sh as broken.exe; never shipped.
+[package]
+name = "exits-at-handover"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A package of its own, not part of wingspan's.
+[workspace]
+
+[profile.release]
+strip = true
+panic = "abort"

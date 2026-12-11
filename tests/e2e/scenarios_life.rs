@@ -922,7 +922,7 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
 /// Explorer is not running when wingspan starts, so it is idle; asked to
 /// quit then, it is gone within [`QUIT_WITHIN`] and its log says only that
 /// it started, was idle (its tray icon could not be added, the tooltip says
-/// why), and quit.
+/// why), that its window is gone, and quit (no leave, so no `rule 8 done`).
 pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let shell = ShellDown::kill()?;
@@ -938,13 +938,14 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     ensure!(!process_alive(pid), "process {pid} still exists");
     let lines = log_lines();
     ensure!(
-        lines.len() == 5
+        lines.len() == 6
             && lines[0].ends_with(" started")
             && lines[1].starts_with("idle:")
             && lines[2] == r#"tray: tooltip "wingspan: virtual desktops unavailable, see log""#
             && lines[3].starts_with("tray: not installed: ")
-            && lines[4] == "quit",
-        "want `started`, `idle: …`, the tray's two lines, `quit` and nothing else: {lines:?}"
+            && lines[4] == "quit: wingspan's window is gone"
+            && lines[5] == "quit",
+        "want `started`, `idle: …`, the tray's two lines, the window gone, `quit` and nothing else: {lines:?}"
     );
     note(shell.start()?.to_string());
     finish(&s)

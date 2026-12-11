@@ -1,13 +1,16 @@
-//! The scenarios for the update checks and the verified download (PRD
-//! section 7), against a release server inside the driver.
+//! The scenarios for the update checks, the verified download, and the
+//! install with its hand-over and roll-back (PRD section 7), against a
+//! release server inside the driver.
 //!
-//! They run the test build in the fixtures folder (`--fixtures <dir>`, made
-//! by `tests/update-fixtures.sh`), not `--app`: a build with the cargo
+//! They run the test build from the fixtures folder (`--fixtures <dir>`,
+//! made by `tests/update-fixtures.sh`), not `--app`: a build with the cargo
 //! feature `update-test-key`, version [`APP_VERSION`], that trusts only the
 //! fixtures' throw-away key, checks 2 s after it is ready (a release build
 //! waits 30 s), and takes its update source from `WINGSPAN_UPDATE_URL`,
-//! which the driver points at its own [`Server`] on `127.0.0.1`. The server
-//! answers as GitHub does:
+//! which the driver points at its own [`Server`] on `127.0.0.1`. Each
+//! start runs a copy of it in a folder of its own ([`AppFolder`]): an
+//! update replaces the exe it runs from. The server answers as GitHub
+//! does:
 //!
 //! - `/releases/latest`: 302 to `/releases/tag/v<tag>`, 302 to `/releases`
 //!   (no release yet), or 404 (what an anonymous request to a private
@@ -19,25 +22,33 @@
 //!
 //! Every request is recorded, so a scenario checks what wingspan asked for
 //! and that it asked for nothing more. Outcomes are read from wingspan's
-//! log: the checks' and downloads' `update:` lines and the notifications'
-//! `tray: notify "…"` lines; the menu is read back from its window.
+//! log (the new version an update starts goes on with the same log): the
+//! checks', downloads' and installs' `update:` lines and the
+//! notifications' `tray: notify "…"` lines; the menu is read back from its
+//! window.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use wingspan::settings::Settings;
 use wingspan::tray::{CMD_CHECK_NOW, CMD_UPDATE};
-use wingspan::update::{MAX_EXE_BYTES, TEST_BUILD_LINE};
+use wingspan::update::{
+    MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
+};
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::scenarios_autostart::*;
 use crate::scenarios_core::*;
+use crate::scenarios_life::*;
+use crate::scenarios_rules::*;
 use crate::scenarios_tray::*;
 use crate::windows::*;
 
@@ -49,6 +60,26 @@ const NEWER: &str = "9.9.9";
 
 /// The version of `older.exe` in the fixtures.
 const OLDER: &str = "0.0.0";
+
+/// The version of `newest.exe` in the fixtures (the second of two updates).
+const NEWEST: &str = "10.0.0";
+
+/// The exit code of `broken.exe` in the fixtures, which ends at once when
+/// it is started with `--handover` (see `tests/fixtures/exits-at-handover`).
+const BROKEN_EXIT: i32 = 3;
+
+/// How long the copy an update started has, once it runs, to have
+/// deleted the version before it (`wingspan.old.exe`).
+const OLD_GONE_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long an update may take to say it failed: the download, the swap,
+/// and the new version starting and ending (the first start of a new exe
+/// under emulation, which Windows scans first, is slow).
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long `declining_changes_nothing` watches a notification nobody
+/// acts on.
+const DECLINED_FOR: Duration = Duration::from_secs(5);
 
 /// How long a check or a download may take to show its outcome in the
 /// log: the first check comes 2 s after `ready:`, and the emulated exe's
@@ -88,8 +119,12 @@ impl Fixtures {
         self.dir.join("wingspan.exe")
     }
 
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
     fn read(&self, name: &str) -> Arc<Vec<u8>> {
-        let path = self.dir.join(name);
+        let path = self.path(name);
         Arc::new(fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())))
     }
 
@@ -103,20 +138,55 @@ impl Fixtures {
             served: Served::Whole,
         }
     }
+}
 
-    /// The fixtures folder's files and their sizes, to see that nothing
-    /// was written there.
+/// The files in `dir` and their sizes, to see what was written there.
+fn listing(dir: &Path) -> Vec<(String, u64)> {
+    let mut files: Vec<(String, u64)> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("list {}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let size = entry.metadata().map_or(0, |m| m.len());
+            (entry.file_name().to_string_lossy().into_owned(), size)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// App folders made so far, for their names.
+static APP_FOLDERS: AtomicU32 = AtomicU32::new(0);
+
+/// A folder of its own for the app under test (as the user's downloads,
+/// or wherever the user keeps wingspan), with a copy of the fixtures'
+/// `wingspan.exe` in it: an update replaces the exe it runs from, and the
+/// fixtures stay as they are.
+struct AppFolder {
+    dir: PathBuf,
+}
+
+impl AppFolder {
+    fn new(fx: &Fixtures) -> AppFolder {
+        let n = APP_FOLDERS.fetch_add(1, Ordering::Relaxed);
+        let dir = scratch().join(format!("update-app-{n}"));
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+        let folder = AppFolder { dir };
+        fs::copy(fx.app(), folder.exe())
+            .unwrap_or_else(|e| panic!("copy the app to {}: {e}", folder.dir.display()));
+        folder
+    }
+
+    /// The exe that runs.
+    fn exe(&self) -> PathBuf {
+        self.file("wingspan.exe")
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
     fn listing(&self) -> Vec<(String, u64)> {
-        let mut files: Vec<(String, u64)> = fs::read_dir(&self.dir)
-            .unwrap_or_else(|e| panic!("list {}: {e}", self.dir.display()))
-            .filter_map(Result::ok)
-            .map(|entry| {
-                let size = entry.metadata().map_or(0, |m| m.len());
-                (entry.file_name().to_string_lossy().into_owned(), size)
-            })
-            .collect();
-        files.sort();
-        files
+        listing(&self.dir)
     }
 }
 
@@ -479,13 +549,23 @@ fn zeros(stream: &mut TcpStream) -> u64 {
 
 // ----------------------------------------------------------------- helpers
 
-/// Starts the app under test with `settings` (the driver's defaults when
-/// `None`), its update source the server at `base`, and waits for it to be
-/// ready.
-fn start_app(fx: &Fixtures, base: &str, settings: Option<&Settings>) -> App {
+/// The driver's settings (see [`defaults`]), but checking for updates, as
+/// wingspan's own default is.
+fn checking() -> Settings {
+    Settings {
+        check_for_updates: true,
+        ..defaults()
+    }
+}
+
+/// Starts a copy of the app under test in a folder of its own, with
+/// `settings` ([`checking`] when `None`) and its update source the server
+/// at `base`, and waits for it to be ready.
+fn start_app(fx: &Fixtures, base: &str, settings: Option<&Settings>) -> (App, AppFolder) {
     set_update_url(Some(base.to_owned()));
-    let text = wingspan::settings::render(&settings.cloned().unwrap_or_else(defaults));
-    App::start_with(&fx.app(), Some(&text))
+    let text = wingspan::settings::render(&settings.cloned().unwrap_or_else(checking));
+    let folder = AppFolder::new(fx);
+    (App::start_with(&folder.exe(), Some(&text)), folder)
 }
 
 /// Whether a log line is the outcome of a check.
@@ -556,20 +636,12 @@ fn notifications_are(want: &[String]) -> Result<(), String> {
 }
 
 /// The tray menu's item texts, read from the open menu (which is closed
-/// again).
-///
-/// A window of the driver's own takes the foreground first, with a click:
-/// a notification an earlier scenario left on screen (Windows keeps one up
-/// until it sees real input, which the test VM never gives) can hold the
-/// foreground, and the driver could then not hand it on to wingspan for
-/// its menu (seen in the VM: Esc then went to `ShellExperienceHost`, 2 of
-/// 3 runs). A user's click on the icon has Explorer hand it on instead.
+/// again). (A notification left on screen cannot keep the driver from
+/// opening it: see `open_menu`.)
 fn menu_texts(app: &App) -> Result<Vec<String>, String> {
-    let mut w = TestWindow::open("e2e update menu");
     let menu = open_menu(app)?;
     let shown = shown_menu(menu).map(|(_, items)| items);
     close_menu(app)?;
-    w.close();
     Ok(shown?.into_iter().map(|item| item.text).collect())
 }
 
@@ -609,18 +681,23 @@ fn download_paths(version: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// The app under test started against a server naming [`NEWER`] as the
-/// latest release, and its automatic check offering it. `change` sets up
-/// how the server serves the download.
-fn offered_newer(
-    ctx: &Ctx,
-    change: impl FnOnce(&Fixtures, &mut Plan),
-) -> Result<(Fixtures, Server, App, Start), String> {
+/// The app under test, started against a server naming [`NEWER`] as the
+/// latest release, with its automatic check offering it.
+struct Offered {
+    fx: Fixtures,
+    server: Server,
+    app: App,
+    s: Start,
+    folder: AppFolder,
+}
+
+/// [`Offered`]; `change` sets up how the server serves the download.
+fn offered_newer(ctx: &Ctx, change: impl FnOnce(&Fixtures, &mut Plan)) -> Result<Offered, String> {
     let fx = Fixtures::of(ctx)?;
     let mut plan = fx.plan(Latest::Tag(NEWER));
     change(&fx, &mut plan);
     let server = Server::start(plan);
-    let app = start_app(&fx, &server.base(), None);
+    let (app, folder) = start_app(&fx, &server.base(), None);
     let s = Start::now();
     let found = outcome(1)?;
     ensure!(
@@ -628,22 +705,41 @@ fn offered_newer(
         "set-up: the check found {found:?}"
     );
     notifications_are(&[available(NEWER)]).map_err(|e| format!("set-up: {e}"))?;
-    Ok((fx, server, app, s))
+    Ok(Offered {
+        fx,
+        server,
+        app,
+        s,
+        folder,
+    })
+}
+
+/// The notification an update click gives at once.
+fn updating(version: &str) -> String {
+    notified(&format!("Updating to v{version}…"))
+}
+
+/// The notification the new version gives once it runs.
+fn updated(version: &str) -> String {
+    notified(&format!("wingspan was updated to v{version}"))
 }
 
 /// Picks `Update to v9.9.9…` and waits for the `n`-th download outcome;
 /// checks it is the refusal `code` with its sentence, said in a new
-/// notification, and that the same wingspan runs on. Returns the paths
-/// asked for since the pick.
+/// notification, that the same wingspan runs on, and that nothing in its
+/// folder was touched. Returns the paths asked for since the pick.
 fn refused(
     app: &mut App,
     server: &Server,
+    folder: &AppFolder,
     n: usize,
     code: &str,
     sentence: &str,
 ) -> Result<Vec<String>, String> {
     let from = server.hits().len();
     let pid = app.pid();
+    let before = folder.listing();
+    let exe = fs::read(folder.exe()).map_err(|e| format!("read the exe: {e}"))?;
     let told = notified(&format!(
         "wingspan v{NEWER} was refused. {sentence} You still have v{APP_VERSION}."
     ));
@@ -660,7 +756,57 @@ fn refused(
         app.is_running() && app.pid() == pid,
         "wingspan is not running on after the refusal"
     );
+    ensure!(
+        folder.listing() == before && fs::read(folder.exe()).ok() == Some(exe),
+        "the app's folder changed: {:?}, was {before:?}",
+        folder.listing()
+    );
     Ok(server.paths_from(from))
+}
+
+/// Waits for the log line that starts with `start`; returns it.
+fn line_starting(start: &str, timeout: Duration) -> Result<String, String> {
+    wait_for(timeout, || {
+        lines_starting_with(start)
+            .pop()
+            .ok_or_else(|| format!("no log line starting {start:?}; tail: {:?}", log_tail(6)))
+    })
+}
+
+/// Picks `Update to v<version>…` and follows the hand-over: the wingspan
+/// that ran ends, the new version runs from `exe` (see `App::follow`),
+/// said `wingspan <version> started`, and its folder holds no
+/// `wingspan.old.exe` within [`OLD_GONE_WITHIN`]. Returns the new
+/// version's process id.
+fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
+    let before = count(&format!("wingspan {version} started"));
+    command(app, CMD_UPDATE)?;
+    let pid = app
+        .follow("update: started ", exe, UPDATE_HANDOVER_TIMEOUT)
+        .map_err(|e| format!("the update to v{version}: {e}"))?;
+    let started = format!("wingspan {version} started");
+    ensure!(
+        count(&started) == before + 1,
+        "want one more {started:?} line: {:?}",
+        log_lines()
+    );
+    let folder = exe.parent().ok_or("the exe has no folder")?;
+    let names = SwapNames::of("wingspan.exe");
+    let old = folder.join(&names.old);
+    let gone = Instant::now();
+    ensure!(
+        wait_until(OLD_GONE_WITHIN, || !old.exists()),
+        "{} is still there {:?} after the new version runs; log: {:?}",
+        names.old,
+        patient(OLD_GONE_WITHIN),
+        log_tail(8)
+    );
+    note(format!(
+        "v{version} runs (pid {pid}); {} gone {} ms after that",
+        names.old,
+        gone.elapsed().as_millis()
+    ));
+    Ok(pid)
 }
 
 // --------------------------------------------------------------- scenarios
@@ -671,7 +817,7 @@ fn refused(
 /// the only request is for the latest release. The test build says it is
 /// one (first log line, the menu's label).
 pub fn check_finds_newer(ctx: &Ctx) -> Result<(), String> {
-    let (_fx, server, app, s) = offered_newer(ctx, |_, _| {})?;
+    let Offered { server, app, s, .. } = offered_newer(ctx, |_, _| {})?;
     let lines = log_lines();
     ensure!(
         lines.first().map(String::as_str) == Some(TEST_BUILD_LINE),
@@ -713,7 +859,7 @@ pub fn check_finds_newer(ctx: &Ctx) -> Result<(), String> {
 pub fn check_up_to_date(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::Tag(APP_VERSION)));
-    let app = start_app(&fx, &server.base(), None);
+    let (app, _folder) = start_app(&fx, &server.base(), None);
     let s = Start::now();
     let want = format!("update: up to date (the latest release is v{APP_VERSION})");
     let got = outcome(1)?;
@@ -759,7 +905,7 @@ pub fn check_up_to_date(ctx: &Ctx) -> Result<(), String> {
 pub fn check_no_releases(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::NoReleases));
-    let app = start_app(&fx, &server.base(), None);
+    let (app, _folder) = start_app(&fx, &server.base(), None);
     let s = Start::now();
     let want = "update: no releases found";
     let got = outcome(1)?;
@@ -799,7 +945,7 @@ pub fn check_no_releases(ctx: &Ctx) -> Result<(), String> {
 pub fn offline_check_is_quiet(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let port = free_port();
-    let app = start_app(&fx, &base(port), None);
+    let (app, _folder) = start_app(&fx, &base(port), None);
     let s = Start::now();
     let got = outcome(1)?;
     ensure!(
@@ -847,9 +993,9 @@ pub fn auto_check_respects_setting(ctx: &Ctx) -> Result<(), String> {
     let server = Server::start(fx.plan(Latest::Tag(NEWER)));
     let settings = Settings {
         check_for_updates: false,
-        ..defaults()
+        ..checking()
     };
-    let app = start_app(&fx, &server.base(), Some(&settings));
+    let (app, _folder) = start_app(&fx, &server.base(), Some(&settings));
     let ready = Instant::now();
     let s = Start::now();
     let skipped = "update: automatic check skipped: check_for_updates is off";
@@ -892,7 +1038,7 @@ pub fn auto_check_respects_setting(ctx: &Ctx) -> Result<(), String> {
 pub fn prerelease_is_not_offered(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::Tag("9.9.9-rc.1")));
-    let app = start_app(&fx, &server.base(), None);
+    let (app, _folder) = start_app(&fx, &server.base(), None);
     let s = Start::now();
     let got = outcome(1)?;
     let want = "update: up to date (the latest release is v9.9.9-rc.1)";
@@ -914,58 +1060,23 @@ pub fn prerelease_is_not_offered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Update to v9.9.9…`: the signature, then the exe, each through one
-/// redirect, are downloaded and verified: `update: verified v9.9.9`, said
-/// in a notification. Nothing is replaced yet: the same wingspan runs on,
-/// and the fixtures folder (where it runs from) is unchanged.
-pub fn update_click_verifies(ctx: &Ctx) -> Result<(), String> {
-    let (fx, server, mut app, s) = offered_newer(ctx, |_, _| {})?;
-    let before = fx.listing();
-    let pid = app.pid();
-    command(&app, CMD_UPDATE)?;
-    let got = verdict(1)?;
-    ensure!(
-        got == format!("update: verified v{NEWER}"),
-        "download outcome {got:?}"
-    );
-    logs(&notified(&format!(
-        "wingspan v{NEWER} is downloaded and verified."
-    )))?;
-    let paths = server.paths_from(1);
-    ensure!(
-        paths == download_paths(NEWER),
-        "requests {paths:?}, want {:?}",
-        download_paths(NEWER)
-    );
-    let exe = server.finished("/cdn/wingspan.exe")?;
-    ensure!(
-        exe.sent == fx.read("newer.exe").len() as u64,
-        "the exe went out as {} bytes",
-        exe.sent
-    );
-    ensure!(
-        app.is_running() && app.pid() == pid,
-        "wingspan is not running on"
-    );
-    ensure!(
-        fx.listing() == before,
-        "the fixtures folder changed: {:?}, was {before:?}",
-        fx.listing()
-    );
-    app.quit();
-    finish(&s)
-}
-
 /// A download whose bytes do not match the signature (one byte of the exe
 /// changed) is refused, and so is one signed with a key wingspan does not
 /// trust; each is said in a notification, and wingspan runs on.
 pub fn bad_signature_is_refused(ctx: &Ctx) -> Result<(), String> {
-    let (fx, server, mut app, s) = offered_newer(ctx, |_, plan| {
+    let Offered {
+        fx,
+        server,
+        mut app,
+        s,
+        folder,
+    } = offered_newer(ctx, |_, plan| {
         plan.served = Served::OneByteChanged;
     })?;
     let paths = refused(
         &mut app,
         &server,
+        &folder,
         1,
         "bad-signature",
         "Its signature does not match the download.",
@@ -982,6 +1093,7 @@ pub fn bad_signature_is_refused(ctx: &Ctx) -> Result<(), String> {
     refused(
         &mut app,
         &server,
+        &folder,
         2,
         "untrusted-key",
         "It is not signed with wingspan's key.",
@@ -993,12 +1105,19 @@ pub fn bad_signature_is_refused(ctx: &Ctx) -> Result<(), String> {
 /// A genuine signature with the right key, but for another file (its
 /// signed comment names `other.exe`): refused.
 pub fn wrong_file_is_refused(ctx: &Ctx) -> Result<(), String> {
-    let (_fx, server, mut app, s) = offered_newer(ctx, |fx, plan| {
+    let Offered {
+        server,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |fx, plan| {
         plan.sig = fx.read("newer.wrong-file.minisig");
     })?;
     refused(
         &mut app,
         &server,
+        &folder,
         1,
         "wrong-file",
         "Its signature is for another file or version.",
@@ -1010,13 +1129,20 @@ pub fn wrong_file_is_refused(ctx: &Ctx) -> Result<(), String> {
 /// A genuine, correctly signed older release (v0.0.0) served as v9.9.9:
 /// a downgrade, refused.
 pub fn downgrade_is_refused(ctx: &Ctx) -> Result<(), String> {
-    let (_fx, server, mut app, s) = offered_newer(ctx, |fx, plan| {
+    let Offered {
+        server,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |fx, plan| {
         plan.exe = fx.read("older.exe");
         plan.sig = fx.read("older.exe.minisig");
     })?;
     refused(
         &mut app,
         &server,
+        &folder,
         1,
         "not-newer",
         "It is not newer than the version you have.",
@@ -1028,12 +1154,19 @@ pub fn downgrade_is_refused(ctx: &Ctx) -> Result<(), String> {
 /// The exe's download is cut off after half (its `Content-Length` says
 /// all of it): refused as cut off.
 pub fn truncated_download_is_refused(ctx: &Ctx) -> Result<(), String> {
-    let (fx, server, mut app, s) = offered_newer(ctx, |_, plan| {
+    let Offered {
+        fx,
+        server,
+        mut app,
+        s,
+        folder,
+    } = offered_newer(ctx, |_, plan| {
         plan.served = Served::CutOff;
     })?;
     refused(
         &mut app,
         &server,
+        &folder,
         1,
         "truncated",
         "The download was cut off.",
@@ -1049,18 +1182,26 @@ pub fn truncated_download_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// An exe larger than 20 MB: refused at once when its `Content-Length`
-/// says so, and, with none, once 20 MB have come (the server never gets
-/// to send all it would).
+/// An exe larger than 20 MiB: refused at once when its `Content-Length`
+/// says so, and, with none, once 20 MiB have come (the server never gets
+/// to send all it would). The refusal names that cap.
 pub fn oversized_download_is_refused(ctx: &Ctx) -> Result<(), String> {
-    let (_fx, server, mut app, s) = offered_newer(ctx, |_, plan| {
+    let Offered {
+        server,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |_, plan| {
         plan.served = Served::DeclaredHuge;
     })?;
-    let sentence = format!(
-        "The download is larger than {} MB.",
-        MAX_EXE_BYTES / (1024 * 1024)
+    let sentence = "The download is larger than 20 MiB.";
+    ensure!(
+        Refusal::TooLarge(MAX_EXE_BYTES).sentence() == sentence,
+        "the cap is no longer 20 MiB: {:?}",
+        Refusal::TooLarge(MAX_EXE_BYTES).sentence()
     );
-    refused(&mut app, &server, 1, "too-large", &sentence)?;
+    refused(&mut app, &server, &folder, 1, "too-large", sentence)?;
     let declared = server.finished("/cdn/wingspan.exe")?;
     note(format!(
         "Content-Length {ENDLESS}: the server got {} bytes out",
@@ -1073,7 +1214,7 @@ pub fn oversized_download_is_refused(ctx: &Ctx) -> Result<(), String> {
     );
 
     server.set(|plan| plan.served = Served::Endless);
-    refused(&mut app, &server, 2, "too-large", &sentence)?;
+    refused(&mut app, &server, &folder, 2, "too-large", sentence)?;
     let endless = server.finished("/cdn/wingspan.exe")?;
     note(format!(
         "no Content-Length: the server got {} bytes out",
@@ -1088,17 +1229,22 @@ pub fn oversized_download_is_refused(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// The exe's download is sent on to another host (`localhost`, the same
-/// server under another name): refused before it is followed. Then a
-/// chain of three redirects on the same host: refused at the third.
+/// server under another name): refused before it is followed, and the
+/// user is told the host only, never the address. Then a chain of three
+/// redirects on the same host: refused at the third.
 pub fn redirect_to_other_host_is_refused(ctx: &Ctx) -> Result<(), String> {
-    let (_fx, server, mut app, s) = offered_newer(ctx, |_, plan| {
+    let Offered {
+        server,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |_, plan| {
         plan.served = Served::ElsewhereRedirect;
     })?;
     let port = server.port;
-    let elsewhere = format!("http://localhost:{port}/cdn/wingspan.exe");
-    let sentence =
-        format!("The download was sent on to an address wingspan does not trust ({elsewhere}).");
-    let paths = refused(&mut app, &server, 1, "redirect", &sentence)?;
+    let sentence = "The download was sent on to an address wingspan does not trust (localhost).";
+    let paths = refused(&mut app, &server, &folder, 1, "redirect", sentence)?;
     let want = &download_paths(NEWER)[..3];
     ensure!(
         paths == want,
@@ -1114,14 +1260,476 @@ pub fn redirect_to_other_host_is_refused(ctx: &Ctx) -> Result<(), String> {
     );
 
     server.set(|plan| plan.served = Served::LongRedirects);
-    let third = format!("{}/cdn/wingspan.exe", server.base());
-    let sentence = format!(
-        "The download was sent on to an address wingspan does not trust ({third}, after 2 redirects)."
-    );
-    let paths = refused(&mut app, &server, 2, "redirect", &sentence)?;
+    let sentence = format!("The download was sent on more than {MAX_REDIRECTS} times.");
+    let paths = refused(
+        &mut app,
+        &server,
+        &folder,
+        2,
+        "too-many-redirects",
+        &sentence,
+    )?;
     let mut want = download_paths(NEWER)[..3].to_vec();
     want.extend(["/cdn/hop/1".to_owned(), "/cdn/hop/2".to_owned()]);
     ensure!(paths == want, "requests {paths:?}, want {want:?}");
+    app.quit();
+    finish(&s)
+}
+
+// ------------------------------------------------------- install, roll back
+
+/// `Update to v9.9.9…`: `Updating to v9.9.9…` is said at once; the
+/// signature, then the exe, each through one redirect, are downloaded and
+/// verified; the exe is swapped, and the new version runs: the process
+/// running is 9.9.9 (its log's `started` line says so), from the same
+/// path, with the exe's bytes (`newer.exe`'s), and the version before
+/// (`wingspan.old.exe`) is gone within [`OLD_GONE_WITHIN`]. The settings
+/// file is as it was, the new version's tray icon is there and says it
+/// was updated, and a maximize enters.
+pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        fx,
+        server,
+        mut app,
+        s,
+        folder,
+    } = offered_newer(ctx, |_, _| {})?;
+    let settings = fs::read(app.settings_file()).map_err(|e| format!("read the settings: {e}"))?;
+    let old_pid = app.pid();
+    update_to(&mut app, NEWER, &folder.exe())?;
+    ensure!(app.pid() != old_pid, "the same process runs");
+    logs(&updating(NEWER))?;
+    logs(&updated(NEWER))?;
+    let paths = server.paths_from(1);
+    ensure!(
+        paths.starts_with(&download_paths(NEWER)),
+        "requests {paths:?}, want {:?} first",
+        download_paths(NEWER)
+    );
+    let exe = server.finished("/cdn/wingspan.exe")?;
+    ensure!(
+        exe.sent == fx.read("newer.exe").len() as u64,
+        "the exe went out as {} bytes",
+        exe.sent
+    );
+    same_bytes(&folder.exe(), &fx.path("newer.exe"))?;
+    let want = [("wingspan.exe".to_owned(), fx.read("newer.exe").len() as u64)];
+    ensure!(
+        folder.listing() == want,
+        "the app's folder holds {:?}, want only the new exe",
+        folder.listing()
+    );
+    ensure!(
+        fs::read(app.settings_file()).ok() == Some(settings),
+        "the settings file changed"
+    );
+    wait_for(TIMEOUT, || icon_rect(app.window()?))
+        .map_err(|e| format!("the new version's tray icon: {e}"))?;
+    let w = TestWindow::open("e2e updated");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the update: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the update: {e}"))?;
+    app.quit();
+    finish(&s)
+}
+
+/// Start at login on, so wingspan runs from the installed copy (handed
+/// over to from the copy the user started): the update replaces the
+/// installed copy in place, and the `Run` value, unchanged, still starts
+/// it: the new version.
+pub fn update_keeps_start_at_login(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let fx = Fixtures::of(ctx)?;
+    let server = Server::start(fx.plan(Latest::Tag(NEWER)));
+    set_update_url(Some(server.base()));
+    let download = AppFolder::new(&fx);
+    fresh_folders(Some(&wingspan::settings::render(&Settings {
+        start_at_login: true,
+        ..checking()
+    })));
+    let installed = installed()?;
+    let mut app = App::launch_here(&download.exe(), &[]);
+    app.follow_handover()
+        .map_err(|e| format!("set-up: the hand-over to the installed copy: {e}"))?;
+    let s = Start::now();
+    let value = wanted(&installed);
+    run_value_is(Some(&value))?;
+    same_bytes(&installed, &fx.app())?;
+    let found = outcome(1)?;
+    ensure!(
+        found == format!("update: v{NEWER} is available"),
+        "set-up: the installed copy's check found {found:?}"
+    );
+    update_to(&mut app, NEWER, &installed)?;
+    same_bytes(&installed, &fx.path("newer.exe"))?;
+    run_value_is(Some(&value))?;
+    ensure!(
+        lines_starting_with("hand-over: started ").len() == 1,
+        "a second hand-over: {:?}",
+        lines_starting_with("hand-over:")
+    );
+    app.quit();
+    finish(&s)
+}
+
+/// A newer version is offered and the notification is not acted on:
+/// nothing is downloaded (the only request is for the latest release) and
+/// the exe is as it was; a check asked for later offers it again, and
+/// still nothing is downloaded, up to the quit.
+pub fn declining_changes_nothing(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        server,
+        app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |_, _| {})?;
+    let before = folder.listing();
+    let exe = fs::read(folder.exe()).map_err(|e| format!("read the exe: {e}"))?;
+    let unchanged = |checks: usize| {
+        let paths = server.paths();
+        ensure!(
+            paths == vec!["/releases/latest"; checks],
+            "requests {paths:?}, want {checks} for the latest release"
+        );
+        ensure!(
+            folder.listing() == before && fs::read(folder.exe()).ok().as_ref() == Some(&exe),
+            "the app's folder changed: {:?}, was {before:?}",
+            folder.listing()
+        );
+        Ok(())
+    };
+    holds(DECLINED_FOR, || unchanged(1))?;
+    command(&app, CMD_CHECK_NOW)?;
+    let got = outcome(2)?;
+    ensure!(
+        got == format!("update: v{NEWER} is available"),
+        "check now: {got:?}"
+    );
+    let menu = menu_texts(&app)?;
+    ensure!(
+        menu == want_menu(Some(NEWER)),
+        "menu {menu:?}, want {:?}",
+        want_menu(Some(NEWER))
+    );
+    holds(OBSERVE, || unchanged(2))?;
+    ensure!(
+        lines_starting_with("update: downloading").is_empty(),
+        "a download started: {:?}",
+        log_lines()
+    );
+    app.quit();
+    unchanged(2)?;
+    finish(&s)
+}
+
+/// The "newer" exe is signed as it should be but cannot start: it ends at
+/// once when it is started with `--handover` (`broken.exe`, see
+/// `tests/fixtures/exits-at-handover`). The update says it failed and that
+/// v0.0.1 still runs; the same wingspan runs on, from an exe with its own
+/// bytes again, nothing else is left in its folder, and its work never
+/// stopped: a window that had its own desktop before the click still has
+/// it, and restored it comes home.
+pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        fx,
+        mut app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |fx, plan| {
+        plan.exe = fx.read("broken.exe");
+        plan.sig = fx.read("broken.exe.minisig");
+    })?;
+    let pid = app.pid();
+    let w = TestWindow::open("e2e update rolled back");
+    maximize_by_api(&w);
+    let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    command(&app, CMD_UPDATE)?;
+    let refusal = Refusal::DidNotStart(format!("it ended with exit code {BROKEN_EXIT}"));
+    let want = format!(
+        "update: v{NEWER} not installed ({}): {}",
+        refusal.code(),
+        refusal.sentence()
+    );
+    let got = line_starting(&format!("update: v{NEWER} not installed"), INSTALL_TIMEOUT)?;
+    ensure!(got == want, "outcome {got:?}, want {want:?}");
+    logs(&notified(&failed_text(&refusal, APP_VERSION)))?;
+    logs(&format!(
+        "update: rolled back: wingspan.exe is v{APP_VERSION} again"
+    ))?;
+    ensure!(
+        app.is_running() && app.pid() == pid,
+        "the wingspan that ran is not running on"
+    );
+    same_bytes(&folder.exe(), &fx.app())?;
+    wait_for(TIMEOUT, || {
+        let left = folder.listing();
+        ensure!(
+            left.len() == 1 && left[0].0 == "wingspan.exe",
+            "the app's folder holds {left:?}, want only wingspan.exe"
+        );
+        Ok(())
+    })?;
+    let running = running_wingspans()?;
+    ensure!(
+        running == [pid],
+        "wingspans running: {running:?}, want {pid}"
+    );
+    ensure!(
+        desktop_of(w.hwnd()) == Some(own) && current() == own,
+        "the window is no longer on its own desktop, on screen"
+    );
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the roll-back: {e}"))?;
+    app.quit();
+    finish(&s)
+}
+
+/// The current user may not write to a folder (a deny entry for the
+/// folder's "add a file", which a folder like Program Files gives a user
+/// in effect); removed again when dropped.
+struct WriteDenied {
+    dir: PathBuf,
+    who: String,
+}
+
+impl WriteDenied {
+    fn on(dir: &Path) -> Result<WriteDenied, String> {
+        let me = Command::new("whoami")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("whoami: {e}"))?;
+        let who = String::from_utf8_lossy(&me.stdout).trim().to_owned();
+        ensure!(
+            me.status.success() && !who.is_empty(),
+            "whoami: {}",
+            me.status
+        );
+        let denied = WriteDenied {
+            dir: dir.to_owned(),
+            who,
+        };
+        denied.icacls(&["/deny", &format!("{}:(WD)", denied.who)])?;
+        Ok(denied)
+    }
+
+    fn icacls(&self, args: &[&str]) -> Result<(), String> {
+        let done = Command::new("icacls")
+            .arg(&self.dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("icacls: {e}"))?;
+        ensure!(done.success(), "icacls {args:?}: {done}");
+        Ok(())
+    }
+}
+
+impl Drop for WriteDenied {
+    fn drop(&mut self) {
+        let _ = self.icacls(&["/remove:d", &self.who.clone()]);
+    }
+}
+
+/// The folder wingspan runs from cannot be written to: the update says it
+/// failed because of that, and nothing changes (the same wingspan runs,
+/// its folder holds what it held). Nothing is retried elevated.
+pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        mut app, s, folder, ..
+    } = offered_newer(ctx, |_, _| {})?;
+    let denied = WriteDenied::on(&folder.dir)?;
+    ensure!(
+        fs::write(folder.file("probe.txt"), "x").is_err(),
+        "set-up: the folder can still be written to"
+    );
+    let before = folder.listing();
+    let exe = fs::read(folder.exe()).map_err(|e| format!("read the exe: {e}"))?;
+    let pid = app.pid();
+    command(&app, CMD_UPDATE)?;
+    let want = format!(
+        "update: v{NEWER} not installed (not-writable): {}",
+        Refusal::NotWritable.sentence()
+    );
+    let got = line_starting(&format!("update: v{NEWER} not installed"), INSTALL_TIMEOUT)?;
+    ensure!(got == want, "outcome {got:?}, want {want:?}");
+    logs(&notified(&failed_text(&Refusal::NotWritable, APP_VERSION)))?;
+    ensure!(
+        app.is_running() && app.pid() == pid,
+        "the wingspan that ran is not running on"
+    );
+    ensure!(
+        folder.listing() == before && fs::read(folder.exe()).ok() == Some(exe),
+        "the app's folder changed: {:?}, was {before:?}",
+        folder.listing()
+    );
+    drop(denied);
+    app.quit();
+    finish(&s)
+}
+
+/// A window has its own desktop when the update is picked: before the
+/// wingspan that ran ends, it sends it home (rule 8, said in its log), so
+/// it is home, still maximized, with no desktop left over; the new version
+/// leaves it alone (it was maximized before it started), and restored and
+/// maximized again, it enters with the new version.
+pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        mut app, s, folder, ..
+    } = offered_newer(ctx, |_, _| {})?;
+    let w = TestWindow::open("e2e update tracked");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    update_to(&mut app, NEWER, &folder.exe())?;
+    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+        .map_err(|e| format!("after the update: {e}"))?;
+    let lines = log_lines();
+    let position = |want: &str| lines.iter().position(|l| l.starts_with(want));
+    let quits = position(&format!("update: v{NEWER} runs; wingspan quits for it"));
+    let leave = position(&format!("leave {} reason=quit", log_id(&w)));
+    let free = position("update: hand-over: letting go of the single-instance mutex");
+    let taken = position("hand-over: this copy has the single-instance mutex");
+    ensure!(
+        quits.is_some() && leave > quits && free > leave && taken > free,
+        "want the quit for the new version, the window's quit leave, the mutex let go of, then taken by the new version: {lines:?}"
+    );
+    ensure!(
+        logged("enter", &log_id(&w)).len() == 1,
+        "the new version entered the window: {:?}",
+        logged("enter", &log_id(&w))
+    );
+    still_enters(&s, &w).map_err(|e| format!("with the new version: {e}"))?;
+    app.quit();
+    finish(&s)
+}
+
+/// Power was lost between the update's two renames: in the installed
+/// copy's folder (start at login on) there is no `wingspan.exe`, only the
+/// version before as `wingspan.old.exe` and the new one, written, as
+/// `wingspan.exe.update`. Started, `wingspan.old.exe` puts itself back as
+/// `wingspan.exe` (said in its log), deletes the new file, and runs
+/// without a hand-over (it runs from the installed copy's place now); the
+/// `Run` value is as it was. Started again from there, it starts as any
+/// other time.
+pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let fx = Fixtures::of(ctx)?;
+    let s = Start::now();
+    fresh_folders(Some(&wingspan::settings::render(&written_at_login(true))));
+    let installed = installed()?;
+    let dir = installed
+        .parent()
+        .ok_or("the installed copy has no folder")?
+        .to_owned();
+    let names = SwapNames::of("wingspan.exe");
+    fs::create_dir_all(&dir).map_err(|e| format!("set-up: {e}"))?;
+    fs::copy(fx.app(), dir.join(&names.old)).map_err(|e| format!("set-up: {e}"))?;
+    fs::copy(fx.path("newer.exe"), dir.join(&names.new)).map_err(|e| format!("set-up: {e}"))?;
+    let value = wanted(&installed);
+    set_run_value(&value)?;
+    let mut app = App::launch_here(&dir.join(&names.old), &[]);
+    app.ready();
+    logs(
+        "update: wingspan.exe was missing (an update was cut off); this copy, wingspan.old.exe, put itself back in its place",
+    )?;
+    same_bytes(&installed, &fx.app())?;
+    let left = listing(&dir);
+    ensure!(
+        left.len() == 1 && left[0].0 == "wingspan.exe",
+        "the installed copy's folder holds {left:?}, want only wingspan.exe"
+    );
+    ensure!(
+        lines_starting_with("hand-over").is_empty(),
+        "a hand-over: {:?}",
+        lines_starting_with("hand-over")
+    );
+    run_value_is(Some(&value))?;
+    let running = running_wingspans()?;
+    ensure!(
+        running == [app.pid()],
+        "wingspans running: {running:?}, want {}",
+        app.pid()
+    );
+    note(format!(
+        "Windows names the running exe {:?}",
+        exe_path(app.pid())
+    ));
+    app.quit();
+
+    let app = App::start_again(&installed);
+    let said: Vec<String> = lines_starting_with("update:")
+        .into_iter()
+        .filter(|l| !l.starts_with("update: automatic check skipped"))
+        .collect();
+    ensure!(said.is_empty(), "started again: {said:?}");
+    app.quit();
+    finish(&s)
+}
+
+/// Two updates in a row: to v9.9.9, then, once the new version's own check
+/// (asked for) finds v10.0.0, from it to v10.0.0; each time the version
+/// before is gone, and the last one runs from the same path with
+/// `newest.exe`'s bytes.
+pub fn second_update_after_first(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        fx,
+        server,
+        mut app,
+        s,
+        folder,
+    } = offered_newer(ctx, |_, _| {})?;
+    update_to(&mut app, NEWER, &folder.exe())?;
+    server.set(|plan| {
+        plan.latest = Latest::Tag(NEWEST);
+        plan.exe = fx.read("newest.exe");
+        plan.sig = fx.read("newest.exe.minisig");
+    });
+    command(&app, CMD_CHECK_NOW)?;
+    let available = format!("update: v{NEWEST} is available");
+    line_starting(&available, UPDATE_TIMEOUT)?;
+    update_to(&mut app, NEWEST, &folder.exe())?;
+    same_bytes(&folder.exe(), &fx.path("newest.exe"))?;
+    logs(&updated(NEWEST))?;
+    ensure!(
+        folder.listing().len() == 1,
+        "the app's folder holds {:?}",
+        folder.listing()
+    );
+    app.quit();
+    finish(&s)
+}
+
+/// A file named `winhttp.dll` that is no DLL lies next to the exe (as one
+/// planted in a downloads folder would): wingspan loads the DLLs it
+/// imports from System32 only, so it starts as ever, and its checks, which
+/// go through WinHTTP, work (the planted file, loaded, would end it before
+/// its first line).
+pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
+    let fx = Fixtures::of(ctx)?;
+    let server = Server::start(fx.plan(Latest::Tag(NEWER)));
+    set_update_url(Some(server.base()));
+    let folder = AppFolder::new(&fx);
+    fs::write(
+        folder.file("winhttp.dll"),
+        "not a DLL: a planted winhttp.dll that wingspan must never load\n",
+    )
+    .map_err(|e| format!("set-up: plant winhttp.dll: {e}"))?;
+    fresh_folders(Some(&wingspan::settings::render(&checking())));
+    let mut app = App::launch_here(&folder.exe(), &[]);
+    app.ready();
+    let s = Start::now();
+    let want = format!("update: v{NEWER} is available");
+    let got = outcome(1)?;
+    ensure!(got == want, "the automatic check: {got:?}");
+    command(&app, CMD_CHECK_NOW)?;
+    let got = outcome(2)?;
+    ensure!(got == want, "check now: {got:?}");
+    ensure!(app.is_running(), "wingspan stopped");
     app.quit();
     finish(&s)
 }

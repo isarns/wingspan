@@ -57,7 +57,7 @@ const LOGIN_MAXIMIZE_AFTER: Duration = Duration::from_millis(300);
 
 /// Removes the `Run` value when dropped, so a scenario that turns start at
 /// login on leaves no real per-user state behind, even when it fails.
-struct RunValueCleanup;
+pub struct RunValueCleanup;
 
 impl Drop for RunValueCleanup {
     fn drop(&mut self) {
@@ -67,7 +67,7 @@ impl Drop for RunValueCleanup {
 
 /// The installed copy of the wingspan the scenario started last, in its
 /// private `LOCALAPPDATA`.
-fn installed() -> Result<PathBuf, String> {
+pub fn installed() -> Result<PathBuf, String> {
     app_local()
         .map(|local| autostart::installed_under(&local))
         .ok_or_else(|| "no wingspan was started".to_owned())
@@ -78,13 +78,13 @@ fn text(path: &Path) -> String {
 }
 
 /// The `Run` value that starts the installed copy at `installed`.
-fn wanted(installed: &Path) -> String {
+pub fn wanted(installed: &Path) -> String {
     run_value(&text(installed))
 }
 
 /// Writes the user's `Run` value as another program (or an earlier
 /// wingspan) would have.
-fn set_run_value(value: &str) -> Result<(), String> {
+pub fn set_run_value(value: &str) -> Result<(), String> {
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
     // SAFETY: `data` is a NUL-terminated UTF-16 string of the size passed.
     unsafe {
@@ -104,7 +104,7 @@ fn set_run_value(value: &str) -> Result<(), String> {
 /// Waits for the `Run` value to be `want` (`None`: no value). wingspan
 /// copies the exe before it writes the value, which can wait for Windows
 /// to scan the new file: hence the hand-over's generous limit.
-fn run_value_is(want: Option<&str>) -> Result<(), String> {
+pub fn run_value_is(want: Option<&str>) -> Result<(), String> {
     wait_for(HANDOVER_TIMEOUT, || {
         let now = autostart::registered();
         ensure!(
@@ -116,7 +116,7 @@ fn run_value_is(want: Option<&str>) -> Result<(), String> {
 }
 
 /// `copy` has exactly the bytes of `original`.
-fn same_bytes(copy: &Path, original: &Path) -> Result<(), String> {
+pub fn same_bytes(copy: &Path, original: &Path) -> Result<(), String> {
     let read = |path: &Path| fs::read(path).map_err(|e| format!("read {}: {e}", path.display()));
     let (a, b) = (read(copy)?, read(original)?);
     ensure!(
@@ -324,12 +324,20 @@ fn rect_of(window: HWND) -> Result<RECT, String> {
 }
 
 /// wingspan's own defaults, but start at login `on`: what it writes at
-/// its first run (there is no settings file, so `--animation` has no say)
-/// and what the scenarios that write their own settings file write.
+/// its first run (there is no settings file, so `--animation` has no say).
 fn at_login(on: bool) -> Settings {
     Settings {
         start_at_login: on,
         ..Settings::default()
+    }
+}
+
+/// The driver's settings (see [`defaults`]), but start at login `on`:
+/// what the scenarios that write their own settings file write.
+pub fn written_at_login(on: bool) -> Settings {
+    Settings {
+        start_at_login: on,
+        ..defaults()
     }
 }
 
@@ -738,7 +746,7 @@ pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
 pub fn registry_follows_file_at_start(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
-    let file = fresh_folders(Some("start_at_login = true\n"));
+    let file = fresh_folders(Some(&wingspan::settings::render(&written_at_login(true))));
     let installed = installed()?;
     let mut app = App::launch_here(&ctx.app, &[]);
     let handed = app.follow_handover()?;
@@ -753,7 +761,7 @@ pub fn registry_follows_file_at_start(ctx: &Ctx) -> Result<(), String> {
     note(format!("{}; {}", said[0], handed.join("; ")));
     app.quit();
 
-    fs::write(&file, "start_at_login = false\n")
+    fs::write(&file, wingspan::settings::render(&written_at_login(false)))
         .map_err(|e| format!("set-up: write the settings file: {e}"))?;
     set_run_value(&wanted(&installed))?;
     let app = App::start_again(&ctx.app);
@@ -782,7 +790,7 @@ pub fn registry_follows_file_at_start(ctx: &Ctx) -> Result<(), String> {
 pub fn second_copy_still_exits_quietly(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
-    fresh_folders(Some(&wingspan::settings::render(&at_login(true))));
+    fresh_folders(Some(&wingspan::settings::render(&written_at_login(true))));
     let installed = installed()?;
     let mut app = App::launch_here(&ctx.app, &[]);
     app.follow_handover()?;
@@ -832,7 +840,7 @@ pub fn second_copy_still_exits_quietly(ctx: &Ctx) -> Result<(), String> {
 pub fn handover_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
-    fresh_folders(Some(&wingspan::settings::render(&at_login(true))));
+    fresh_folders(Some(&wingspan::settings::render(&written_at_login(true))));
     let installed = installed()?;
     let folder = installed
         .parent()
