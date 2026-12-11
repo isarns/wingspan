@@ -1,3 +1,7 @@
 # Static C runtime: the exe must run on a clean Windows install with no Visual C++ redistributable.
+# /DEPENDENTLOADFLAG:0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): the DLLs the exe imports
+# (winhttp.dll among them, which is not a KnownDLL) load from System32 only, never
+# from the exe's folder, where a planted copy could wait (a Downloads folder, say).
+# Both MSVC's link.exe and lld-link take it.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
