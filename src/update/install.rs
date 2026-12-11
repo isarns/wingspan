@@ -18,7 +18,11 @@
 //!    copy's own work goes on meanwhile. If the new version ends first,
 //!    says nothing in time, or cannot be started, it is ended, P is renamed
 //!    to `wingspan.failed.exe`, `wingspan.old.exe` back to P, and this copy
-//!    runs on as before (`install` fails with [`Refusal::DidNotStart`]).
+//!    runs on as before (`install` fails with [`Refusal::DidNotStart`]). If
+//!    a rename of that roll-back gives up (each is tried for
+//!    [`ROLL_BACK_FOR`]), `install` fails with [`Refusal::NotBack`]: this
+//!    copy then quits and starts `wingspan.old.exe` again (see
+//!    [`start_old`]), which puts itself back and tells the user.
 //! 2. **It is ready.** This copy quits as Quit does (rule 8: every window
 //!    home, see `update::installed`), lets go of the mutex, and once its
 //!    window is gone waits for the second event (see
@@ -30,6 +34,11 @@
 //!    back as in step 1, and the version before is started again with
 //!    [`FAILED_ARG`] (it tells the user, see `update::started`); then this
 //!    copy ends.
+//!
+//! A quit while the worker has an update in hand waits for it (see
+//! `update::puts_off_quit`), and the end of the session undoes a swap
+//! under way first (see [`stop_swap`]): neither cuts the swap or its
+//! roll-back short.
 //!
 //! At every start that holds the mutex ([`tidy_at_start`]): a copy that
 //! runs as `wingspan.old.exe` puts itself back as `wingspan.exe` if that is
@@ -91,6 +100,17 @@ const OLD_ENDS_WITHIN: Duration = Duration::from_secs(60);
 /// How long a start keeps trying to delete `wingspan.old.exe` (a process
 /// that ended may still hold its file for a moment).
 const OLD_DELETE_FOR: Duration = Duration::from_secs(30);
+
+/// How long each rename that puts the version before back is tried (Windows
+/// may hold an exe a process just ran from: once measured at 13 s in the
+/// test VM). Giving up there leaves the wrong exe in place, so it tries far
+/// longer than the swap's other steps.
+const ROLL_BACK_FOR: Duration = Duration::from_secs(30);
+
+/// How long, when the session ends during a swap, the swap may take to be
+/// undone before wingspan lets the session end (Windows waits a few seconds
+/// for a program before it offers to end it).
+pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
 
 /// The files an update works with, next to the running exe `<stem>.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,60 +188,83 @@ fn after<'a>(args: &'a [impl AsRef<OsStr>], flag: &str) -> Option<&'a OsStr> {
     args.get(at + 1).map(AsRef::as_ref)
 }
 
-/// How a new version an update started failed to get ready (step 2).
+/// How an update's new version failed, as the version before, started
+/// again, is told (see [`failed_args`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotReady {
-    /// Its process ended, with this exit code if Windows said one.
+pub enum Failure {
+    /// Its process ended before it was ready, with this exit code if
+    /// Windows said one.
     Ended(Option<i32>),
-    /// It did not say it is ready within [`READY_WITHIN`].
+    /// It did not say it is ready within [`READY_WITHIN`] (step 2).
     Late,
+    /// It did not say it runs within [`RUNS_WITHIN`] (step 1).
+    Silent,
+    /// It could not be started at all.
+    NotStarted,
+    /// Waiting for it failed (Windows' wait itself, not the new version).
+    Unwatched,
+    /// Its file could not be renamed into place.
+    NotPlaced,
 }
 
-impl NotReady {
+impl Failure {
     /// What the user is told (see `update::failed_text`).
     pub fn refusal(&self) -> Refusal {
-        Refusal::DidNotStart(match self {
-            NotReady::Ended(Some(code)) => {
+        let why = match self {
+            Failure::Ended(Some(code)) => {
                 format!(
                     "it ended with {} before it was ready",
                     exit_code_text(*code)
                 )
             }
-            NotReady::Ended(None) => "it ended before it was ready".to_owned(),
-            NotReady::Late => format!("it was not ready within {} s", READY_WITHIN.as_secs()),
-        })
+            Failure::Ended(None) => "it ended before it was ready".to_owned(),
+            Failure::Late => format!("it was not ready within {} s", READY_WITHIN.as_secs()),
+            Failure::Silent => format!("it did not say it runs within {} s", RUNS_WITHIN.as_secs()),
+            Failure::NotStarted => "it could not be started".to_owned(),
+            Failure::Unwatched => "wingspan could not wait for it".to_owned(),
+            Failure::NotPlaced => return Refusal::NotPlaced("a rename failed".to_owned()),
+        };
+        Refusal::DidNotStart(why)
     }
 
     /// As an argument of [`failed_args`].
     fn word(&self) -> String {
         match self {
-            NotReady::Ended(Some(code)) => code.to_string(),
-            NotReady::Ended(None) => "ended".to_owned(),
-            NotReady::Late => "late".to_owned(),
+            Failure::Ended(Some(code)) => code.to_string(),
+            Failure::Ended(None) => "ended".to_owned(),
+            Failure::Late => "late".to_owned(),
+            Failure::Silent => "silent".to_owned(),
+            Failure::NotStarted => "not-started".to_owned(),
+            Failure::Unwatched => "unwatched".to_owned(),
+            Failure::NotPlaced => "not-placed".to_owned(),
         }
     }
 
-    fn parse(word: &str) -> Option<NotReady> {
+    fn parse(word: &str) -> Option<Failure> {
         match word {
-            "ended" => Some(NotReady::Ended(None)),
-            "late" => Some(NotReady::Late),
-            code => code.parse().ok().map(|code| NotReady::Ended(Some(code))),
+            "ended" => Some(Failure::Ended(None)),
+            "late" => Some(Failure::Late),
+            "silent" => Some(Failure::Silent),
+            "not-started" => Some(Failure::NotStarted),
+            "unwatched" => Some(Failure::Unwatched),
+            "not-placed" => Some(Failure::NotPlaced),
+            code => code.parse().ok().map(|code| Failure::Ended(Some(code))),
         }
     }
 }
 
 /// The arguments (after `--handover`) the version before is started with
-/// again when `version` was `not_ready`.
-pub fn failed_args(version: &Version, not_ready: NotReady) -> [String; 3] {
-    [FAILED_ARG.to_owned(), version.to_string(), not_ready.word()]
+/// again when `version` failed so.
+pub fn failed_args(version: &Version, failure: Failure) -> [String; 3] {
+    [FAILED_ARG.to_owned(), version.to_string(), failure.word()]
 }
 
 /// What [`failed_args`] in `args` say, if they are there and readable.
-pub fn failed_from(args: &[impl AsRef<OsStr>]) -> Option<(Version, NotReady)> {
+pub fn failed_from(args: &[impl AsRef<OsStr>]) -> Option<(Version, Failure)> {
     let at = args.iter().position(|arg| arg.as_ref() == FAILED_ARG)?;
     let version = Version::parse(args.get(at + 1)?.as_ref().to_str()?)?;
-    let not_ready = NotReady::parse(args.get(at + 2)?.as_ref().to_str()?)?;
-    Some((version, not_ready))
+    let failure = Failure::parse(args.get(at + 2)?.as_ref().to_str()?)?;
+    Some((version, failure))
 }
 
 /// An exit code as the user reads it: small ones in decimal, the large
@@ -247,6 +290,7 @@ mod windows_glue {
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::process::Child;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -265,16 +309,62 @@ mod windows_glue {
 
     use super::super::{Refusal, VERSION, Version};
     use super::{
-        NotReady, OLD_DELETE_FOR, OLD_ENDS_WITHIN, READY_WITHIN, RUNS_WITHIN, SwapNames,
-        UPDATED_ARG, event_stem, exit_code_text, failed_args, ready_event, restored_name,
-        runs_event,
+        Failure, OLD_DELETE_FOR, OLD_ENDS_WITHIN, READY_WITHIN, ROLL_BACK_FOR, RUNS_WITHIN,
+        SwapNames, UPDATED_ARG, event_stem, exit_code_text, failed_args, ready_event,
+        restored_name, runs_event,
     };
-    use crate::autostart::{self, retrying};
+    use crate::autostart::{self, retrying, retrying_for};
     use crate::log;
 
     /// How long a new version that did not start may take to end once it
     /// is told to.
     const END_WITHIN: Duration = Duration::from_secs(5);
+
+    /// The files of the swap are being changed or put back, from the first
+    /// rename until [`install`] returns (see [`stop_swap`]).
+    static SWAPPING: AtomicBool = AtomicBool::new(false);
+
+    /// The session ends: a swap under way is undone at once (see
+    /// [`stop_swap`]).
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    /// Marks the swap under way while it lives.
+    struct Swapping;
+
+    impl Swapping {
+        fn begin() -> Swapping {
+            SWAPPING.store(true, Ordering::SeqCst);
+            Swapping
+        }
+    }
+
+    impl Drop for Swapping {
+        fn drop(&mut self) {
+            SWAPPING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The session ends (`WM_ENDSESSION`): if a swap is under way, it is
+    /// told to stop (the new version is ended and the version before put
+    /// back in its place), and this waits up to `limit` for that. A swap
+    /// not yet begun never begins.
+    pub fn stop_swap(limit: Duration) {
+        STOP.store(true, Ordering::SeqCst);
+        if !SWAPPING.load(Ordering::SeqCst) {
+            return;
+        }
+        log!("update: the session ends during the swap; it is undone first");
+        let give_up = Instant::now() + limit;
+        while SWAPPING.load(Ordering::SeqCst) && Instant::now() < give_up {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if SWAPPING.load(Ordering::SeqCst) {
+            log!(
+                "update: the swap is still being undone after {} s; the session ends anyway",
+                limit.as_secs()
+            );
+        }
+    }
 
     /// A Windows error as std's, so that [`retrying`] can tell a file in
     /// use or denied from the rest.
@@ -314,6 +404,20 @@ mod windows_glue {
     // one is only moved from the update's worker thread to wingspan's.
     unsafe impl Send for Owned {}
 
+    /// What [`wait_for`] saw.
+    enum Seen {
+        /// The event was set.
+        Set,
+        /// The process ended, with this exit code if Windows said one.
+        Ended(Option<i32>),
+        /// Neither, within the time given.
+        TimedOut,
+        /// The session ends (see [`stop_swap`]).
+        Stopped,
+        /// The wait itself failed; why.
+        Failed(String),
+    }
+
     impl Drop for Owned {
         fn drop(&mut self) {
             // SAFETY: a handle this owns, closed once.
@@ -321,11 +425,34 @@ mod windows_glue {
         }
     }
 
-    /// Waits up to `limit` for `event` to be set or for `child` to end.
-    fn wait_for(event: &Owned, child: &Child, limit: Duration) -> WAIT_EVENT {
+    /// Waits up to `limit` for `event` to be set or for `child` to end, in
+    /// steps of a quarter second, so that the end of the session (see
+    /// [`stop_swap`]) is seen too.
+    fn wait_for(event: &Owned, child: &mut Child, limit: Duration) -> Seen {
         let handles = [event.0, HANDLE(child.as_raw_handle())];
-        // SAFETY: both handles stay open for the call.
-        unsafe { WaitForMultipleObjects(&handles, false, limit.as_millis() as u32) }
+        let give_up = Instant::now() + limit;
+        loop {
+            if STOP.load(Ordering::SeqCst) {
+                return Seen::Stopped;
+            }
+            let left = give_up.saturating_duration_since(Instant::now());
+            let step = left.min(Duration::from_millis(250));
+            // SAFETY: both handles stay open for the call.
+            let waited: WAIT_EVENT =
+                unsafe { WaitForMultipleObjects(&handles, false, step.as_millis() as u32) };
+            if waited == WAIT_OBJECT_0 {
+                return Seen::Set;
+            }
+            if waited.0 == WAIT_OBJECT_0.0 + 1 {
+                return Seen::Ended(ended_code(child));
+            }
+            if waited != WAIT_TIMEOUT {
+                return Seen::Failed(windows::core::Error::from_win32().to_string());
+            }
+            if left.is_zero() {
+                return Seen::TimedOut;
+            }
+        }
     }
 
     /// Why `child`, which ended, ended: its exit code if Windows says one.
@@ -348,12 +475,22 @@ mod windows_glue {
         failed: PathBuf,
     }
 
+    impl HandOver {
+        /// The version handed over to.
+        pub fn version(&self) -> Version {
+            self.version
+        }
+    }
+
     /// Installs `verified_exe`, the exact bytes `verify` took for
     /// `version`, in place of the running exe, and starts it (see the
     /// module's text). Blocking (on the update's worker thread): it returns
     /// once the new version says it runs (step 1; then this wingspan must
     /// quit and hand the result to [`wait_until_ready`]), or once
-    /// everything is as it was before (the error says why).
+    /// everything is as it was before (the error says why), or, if the
+    /// version before could not be put back under its name,
+    /// [`Refusal::NotBack`]: then this wingspan must quit and start
+    /// `wingspan.old.exe` again (see [`start_old`]), which puts itself back.
     pub fn install(verified_exe: &[u8], version: &Version) -> Result<HandOver, Refusal> {
         let exe = autostart::current_exe().map_err(Refusal::NotPlaced)?;
         let (Some(folder), Some(exe_name)) =
@@ -383,20 +520,33 @@ mod windows_glue {
         }
         log!("update: writing v{version} to {}", new.display());
         write_checked(&new, verified_exe)?;
+        // From the first rename on, the end of the session undoes the swap
+        // (see `stop_swap`); after it has begun, none begins.
+        let _swapping = Swapping::begin();
+        if STOP.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(&new);
+            return Err(Refusal::NotPlaced("the session ends".to_owned()));
+        }
         if let Err(e) = retrying(|| rename(&exe, &old, false)) {
             let _ = fs::remove_file(&new);
             return Err(not_placed(&e, &format!("{exe_name} to {}", names.old)));
         }
         if let Err(e) = retrying(|| rename(&new, &exe, false)) {
-            match retrying(|| rename(&old, &exe, false)) {
-                Ok(()) => log!("update: {} is {exe_name} again", names.old),
-                Err(back) => log!(
-                    "update: {exe_name} is missing: {} cannot be renamed back: {back}; started, it puts itself back",
-                    names.old
-                ),
-            }
             let _ = fs::remove_file(&new);
-            return Err(not_placed(&e, &format!("{} to {exe_name}", names.new)));
+            return match retrying_for(ROLL_BACK_FOR, || rename(&old, &exe, false)) {
+                Ok(()) => {
+                    log!("update: {} is {exe_name} again", names.old);
+                    Err(not_placed(&e, &format!("{} to {exe_name}", names.new)))
+                }
+                Err(back) => {
+                    log!(
+                        "update: rename {} to {exe_name}: {e}; and {} cannot be renamed back: {back}",
+                        names.new,
+                        names.old
+                    );
+                    Err(Refusal::NotBack(Failure::NotPlaced))
+                }
+            };
         }
         log!(
             "update: {exe_name} is v{version} now; the version before is {}",
@@ -411,12 +561,14 @@ mod windows_glue {
                 old,
                 failed,
             }),
-            Err(why) => {
+            Err((why, failure)) => {
                 log!(
                     "update: v{version} did not start: {why}; the version before goes back in its place"
                 );
-                roll_back(&exe, &old, &failed);
-                Err(Refusal::DidNotStart(why))
+                match roll_back(&exe, &old, &failed) {
+                    Restored::InPlace => Err(Refusal::DidNotStart(why)),
+                    Restored::AsOld => Err(Refusal::NotBack(failure)),
+                }
             }
         }
     }
@@ -497,41 +649,43 @@ mod windows_glue {
 
     /// Starts the new version at `exe` and waits up to [`RUNS_WITHIN`] for
     /// it to say it runs (step 1). Returns its process and the event it
-    /// sets once it is ready (step 2). The error says why it did not; the
-    /// new process has then ended.
-    fn start_and_wait(exe: &Path, version: &Version) -> Result<(Child, Owned), String> {
+    /// sets once it is ready (step 2). The error says why it did not, and
+    /// how, for the version before (see [`Failure`]); the new process has
+    /// then ended.
+    fn start_and_wait(exe: &Path, version: &Version) -> Result<(Child, Owned), (String, Failure)> {
+        let not_started = |why: String| (why, Failure::NotStarted);
         let stem = fresh_stem();
-        let runs = create_event(&runs_event(&stem))?;
-        let ready = create_event(&ready_event(&stem))?;
+        let runs = create_event(&runs_event(&stem)).map_err(not_started)?;
+        let ready = create_event(&ready_event(&stem)).map_err(not_started)?;
         let mut child = autostart::start_handover(exe, &[UPDATED_ARG, &stem])
-            .map_err(|e| format!("Windows did not start it: {e}"))?;
+            .map_err(|e| not_started(format!("Windows did not start it: {e}")))?;
         let pid = child.id();
         log!(
             "update: started {} (pid {pid}); waiting up to {} s for it to say it runs",
             exe.display(),
             RUNS_WITHIN.as_secs()
         );
-        let waited = wait_for(&runs, &child, RUNS_WITHIN);
-        if waited == WAIT_OBJECT_0 {
-            log!("update: v{version} (pid {pid}) says it runs");
-            return Ok((child, ready));
-        }
-        if waited.0 == WAIT_OBJECT_0.0 + 1 {
-            return Err(match ended_code(&mut child) {
-                Some(code) => format!("it ended with {}", exit_code_text(code)),
-                None => "it ended".to_owned(),
-            });
-        }
-        let why = if waited == WAIT_TIMEOUT {
-            format!("it did not say it runs within {} s", RUNS_WITHIN.as_secs())
-        } else {
-            format!(
-                "waiting for it failed: {}",
-                windows::core::Error::from_win32()
-            )
+        let failed = match wait_for(&runs, &mut child, RUNS_WITHIN) {
+            Seen::Set => {
+                log!("update: v{version} (pid {pid}) says it runs");
+                return Ok((child, ready));
+            }
+            Seen::Ended(code) => {
+                let why = match code {
+                    Some(code) => format!("it ended with {}", exit_code_text(code)),
+                    None => "it ended".to_owned(),
+                };
+                return Err((why, Failure::Ended(code)));
+            }
+            Seen::TimedOut => (
+                format!("it did not say it runs within {} s", RUNS_WITHIN.as_secs()),
+                Failure::Silent,
+            ),
+            Seen::Stopped => ("the session ends".to_owned(), Failure::NotStarted),
+            Seen::Failed(e) => (format!("waiting for it failed: {e}"), Failure::Unwatched),
         };
         end(&mut child);
-        Err(why)
+        Err(failed)
     }
 
     /// Ends the new version's process and waits a moment for it to be gone.
@@ -548,45 +702,66 @@ mod windows_glue {
     /// the new version to say it is ready, watching its process. Ready:
     /// this copy may end. Not: it is ended, the version before goes back in
     /// its place (see [`roll_back`]) and is started again, told that the
-    /// update failed (see `update::started`); then this copy may end.
+    /// update failed (see [`start_old`]); then this copy may end.
     pub fn wait_until_ready(mut hand_over: HandOver) {
         let (version, pid) = (hand_over.version, hand_over.child.id());
         log!(
             "update: waiting up to {} s for v{version} (pid {pid}) to be ready",
             READY_WITHIN.as_secs()
         );
-        let waited = wait_for(&hand_over.ready, &hand_over.child, READY_WITHIN);
-        let not_ready = if waited == WAIT_OBJECT_0 {
-            log!("update: v{version} (pid {pid}) is ready; this copy ends");
-            return;
-        } else if waited.0 == WAIT_OBJECT_0.0 + 1 {
-            NotReady::Ended(ended_code(&mut hand_over.child))
-        } else {
-            end(&mut hand_over.child);
-            NotReady::Late
+        let failure = match wait_for(&hand_over.ready, &mut hand_over.child, READY_WITHIN) {
+            Seen::Set => {
+                log!("update: v{version} (pid {pid}) is ready; this copy ends");
+                return;
+            }
+            Seen::Ended(code) => Failure::Ended(code),
+            Seen::TimedOut | Seen::Stopped => Failure::Late,
+            Seen::Failed(e) => {
+                log!("update: waiting for v{version} (pid {pid}) failed: {e}");
+                Failure::Unwatched
+            }
         };
-        let refusal = not_ready.refusal();
+        let refusal = failure.refusal();
         log!(
             "update: v{version} (pid {pid}) is not ready ({}): {}; the version before goes back in its place",
             refusal.code(),
             refusal.sentence()
         );
-        let start = match roll_back(&hand_over.exe, &hand_over.old, &hand_over.failed) {
-            Restored::InPlace => &hand_over.exe,
+        let start = match abandon(hand_over) {
+            Ok(exe) => exe,
             // Started, it puts itself in its place (see `tidy_at_start`).
-            Restored::AsOld => &hand_over.old,
+            Err(old) => old,
         };
-        let args = failed_args(&version, not_ready);
+        start_old(&start, &version, failure);
+    }
+
+    /// Gives up on the new version: ends it, and puts the version before
+    /// back (see [`roll_back`]). `Ok` with the exe's path once it is back
+    /// under its name; `Err` with the path of `wingspan.old.exe` if it is
+    /// not.
+    pub fn abandon(mut hand_over: HandOver) -> Result<PathBuf, PathBuf> {
+        end(&mut hand_over.child);
+        match roll_back(&hand_over.exe, &hand_over.old, &hand_over.failed) {
+            Restored::InPlace => Ok(hand_over.exe),
+            Restored::AsOld => Err(hand_over.old),
+        }
+    }
+
+    /// Starts the version before again, from `exe` (its own name, or
+    /// `wingspan.old.exe`, which then puts itself back), after `version`
+    /// failed so: it tells the user (see `update::started`).
+    pub fn start_old(exe: &Path, version: &Version, failure: Failure) {
+        let args = failed_args(version, failure);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match autostart::start_handover(start, &args) {
+        match autostart::start_handover(exe, &args) {
             Ok(child) => log!(
                 "update: started the version before again: {} (pid {})",
-                start.display(),
+                exe.display(),
                 child.id()
             ),
             Err(e) => log!(
                 "update: cannot start the version before again ({}): {e}",
-                start.display()
+                exe.display()
             ),
         }
     }
@@ -601,18 +776,19 @@ mod windows_glue {
 
     /// Puts the version before back at `exe`: the new one, which did not
     /// start, goes to `failed` (a rename works even while Windows still
-    /// holds the file of a process that is ending), `old` back to `exe`;
-    /// then `failed` is deleted if it can be (else the next start does).
+    /// holds the file of a process that is ending), `old` back to `exe`,
+    /// each tried for up to [`ROLL_BACK_FOR`]; then `failed` is deleted if
+    /// it can be (else the next start does).
     fn roll_back(exe: &Path, old: &Path, failed: &Path) -> Restored {
         let (exe_name, old_name) = (name_of(exe), name_of(old));
-        if let Err(e) = retrying(|| rename(exe, failed, true)) {
+        if let Err(e) = retrying_for(ROLL_BACK_FOR, || rename(exe, failed, true)) {
             log!(
                 "update: cannot roll back: rename {exe_name} to {}: {e}; {exe_name} stays the version that did not start, and the version before is {old_name}",
                 name_of(failed)
             );
             return Restored::AsOld;
         }
-        let restored = match retrying(|| rename(old, exe, false)) {
+        let restored = match retrying_for(ROLL_BACK_FOR, || rename(old, exe, false)) {
             Ok(()) => {
                 log!("update: rolled back: {exe_name} is v{VERSION} again");
                 Restored::InPlace
@@ -694,14 +870,16 @@ mod windows_glue {
                 );
                 return;
             }
-            if let Err(e) = retrying(|| rename(&target, &folder.join(&names.failed), true)) {
+            if let Err(e) = retrying_for(ROLL_BACK_FOR, || {
+                rename(&target, &folder.join(&names.failed), true)
+            }) {
                 log!(
                     "update: {proper} is the version that did not get ready, and it cannot be moved away: {e}; this copy runs on as {running}"
                 );
                 return;
             }
         }
-        match retrying(|| rename(&exe, &target, false)) {
+        match retrying_for(ROLL_BACK_FOR, || rename(&exe, &target, false)) {
             Ok(()) => {
                 autostart::moved_to(target);
                 log!(
@@ -791,6 +969,64 @@ mod windows_glue {
             });
         if let Err(e) = spawned {
             log!("update: no thread to delete the version before: {e}");
+        }
+    }
+
+    /// What the swap counts on, checked against the Windows the tests run
+    /// on (CI's, the test VM's; research §5): a running exe can be renamed,
+    /// but not opened for writing, deleted, or replaced by a rename. If
+    /// Windows ever changes that, this fails before an update does.
+    #[cfg(test)]
+    mod probe {
+        use std::fs;
+        use std::io;
+        use std::process::{Command, Stdio};
+
+        use super::rename;
+
+        #[test]
+        fn a_running_exe_can_be_renamed_and_nothing_else() {
+            let dir = std::env::temp_dir().join(format!("wingspan-probe-{}", std::process::id()));
+            fs::create_dir_all(&dir).expect("probe folder");
+            let exe = dir.join("probe.exe");
+            let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+            fs::copy(
+                std::path::Path::new(&system).join(r"System32\cmd.exe"),
+                &exe,
+            )
+            .expect("copy cmd.exe");
+            // It waits for input that never comes: it runs until killed.
+            let mut running = Command::new(&exe)
+                .args(["/d", "/k"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start the probe exe");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let other = dir.join("other.exe");
+            fs::write(&other, b"another exe").expect("write another file");
+            let moved = dir.join("probe.old.exe");
+
+            let written = fs::OpenOptions::new().write(true).open(&exe);
+            let deleted = fs::remove_file(&exe);
+            let replaced = rename(&other, &exe, true);
+            let renamed = rename(&exe, &moved, false);
+
+            let _ = running.kill();
+            let _ = running.wait();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                written.is_err(),
+                "a running exe could be opened for writing"
+            );
+            assert!(deleted.is_err(), "a running exe could be deleted");
+            assert!(replaced.is_err(), "a rename could replace a running exe");
+            assert!(
+                renamed.is_ok(),
+                "a running exe could not be renamed: {:?}",
+                renamed.err().map(|e: io::Error| e.to_string())
+            );
         }
     }
 }
@@ -887,19 +1123,23 @@ mod tests {
 
     #[test]
     fn a_failed_start_is_handed_to_the_version_before() {
-        for not_ready in [
-            NotReady::Ended(Some(4)),
-            NotReady::Ended(Some(-1_073_741_819)),
-            NotReady::Ended(None),
-            NotReady::Late,
+        for failure in [
+            Failure::Ended(Some(4)),
+            Failure::Ended(Some(-1_073_741_819)),
+            Failure::Ended(None),
+            Failure::Late,
+            Failure::Silent,
+            Failure::NotStarted,
+            Failure::Unwatched,
+            Failure::NotPlaced,
         ] {
-            let args = failed_args(&v("9.9.9"), not_ready);
+            let args = failed_args(&v("9.9.9"), failure);
             let mut line = vec!["--handover"];
             line.extend(args.iter().map(String::as_str));
-            assert_eq!(failed_from(&line), Some((v("9.9.9"), not_ready)));
+            assert_eq!(failed_from(&line), Some((v("9.9.9"), failure)));
         }
         assert_eq!(
-            failed_args(&v("9.9.9"), NotReady::Ended(Some(4))),
+            failed_args(&v("9.9.9"), Failure::Ended(Some(4))),
             [FAILED_ARG, "9.9.9", "4"].map(str::to_owned)
         );
         assert_eq!(failed_from(&["--handover"]), None);
@@ -909,18 +1149,30 @@ mod tests {
     }
 
     #[test]
-    fn not_ready_says_how() {
+    fn a_failure_says_how() {
         assert_eq!(
-            NotReady::Ended(Some(4)).refusal().sentence(),
+            Failure::Ended(Some(4)).refusal().sentence(),
             "The new version did not start (it ended with exit code 4 before it was ready)."
         );
         assert_eq!(
-            NotReady::Ended(Some(-1_073_741_819)).refusal().sentence(),
+            Failure::Ended(Some(-1_073_741_819)).refusal().sentence(),
             "The new version did not start (it ended with exit code 0xC0000005 before it was ready)."
         );
         assert_eq!(
-            NotReady::Late.refusal().sentence(),
+            Failure::Late.refusal().sentence(),
             "The new version did not start (it was not ready within 60 s)."
+        );
+        assert_eq!(
+            Failure::Silent.refusal().sentence(),
+            "The new version did not start (it did not say it runs within 30 s)."
+        );
+        assert_eq!(
+            Failure::Unwatched.refusal().sentence(),
+            "The new version did not start (wingspan could not wait for it)."
+        );
+        assert_eq!(
+            Failure::NotPlaced.refusal().sentence(),
+            "The new version could not be put in place (a rename failed)."
         );
         assert_eq!(exit_code_text(3), "exit code 3");
     }

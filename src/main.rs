@@ -360,6 +360,11 @@ mod window {
             // loop. If a window is being handled right now, the quit runs
             // right after it and posts `WM_CLOSE` again.
             WM_CLOSE => {
+                // An update in the worker's hands is finished first (it
+                // posts `WM_CLOSE` again then).
+                if wingspan::update::puts_off_quit() {
+                    return LRESULT(0);
+                }
                 if wingspan::watch::shutdown() {
                     // Quitting for the new version an update started: the
                     // mutex goes first, before the window and the icon go
@@ -382,6 +387,9 @@ mod window {
             // start removes what is left (rule 7).
             WM_ENDSESSION if wparam.0 != 0 => {
                 wingspan::log!("session ends: exit without cleaning up");
+                // Except an update's swap: the version before goes back in
+                // its place first, for the next sign-in.
+                wingspan::update::session_ends();
                 wingspan::watch::stop();
                 // SAFETY: our own window, on its own thread.
                 let _ = unsafe { DestroyWindow(hwnd) };

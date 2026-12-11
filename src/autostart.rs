@@ -211,8 +211,17 @@ mod windows_glue {
     /// Runs `op` until it works, for at most [`FILE_RETRY_FOR`], trying
     /// again only when the file is in use or access is denied. (The update
     /// renames its files with it too: see `update`.)
-    pub(crate) fn retrying<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        let give_up = Instant::now() + FILE_RETRY_FOR;
+    pub(crate) fn retrying<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        retrying_for(FILE_RETRY_FOR, op)
+    }
+
+    /// [`retrying`], for at most `limit` (an update's roll-back, where
+    /// giving up is costly, tries for longer).
+    pub(crate) fn retrying_for<T>(
+        limit: Duration,
+        mut op: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let give_up = Instant::now() + limit;
         loop {
             match op() {
                 Err(e)
