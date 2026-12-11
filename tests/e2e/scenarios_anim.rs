@@ -318,7 +318,10 @@ fn describe_events(events: &[(u32, isize)], overlay: HWND, w: HWND) -> String {
 
 // ------------------------------------------------- what the log tells
 
-/// The value of `name=` in a log line, if it has one.
+/// The value of `name=` in a log line, if it has one. Words end at a space,
+/// a colon or a semicolon, so `stage=EnterMoved: the window closed or hid;
+/// instant` reads `EnterMoved` (unlike `scenarios_switches::field`, which
+/// splits at spaces only).
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split([' ', ':', ';'])
         .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
@@ -377,13 +380,6 @@ impl Told {
     /// quit or stopped.
     fn aborted(&self) -> bool {
         self.cause() == "Abort"
-    }
-
-    /// It did not run its course: it was over before the overlay went by
-    /// itself (aborted, given up, or ended by the engine's own step
-    /// finding the window gone: `released/Ended`).
-    fn cut_short(&self) -> bool {
-        !self.how().is_empty() && !self.done()
     }
 
     /// How long its overlay was up, as the animation thread says.
@@ -1424,71 +1420,82 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
 /// carried out on the dead window (see [`no_enter_after_closed_abort`]);
 /// one aborted during the grow, once the window was on its own desktop,
 /// is undone without a switch (see [`no_switch_after_moved_close_abort`]).
-/// At least one close must land while the animation is under way (the
-/// guest's timing may let some come after it). The stage each abort came
-/// in is noted.
+///
+/// At least one of the six closes must land during the grow, on the
+/// window's own desktop (stage `EnterMoved`), so that last check is made.
+/// The guest's timing decides where a close lands (in the test VM many
+/// grows start at their end, which leaves that stage no time), so a round
+/// of six where none did is a set-up miss, tried again (at most
+/// [`CLOSE_TRIES`] rounds); every other check holds in every round. The
+/// stage each abort came in is noted.
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
-    let mut outcomes = Vec::new();
-    let mut cut = 0;
-    let mut during_grow = 0;
-    for delay in [0, 25, 50, 100, 200, 300] {
-        let mut w = TestWindow::open(&format!("e2e close during animation {delay}"));
-        let id = log_id(&w);
-        let since = log_lines().len();
-        maximize_by_api(&w);
-        let seen = shown_since(&id, since);
-        thread::sleep(Duration::from_millis(delay));
-        w.close();
-        settles(|| at_start(&s))
-            .map_err(|e| format!("closed {delay} ms after the overlay came up: {e}"))?;
-        let all = all_over(&id, since).map_err(|e| format!("closed {delay} ms after: {e}"))?;
-        ensure!(
-            wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
-            "closed {delay} ms after: the overlay is still up"
-        );
-        if all.iter().any(Told::cut_short) {
-            cut += 1;
+    let (outcomes, during_grow) = set_up_tries_n(&s, CLOSE_TRIES, || {
+        let mut outcomes = Vec::new();
+        let mut during_grow = 0;
+        for delay in [0, 25, 50, 100, 200, 300] {
+            let mut w = TestWindow::open(&format!("e2e close during animation {delay}"));
+            let id = log_id(&w);
+            let since = log_lines().len();
+            maximize_by_api(&w);
+            let seen = shown_since(&id, since);
+            thread::sleep(Duration::from_millis(delay));
+            w.close();
+            settles(|| at_start(&s))
+                .map_err(|e| format!("closed {delay} ms after the overlay came up: {e}"))?;
+            let all = all_over(&id, since).map_err(|e| format!("closed {delay} ms after: {e}"))?;
+            ensure!(
+                wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
+                "closed {delay} ms after: the overlay is still up"
+            );
+            let dropped = no_enter_after_closed_abort(&id, since)
+                .map_err(|e| format!("closed {delay} ms after: {e}"))?;
+            let undone = no_switch_after_moved_close_abort(&id, since)
+                .map_err(|e| format!("closed {delay} ms after: {e}"))?;
+            if undone {
+                during_grow += 1;
+            }
+            let how: Vec<String> = all
+                .iter()
+                .map(
+                    |t| match t.abort.as_deref().and_then(|l| field(l, "stage")) {
+                        Some(stage) => format!("{} at {stage}", t.outcome()),
+                        None => t.outcome(),
+                    },
+                )
+                .collect();
+            let dropped = if dropped { ", enter dropped" } else { "" };
+            let undone = if undone {
+                ", undone without a switch"
+            } else {
+                ""
+            };
+            outcomes.push(format!(
+                "{delay} ms (shown seen {seen}): {how:?}{dropped}{undone}"
+            ));
         }
-        let dropped = no_enter_after_closed_abort(&id, since)
-            .map_err(|e| format!("closed {delay} ms after: {e}"))?;
-        let undone = no_switch_after_moved_close_abort(&id, since)
-            .map_err(|e| format!("closed {delay} ms after: {e}"))?;
-        if undone {
-            during_grow += 1;
+        if during_grow == 0 {
+            return Ok(Err(format!(
+                "no close landed during the grow (stage EnterMoved): {}",
+                outcomes.join("; ")
+            )));
         }
-        let how: Vec<String> = all
-            .iter()
-            .map(
-                |t| match t.abort.as_deref().and_then(|l| field(l, "stage")) {
-                    Some(stage) => format!("{} at {stage}", t.outcome()),
-                    None => t.outcome(),
-                },
-            )
-            .collect();
-        let dropped = if dropped { ", enter dropped" } else { "" };
-        let undone = if undone {
-            ", undone without a switch"
-        } else {
-            ""
-        };
-        outcomes.push(format!(
-            "{delay} ms (shown seen {seen}): {how:?}{dropped}{undone}"
-        ));
-    }
+        Ok(Ok((outcomes, during_grow)))
+    })?;
     note(outcomes.join("; "));
     note(format!(
-        "closed during the grow, on its own desktop: {during_grow} of 6"
+        "closed during the grow, on its own desktop, each undone without a switch: {during_grow} of 6"
     ));
-    ensure!(
-        cut > 0,
-        "no close landed while an animation was under way: {:?}",
-        anim_lines()
-    );
     finish(&s)
 }
+
+/// How many rounds of six closes [`close_during_animation`] tries for one
+/// that lands during the grow. In the test VM, before the catch-up began
+/// to count the overlay's put-up (M4 Task 3), 0 to 2 closes of six ended
+/// an enter by an abort; since then many grows start at their end.
+const CLOSE_TRIES: u32 = 5;
 
 /// The window is restored at moments from the overlay's first frame to
 /// 300 ms after it, while its enter is animated: the enter ends at once
