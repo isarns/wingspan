@@ -21,8 +21,10 @@ fn main() -> std::process::ExitCode {
 /// Arguments (only wingspan itself passes them): `--login`, from the `Run`
 /// value (wingspan starts because the user signed in), and `--handover`,
 /// from a copy that handed over to the installed one (see `autostart`),
-/// or, followed by `--updated <event>`, from the copy that installed this
-/// version (see `update`).
+/// or, followed by `--updated <stem>`, from the copy that installed this
+/// version, or, followed by `--update-failed <version> <how>`, from the
+/// copy that started the new version that did not get ready and put this
+/// one back (see `update`).
 #[cfg(windows)]
 fn run() -> u32 {
     use windows::Win32::UI::HiDpi::{
@@ -35,57 +37,56 @@ fn run() -> u32 {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
     let handed_over = args.iter().any(|arg| arg == HANDOVER_ARG);
-    let updated = update::ready_event(&args).filter(|_| handed_over);
+    let updated = update::updated_from(&args).filter(|_| handed_over);
+    let failed = update::failed_from(&args).filter(|_| handed_over);
 
-    match &updated {
-        // The new version an update started: it says it runs first (the
-        // copy that started it holds the mutex until every window is home,
-        // and rolls the update back if this copy says nothing in time),
-        // then waits for the mutex.
-        Some(event) => {
-            log::init_appending();
-            announce();
-            update::say_ready(event);
-            match Instance::take_within(update::MUTEX_WITHIN) {
-                Some(instance) => hold(instance),
-                None => {
-                    log!(
-                        "hand-over: the copy that started this one still holds the single-instance mutex after {} s; this copy exits",
-                        update::MUTEX_WITHIN.as_secs()
-                    );
-                    log!("quit");
-                    return 0;
-                }
-            }
-            log!("hand-over: this copy has the single-instance mutex");
+    if updated.is_some() || failed.is_some() {
+        // The new version an update started, or the version before started
+        // again because the new one was not ready: the copy that started it
+        // may still hold the mutex (until every window is home), so it
+        // waits for it. The new version says it runs first: the copy that
+        // started it rolls the update back if it says nothing in time.
+        log::init_appending();
+        announce();
+        if let Some(stem) = &updated {
+            update::say_runs(stem);
         }
+        let Some(instance) = Instance::take_within(update::MUTEX_WITHIN) else {
+            log!(
+                "hand-over: the copy that started this one still holds the single-instance mutex after {} s; this copy exits",
+                update::MUTEX_WITHIN.as_secs()
+            );
+            log!("quit");
+            return 0;
+        };
+        hold(instance);
+        log!("hand-over: this copy has the single-instance mutex");
+    } else {
         // One copy only (PRD section 6), checked before the log is opened,
         // so a second copy leaves the first one's log alone. A copy that
         // hands over lets go of the mutex before it starts the next one,
         // which therefore does not wait.
-        None => {
-            let Some(instance) = Instance::take() else {
-                if handed_over {
-                    log::init_appending();
-                    log!("hand-over: another wingspan runs; this copy exits");
-                }
-                return 0;
-            };
-            hold(instance);
+        let Some(instance) = Instance::take() else {
             if handed_over {
                 log::init_appending();
-            } else {
-                log::init();
+                log!("hand-over: another wingspan runs; this copy exits");
             }
-            announce();
+            return 0;
+        };
+        hold(instance);
+        if handed_over {
+            log::init_appending();
+        } else {
+            log::init();
         }
+        announce();
     }
     if login {
         log!("at sign-in: the windows open now may still be opening");
     }
     // What an update left next to the exe (see `update::tidy_at_start`),
     // before anything looks at where wingspan runs from.
-    update::tidy_at_start();
+    update::tidy_at_start(failed.is_some());
     // Real pixels: the exe's manifest makes wingspan per-monitor DPI aware
     // before its first instruction. Without it (an exe built with no
     // resources), on a display scaled to 125 % or 150 % Windows would hand
@@ -119,16 +120,15 @@ fn run() -> u32 {
     // The start (rule 7), or idle until the desktop API answers (PRD
     // section 4, "Hidden API unreachable": no hooks, so maximize behaves as
     // stock Windows): see `watch::start`. Then the tray icon, then the
-    // update checks (the first one a while later); the new version an
-    // update started says so once its icon is there.
+    // update checks (the first one a while later). Then the start is done:
+    // the new version an update started says it is ready (see
+    // `update::started`).
     let code = match window::run(|window| {
         autostart::set_window(window);
         watch::start(window, login);
         tray::install(window);
         update::start(window);
-        if updated.is_some() {
-            update::announce_updated();
-        }
+        update::started(updated.as_deref(), failed);
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -145,6 +145,9 @@ fn run() -> u32 {
     if autostart::hands_over_at_quit() && !autostart::hand_over(release) {
         log!("hand-over: not done; the installed copy starts at the next sign-in");
     }
+    // Quit for the new version an update started: wait for it to be ready,
+    // or put the version before back and start it again.
+    update::finish_hand_over();
     log!("quit: wingspan's window is gone");
     log!("quit");
     code
