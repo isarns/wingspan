@@ -1778,24 +1778,24 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
 ///
 /// The set-up wants A's enter animated (`anim: asked`; a build that logs
 /// no ask: `anim: shown`), B maximized before A's enter line, and B's turn
-/// late enough (above); else it is a miss, tried again (at most six
-/// times). Whether B maximized within the grace is B's own measure (from
-/// before it showed to after it maximized: never shorter than the time
-/// between the two events wingspan judges). Maximizing itself makes B the
-/// foreground window, so a B whose maximize came after the grace is
-/// rightly entered: a B entered or not judged by the grace (no `opened
-/// maximized` line) is a miss if it did not maximize well within the
-/// grace, else a failure. B lives on a thread of the driver: a helper process
-/// (the constraints' `--maximize-after-ms 100` helper) starts too slowly
-/// in the test VM to land inside the animation, and one that asks for the
-/// foreground fights the driver's click for it.
+/// late enough (above); else it is a miss, tried again (at most
+/// [`SET_UP_TRIES`] times). Whether B maximized within the grace is B's
+/// own measure (from before it showed to after it maximized: never
+/// shorter than the time between the two events wingspan judges).
+/// Maximizing itself makes B the foreground window, so a B whose maximize
+/// came after the grace is rightly entered: a B entered or not judged by
+/// the grace (no `opened maximized` line) is a miss if it did not maximize
+/// well within the grace, else a failure. B lives on a thread of the
+/// driver: a helper process (the constraints' `--maximize-after-ms 100`
+/// helper) starts too slowly in the test VM to land inside the animation,
+/// and one that asks for the foreground fights the driver's click for it.
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let _overlay = overlay(&app)?;
     let a = TestWindow::open("e2e animated while B opens");
     let a_id = log_id(&a);
-    let note_of = set_up_tries_n(&s, 6, || {
+    let note_of = set_up_tries_n(&s, SET_UP_TRIES, || {
         if foreground() != a.hwnd() {
             a.activate();
         }
@@ -1965,6 +1965,13 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
 /// on how long the enter takes (in the test VM most of a second or more);
 /// a landing where it did not is a set-up miss.
 const FIRST_SIGHT: Duration = Duration::from_millis(300);
+
+/// How many times [`open_maximized_during_animation_is_left_alone`] tries
+/// its set-up. Since the catch-up counts the overlay's put-up (M4 Task 3),
+/// A's enter in the test VM often starts at its end and is over quickly:
+/// many tries end before B has maximized itself, or with B's turn within
+/// the grace (both misses), about half on a calm guest.
+const SET_UP_TRIES: u32 = 12;
 
 /// How long wingspan may take to handle B's first event while it has
 /// nothing else to do: a build that judged the grace by when events were
