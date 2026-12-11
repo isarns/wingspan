@@ -285,14 +285,20 @@ mod window {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            // The settings file's reload; the late reorder and the look at
-            // the desktop API (see `watch::on_timer`).
+            // The settings file's reload; the late reorder, the look at the
+            // desktop API and the animation's watchdog (see
+            // `watch::on_timer`).
             WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
                 wingspan::settings::on_timer();
                 LRESULT(0)
             }
             WM_TIMER => {
                 wingspan::watch::on_timer(wparam.0);
+                LRESULT(0)
+            }
+            // The animation thread's news (see `anim::WM_ANIM`).
+            wingspan::anim::WM_ANIM => {
+                wingspan::watch::on_anim(wparam.0, lparam.0);
                 LRESULT(0)
             }
             // SAFETY: default handling for every other message.

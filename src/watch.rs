@@ -11,7 +11,9 @@
 //! handled at a time: an event that arrives while an action runs is queued
 //! and handled right after it, against the updated table, so the events
 //! wingspan's own moves cause decide [`Action::Nothing`]. The start's sweep
-//! and a quit take the same turn.
+//! and a quit take the same turn. Each event carries the time it happened
+//! (Windows stamps it), and the opening grace is judged by those times,
+//! not by when the event's turn came.
 //!
 //! It also keeps the apps seen recently, for the tray's `Excluded apps`
 //! menu ([`recent_apps`]), and tells the tray what state it is in.
@@ -20,15 +22,22 @@
 //! reorder moves the own desktops of the windows entered since its last
 //! pass right of home, a moment after the last enter; the look waits for
 //! the desktop API while wingspan is idle, and for Explorer to be back
-//! after it was away (see [`PROBE_EVERY`]); the animation's watchdog takes
-//! a freeze-frame down that is still up a second after it was asked for
-//! (see [`anim::WATCHDOG`]). The settings file's reload is the fourth, in
-//! `settings`.
+//! after it was away (see [`PROBE_EVERY`]); the animation's watchdog ends
+//! an animated enter or leave still under way a second after it was asked
+//! for, the instant way (see [`anim::WATCHDOG`]). The settings file's
+//! reload is the fourth, in `settings`.
 //!
-//! With `animation = mac`, an enter puts a freeze-frame of the window up
-//! (see [`anim`]) before any desktop work and takes it down once the
-//! switch is on screen; it keeps the animation thread for that (made when
-//! the setting first says `mac`). Leaving is instant.
+//! With `animation = mac`, an enter and a restore's leave are animated
+//! (see [`anim`]): the engine hands the animation thread the animation
+//! and does the desktop work as the thread's posted messages come in
+//! ([`on_anim`], the choreography of [`motion::step`]); it never waits for
+//! that thread. Such an action holds the turn until it is over, so events
+//! of other windows wait as they do behind any action; one of its own
+//! window that changes what it is for (closed, minimized, restored or
+//! maximized again), the watchdog, a quit or the end of the session end it
+//! at once the instant way, overlay down, and the event then has its turn.
+//! Closing, hiding, a quit's leaves and leaves postponed while Explorer
+//! was away are instant.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -40,6 +49,7 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
@@ -53,14 +63,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
-use crate::anim::{self, Animator};
+use windows::core::GUID;
+
+use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Bounds, Facts, OPEN_GRACE, decide, is_fullscreen, may_request_focus, opening,
+    Above, Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, opening, ticks_ago,
     was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::log;
-use crate::motion::Rect;
+use crate::motion::{self, Effect, Event, Rect, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
 use crate::switches::REORDER_DELAY;
 use crate::tray::{self, TrayState};
@@ -93,8 +105,9 @@ struct WindowState {
     /// A maximize by hand was left alone because of `above` and logged
     /// (once per window).
     above_logged: bool,
-    /// When wingspan first saw it (see [`opening`]); `None` when that is
-    /// unknown and its opening is over (see [`record_existing`]).
+    /// When the event happened at which wingspan first saw it (see
+    /// [`opening`]); `None` when that is unknown and its opening is over
+    /// (see [`record_existing`]).
     first_seen: Option<Instant>,
     /// Its frame as last seen (see [`Frames`]).
     frames: Frames,
@@ -192,9 +205,15 @@ struct State {
     /// A window (or the late reorder, the start, the look, or a quit) is
     /// being handled.
     busy: bool,
-    /// Windows whose events arrived while busy, and whether one of those
-    /// events said the window was destroyed.
-    queue: VecDeque<(isize, bool)>,
+    /// Windows whose events arrived while busy, with when those events
+    /// happened and whether one of them said the window was destroyed.
+    queue: VecDeque<(isize, Seen)>,
+    /// The engine is doing an action's work right now, on this thread
+    /// (not waiting in its message loop for an animation's next message).
+    working: bool,
+    /// The animated enter or leave under way, if any (see [`Flight`]). It
+    /// holds the turn (`busy`) until it is over.
+    flight: Option<Flight>,
     /// A quit was asked for while busy: it runs once that is done.
     quit_asked: bool,
     /// wingspan's window: its message loop gets the timers.
@@ -224,14 +243,123 @@ struct State {
     /// The animation thread and its overlay, once `animation = mac` was
     /// in force (see [`set_settings`]).
     animator: Option<Rc<Animator>>,
-    /// The animation thread could not be started (logged once): enters
-    /// stay instant until wingspan starts again.
-    animator_failed: bool,
     /// The animation's watchdog timer is running.
     watchdog_set: bool,
-    /// When the newest freeze-frame was asked for: the watchdog guards it,
-    /// and any older one still up (see [`on_watchdog_timer`]).
-    newest_freeze: Option<Instant>,
+}
+
+/// When the events about a window that are handled in one turn happened
+/// (as Windows stamped them, see [`on_event`]): the first and the last,
+/// and whether one of them said the window was destroyed.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    destroyed: bool,
+    first: Instant,
+    last: Instant,
+}
+
+impl Seen {
+    /// A turn no event asked for (a postponed leave tried again), now.
+    fn now() -> Seen {
+        let now = Instant::now();
+        Seen {
+            destroyed: false,
+            first: now,
+            last: now,
+        }
+    }
+}
+
+/// An animated enter or leave under way (see [`motion::step`]): the
+/// engine's side of it, from the ask to the overlay's end.
+struct Flight {
+    /// The animation's number (the thread's messages carry it).
+    seq: u64,
+    stage: Stage,
+    hwnd: HWND,
+    /// When it was asked for: the watchdog counts from here.
+    asked: Instant,
+    job: Job,
+    /// What [`record`] notes about the window once it is over.
+    pending: Pending,
+}
+
+/// What an animated action has to do, and what came of it so far.
+enum Job {
+    Enter {
+        /// The window's home, looked up once, before the overlay came up.
+        home: GUID,
+        app: String,
+        /// Its desktops, once it is on its own.
+        pair: Option<Pair>,
+        /// How the enter ended: `Some(Some(pair))` tracked, `Some(None)`
+        /// failed (and undone); `None` while it is not over.
+        outcome: Option<Option<Pair>>,
+    },
+    Leave {
+        pair: Pair,
+        /// How the leave ended: `Some(true)` done, `Some(false)` postponed
+        /// (Explorer away); `None` while it has not run.
+        outcome: Option<bool>,
+    },
+}
+
+impl Flight {
+    fn entering(&self) -> bool {
+        matches!(self.job, Job::Enter { .. })
+    }
+
+    /// What it leaves for [`record`].
+    fn outcome(&self) -> Outcome {
+        match &self.job {
+            Job::Enter { outcome, .. } => Outcome::entered(outcome.flatten()),
+            Job::Leave { pair, outcome } => match outcome {
+                Some(done) => Outcome::left(*done, *pair),
+                // Never run: still tracked; its next event decides again.
+                None => Outcome {
+                    tracked: Some(*pair),
+                    entered: false,
+                    postponed: false,
+                },
+            },
+        }
+    }
+}
+
+/// What [`handle`] found, for [`record`] once the action is over.
+struct Pending {
+    key: isize,
+    known: WindowState,
+    now: Now,
+    above_logged: bool,
+}
+
+/// What came of an action, for [`record`].
+struct Outcome {
+    /// Its desktops, if it is tracked from here on.
+    tracked: Option<Pair>,
+    /// It was just entered.
+    entered: bool,
+    /// Its leave was postponed (see [`WindowState::postponed`]).
+    postponed: bool,
+}
+
+impl Outcome {
+    fn entered(pair: Option<Pair>) -> Outcome {
+        Outcome {
+            tracked: pair,
+            entered: pair.is_some(),
+            postponed: false,
+        }
+    }
+
+    /// A leave of the window tracked with `pair`: `done`, or postponed.
+    fn left(done: bool, pair: Pair) -> Outcome {
+        Outcome {
+            tracked: (!done).then_some(pair),
+            entered: false,
+            postponed: !done,
+        }
+    }
 }
 
 thread_local! {
@@ -361,26 +489,21 @@ fn unhook() {
 /// Applying them moves no window: a window already tracked keeps following
 /// rules 2 to 6. The tray's tooltip follows `enabled` (once wingspan is
 /// ready). The first time `animation = mac` is in force, the animation
-/// thread is started (it then stays, idle, whatever the setting says
-/// later); if it cannot be, that is logged once and enters stay instant.
+/// thread is started, without waiting for it (it then stays, idle,
+/// whatever the setting says later); until it is ready, and for good if
+/// it cannot be made (it logs that once), enters and leaves are instant.
 pub fn set_settings(settings: &Settings) {
     let (phase, start_animator) = STATE.with_borrow_mut(|s| {
         s.settings = settings.clone();
-        let start = settings.animation == Animation::Mac
+        let start = (settings.animation == Animation::Mac
             && s.animator.is_none()
-            && !s.animator_failed
-            && s.phase != Phase::Stopped;
+            && s.phase != Phase::Stopped)
+            .then_some(s.timer_window);
         (s.phase, start)
     });
-    if start_animator {
-        let started = anim::start();
-        STATE.with_borrow_mut(|s| match started {
-            Ok(animator) => s.animator = Some(Rc::new(animator)),
-            Err(e) => {
-                log!("anim: unavailable: {e}; enters stay instant");
-                s.animator_failed = true;
-            }
-        });
+    if let Some(window) = start_animator {
+        let animator = anim::start(window);
+        STATE.with_borrow_mut(|s| s.animator = Some(Rc::new(animator)));
     }
     if phase == Phase::Ready {
         tray::set_state(if settings.enabled {
@@ -438,6 +561,10 @@ fn seen_recently(exe: Option<&str>, above: Option<Above>) {
 /// with the window focused; a user anywhere else stays there. The switch is
 /// instant. Then nothing more is watched ([`stop`]).
 ///
+/// An animated enter or leave under way ends first, the instant way, its
+/// overlay down (see [`abort_flight`]); the events queued meanwhile are
+/// then handled (instantly) before the quit, as ever.
+///
 /// Returns true once that is done (at once, or already earlier), so the
 /// caller may end the message loop. Returns false if a window is being
 /// handled right now (only possible if a message is dispatched inside its
@@ -449,6 +576,15 @@ fn seen_recently(exe: Option<&str>, above: Option<Above>) {
 pub fn shutdown() -> bool {
     if STATE.with_borrow(|s| s.phase == Phase::Stopped) {
         return true;
+    }
+    if STATE.with_borrow(|s| s.flight.is_some() && !s.working) {
+        // A quit during an animated action ends it first, the instant way,
+        // overlay down; the quit then runs in its turn, after the events
+        // queued meanwhile (instant from here on).
+        abort_flight("wingspan quits");
+        STATE.with_borrow_mut(|s| s.quit_asked = true);
+        carry_on();
+        return STATE.with_borrow(|s| s.phase == Phase::Stopped);
     }
     if exclusive(quit) {
         return true;
@@ -477,19 +613,21 @@ fn quit() {
         let hwnd = HWND(key as *mut _);
         // SAFETY: plain queries; a stale handle just answers false.
         let there = unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
-        leave(hwnd, &pair, !there, Why::Quit, false);
+        leave(hwnd, &pair, !there, Why::Quit, false, || {});
     }
     if let Some(why) = desktops::sweep_leftovers(&[]).put_off {
         log!("leftover sweep put off: {why}; Explorer is away, left for the next start");
     }
 }
 
-/// Stops watching, for good, without moving anything: the hooks and
-/// wingspan's own timers go, events still on their way are dropped, and
-/// the animation thread ends (its overlay with it). What a quit does after
-/// it; on its own, what the end of the session does (rule 8: nothing is
-/// cleaned up). Safe to call more than once.
+/// Stops watching, for good, without moving anything: an animated action
+/// under way ends first, the instant way, its overlay down; then the hooks
+/// and wingspan's own timers go, events still on their way are dropped,
+/// and the animation thread ends (its overlay with it). What a quit does
+/// after it; on its own, what the end of the session does (rule 8: nothing
+/// is cleaned up). Safe to call more than once.
 pub fn stop() {
+    abort_flight("wingspan stops");
     unhook();
     stop_reorder_timer();
     stop_probe();
@@ -504,24 +642,20 @@ pub fn stop() {
     }
 }
 
-/// The animation's watchdog guards a freeze-frame being asked for now: its
-/// timer fires [`anim::WATCHDOG`] from now, unless it runs already (for an
-/// older freeze-frame, which comes first; it looks again for this one).
-fn start_watchdog() {
-    let set = STATE.with_borrow_mut(|s| {
-        s.newest_freeze = Some(Instant::now());
-        s.watchdog_set
-    });
-    if !set {
-        set_watchdog(anim::WATCHDOG);
-    }
+/// The animation's watchdog guards an animated action asked for at
+/// `asked` (the time the animator stamped on it): its timer fires
+/// [`WATCHDOG`] after that.
+fn arm_watchdog(asked: Instant) {
+    set_watchdog(WATCHDOG.saturating_sub(asked.elapsed()));
 }
 
 /// (Re)sets the animation's watchdog timer to fire `after` from now
-/// (never early: rounded up to the next ms).
+/// (never early: rounded up to the next ms, and at least 1 ms).
 fn set_watchdog(after: Duration) {
     let window = STATE.with_borrow(|s| s.timer_window);
-    let ms = u32::try_from(after.as_micros().div_ceil(1000)).unwrap_or(u32::MAX);
+    let ms = u32::try_from(after.as_micros().div_ceil(1000))
+        .unwrap_or(u32::MAX)
+        .max(1);
     // SAFETY: as in `start_reorder_timer`; a timer with this id is replaced.
     let set = unsafe { SetTimer(window, WATCHDOG_TIMER, ms, None) } != 0;
     if !set {
@@ -543,37 +677,50 @@ fn stop_watchdog() {
     }
 }
 
-/// The animation's watchdog fired: a freeze-frame still up
-/// [`anim::WATCHDOG`] after it was asked for is taken down (see
-/// [`Animator::watchdog`]); the enter that put it up finished the instant
-/// way already, as it ran to its end while the freeze-frame was up. The
-/// timer is set again for a younger freeze-frame up, or one that may still
-/// come up, and stops once nothing is left to guard.
+/// The animation's watchdog fired: an animated action still under way
+/// [`WATCHDOG`] after it was asked for ends at once, the instant way,
+/// overlay down (logged with its real age); a younger one is looked at
+/// again when its own time comes; with none under way, the watchdog stops.
 ///
-/// It is tied to the freeze-frames, not to the timer: a fire that was
-/// already due for an earlier freeze when the next one started (or one
-/// that comes after the timer was stopped: `KillTimer` does not take back
-/// a `WM_TIMER` already posted) never takes a younger freeze-frame down,
-/// nor logs anything. It is not stopped by the release: a release waits
-/// two compositor frames on the animation thread, which can hang there,
-/// and then only this watchdog takes the freeze-frame down.
+/// It is tied to the action, not to the timer: a fire that was already
+/// due for an earlier action (`KillTimer` does not take back a `WM_TIMER`
+/// already posted) never cuts a younger one short, nor logs anything; an
+/// action that was over before (given up, even a second late) is not
+/// there to be taken down.
 fn on_watchdog_timer() {
-    let (set, animator, newest) =
-        STATE.with_borrow(|s| (s.watchdog_set, s.animator.clone(), s.newest_freeze));
-    if !set {
+    if !STATE.with_borrow(|s| s.watchdog_set) {
         return;
     }
-    let again = match (animator, newest) {
-        (Some(animator), Some(newest)) => animator.watchdog(newest),
-        _ => None,
-    };
-    match again {
-        Some(left) => set_watchdog(left),
-        None => stop_watchdog(),
+    if STATE.with_borrow(|s| s.working) {
+        // Cannot happen (nothing dispatches messages during an action's
+        // work); should it, the watchdog looks again in a moment.
+        set_watchdog(Duration::from_millis(10));
+        return;
+    }
+    let age = STATE.with_borrow(|s| s.flight.as_ref().map(|f| f.asked.elapsed()));
+    match motion::watchdog(age, WATCHDOG) {
+        Watchdog::Wait(left) => set_watchdog(left),
+        Watchdog::Done => stop_watchdog(),
+        Watchdog::TakeDown => {
+            let Some(flight) = STATE.with_borrow_mut(|s| s.flight.take()) else {
+                return;
+            };
+            log!(
+                "anim: watchdog hwnd={:#x} us={} seq={} ms={} stage={:?}: still under way; instant",
+                flight.hwnd.0 as isize,
+                log::micros(),
+                flight.seq,
+                flight.asked.elapsed().as_millis(),
+                flight.stage
+            );
+            if working(|| drive(flight, Event::Watchdog)) {
+                carry_on();
+            }
+        }
     }
 }
 
-/// Whether a freeze-frame is on screen.
+/// Whether the overlay is on screen.
 fn overlay_up() -> bool {
     STATE
         .with_borrow(|s| s.animator.clone())
@@ -649,9 +796,10 @@ pub fn on_timer(id: usize) {
 /// The late reorder, once, for the tracked windows entered since the last
 /// pass that ran, in the order they entered (see [`desktops::reorder`]).
 /// An own desktop a pass placed is never moved again, wherever the user
-/// puts it. If a window is being handled right then, or a freeze-frame is
-/// on screen (no desktop moves under it), the pass does not run now and is
-/// tried again after another [`REORDER_DELAY`].
+/// puts it. If a window is being handled right then (an animated action
+/// under way counts), or the overlay is on screen (no desktop moves under
+/// it), the pass does not run now and is tried again after another
+/// [`REORDER_DELAY`].
 ///
 /// `KillTimer` does not take back a `WM_TIMER` already posted, so one can
 /// still come after the timer was stopped: it belongs to no pending pass
@@ -740,7 +888,7 @@ fn catch_up() {
             .collect()
     });
     for key in postponed {
-        handle(HWND(key as *mut _), false);
+        handle(HWND(key as *mut _), Seen::now());
     }
     if STATE.with_borrow(|s| s.sweep_due) {
         let in_use: Vec<_> = STATE.with_borrow(|s| {
@@ -778,7 +926,7 @@ unsafe extern "system" fn on_event(
     object: i32,
     child: i32,
     _thread: u32,
-    _time: u32,
+    time: u32,
 ) {
     if hwnd.is_invalid() || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
@@ -790,44 +938,143 @@ unsafe extern "system" fn on_event(
         }
         return;
     }
-    observe(hwnd, event == EVENT_OBJECT_DESTROY);
+    observe(hwnd, event == EVENT_OBJECT_DESTROY, happened(time));
 }
 
-/// Handles an event about `hwnd` (`destroyed`: the event said so), or
-/// queues it if another window is being handled. Once stopped, events
-/// still on their way are dropped.
-fn observe(hwnd: HWND, destroyed: bool) {
+/// When an event Windows stamped `time` (`dwmsEventTime`, on the tick
+/// count's clock) happened, on this process's clock. Events wait in this
+/// thread's queue while it is busy; their stamp says when they really
+/// happened. A stamp that makes no sense (over [`STALE_EVENT`] old, or in
+/// the future) counts as now.
+fn happened(time: u32) -> Instant {
+    // SAFETY: plain query.
+    let age = ticks_ago(unsafe { GetTickCount() }, time);
+    let now = Instant::now();
+    if age > STALE_EVENT {
+        return now;
+    }
+    now.checked_sub(age).unwrap_or(now)
+}
+
+/// The oldest an event's stamp may be and still be believed (see
+/// [`happened`]): far longer than any wait in the queue.
+const STALE_EVENT: Duration = Duration::from_secs(60);
+
+/// Handles an event about `hwnd` that happened `at` (`destroyed`: the
+/// event said so), or queues it if another window is being handled; then,
+/// if an animated action of this very window is under way and the window
+/// no longer stands for it, ends that action at once (see
+/// [`abort_if_changed`]). Once stopped, events still on their way are
+/// dropped.
+fn observe(hwnd: HWND, destroyed: bool, at: Instant) {
     if STATE.with_borrow(|s| s.phase != Phase::Ready) {
         return;
     }
-    if exclusive(|| handle(hwnd, destroyed)) {
+    let seen = Seen {
+        destroyed,
+        first: at,
+        last: at,
+    };
+    if exclusive(|| handle(hwnd, seen)) {
         return;
     }
     let key = hwnd.0 as isize;
     STATE.with_borrow_mut(|s| match s.queue.iter_mut().find(|(k, _)| *k == key) {
-        Some(entry) => entry.1 |= destroyed,
-        None => s.queue.push_back((key, destroyed)),
+        Some((_, queued)) => {
+            queued.destroyed |= destroyed;
+            queued.first = queued.first.min(at);
+            queued.last = queued.last.max(at);
+        }
+        None => s.queue.push_back((key, seen)),
     });
+    abort_if_changed(hwnd, destroyed);
+}
+
+/// An animated action of `hwnd` under way, with the engine waiting for
+/// the animation thread, ends at once, the instant way, if the window no
+/// longer stands for it (closed or hidden, minimized, restored during an
+/// enter, maximized again during a leave: see [`motion::stands`]); then
+/// the turn goes on with the events queued meanwhile, this window's
+/// among them, against the updated table. The end state is the instant
+/// path's for the same sequence. Events wingspan's own steps cause (the
+/// window cloaked and uncloaked by the move and the switch) change none of
+/// that, and end nothing.
+fn abort_if_changed(hwnd: HWND, destroyed: bool) {
+    let entering = STATE.with_borrow(|s| {
+        s.flight
+            .as_ref()
+            .filter(|f| !s.working && f.hwnd == hwnd)
+            .map(Flight::entering)
+    });
+    let Some(entering) = entering else {
+        return;
+    };
+    let now = read(hwnd, destroyed);
+    if motion::stands(entering, now.gone, now.maximized, now.minimized) {
+        return;
+    }
+    let why = if now.gone {
+        "the window closed or hid"
+    } else if now.minimized {
+        "the window was minimized"
+    } else if now.maximized {
+        "the window was maximized again"
+    } else {
+        "the window was restored"
+    };
+    abort_flight(why);
+    carry_on();
 }
 
 /// Runs `f` unless a window is being handled already (then returns false),
 /// and then handles the window events that were queued meanwhile (unless
-/// wingspan stopped), and a quit asked for meanwhile (see [`shutdown`]).
+/// wingspan stopped), and a quit asked for meanwhile (see [`shutdown`]):
+/// see [`carry_on`].
 fn exclusive(f: impl FnOnce()) -> bool {
     if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.busy, true)) {
         return false;
     }
-    f();
-    while let Some((key, destroyed)) = STATE.with_borrow_mut(|s| {
-        if s.phase == Phase::Stopped {
-            s.queue.clear();
+    working(f);
+    carry_on();
+    true
+}
+
+/// Runs `f` as an action's work on this thread (see [`State::working`]).
+fn working<T>(f: impl FnOnce() -> T) -> T {
+    let was = STATE.with_borrow_mut(|s| std::mem::replace(&mut s.working, true));
+    let out = f();
+    STATE.with_borrow_mut(|s| s.working = was);
+    out
+}
+
+/// Whether an animated action is under way.
+fn flying() -> bool {
+    STATE.with_borrow(|s| s.flight.is_some())
+}
+
+/// The turn goes on: unless an animated action is under way (it holds the
+/// turn until it is over, and then calls this), the window events queued
+/// meanwhile are handled (unless wingspan stopped), each in turn, until
+/// one starts an animated action; then a quit asked for meanwhile (see
+/// [`shutdown`]); then the turn is free.
+fn carry_on() {
+    loop {
+        if flying() {
+            return;
         }
-        s.queue.pop_front()
-    }) {
-        handle(HWND(key as *mut _), destroyed);
+        let next = STATE.with_borrow_mut(|s| {
+            if s.phase == Phase::Stopped {
+                s.queue.clear();
+            }
+            s.queue.pop_front()
+        });
+        let Some((key, seen)) = next else {
+            break;
+        };
+        working(|| handle(HWND(key as *mut _), seen));
     }
     if STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_asked)) {
-        quit();
+        working(quit);
         let window = STATE.with_borrow(|s| s.timer_window);
         // SAFETY: posting to wingspan's own window; its `WM_CLOSE` calls
         // `shutdown`, which now finds the quit done.
@@ -836,11 +1083,222 @@ fn exclusive(f: impl FnOnce()) -> bool {
         }
     }
     STATE.with_borrow_mut(|s| s.busy = false);
-    true
+}
+
+// ------------------------------------------------------ animated actions
+
+/// `WM_ANIM` for wingspan's window: the animation thread's news about
+/// animation `seq` (`what`: see [`anim::news`]). News of the action under
+/// way moves it on (see [`drive`]); anything else is late and changes
+/// nothing. Once the action is over, the turn goes on (see [`carry_on`]).
+pub fn on_anim(what: usize, seq: isize) {
+    let Some(event) = anim::news(what) else {
+        return;
+    };
+    let flight = STATE.with_borrow_mut(|s| {
+        let ours = !s.working && s.flight.as_ref().is_some_and(|f| f.seq == seq as u64);
+        if ours { s.flight.take() } else { None }
+    });
+    if let Some(flight) = flight
+        && working(|| drive(flight, event))
+    {
+        carry_on();
+    }
+}
+
+/// Ends the animated action under way at once, the instant way, overlay
+/// down, for `why` (logged), if the engine is waiting for it (not in the
+/// middle of its work). The caller goes on with the turn.
+fn abort_flight(why: &str) {
+    let flight = STATE.with_borrow_mut(|s| if s.working { None } else { s.flight.take() });
+    let Some(flight) = flight else {
+        return;
+    };
+    log!(
+        "anim: abort hwnd={:#x} us={} seq={} stage={:?}: {why}; instant",
+        flight.hwnd.0 as isize,
+        log::micros(),
+        flight.seq,
+        flight.stage
+    );
+    working(|| drive(flight, Event::Abort));
+}
+
+/// Moves `flight` on by `event`, as [`motion::step`] says, doing each
+/// effect (an effect can end it early: a step failed, see [`perform`]).
+/// Returns whether it is over (then the window is recorded); if not, it is
+/// put back to wait for the animation thread's next message.
+fn drive(mut flight: Flight, event: Event) -> bool {
+    let mut event = event;
+    loop {
+        let (stage, effect) = motion::step(flight.stage, event);
+        flight.stage = stage;
+        if effect.ends() {
+            finish(flight, effect, event);
+            return true;
+        }
+        match perform(&mut flight, effect) {
+            Some(next) => event = next,
+            None => {
+                STATE.with_borrow_mut(|s| s.flight = Some(flight));
+                return false;
+            }
+        }
+    }
+}
+
+/// Does an effect that moves `flight` on (see [`Effect`]); returns
+/// [`Event::Ended`] if its own step ended it (failed and undone, or a
+/// leave that did not switch), else nothing.
+fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
+    let animator = STATE.with_borrow(|s| s.animator.clone());
+    let (hwnd, seq) = (flight.hwnd, flight.seq);
+    match (effect, &mut flight.job) {
+        (
+            Effect::Move,
+            Job::Enter {
+                home,
+                app,
+                pair,
+                outcome,
+            },
+        ) => match place_window(hwnd, app, *home) {
+            Some(placed) => {
+                *pair = Some(placed);
+                if let Some(animator) = animator {
+                    animator.moved(seq);
+                }
+                None
+            }
+            None => {
+                *outcome = Some(None);
+                Some(Event::Ended)
+            }
+        },
+        (
+            Effect::Switch,
+            Job::Enter {
+                app, pair, outcome, ..
+            },
+        ) => {
+            let Some(placed) = *pair else {
+                *outcome = Some(None);
+                return Some(Event::Ended);
+            };
+            let entered = switch_and_focus(hwnd, placed, app, false, || {
+                if let Some(animator) = &animator {
+                    animator.switched(seq);
+                }
+            });
+            *outcome = Some(entered);
+            entered.is_none().then_some(Event::Ended)
+        }
+        (Effect::GoHome, Job::Leave { pair, outcome }) => {
+            let mut switched = false;
+            let done = leave(hwnd, pair, false, Why::Restore, false, || {
+                switched = true;
+                if let Some(animator) = &animator {
+                    animator.switched(seq);
+                }
+            });
+            *outcome = Some(done);
+            (!switched).then_some(Event::Ended)
+        }
+        _ => None,
+    }
+}
+
+/// `flight` is over by `effect` (which `cause` brought): for
+/// [`Effect::Instant`], the rest of it the instant way; the overlay taken
+/// down at once; the watchdog stopped; one `anim: over` line; the window
+/// recorded.
+///
+/// The overlay goes before the rest if the watchdog ended it (the second
+/// is up), or if nothing of the desktop work was done yet (an `…Asked`
+/// stage: the window is where it was, and an overlay still on its way up
+/// must not come up during the instant work); else after the rest, so a
+/// window already moved off the screen never shows missing in between.
+fn finish(mut flight: Flight, effect: Effect, cause: Event) {
+    let animator = STATE.with_borrow(|s| s.animator.clone());
+    let take_down = |seq| animator.as_ref().is_some_and(|a| a.take_down(seq));
+    let mut was_up = false;
+    if cause == Event::Watchdog
+        || matches!(
+            effect,
+            Effect::Instant(Stage::EnterAsked | Stage::LeaveAsked)
+        )
+    {
+        was_up |= take_down(flight.seq);
+    }
+    if let Effect::Instant(from) = effect {
+        rest(&mut flight, from);
+    }
+    was_up |= take_down(flight.seq);
+    stop_watchdog();
+    let how = match effect {
+        Effect::Finish => "done",
+        Effect::Instant(_) => "instant",
+        _ => "released",
+    };
+    log!(
+        "anim: over hwnd={:#x} us={} seq={} ms={} how={how} cause={cause:?} taken_down={was_up} watchdog=disarmed",
+        flight.hwnd.0 as isize,
+        log::micros(),
+        flight.seq,
+        flight.asked.elapsed().as_millis()
+    );
+    let outcome = flight.outcome();
+    record(flight.pending, outcome);
+}
+
+/// The rest of `flight`, from stage `from` on, the instant way (see
+/// [`Effect::Instant`]).
+fn rest(flight: &mut Flight, from: Stage) {
+    let hwnd = flight.hwnd;
+    match (from, &mut flight.job) {
+        (
+            Stage::EnterAsked,
+            Job::Enter {
+                home, app, outcome, ..
+            },
+        ) => {
+            *outcome = Some(enter_now(hwnd, *home, app, false));
+        }
+        (
+            Stage::EnterMoved,
+            Job::Enter {
+                app, pair, outcome, ..
+            },
+        ) => {
+            *outcome = Some(match *pair {
+                Some(placed) => switch_and_focus(hwnd, placed, app, false, || {}),
+                None => None,
+            });
+        }
+        (Stage::LeaveAsked, Job::Leave { pair, outcome }) => {
+            let gone = read(hwnd, false).gone;
+            *outcome = Some(leave(hwnd, pair, gone, Why::Restore, false, || {}));
+        }
+        // Switched: the work is done; only the overlay was left.
+        _ => {}
+    }
+}
+
+/// The animator, if an action now may be animated: `animation = mac`, the
+/// animation thread ready, wingspan ready and no quit asked for (rule 8
+/// and the events queued before a quit are instant).
+fn animator_for_action() -> Option<Rc<Animator>> {
+    STATE.with_borrow(|s| {
+        (s.settings.animation == Animation::Mac && s.phase == Phase::Ready && !s.quit_asked)
+            .then(|| s.animator.clone())
+            .flatten()
+            .filter(|a| a.ready())
+    })
 }
 
 /// The window's state now, as far as rules 1 to 5 care (a cloaked window,
 /// one on another desktop, still counts as shown).
+#[derive(Debug, Clone, Copy)]
 struct Now {
     gone: bool,
     maximized: bool,
@@ -873,15 +1331,20 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
 /// window closed or hidden is acted on at once.
 pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 
-/// One window: record it on first sight, or while it is still opening;
-/// otherwise decide and act. A tracked window seen restored (still there,
-/// not closed or hidden) is looked at again [`RESTORE_SETTLE`] later, and
-/// only that second answer is acted on.
-fn handle(hwnd: HWND, destroyed: bool) {
+/// One window, for events that happened as `seen` says: record it on
+/// first sight (as first seen when the first of them happened), or while
+/// it is still opening (judged by when the last of them happened, see
+/// [`opening`]); otherwise decide and act. A tracked window seen restored
+/// (still there, not closed or hidden) is looked at again
+/// [`RESTORE_SETTLE`] later, and only that second answer is acted on. An
+/// animated action (see [`enter`], [`start_leave`]) is recorded once it is
+/// over (see [`finish`]); anything else at once (see [`record`]).
+fn handle(hwnd: HWND, seen: Seen) {
+    let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
     let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
-            let first = WindowState::first_sight(hwnd, Some(Instant::now()));
+            let first = WindowState::first_sight(hwnd, Some(seen.first));
             STATE.with_borrow_mut(|s| s.windows.insert(key, first));
         }
         return;
@@ -894,7 +1357,7 @@ fn handle(hwnd: HWND, destroyed: bool) {
     let mut above_logged = known.above_logged;
     let opening_since = known
         .first_seen
-        .map(|seen| seen.elapsed())
+        .map(|first| seen.last.saturating_duration_since(first))
         .filter(|&since| known.tracked.is_none() && opening(since));
     let mut action = if let Some(since_seen) = opening_since {
         // Still opening (the note "By hand only"): an app that shows its
@@ -937,26 +1400,97 @@ fn handle(hwnd: HWND, destroyed: bool) {
         now = read(hwnd, destroyed);
         action = decide(facts(hwnd, &known, &now));
     }
-    let (tracked, entered, postponed) = match (action, known.tracked) {
-        (Action::Enter, _) if counts(hwnd) => {
-            let pair = enter(hwnd, known.frames.restored);
-            (pair, pair.is_some(), false)
-        }
-        (Action::Leave, Some(pair)) => {
-            let why = if now.gone { Why::Gone } else { Why::Restore };
-            if leave(hwnd, &pair, now.gone, why, known.postponed) {
-                (None, false, false)
-            } else {
-                (Some(pair), false, true)
+    let tracked = known.tracked;
+    let pending = Pending {
+        key,
+        known,
+        now,
+        above_logged,
+    };
+    let outcome = match (action, tracked) {
+        (Action::Enter, _) if counts(hwnd) => match enter(hwnd, &pending.known, seen.first) {
+            Begun::Flying(flight) => {
+                fly(flight, hwnd, pending);
+                return;
             }
+            Begun::Over(pair) => Outcome::entered(pair),
+        },
+        (Action::Leave, Some(pair)) => {
+            let gone = pending.now.gone;
+            let why = if gone { Why::Gone } else { Why::Restore };
+            if let Some(flight) = start_leave(hwnd, &pending.known, pair, why) {
+                fly(flight, hwnd, pending);
+                return;
+            }
+            let postponed = pending.known.postponed;
+            Outcome::left(leave(hwnd, &pair, gone, why, postponed, || {}), pair)
         }
         (Action::Forget, Some(_)) => {
             log!("forget hwnd={key:#x}");
-            (None, false, false)
+            Outcome {
+                tracked: None,
+                entered: false,
+                postponed: false,
+            }
         }
-        (_, tracked) => (tracked, false, false),
+        (_, tracked) => Outcome {
+            tracked,
+            entered: false,
+            postponed: false,
+        },
     };
+    record(pending, outcome);
+}
 
+/// What an animated action needs to be under way, before it has a window
+/// to record (see [`fly`]).
+struct Asked {
+    seq: u64,
+    stage: Stage,
+    asked: Instant,
+    job: Job,
+}
+
+/// How an enter began: animated (under way), or over already (instant,
+/// with the window's desktops if it entered).
+enum Begun {
+    Flying(Asked),
+    Over(Option<Pair>),
+}
+
+/// An animated action of `hwnd` is under way: it holds the turn until it
+/// is over, and `pending` is recorded then.
+fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
+    STATE.with_borrow_mut(|s| {
+        s.flight = Some(Flight {
+            seq: begun.seq,
+            stage: begun.stage,
+            hwnd,
+            asked: begun.asked,
+            job: begun.job,
+            pending,
+        });
+    });
+}
+
+/// Notes what came of handling a window found as `pending` says: its
+/// desktops if tracked, its frames (see [`frames_after`]), whether it is
+/// maximized; a window gone and no longer tracked is forgotten. An enter
+/// (re)starts the late reorder's timer; with nothing tracked any more, it
+/// stops.
+fn record(pending: Pending, outcome: Outcome) {
+    let Pending {
+        key,
+        known,
+        now,
+        above_logged,
+    } = pending;
+    let hwnd = HWND(key as *mut _);
+    let Outcome {
+        tracked,
+        entered,
+        postponed,
+    } = outcome;
     let frames = frames_after(hwnd, known.frames, &now, tracked.is_some());
     let timer_unneeded = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
@@ -1034,123 +1568,207 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
 
 /// Whether the next switch uses Windows' slide: `animation = slide`. Any
 /// other animation switches instantly (the Mac-style one under its
-/// freeze-frame, see [`freeze`]).
+/// overlay).
 fn sliding() -> bool {
     STATE.with_borrow(|s| s.settings.animation == Animation::Slide)
 }
 
-/// With `animation = mac`, the start of an enter: the freeze-frame goes
-/// up over `hwnd` (its live thumbnail exactly on its maximized frame, see
-/// [`Animator::freeze`]), so the desktop work under it does not show; the
-/// watchdog starts as it is asked for. Returns whether it is up; if not,
-/// the enter goes the instant way (`anim:` says why). A window whose
-/// restored frame (`restored`) or monitor is unknown goes the instant way
-/// too.
-fn freeze(hwnd: HWND, restored: Option<Rect>) -> bool {
-    let animator = STATE.with_borrow(|s| {
-        (s.settings.animation == Animation::Mac)
-            .then(|| s.animator.clone())
-            .flatten()
-    });
-    let Some(animator) = animator else {
-        return false;
-    };
+/// Rule 1: own desktop, go there, focus the window. Its home is looked up
+/// first, once (the first desktop call after a pause can take tens of ms,
+/// so it never lands in the middle of a grow); a window whose home cannot
+/// be found is left as it is (`enter failed … at find home`).
+///
+/// With `animation = mac` the enter is animated (see [`anim`]): it is
+/// handed to the animation thread with the window's restored frame (as
+/// last seen, in `known`), its maximized frame and monitor now, and when
+/// its maximize happened (`event_at`, for the catch-up), and goes on as
+/// the thread's messages come in (see [`on_anim`]); the watchdog is armed
+/// with the time the animator stamped on it. A window whose restored frame
+/// or monitor is unknown, or whose restored frame is mostly off its
+/// monitor, enters the instant way (`anim: failed … ; instant`), as it
+/// does when the animation thread is not ready.
+///
+/// The instant way: see [`enter_now`].
+fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
     let key = hwnd.0 as isize;
-    let place = match (restored, anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
-        (None, ..) => Err("no restored frame"),
-        (_, None, _) => Err("no frame"),
-        (_, _, None) => Err("no monitor"),
-        (Some(_), Some(at), Some(monitor)) => Ok((at, monitor)),
-    };
-    let (at, monitor) = match place {
-        Ok(place) => place,
-        Err(why) => {
-            log!(
-                "anim: failed hwnd={key:#x} us={}: {why}; instant",
-                log::micros()
-            );
-            return false;
+    let animator = animator_for_action();
+    let home = match desktops::home_of(hwnd) {
+        Ok(home) => home,
+        Err(e) => {
+            log_enter_failed(key, &e.to_string(), None);
+            return Begun::Over(None);
         }
     };
-    // Armed before the freeze is handed over, whatever comes of it: one
-    // given up on can still come up (the animation thread was past its
-    // last look at whether it is still wanted), and should that thread
-    // then hang in a DWM call, only this watchdog takes it down.
-    start_watchdog();
-    animator.freeze(hwnd, at, monitor).is_ok()
-}
-
-/// The end of the freeze-frame, if [`freeze`] put one up (`frozen`, which
-/// is cleared): it is taken down two compositor frames from now.
-fn release(frozen: &mut bool) {
-    if std::mem::take(frozen)
-        && let Some(animator) = STATE.with_borrow(|s| s.animator.clone())
-    {
-        animator.release();
+    if let Some(animator) = animator {
+        let asked = enter_place(hwnd, known.frames.restored)
+            .and_then(|(from, to, monitor)| animator.enter(hwnd, from, to, monitor, event_at));
+        match asked {
+            Ok((seq, asked)) => {
+                arm_watchdog(asked);
+                log!(
+                    "anim: asked hwnd={key:#x} us={} what=enter seq={seq} watchdog=armed",
+                    log::micros()
+                );
+                return Begun::Flying(Asked {
+                    seq,
+                    stage: Stage::EnterAsked,
+                    asked,
+                    job: Job::Enter {
+                        home,
+                        app: desktops::app_name(hwnd),
+                        pair: None,
+                        outcome: None,
+                    },
+                });
+            }
+            Err(why) => log!(
+                "anim: failed hwnd={key:#x} us={}: {why}; instant",
+                log::micros()
+            ),
+        }
     }
+    Begun::Over(enter_now(hwnd, home, &desktops::app_name(hwnd), sliding()))
 }
 
-/// Rule 1: own desktop, go there, focus the window. Returns the desktops to
-/// track, or `None` if a step failed and everything was undone: the window
-/// is where it was, still maximized, and the new desktop is gone (or, if
-/// Explorer was away to remove it, removed by the look later: see
+/// Where an animated enter of `hwnd` grows: from its restored frame
+/// (`restored`, as last seen) to its frame now (maximized), on its
+/// monitor; or why it cannot.
+fn enter_place(hwnd: HWND, restored: Option<Rect>) -> Result<(Rect, Rect, Rect), String> {
+    let from = restored.ok_or("no restored frame")?;
+    let to = anim::frame_bounds(hwnd).ok_or("no frame")?;
+    let monitor = anim::monitor_of(hwnd).ok_or("no monitor")?;
+    if !motion::usable_start(from, monitor) {
+        return Err("the restored frame is mostly off its monitor".to_owned());
+    }
+    Ok((from, to, monitor))
+}
+
+/// Rule 1 the instant way, for `hwnd` on `home`: its own desktop named
+/// after `app` (see [`place_window`]), the switch (with Windows' slide if
+/// `slide`) and the focus (see [`switch_and_focus`]). Returns the desktops
+/// to track, or `None` if a step failed and everything was undone: the
+/// window is where it was, still maximized, and the new desktop is gone
+/// (or, if Explorer was away to remove it, removed by the look later: see
 /// [`catch_up`]).
-///
-/// With `animation = mac`, a freeze-frame of the window (see [`freeze`])
-/// covers it all, from before the first desktop call until the switch is
-/// on screen, or until everything was undone; the focus comes after.
-/// `restored`: the window's restored frame, as last seen.
-fn enter(hwnd: HWND, restored: Option<Rect>) -> Option<Pair> {
-    let key = hwnd.0 as isize;
-    let slide = sliding();
-    let mut frozen = freeze(hwnd, restored);
-    let app = desktops::app_name(hwnd);
-    let pair = match desktops::enter(hwnd, &app) {
-        Ok(pair) => pair,
+fn enter_now(hwnd: HWND, home: GUID, app: &str, slide: bool) -> Option<Pair> {
+    let pair = place_window(hwnd, app, home)?;
+    switch_and_focus(hwnd, pair, app, slide, || {})
+}
+
+/// An enter's first steps: `hwnd`, on `home`, gets its own desktop named
+/// after `app` and is moved there (see [`desktops::enter`]). On failure,
+/// what was done is undone, the failure logged, and `None` returned.
+fn place_window(hwnd: HWND, app: &str, home: GUID) -> Option<Pair> {
+    match desktops::enter(hwnd, app, home) {
+        Ok(pair) => Some(pair),
         Err(failed) => {
-            release(&mut frozen);
             let undo = failed.undo.as_ref().map(ToString::to_string);
-            log_enter_failed(key, &failed.error.to_string(), undo);
+            log_enter_failed(hwnd.0 as isize, &failed.error.to_string(), undo);
             if let Some(stray) = failed.stray
                 && failed.undo.is_some_and(|undo| undo.shell_away())
             {
                 keep_stray(stray);
             }
-            return None;
+            None
         }
-    };
+    }
+}
+
+/// An enter's last steps, for `hwnd` on its own desktop (`pair`): the
+/// switch there (with Windows' slide if `slide`), `switched` right after
+/// it (the animation is told), the focus, and the enter line. If the
+/// switch fails or the window is gone by the focus, everything is undone
+/// (the window back home, the own desktop removed), the failure logged,
+/// and `None` returned. Not getting the focus is no reason to undo: the
+/// window is where it belongs, and the user may simply have clicked
+/// elsewhere.
+fn switch_and_focus(
+    hwnd: HWND,
+    pair: Pair,
+    app: &str,
+    slide: bool,
+    switched: impl FnOnce(),
+) -> Option<Pair> {
+    let key = hwnd.0 as isize;
     // The focus budget starts when Windows reports the switch: `switch_to`
     // returns once the own desktop is on screen (or after its wait).
-    let switched = desktops::switch_to(pair.own, slide).map_err(|e| e.to_string());
-    if switched.is_ok() {
-        release(&mut frozen);
+    let switch = desktops::switch_to(pair.own, slide).map_err(|e| e.to_string());
+    if switch.is_ok() {
+        switched();
     }
-    let focused = switched.and_then(|()| focus(hwnd, Instant::now()));
-    let focused = match focused {
-        Ok(focused) => focused,
+    match switch.and_then(|()| focus(hwnd, Instant::now())) {
+        Ok(focused) => {
+            log!(
+                "enter hwnd={key:#x} app={app} home={:?} own={:?}{}",
+                pair.home,
+                pair.own,
+                focused.note()
+            );
+            Some(pair)
+        }
         Err(error) => {
             // SAFETY: plain query.
             let alive = unsafe { IsWindow(hwnd) }.as_bool();
             let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
-            release(&mut frozen);
             // Only a desktop that may still exist is worth the look.
             if undo.shell_away && !undo.removed {
                 keep_stray(pair);
             }
             let failed = (!undo.failed.is_empty()).then(|| undo.failed.join("; "));
             log_enter_failed(key, &error, failed);
-            return None;
+            None
         }
+    }
+}
+
+/// With `animation = mac`, the start of a restore's leave as a freeze-frame
+/// hand-over (see [`anim`]): `hwnd`'s live thumbnail comes up exactly on
+/// its frame now (Windows has shrunk it already), and the leave goes on as
+/// the animation thread's messages come in (see [`on_anim`]); the watchdog
+/// is armed with the time the animator stamped on it. `None` (the leave is
+/// instant) for a close or hide, a leave postponed before (Explorer was
+/// away), a window not on the desktop on screen (there is nothing to
+/// show: a user on another desktop stays there), or when the animation
+/// thread cannot take it.
+fn start_leave(hwnd: HWND, known: &WindowState, pair: Pair, why: Why) -> Option<Asked> {
+    if why != Why::Restore || known.postponed {
+        return None;
+    }
+    let animator = animator_for_action()?;
+    if anim::cloaked(hwnd) {
+        return None;
+    }
+    let key = hwnd.0 as isize;
+    let asked = match (anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
+        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor),
+        (None, _) => Err("no frame".to_owned()),
+        (_, None) => Err("no monitor".to_owned()),
     };
-    // Not getting the focus is no reason to undo: the window is where it
-    // belongs, and the user may simply have clicked elsewhere.
-    log!(
-        "enter hwnd={key:#x} app={app} home={:?} own={:?}{}",
-        pair.home,
-        pair.own,
-        focused.note()
-    );
-    Some(pair)
+    match asked {
+        Ok((seq, asked)) => {
+            arm_watchdog(asked);
+            log!(
+                "anim: asked hwnd={key:#x} us={} what=leave seq={seq} watchdog=armed",
+                log::micros()
+            );
+            Some(Asked {
+                seq,
+                stage: Stage::LeaveAsked,
+                asked,
+                job: Job::Leave {
+                    pair,
+                    outcome: None,
+                },
+            })
+        }
+        Err(why) => {
+            log!(
+                "anim: failed hwnd={key:#x} us={}: {why}; instant",
+                log::micros()
+            );
+            None
+        }
+    }
 }
 
 fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
@@ -1203,13 +1821,24 @@ impl Why {
 /// the window, and the look starts (see [`catch_up`]). That is logged once:
 /// not again when the leave was `postponed` already. A quit postpones
 /// nothing: what failed is logged and left for the next start (rule 7).
-fn leave(hwnd: HWND, pair: &Pair, gone: bool, why: Why, postponed: bool) -> bool {
+///
+/// `on_switch` runs right after the switch home, before the focus, if the
+/// switch was made (an animated leave tells the animation thread there).
+fn leave(
+    hwnd: HWND,
+    pair: &Pair,
+    gone: bool,
+    why: Why,
+    postponed: bool,
+    on_switch: impl FnOnce(),
+) -> bool {
     let key = hwnd.0 as isize;
     let reason = why.word();
     let slide = why != Why::Quit && sliding();
     let mut focused = None;
     // Runs once Windows reports home on screen; the focus budget starts then.
     let switched = || {
+        on_switch();
         if !gone {
             focused = Some(focus(hwnd, Instant::now()));
         }
@@ -1424,19 +2053,17 @@ fn maximized_at_first_sight(hwnd: HWND) -> bool {
 /// half), so a window the user maximizes later is not seen for the first
 /// time already maximized.
 ///
-/// Usually they are not opening: each counts as first seen [`OPEN_GRACE`]
-/// ago (or, if the clock cannot go back that far, as seen too long ago to
-/// be opening), so a maximize by hand right after wingspan starts gets its
-/// own desktop. `at_login` (wingspan started at sign-in): each counts as
-/// first seen now, so it gets the opening grace. Other programs start
-/// alongside wingspan then and put back the maximized state they
-/// remembered within the first second; that is not a maximize by hand.
+/// Usually they are not opening: each counts as seen too long ago to be
+/// opening (not as first seen [`crate::decide::OPEN_GRACE`] ago: the events it is judged
+/// against are timed by the tick count, only to about 16 ms, and must not
+/// fall inside the grace by that), so a maximize by hand right after
+/// wingspan starts gets its own desktop. `at_login` (wingspan started at
+/// sign-in): each counts as first seen now, so it gets the opening grace.
+/// Other programs start alongside wingspan then and put back the maximized
+/// state they remembered within the first second; that is not a maximize
+/// by hand.
 pub fn record_existing(at_login: bool) {
-    let first_seen = if at_login {
-        Some(Instant::now())
-    } else {
-        Instant::now().checked_sub(OPEN_GRACE)
-    };
+    let first_seen = at_login.then(Instant::now);
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: `collect` only runs during this call, while `found` lives.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };

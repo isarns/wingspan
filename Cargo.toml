@@ -26,6 +26,9 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     # Start at login: the current user's Run value.
     "Win32_System_Registry",
+    # GetTickCount: the clock window events are stamped by (when an event
+    # happened, for the opening grace and the animation's catch-up).
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     # LoadIconMetric: the tray icon at the notification area's size.
