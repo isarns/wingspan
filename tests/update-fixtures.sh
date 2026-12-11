@@ -12,10 +12,16 @@
 #                             version 0.0.1, trusting the test key
 #   newer.exe                 the same build at version 9.9.9
 #   older.exe                 the same build at version 0.0.0
+#   newest.exe                the same build at version 10.0.0
+#   broken.exe                tests/fixtures/exits-at-handover: ends at once
+#                             when started with --handover (a new version
+#                             that cannot start)
 #   newer.exe.minisig         newer.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #   newer.wrong-file.minisig  newer.exe, test key, "wingspan v9.9.9 other.exe x86_64-pc-windows-msvc"
 #   newer.other-key.minisig   newer.exe, another key, the right comment
 #   older.exe.minisig         older.exe, test key, "wingspan v0.0.0 wingspan.exe x86_64-pc-windows-msvc"
+#   newest.exe.minisig        newest.exe, test key, "wingspan v10.0.0 wingspan.exe x86_64-pc-windows-msvc"
+#   broken.exe.minisig        broken.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #
 # tests/data/update gets the vectors src/update.rs tests with (public key,
 # signatures and the signed text only):
@@ -97,15 +103,27 @@ build() {
 build 0.0.1 wingspan.exe
 build 9.9.9 newer.exe
 build 0.0.0 older.exe
+build 10.0.0 newest.exe
+
+# The new version that cannot start: a package of its own (no wingspan
+# code in it), signed as wingspan v9.9.9.
+(
+    cd "$repo/tests/fixtures/exits-at-handover"
+    CARGO_TARGET_DIR="$build_dir/exits-at-handover" XWIN_ACCEPT_LICENSE=1 \
+        cargo xwin build --release --locked --target "$target"
+)
+cp "$build_dir/exits-at-handover/$target/release/exits-at-handover.exe" "$out/broken.exe"
 
 sign test "$out/newer.exe" "$out/newer.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 sign test "$out/newer.exe" "$out/newer.wrong-file.minisig" "$(comment 9.9.9 other.exe)"
 sign other "$out/newer.exe" "$out/newer.other-key.minisig" "$(comment 9.9.9 wingspan.exe)"
 sign test "$out/older.exe" "$out/older.exe.minisig" "$(comment 0.0.0 wingspan.exe)"
+sign test "$out/newest.exe" "$out/newest.exe.minisig" "$(comment 10.0.0 wingspan.exe)"
+sign test "$out/broken.exe" "$out/broken.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 
-# The three builds must say what they are (a build that ignored the
+# The wingspan builds must say what they are (a build that ignored the
 # feature or the version would make every scenario meaningless).
-for exe in wingspan.exe newer.exe older.exe; do
+for exe in wingspan.exe newer.exe older.exe newest.exe; do
     grep -q -a -F 'TEST BUILD: trusts a test key' "$out/$exe" \
         || { echo "$exe does not announce itself as a test build" >&2; exit 1; }
     grep -q -a -F "$test_key" "$out/$exe" \
