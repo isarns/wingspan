@@ -716,12 +716,15 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
         maximize_by_api(&w);
         let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
         let maximized = w.rect();
-        let events = events.stop();
+        // Recording stops once the animation is over: the overlay hides
+        // two compositor frames after the switch, which `entered` may see
+        // before that.
         let all = if mac {
             all_over(&id, before)?
         } else {
             Vec::new()
         };
+        let events = events.stop();
         let lines = log_lines().split_off(before);
         let enter = lines
             .iter()
@@ -1020,21 +1023,33 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
 
 /// wingspan is killed at a random moment of an animated enter, ten times:
 /// from the moment the log says `anim: shown` for the window, after a
-/// random pause of up to [`DURATION_MS`] (so anywhere from the grow's
-/// start to its end and the switch). Each time no window of the dead
-/// process is left, the overlay with them, nothing of it is under the
-/// window; the next start removes what the enter left (rule 7): the
-/// window is back home, maximized, and nothing is left over. Each kill's
-/// moment, and whether the overlay was up just before it, is noted.
+/// random pause of up to the overlay's time on screen (at first
+/// [`DURATION_MS`]; once a round's kill came after its animation was over,
+/// that animation's `up_ms`, so the next pauses fall while an overlay is
+/// up in this guest). Each time no window of the dead process is left,
+/// the overlay with them, nothing of it is under the window; the next
+/// start removes what the enter left (rule 7): the window is back home,
+/// maximized, and nothing is left over. Each kill's moment, and whether
+/// the overlay was up just before it, is noted.
+///
+/// At least one kill must land while the overlay is up. If none of the ten
+/// did, up to five more rounds kill the moment `anim: shown` is seen.
 pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> {
     const ROUNDS: u32 = 10;
+    /// Rounds added, each killing at once, while no kill has landed with
+    /// the overlay up.
+    const MORE: u32 = 5;
     let s = Start::now();
     let w = TestWindow::open("e2e kill during animation");
     let id = log_id(&w);
     let mut seed = random_seed();
     note(format!("seed {seed:#x}"));
     let mut kills = Vec::new();
-    for round in 1..=ROUNDS {
+    let mut span = DURATION_MS;
+    let mut landed = 0;
+    let mut round = 0;
+    while round < ROUNDS || (landed == 0 && round < ROUNDS + MORE) {
+        round += 1;
         let app = App::start_with(&ctx.app, Some(MAC));
         let (pid, overlay) = (app.pid(), overlay(&app)?);
         if w.is_maximized() {
@@ -1051,7 +1066,11 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
         if foreground() != w.hwnd() {
             w.activate();
         }
-        let pause = Duration::from_millis(next_random(&mut seed) % u64::from(DURATION_MS + 1));
+        let pause = if round > ROUNDS {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(next_random(&mut seed) % u64::from(span + 1))
+        };
         maximize_by_api(&w);
         ensure!(
             shown_since(&id, 0),
@@ -1062,6 +1081,21 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
         let up = visible(overlay);
         app.terminate();
         let last = anim_about(&id).last().cloned().unwrap_or_default();
+        if up {
+            landed += 1;
+        } else if let Some(up_ms) = told(&log_lines(), &id)
+            .iter()
+            .filter(|t| {
+                t.end
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("anim: enter done "))
+            })
+            .find_map(Told::up_ms)
+        {
+            // Over before the kill: the next pauses fall within the time
+            // its overlay was up.
+            span = u32::try_from(up_ms).unwrap_or(DURATION_MS).min(DURATION_MS);
+        }
 
         wait_for(TIMEOUT, || {
             let left = windows_of(pid);
@@ -1106,6 +1140,11 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
         ));
     }
     note(kills.join("; "));
+    ensure!(
+        landed > 0,
+        "no kill landed while the overlay was up in {round} rounds: {}",
+        kills.join("; ")
+    );
     finish(&s)
 }
 
@@ -1121,7 +1160,8 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
 /// an enter aborted because the window died before anything was done for
 /// it is dropped (see [`no_enter_after_closed_abort`]), and an enter that
 /// went through is followed by its leave. At least one animation must have
-/// been under way.
+/// been under way, and in at least one try Windows must have reported the
+/// overlay shown and then hidden again.
 ///
 /// Despite its name, no registration fails here: a failed registration
 /// could not be provoked from outside wingspan. The window would have to
@@ -1147,6 +1187,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         .chain([0, 25, 50, 100, 200, 300, 500].map(Death::Closed));
     let mut outcomes = Vec::new();
     let mut under_way = 0;
+    let mut up_and_down = 0;
     for (round, death) in deaths.enumerate() {
         let (what, mut w) = match death {
             Death::Own(us) => (
@@ -1217,6 +1258,9 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         if !all.is_empty() {
             under_way += 1;
         }
+        if came == Some(true) {
+            up_and_down += 1;
+        }
         let outcome = match (all.first(), failed.first()) {
             (Some(t), _) => t.outcome(),
             (None, Some(line)) => (*line).clone(),
@@ -1239,6 +1283,11 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         under_way > 0,
         "no animation was ever under way: {:?}",
         log_lines()
+    );
+    ensure!(
+        up_and_down > 0,
+        "Windows never reported the overlay shown and hidden again: {}",
+        outcomes.join("; ")
     );
     finish(&s)
 }
