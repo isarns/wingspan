@@ -15,11 +15,25 @@
 //! anything up (see `ask_if_first_run`); after a yes it quits and hands
 //! over the same way once its message loop has ended.
 //!
+//! The first-run question lives in `question`, and the changes made while
+//! wingspan runs (the tray's tick, the question's answer, a hand edit of
+//! the settings file) in `change`; this module holds the installed copy,
+//! the `Run` value and the hand-over.
+//!
 //! The pure part (the `Run` value, comparing paths and versions) has no
 //! Windows imports and is tested on any host.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
+mod change;
+mod question;
+
+pub use self::change::{OneAtATime, Turn};
+#[cfg(windows)]
+pub use self::change::{WM_AUTOSTART_DONE, follow_file, set_window, toggle};
+pub use self::question::{QUESTION, QUESTION_TITLE};
+#[cfg(windows)]
+pub use self::question::{WM_FIRST_RUN, ask_if_first_run, hands_over_at_quit};
 
 /// The name of wingspan's value under the `Run` key.
 pub const RUN_NAME: &str = "wingspan";
@@ -37,13 +51,6 @@ pub const LOGIN_ARG: &str = "--login";
 /// It does not wait for the single-instance mutex: the copy that starts it
 /// lets go of it first (see `hand_over`).
 pub const HANDOVER_ARG: &str = "--handover";
-
-/// The first-run question's title.
-pub const QUESTION_TITLE: &str = "wingspan";
-
-/// The first-run question.
-pub const QUESTION: &str =
-    "Start wingspan when you sign in?\nYou can change this later from the tray icon.";
 
 /// The `Run` value for the installed copy at `installed_exe`: the path in
 /// double quotes, then ` --login`.
@@ -139,39 +146,6 @@ pub fn replace_because(mine: &str, installed: &Installed) -> Option<String> {
     }
 }
 
-/// One change of start at login at a time: [`OneAtATime::take`] gives the
-/// turn to the change about to be made. The turn belongs to the thread
-/// that makes the change and ends when that thread drops it, however the
-/// thread ends (a panic too), not when a message saying it is done
-/// arrives: a lost message cannot leave every later change refused.
-pub struct OneAtATime(AtomicBool);
-
-/// A turn from [`OneAtATime::take`]; dropping it ends the turn.
-pub struct Turn(&'static AtomicBool);
-
-impl OneAtATime {
-    pub const fn new() -> Self {
-        OneAtATime(AtomicBool::new(false))
-    }
-
-    /// The turn, or `None` while another change has it.
-    pub fn take(&'static self) -> Option<Turn> {
-        (!self.0.swap(true, Ordering::AcqRel)).then_some(Turn(&self.0))
-    }
-}
-
-impl Default for OneAtATime {
-    fn default() -> Self {
-        OneAtATime::new()
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 /// The numbers of a dotted version (`0.2.10`: 0, 2, 10); `None` unless
 /// every part is a number.
 fn numbers(version: &str) -> Option<Vec<u64>> {
@@ -195,13 +169,13 @@ pub fn installed_under(local_appdata: &Path) -> PathBuf {
 #[cfg(windows)]
 pub use self::windows_glue::*;
 
-/// The installed copy, the `Run` value, the hand-over and the first-run
-/// question. Nothing here can break the core behaviour: every call that
-/// fails is logged and skipped (`enable` and `disable` say why to their
-/// caller, which logs it with what it was for).
+/// The installed copy, the `Run` value and the hand-over, and the
+/// entry point for the messages of `question` and `change`. Nothing here
+/// can break the core behaviour: every call that fails is logged and
+/// skipped (`enable` and `disable` say why to their caller, which logs it
+/// with what it was for).
 #[cfg(windows)]
 mod windows_glue {
-    use std::cell::Cell;
     use std::fs::{self, File};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -209,70 +183,23 @@ mod windows_glue {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, WPARAM};
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW, WM_APP, WM_CLOSE,
-    };
     use windows::core::HSTRING;
 
+    use super::change::{self, WM_AUTOSTART_DONE};
+    use super::question::{self, WM_FIRST_RUN};
     use super::{
-        HANDOVER_ARG, Installed, OneAtATime, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME,
-        installed_under, replace_because, run_value, run_value_path, same_path, should_hand_over,
+        HANDOVER_ARG, Installed, RUN_KEY, RUN_NAME, installed_under, replace_because, run_value,
+        run_value_path, same_path, should_hand_over,
     };
     use crate::{log, settings};
 
     /// This wingspan's version (a test build's may be another, see
     /// build.rs).
     const MINE: &str = crate::update::VERSION;
-
-    /// The first-run question's answer, posted to wingspan's window by the
-    /// thread that asks it: `wParam` 1 for yes, 0 for no (see [`handle`]).
-    pub const WM_FIRST_RUN: u32 = WM_APP + 2;
-
-    /// A change of start at login made on a thread of its own is done
-    /// (see [`change_in_background`]): `wParam` says what asked for it (a
-    /// [`Request`]).
-    pub const WM_AUTOSTART_DONE: u32 = WM_APP + 3;
-
-    /// What asked for a change of start at login while wingspan runs.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Request {
-        /// The tray menu's `Start at login`.
-        Menu = 1,
-        /// A yes to the first-run question.
-        FirstRunYes = 2,
-        /// A no to the first-run question, with a `Run` value there.
-        FirstRunNo = 3,
-        /// A hand edit of the settings file.
-        File = 4,
-    }
-
-    impl Request {
-        fn decode(code: usize) -> Option<Request> {
-            [
-                Request::Menu,
-                Request::FirstRunYes,
-                Request::FirstRunNo,
-                Request::File,
-            ]
-            .into_iter()
-            .find(|r| *r as usize == code)
-        }
-    }
-
-    thread_local! {
-        /// wingspan's window (see [`set_window`]).
-        static WINDOW: Cell<HWND> = Cell::new(HWND::default());
-        /// wingspan quits to hand over (see [`quit_to_hand_over`]).
-        static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// The change of start at login being made on its own thread, if any
-    /// (see [`change_in_background`]).
-    static CHANGE: OneAtATime = OneAtATime::new();
 
     /// How long a file operation on an exe that a process just stopped
     /// running from is tried again: Windows (its malware scan, say) may
@@ -297,12 +224,6 @@ mod windows_glue {
         }
     }
 
-    /// Remembers wingspan's window, on this thread, for the answers of
-    /// changes made on other threads. Call once it exists.
-    pub fn set_window(window: HWND) {
-        WINDOW.set(window);
-    }
-
     /// `%LOCALAPPDATA%\wingspan\wingspan.exe`, from the `LOCALAPPDATA`
     /// variable (Windows always sets it for a signed-in user; without it,
     /// the temp folder stands in, as for the settings and the log).
@@ -314,11 +235,11 @@ mod windows_glue {
     }
 
     /// The exe this process runs from.
-    fn current_exe() -> Result<PathBuf, String> {
+    pub(super) fn current_exe() -> Result<PathBuf, String> {
         std::env::current_exe().map_err(|e| format!("which exe runs: {e}"))
     }
 
-    fn text(path: &Path) -> String {
+    pub(super) fn text(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
 
@@ -531,7 +452,7 @@ mod windows_glue {
 
     /// Whether the registry must change to match a settings file that
     /// says start at login is `want`.
-    fn file_differs(want: bool) -> bool {
+    pub(super) fn file_differs(want: bool) -> bool {
         if want {
             !is_enabled()
         } else {
@@ -541,7 +462,7 @@ mod windows_glue {
 
     /// Makes the registry match the settings file, which says start at
     /// login is `want` (see [`file_differs`]); logs one line.
-    fn follow(want: bool) {
+    pub(super) fn follow(want: bool) {
         if want {
             match enable() {
                 Ok(()) => log!(
@@ -561,17 +482,6 @@ mod windows_glue {
                     log!("start at login: the settings file says off, but the Run value stays: {e}")
                 }
             }
-        }
-    }
-
-    /// Settings read from the file (a hand edit, or the file read when
-    /// wingspan turns ready: see `settings::apply_from_file`) say start at
-    /// login is `want`: unless the registry matches already, it is made to
-    /// match, on a thread of its own (see [`change_in_background`]), with
-    /// one log line.
-    pub fn follow_file(want: bool) {
-        if file_differs(want) {
-            change_in_background(want, Request::File);
         }
     }
 
@@ -668,210 +578,22 @@ mod windows_glue {
         }
     }
 
-    /// The first-run question, once wingspan is ready, if there is no
-    /// settings file (the first run): `Start wingspan when you sign in?`,
-    /// yes or no, in a plain message box titled `wingspan`.
-    ///
-    /// It is asked on a thread of its own: the message box's modal loop
-    /// then pumps only that thread's messages, so wingspan's thread keeps
-    /// running its own loop (the window events, the timers, the tray),
-    /// and no handler of wingspan's window ever runs inside another. The
-    /// thread touches none of wingspan's state: it posts the answer to
-    /// `window` ([`WM_FIRST_RUN`], see [`handle`]). If wingspan quits
-    /// first, the process ends with the question still open: no answer, no
-    /// settings file, and the question comes again at the next start.
-    pub fn ask_if_first_run(window: HWND) {
-        if settings::path().exists() {
-            return;
-        }
-        log!("first run: asking whether to start at sign-in");
-        let target = window.0 as isize;
-        let asked = std::thread::Builder::new()
-            .name("first-run".to_owned())
-            .spawn(move || {
-                // SAFETY: plain calls; the strings outlive them. A message
-                // box with no owner, on this thread.
-                let answer = unsafe {
-                    MessageBoxW(
-                        HWND::default(),
-                        &HSTRING::from(QUESTION),
-                        &HSTRING::from(QUESTION_TITLE),
-                        MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST,
-                    )
-                };
-                if answer.0 == 0 {
-                    log!(
-                        "first run: the question cannot be shown: {}; it comes again at the next start",
-                        windows::core::Error::from_win32()
-                    );
-                    return;
-                }
-                let yes = usize::from(answer == IDYES);
-                // SAFETY: posting to wingspan's window; no pointers. Fails
-                // harmlessly if the window is gone.
-                let _ = unsafe {
-                    PostMessageW(
-                        HWND(target as *mut _),
-                        WM_FIRST_RUN,
-                        WPARAM(yes),
-                        LPARAM(0),
-                    )
-                };
-            });
-        if let Err(e) = asked {
-            log!("first run: cannot ask: no thread: {e}; it comes again at the next start");
-        }
-    }
-
-    /// Turns start at login `on` or off (see [`enable`], [`disable`]) on a
-    /// thread of its own, then posts [`WM_AUTOSTART_DONE`] to wingspan's
-    /// window for `request`. Copying the exe and writing the registry are
-    /// quick, but Windows may scan the new exe before it lets go of it
-    /// (once measured at 13 s in the test VM); meanwhile the event engine
-    /// keeps running. One change at a time: a request while one is being
-    /// made is logged and dropped. The thread ends its turn itself, before
-    /// it posts, so neither a lost message nor a thread that dies leaves
-    /// later changes refused.
-    fn change_in_background(on: bool, request: Request) {
-        let Some(turn) = CHANGE.take() else {
-            log!("start at login: a change is still being made; this one is dropped");
-            return;
-        };
-        let target = WINDOW.get().0 as isize;
-        // If there is no thread, the closure is dropped, and the turn ends
-        // with it.
-        let spawned = thread::Builder::new()
-            .name("start-at-login".to_owned())
-            .spawn(move || {
-                let began = Instant::now();
-                if request == Request::File {
-                    follow(on);
-                } else {
-                    match if on { enable() } else { disable() } {
-                        Ok(()) => log!(
-                            "start at login: turned {} in {} ms",
-                            word(on),
-                            began.elapsed().as_millis()
-                        ),
-                        Err(e) => log!("start at login: cannot turn it {}: {e}", word(on)),
-                    }
-                }
-                // Done: the answer below may ask for the next change.
-                drop(turn);
-                // SAFETY: posting to wingspan's window; no pointers. Fails
-                // harmlessly if the window is gone.
-                let _ = unsafe {
-                    PostMessageW(
-                        HWND(target as *mut _),
-                        WM_AUTOSTART_DONE,
-                        WPARAM(request as usize),
-                        LPARAM(0),
-                    )
-                };
-            });
-        if let Err(e) = spawned {
-            log!("start at login: no thread to change it: {e}");
-        }
-    }
-
     /// wingspan's window gets the first-run question's answer
-    /// ([`WM_FIRST_RUN`]) or the end of a change made on its own thread
-    /// ([`WM_AUTOSTART_DONE`]). Returns whether the message was one of
-    /// these (then it is handled).
-    ///
-    /// The answer: start at login is turned on (yes) or, if a `Run` value
-    /// is there, off (no), in the background, and the settings file is
-    /// written at once with what the user chose, so the question never
-    /// comes again. Once a yes is done, the file follows the registry (if
-    /// turning it on failed), and wingspan quits to hand over to the
-    /// installed copy (see [`quit_to_hand_over`]).
+    /// ([`WM_FIRST_RUN`], see `question`) or the end of a change made on
+    /// its own thread ([`WM_AUTOSTART_DONE`], see `change`). Returns
+    /// whether the message was one of these (then it is handled).
     pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
         match msg {
             WM_FIRST_RUN => {
-                let yes = wparam.0 == 1;
-                log!(
-                    "first run: start at login? {}",
-                    if yes { "yes" } else { "no" }
-                );
-                // The answer's own change first: if writing the file takes
-                // a hand edit with it (see `settings::change`), the `Run`
-                // value is already on its way to what the file will say.
-                if yes {
-                    change_in_background(true, Request::FirstRunYes);
-                } else if registered().is_some() {
-                    change_in_background(false, Request::FirstRunNo);
-                }
-                settings::change(|s| s.start_at_login = yes);
+                question::on_answer(wparam.0 == 1);
                 true
             }
             WM_AUTOSTART_DONE => {
-                let now = is_enabled();
-                match Request::decode(wparam.0) {
-                    Some(Request::Menu) => settings::change(|s| {
-                        s.start_at_login = now;
-                        log!("menu: start_at_login={now}");
-                    }),
-                    Some(Request::FirstRunYes) => {
-                        if !now {
-                            settings::change(|s| s.start_at_login = now);
-                        }
-                        quit_to_hand_over(window, now);
-                    }
-                    Some(Request::FirstRunNo) if now => {
-                        settings::change(|s| s.start_at_login = now)
-                    }
-                    _ => {}
-                }
+                change::on_done(window, wparam.0);
                 true
             }
             _ => false,
         }
-    }
-
-    /// After a yes to the first-run question: if start at login is `on` and
-    /// this is not the installed copy, wingspan quits as `Quit` does (rule
-    /// 8), and once its message loop has ended, `main` hands over (see
-    /// [`hands_over_at_quit`], [`hand_over`]). Nothing else is done here:
-    /// reading the installed copy's version and starting it happen then,
-    /// off the event engine, and the new copy starts only once this one
-    /// has stopped working, so it never has to wait for it.
-    fn quit_to_hand_over(window: HWND, on: bool) {
-        let installed = installed_path();
-        let Ok(current) = current_exe() else {
-            return;
-        };
-        if !should_hand_over(on, &text(&current), &text(&installed)) {
-            return;
-        }
-        log!(
-            "hand-over: wingspan quits, then starts {} (it runs from {})",
-            installed.display(),
-            current.display()
-        );
-        HAND_OVER_AT_QUIT.set(true);
-        // SAFETY: posting to wingspan's own window.
-        if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-            HAND_OVER_AT_QUIT.set(false);
-            log!("hand-over: cannot quit: {e}; carrying on from here");
-        }
-    }
-
-    /// Whether wingspan quit to hand over to the installed copy (see
-    /// [`quit_to_hand_over`]): then `main`, once the message loop has ended,
-    /// calls [`hand_over`].
-    pub fn hands_over_at_quit() -> bool {
-        HAND_OVER_AT_QUIT.get()
-    }
-
-    /// `Start at login` from the tray menu: on if it is off, off if it is
-    /// on, in the background (see [`change_in_background`]); then the
-    /// settings file follows what it is (`menu: start_at_login=…`).
-    pub fn toggle() {
-        change_in_background(!is_enabled(), Request::Menu);
-    }
-
-    fn word(on: bool) -> &'static str {
-        if on { "on" } else { "off" }
     }
 }
 
@@ -997,29 +719,6 @@ mod tests {
         assert!(replace_because("0.2.0-dev", &Installed::Missing).is_some());
         assert!(replace_because("0.2.0-dev", &Installed::NoVersion).is_some());
         assert_eq!(replace_because("0.2.0-dev", &version("0.0.1")), None);
-    }
-
-    #[test]
-    fn one_change_at_a_time() {
-        static CHANGE: OneAtATime = OneAtATime::new();
-        let turn = CHANGE.take();
-        assert!(turn.is_some(), "no change runs yet");
-        assert!(CHANGE.take().is_none(), "one runs");
-        drop(turn);
-        let next = CHANGE.take();
-        assert!(next.is_some(), "the one before is done");
-    }
-
-    #[test]
-    fn a_worker_ends_its_turn_even_when_it_panics() {
-        static CHANGE: OneAtATime = OneAtATime::new();
-        let turn = CHANGE.take().expect("no change runs yet");
-        let worker = std::thread::spawn(move || {
-            let _turn = turn;
-            panic!("the change failed badly");
-        });
-        assert!(worker.join().is_err(), "the worker panicked");
-        assert!(CHANGE.take().is_some(), "its turn ended with it");
     }
 
     #[test]
