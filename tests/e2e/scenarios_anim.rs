@@ -1492,10 +1492,11 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// How many rounds of six closes [`close_during_animation`] tries for one
-/// that lands during the grow. In the test VM, before the catch-up began
-/// to count the overlay's put-up (M4 Task 3), 0 to 2 closes of six ended
-/// an enter by an abort; since then many grows start at their end.
-const CLOSE_TRIES: u32 = 5;
+/// that lands during the grow. In the test VM many grows start at their
+/// end, which leaves that stage no time: in five runs (M4 Task 4) 10 of 15
+/// rounds missed, and one run needed four. Twelve keep the chance that a
+/// run misses in all of them under one in a hundred.
+const CLOSE_TRIES: u32 = 12;
 
 /// The window is restored at moments from the overlay's first frame to
 /// 300 ms after it, while its enter is animated: the enter ends at once
