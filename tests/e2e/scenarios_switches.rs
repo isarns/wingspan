@@ -582,6 +582,77 @@ pub fn late_reorder_leaves_placed_desktops_alone(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
+/// The log's lines for changes of the current desktop that wingspan did
+/// not make (see `wingspan::desktops::watch_changes`), oldest first.
+fn unasked_changes() -> Vec<String> {
+    log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("desktop changed "))
+        .collect()
+}
+
+/// wingspan logs each change of the current desktop it did not make (by
+/// Windows, or by the user): one `desktop changed to=<desktop> … from=
+/// <desktop> …: not by wingspan` line (see
+/// `wingspan::desktops::watch_changes`). A window is entered and restored
+/// first: wingspan's own two switches (to the window's own desktop, back
+/// home) have no such line. Then the driver switches to a desktop of its
+/// own and back home, as a user would with Ctrl+Win+arrow: two lines, to
+/// that desktop from home and to home from it, in that order, and no
+/// other.
+pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e unasked switch");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    let ours = unasked_changes();
+    ensure!(
+        ours.is_empty(),
+        "wingspan's own switches were logged as not its own: {ours:?}"
+    );
+
+    let other = winvd::create_desktop()
+        .and_then(|d| d.get_id())
+        .map_err(|e| format!("create a desktop: {e:?}"))?;
+    go_to(other);
+    go_to(s.home);
+    winvd::remove_desktop(other, s.home).map_err(|e| format!("remove the desktop: {e:?}"))?;
+    let want = [(other, s.home), (s.home, other)];
+    let is_one = |line: &str, (to, from): (GUID, GUID)| {
+        line.starts_with(&format!("desktop changed to={to:?} "))
+            && field(line, "from") == Some(format!("{from:?}").as_str())
+            && line.ends_with(": not by wingspan")
+    };
+    wait_for(TIMEOUT, || {
+        let lines = unasked_changes();
+        ensure!(
+            lines.len() >= want.len(),
+            "{} `desktop changed` lines, want {}: {lines:?}",
+            lines.len(),
+            want.len()
+        );
+        Ok(())
+    })?;
+    holds(OBSERVE, || {
+        let lines = unasked_changes();
+        ensure!(
+            lines.len() == want.len()
+                && lines
+                    .iter()
+                    .zip(want)
+                    .all(|(line, change)| is_one(line, change)),
+            "want a `desktop changed` line to {:08X} from home, then one to home from it, and no other: {lines:?}",
+            other.data1
+        );
+        Ok(())
+    })?;
+    note(unasked_changes().join("; "));
+    finish(&s)
+}
+
 /// Whether a key is down now.
 fn key_is_down(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: plain query.

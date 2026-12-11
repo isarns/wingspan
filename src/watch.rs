@@ -417,11 +417,12 @@ pub fn start(window: HWND, at_login: bool) {
 
 /// The start, once the desktop API answered with `count` desktops: rule 7
 /// (leftovers removed, then the windows that exist recorded), the hooks,
-/// `ready:`, the settings; then, on the first run, the question about
-/// start at login (it does not hold anything up). Fails, saying nothing,
-/// if the window events cannot be hooked: wingspan stays idle. A sweep
-/// that finds Explorer away or just starting is logged once and left to
-/// the look.
+/// the log of desktop changes wingspan does not make (see
+/// [`desktops::watch_changes`]), `ready:`, the settings; then, on the
+/// first run, the question about start at login (it does not hold
+/// anything up). Fails, saying nothing, if the window events cannot be
+/// hooked: wingspan stays idle. A sweep that finds Explorer away or just
+/// starting is logged once and left to the look.
 fn begin(count: u32) -> Result<(), String> {
     let swept = desktops::sweep_leftovers(&[]);
     STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
@@ -431,6 +432,7 @@ fn begin(count: u32) -> Result<(), String> {
     }
     record_existing(STATE.with_borrow(|s| s.at_login));
     hook()?;
+    desktops::watch_changes();
     log!("ready: {} desktops", count.saturating_sub(swept.removed));
     STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
     let window = STATE.with_borrow(|s| s.timer_window);
@@ -624,13 +626,15 @@ fn quit() {
     }
 }
 
-/// Stops watching, for good, without moving anything: an animated action
-/// under way ends first, the instant way, its overlay down; then the hooks
-/// and wingspan's own timers go, events still on their way are dropped,
-/// and the animation thread ends (its overlay with it). What a quit does
-/// after it; on its own, what the end of the session does (rule 8: nothing
-/// is cleaned up). Safe to call more than once.
+/// Stops watching, for good, without moving anything: changes of the
+/// current desktop are no longer logged; an animated action under way ends
+/// first, the instant way, its overlay down; then the hooks and wingspan's
+/// own timers go, events still on their way are dropped, and the animation
+/// thread ends (its overlay with it). What a quit does after it; on its
+/// own, what the end of the session does (rule 8: nothing is cleaned up).
+/// Safe to call more than once.
 pub fn stop() {
+    desktops::stop_watching();
     abort_flight("wingspan stops");
     unhook();
     stop_reorder_timer();
@@ -1164,19 +1168,22 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
                 pair,
                 outcome,
             },
-        ) => match place_window(hwnd, app, *home) {
-            Some(placed) => {
-                *pair = Some(placed);
-                if let Some(animator) = animator {
-                    animator.moved(seq);
+        ) => {
+            let started = Instant::now();
+            match place_window(hwnd, app, *home) {
+                Some(placed) => {
+                    *pair = Some(placed);
+                    if let Some(animator) = animator {
+                        animator.moved(seq, started.elapsed());
+                    }
+                    None
                 }
-                None
+                None => {
+                    *outcome = Some(None);
+                    Some(Event::Ended)
+                }
             }
-            None => {
-                *outcome = Some(None);
-                Some(Event::Ended)
-            }
-        },
+        }
         (
             Effect::Switch,
             Job::Enter {
