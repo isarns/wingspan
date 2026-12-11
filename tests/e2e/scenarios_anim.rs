@@ -1494,7 +1494,7 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
 /// How many rounds of six closes [`close_during_animation`] tries for one
 /// that lands during the grow. In the test VM many grows start at their
 /// end, which leaves that stage no time: in five runs (M4 Task 4) 10 of 15
-/// rounds missed, and one run needed four. Twelve keep the chance that a
+/// rounds missed, and two runs needed four. Twelve keep the chance that a
 /// run misses in all of them under one in a hundred.
 const CLOSE_TRIES: u32 = 12;
 
