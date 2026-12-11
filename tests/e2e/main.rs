@@ -5,7 +5,8 @@
 //! ```text
 //! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
 //!         [--animation off|slide|mac] [--fresh-explorer] [--patience <n>]
-//!         [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]
+//!         [--poll-ms <ms>] [--pause-in-task-view <secs>]
+//!         [--fixtures C:\ws\fx] [--list]
 //! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
 //! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
 //! e2e.exe --attach maximize | answer-yes | start-at-login
@@ -36,6 +37,13 @@
 //! set-ups, stay as they are (see `checks::patient`). Run with no
 //! arguments at all, as a plain `cargo test` does, it runs nothing and
 //! exits 0; any other run without a usable `--app` is an error (exit 1).
+//!
+//! `--fixtures <dir>` is the folder `tests/update-fixtures.sh` made (copied
+//! to the VM). The update scenarios (`scenarios_update`) run the test
+//! build in it, `<dir>\wingspan.exe`, not `--app`, and fail without it;
+//! every other scenario runs `--app`, the normal build. Only the update
+//! scenarios give the wingspan they start `WINGSPAN_UPDATE_URL` (their own
+//! release server's address; see [`driver::set_update_url`]).
 //!
 //! Every wingspan the driver starts gets fresh private folders through
 //! `APPDATA`, `LOCALAPPDATA` and `TEMP` (and `TMP`), under
@@ -132,6 +140,8 @@ mod scenarios_switches;
 #[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
+mod scenarios_update;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
@@ -163,15 +173,19 @@ mod driver {
     use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
     use crate::scenarios_tray::*;
+    use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
         pub app: PathBuf,
         /// `--pause-in-task-view`: how long to hold Task View open.
         pub task_view: Option<Duration>,
+        /// `--fixtures`: the update scenarios' folder (see
+        /// `scenarios_update`).
+        pub fixtures: Option<PathBuf>,
     }
 
     type Scenario = fn(&Ctx) -> Result<(), String>;
@@ -431,6 +445,28 @@ mod driver {
             "open_maximized_during_animation_is_left_alone",
             open_maximized_during_animation_is_left_alone,
         ),
+        ("check_finds_newer", check_finds_newer),
+        ("check_up_to_date", check_up_to_date),
+        ("check_no_releases", check_no_releases),
+        ("offline_check_is_quiet", offline_check_is_quiet),
+        ("auto_check_respects_setting", auto_check_respects_setting),
+        ("prerelease_is_not_offered", prerelease_is_not_offered),
+        ("update_click_verifies", update_click_verifies),
+        ("bad_signature_is_refused", bad_signature_is_refused),
+        ("wrong_file_is_refused", wrong_file_is_refused),
+        ("downgrade_is_refused", downgrade_is_refused),
+        (
+            "truncated_download_is_refused",
+            truncated_download_is_refused,
+        ),
+        (
+            "oversized_download_is_refused",
+            oversized_download_is_refused,
+        ),
+        (
+            "redirect_to_other_host_is_refused",
+            redirect_to_other_host_is_refused,
+        ),
     ];
 
     // ---------------------------------------------------------------- runner
@@ -458,6 +494,8 @@ mod driver {
         submenu: Option<String>,
         /// `--attach`: what to do with the wingspan that runs already.
         attach: Option<Attach>,
+        /// `--fixtures`.
+        fixtures: Option<PathBuf>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -487,6 +525,13 @@ mod driver {
                     )?));
                 }
                 "--only" => options.only = Some(value(&mut args, "--only", "a substring")?),
+                "--fixtures" => {
+                    options.fixtures = Some(PathBuf::from(value(
+                        &mut args,
+                        "--fixtures",
+                        "the folder tests/update-fixtures.sh made",
+                    )?));
+                }
                 "--pause-in-task-view" => {
                     let secs = value(&mut args, "--pause-in-task-view", "seconds")?;
                     let secs = secs.parse().map_err(|_| {
@@ -653,6 +698,7 @@ mod driver {
                 || options.fresh_explorer
                 || options.patience.is_some()
                 || options.show.is_some()
+                || options.fixtures.is_some()
             {
                 println!("e2e: no --app given");
                 println!("{USAGE}");
@@ -671,9 +717,16 @@ mod driver {
             println!("e2e: --app {}: no such file", app.display());
             return 1;
         }
+        if let Some(fixtures) = &options.fixtures
+            && !fixtures.is_dir()
+        {
+            println!("e2e: --fixtures {}: no such folder", fixtures.display());
+            return 1;
+        }
         let ctx = Ctx {
             app,
             task_view: options.task_view,
+            fixtures: options.fixtures,
         };
         record_panics();
         if let Some(poll) = options.poll {
@@ -819,6 +872,7 @@ mod driver {
         SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
         // From here on the log is that of the wingspan this scenario starts.
         *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        set_update_url(None);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1141,6 +1195,17 @@ mod driver {
         wingspan::settings::render(&defaults())
     }
 
+    /// The update source the wingspans the current scenario starts get as
+    /// `WINGSPAN_UPDATE_URL` (see [`set_update_url`]).
+    static UPDATE_URL: Mutex<Option<String>> = Mutex::new(None);
+
+    /// From now on (until the scenario ends), every wingspan the scenario
+    /// starts gets `WINGSPAN_UPDATE_URL` = `url` (`None`: no such
+    /// variable). Only a test build reads it (see `scenarios_update`).
+    pub fn set_update_url(url: Option<String>) {
+        *UPDATE_URL.lock().unwrap_or_else(PoisonError::into_inner) = url;
+    }
+
     /// Starts wingspan.exe with the current scenario's folders, without
     /// handing it the driver's console handles: a copy that outlived the
     /// driver would otherwise hold the VM job's output file open and break
@@ -1165,6 +1230,14 @@ mod driver {
                 .env("TEMP", &f.temp)
                 .env("TMP", &f.temp);
         }
+        match UPDATE_URL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+        {
+            Some(url) => command.env("WINGSPAN_UPDATE_URL", url),
+            None => command.env_remove("WINGSPAN_UPDATE_URL"),
+        };
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
