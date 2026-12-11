@@ -10,8 +10,8 @@
 //! `wingspan.old.exe`, the new file to P (neither rename replaces a file
 //! already there), and P is started with `--handover` [`UPDATED_ARG`]
 //! `<stem>`, the stem of two named events (see [`runs_event`],
-//! [`ready_event`]). Then two steps, each waited for up to 30 s while this
-//! copy watches the new process too:
+//! [`ready_event`]). Then two steps, waited for up to [`RUNS_WITHIN`] and
+//! [`READY_WITHIN`] while this copy watches the new process too:
 //!
 //! 1. **It runs.** The new version sets the first event as soon as it runs
 //!    (see [`say_runs`]), then waits for the single-instance mutex. This
@@ -69,8 +69,12 @@ const EVENT_PREFIX: &str = r"Local\wingspan-update-";
 pub const RUNS_WITHIN: Duration = Duration::from_secs(30);
 
 /// How long it then waits, with its own work stopped, for the new version
-/// to say it is ready (step 2).
-pub const READY_WITHIN: Duration = Duration::from_secs(30);
+/// to say it is ready (step 2). Generous on purpose: a healthy version
+/// that is not ready in time is ended and rolled back, which is worse than
+/// this copy lingering a while with its work stopped, and a full start can
+/// be slow when Explorer is (after an Explorer restart it has been seen
+/// taking 30 to 40 s in this project).
+pub const READY_WITHIN: Duration = Duration::from_secs(60);
 
 /// How long the new version an update started, or the version before that
 /// is started again, waits for the copy that started it to let go of the
@@ -916,7 +920,7 @@ mod tests {
         );
         assert_eq!(
             NotReady::Late.refusal().sentence(),
-            "The new version did not start (it was not ready within 30 s)."
+            "The new version did not start (it was not ready within 60 s)."
         );
         assert_eq!(exit_code_text(3), "exit code 3");
     }
