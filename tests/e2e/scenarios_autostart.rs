@@ -297,9 +297,10 @@ fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     // SAFETY: a message with no pointers.
     let state = unsafe { SendMessageW(pressed, BM_GETSTATE, WPARAM(0), LPARAM(0)) }.0;
     let looked = format!(
-        "a click on {name} at ({}, {}) did nothing within {TIMEOUT:?}: foreground {}, cursor at ({}, {}), button state {state:#x}, question at {:?}",
+        "a click on {name} at ({}, {}) did nothing within {:?}: foreground {}, cursor at ({}, {}), button state {state:#x}, question at {:?}",
         at.x,
         at.y,
+        patient(TIMEOUT),
         foreground_text(),
         cursor.x,
         cursor.y,
