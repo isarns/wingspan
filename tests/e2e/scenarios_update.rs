@@ -242,7 +242,13 @@ enum Served {
     ElsewhereRedirect,
     /// The download redirects three times (on the same host).
     LongRedirects,
+    /// Its `Content-Length` says all of it; half comes at once, the rest
+    /// only [`STALL`] later.
+    Stalled,
 }
+
+/// How long a [`Served::Stalled`] download holds back its second half.
+const STALL: Duration = Duration::from_secs(20);
 
 /// What the server serves.
 #[derive(Clone)]
@@ -493,6 +499,18 @@ fn answer(stream: &mut TcpStream, path: &str, plan: &Plan, port: u16) -> u64 {
             Served::DeclaredHuge => {
                 head(stream, "200 OK", &[("Content-Length", ENDLESS.to_string())]);
                 zeros(stream)
+            }
+            Served::Stalled => {
+                let half = plan.exe.len() / 2;
+                head(
+                    stream,
+                    "200 OK",
+                    &[("Content-Length", plan.exe.len().to_string())],
+                );
+                let first = send_all(stream, &plan.exe[..half]);
+                let _ = stream.flush();
+                thread::sleep(STALL);
+                first + send_all(stream, &plan.exe[half..])
             }
             Served::Whole | Served::ElsewhereRedirect | Served::LongRedirects => {
                 whole(stream, &plan.exe)
@@ -1862,14 +1880,13 @@ fn ask_to_quit(app: &App) -> Result<(), String> {
         .map_err(|e| format!("post WM_CLOSE: {e}"))
 }
 
-/// A quit right after `Update to v9.9.9…` waits for the update (it is put
-/// off, said in the log and a notification), so it never cuts a swap or a
-/// roll-back short. With a new version that cannot start (`broken.exe`):
-/// the version before goes back in its place, and only then wingspan
-/// quits; its exe is its own again, nothing else is in its folder, and no
-/// wingspan runs. With one that says it runs and crashes before it is ready
-/// (`crashes.exe`): the step that watches it still runs, and the version
-/// before runs again from the same path.
+/// A quit once the swap has begun waits for it (it is put off, said in the
+/// log and a notification), so it never cuts the swap or its roll-back
+/// short: the new version (`slow-broken.exe`) ends 5 s after it was
+/// started, never saying it runs, and the quit comes in between. The
+/// version before goes back in its place, and only then wingspan quits:
+/// its exe is its own again, nothing else is in its folder, and no wingspan
+/// runs.
 pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
     let put_off = "quit: put off until the update under way is done";
     let Offered {
@@ -1879,18 +1896,21 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
         folder,
         ..
     } = offered_newer(ctx, |fx, plan| {
-        plan.exe = fx.read("broken.exe");
-        plan.sig = fx.read("broken.exe.minisig");
+        plan.exe = fx.read("slow-broken.exe");
+        plan.sig = fx.read("slow-broken.exe.minisig");
     })?;
     let pid = app.pid();
     command(&app, CMD_UPDATE)?;
+    // The new version runs, and nothing has said it runs yet: the swap is
+    // under way, and stays so for about 5 s.
+    line_starting("update: started ", INSTALL_TIMEOUT)?;
     ask_to_quit(&app)?;
     logs(put_off)?;
     logs(&notified(
         "wingspan quits once the update under way is done.",
     ))?;
     app.ends_within(patient(UPDATE_HANDOVER_TIMEOUT))
-        .ok_or("broken: wingspan still runs long after the quit")?;
+        .ok_or("wingspan still runs long after the quit")?;
     let lines = log_lines();
     let at = |want: &str| lines.iter().position(|l| l == want);
     let (waited, back, quits) = (
@@ -1905,46 +1925,70 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
             && back > waited
             && quits > back
             && lines.last().map(String::as_str) == Some("quit"),
-        "broken: want the quit put off, the roll-back, then the quit: {lines:?}"
+        "want the quit put off, the roll-back, then the quit: {lines:?}"
     );
-    same_bytes(&folder.exe(), &fx.app()).map_err(|e| format!("broken: {e}"))?;
+    same_bytes(&folder.exe(), &fx.app())?;
     ensure!(
         folder.listing().len() == 1,
-        "broken: the app's folder holds {:?}",
+        "the app's folder holds {:?}",
         folder.listing()
     );
     ensure!(
         !process_alive(pid) && running_wingspans()?.is_empty(),
-        "broken: a wingspan still runs"
+        "a wingspan still runs"
     );
+    finish(&s)
+}
 
+/// A quit while the exe is still downloading (the server holds back its
+/// second half) goes ahead at once: only memory holds the update, so
+/// nothing waits for it. wingspan is gone within the usual quit time, the
+/// download was still under way, its exe and folder are as they were, and
+/// its log has neither a put-off quit nor a swap.
+pub fn quit_during_download_quits_at_once(ctx: &Ctx) -> Result<(), String> {
     let Offered {
-        mut app, folder, ..
-    } = offered_newer(ctx, |fx, plan| {
-        plan.exe = fx.read("crashes.exe");
-        plan.sig = fx.read("crashes.exe.minisig");
-    })?;
+        server,
+        app,
+        s,
+        folder,
+        ..
+    } = offered_newer(ctx, |_, plan| plan.served = Served::Stalled)?;
+    let before = folder.listing();
+    let exe = fs::read(folder.exe()).map_err(|e| format!("read the exe: {e}"))?;
     command(&app, CMD_UPDATE)?;
-    ask_to_quit(&app)?;
-    logs(put_off).map_err(|e| format!("crashes: {e}"))?;
-    app.follow(
-        "update: started the version before again: ",
-        &folder.exe(),
-        UPDATE_HANDOVER_TIMEOUT,
-    )
-    .map_err(|e| format!("crashes: {e}"))?;
-    let refusal = Failure::Ended(Some(CRASH_EXIT)).refusal();
-    logs(&notified(&failed_text(&refusal, APP_VERSION))).map_err(|e| format!("crashes: {e}"))?;
-    same_bytes(&folder.exe(), &fx.app()).map_err(|e| format!("crashes: {e}"))?;
-    wait_for(TIMEOUT, || {
+    wait_for(UPDATE_TIMEOUT, || {
         ensure!(
-            folder.listing().len() == 1,
-            "crashes: the app's folder holds {:?}",
-            folder.listing()
+            server.paths().iter().any(|p| p == "/cdn/wingspan.exe"),
+            "the exe's download has not begun: {:?}",
+            server.paths()
         );
         Ok(())
     })?;
-    app.quit();
+    let took = app.quit();
+    let download = server
+        .hits()
+        .into_iter()
+        .rev()
+        .find(|h| h.path == "/cdn/wingspan.exe")
+        .ok_or("no request for the exe")?;
+    ensure!(
+        !download.done,
+        "set-up: the download was over before the quit"
+    );
+    let lines = log_lines();
+    ensure!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("quit: put off") || l.starts_with("update: writing"))
+            && lines.last().map(String::as_str) == Some("quit"),
+        "want a plain quit, with no swap: {lines:?}"
+    );
+    ensure!(
+        folder.listing() == before && fs::read(folder.exe()).ok() == Some(exe),
+        "the app's folder changed: {:?}, was {before:?}",
+        folder.listing()
+    );
+    note(format!("ended {} ms after WM_CLOSE", took.as_millis()));
     finish(&s)
 }
 
