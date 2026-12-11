@@ -19,6 +19,10 @@
 #   crashes.exe               tests/fixtures/broken-updates, exits-once-it-runs:
 #                             says it runs, then ends before it is ready (a
 #                             new version that crashes in its own start)
+#   nodllflag.exe             wingspan.exe's build linked with
+#                             /DEPENDENTLOADFLAG:0x0, so the loader looks for
+#                             the DLLs it imports next to it first (the
+#                             control of planted_dll_is_ignored)
 #   newer.exe.minisig         newer.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
 #   newer.wrong-file.minisig  newer.exe, test key, "wingspan v9.9.9 other.exe x86_64-pc-windows-msvc"
 #   newer.other-key.minisig   newer.exe, another key, the right comment
@@ -41,7 +45,7 @@
 #
 # Needs minisign 2 (`brew install minisign`; `-E` makes Ed25519 keys, which
 # wingspan verifies, instead of minisign 2's post-quantum default) and, for
-# <dir>, cargo-xwin with the PATH from the builder rules. The builds use
+# <dir>, cargo-xwin and llvm-readobj with the PATH from the builder rules. The builds use
 # their own target folder, target/update-fixtures, so the normal release
 # exe in target/x86_64-pc-windows-msvc is never a test build.
 
@@ -93,21 +97,34 @@ out=$(cd "$out" && pwd)
 test_key=$(sed -n 2p "$keys/test.pub")
 build_dir="$repo/target/update-fixtures"
 
-# build <version> <file name in $out>
+command -v llvm-readobj > /dev/null || { echo "llvm-readobj is missing (see the builder rules' PATH)" >&2; exit 1; }
+
+# build <version> <file name in $out> [<target folder> <cargo argument>...]
 build() {
+    local version=$1 name=$2 dir=${3:-$build_dir}
+    shift $(($# < 3 ? $# : 3))
     (
         cd "$repo"
-        CARGO_TARGET_DIR="$build_dir" WINGSPAN_TEST_PUBKEY="$test_key" WINGSPAN_TEST_VERSION="$1" \
+        CARGO_TARGET_DIR="$dir" WINGSPAN_TEST_PUBKEY="$test_key" WINGSPAN_TEST_VERSION="$version" \
             XWIN_ACCEPT_LICENSE=1 cargo xwin build --release --locked --target "$target" \
-            --features update-test-key
+            --features update-test-key "$@"
     )
-    cp "$build_dir/$target/release/wingspan.exe" "$out/$2"
+    cp "$dir/$target/release/wingspan.exe" "$out/$name"
+}
+
+# dll_flag <file in $out>: its DependentLoadFlags, as the linker wrote them.
+dll_flag() {
+    llvm-readobj --coff-load-config "$out/$1" | sed -n 's/^ *DependentLoadFlags: //p'
 }
 
 build 0.0.1 wingspan.exe
 build 9.9.9 newer.exe
 build 0.0.0 older.exe
 build 10.0.0 newest.exe
+# Arrays in cargo's configuration add up, and the linker takes the last
+# /DEPENDENTLOADFLAG it is given: this one undoes .cargo/config.toml's.
+build 0.0.1 nodllflag.exe "$build_dir/no-dll-flag" \
+    --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","link-arg=/DEPENDENTLOADFLAG:0x0"]'
 
 # The new versions that fail to start: a package of its own (no wingspan
 # code in it), each signed as wingspan v9.9.9.
@@ -129,10 +146,16 @@ sign test "$out/crashes.exe" "$out/crashes.exe.minisig" "$(comment 9.9.9 wingspa
 
 # The wingspan builds must say what they are (a build that ignored the
 # feature or the version would make every scenario meaningless).
-for exe in wingspan.exe newer.exe older.exe newest.exe; do
+for exe in wingspan.exe newer.exe older.exe newest.exe nodllflag.exe; do
     grep -q -a -F 'TEST BUILD: trusts a test key' "$out/$exe" \
         || { echo "$exe does not announce itself as a test build" >&2; exit 1; }
     grep -q -a -F "$test_key" "$out/$exe" \
         || { echo "$exe does not hold the test key" >&2; exit 1; }
 done
+# The DLL search: System32 only for the builds an update installs, the
+# exe's own folder first for the control.
+for exe in wingspan.exe newer.exe newest.exe; do
+    [[ $(dll_flag "$exe") == 0x800 ]] || { echo "$exe: DependentLoadFlags $(dll_flag "$exe"), want 0x800" >&2; exit 1; }
+done
+[[ $(dll_flag nodllflag.exe) == 0x0 ]] || { echo "nodllflag.exe: DependentLoadFlags $(dll_flag nodllflag.exe), want 0x0" >&2; exit 1; }
 echo "fixtures written to $out"
