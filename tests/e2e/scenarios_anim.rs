@@ -1,9 +1,17 @@
 //! The scenarios for the Mac-style animation (`animation = mac`): the
-//! freeze-frame enter and the overlay it shows.
+//! enter's grow, the leave's freeze-frame hand-over, the overlay they
+//! show, and every way they end early (see `wingspan::anim`).
+//!
+//! In the test VM (no GPU) these judge correctness only: end states, the
+//! overlay's life, the log. How fast or smooth the motion is cannot be
+//! judged there (M4 Task 1, F6); it is noted, not checked. An animation
+//! that wingspan gave up on (the animation thread's guard, or the engine's
+//! watchdog) and finished the instant way passes if the end state is
+//! right; such give-ups are counted in the notes.
 
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, TRUE, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -15,21 +23,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     OBJID_WINDOW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 use wingspan::anim::{OVERLAY_CLASS, WATCHDOG};
+use wingspan::decide::OPEN_GRACE;
+use wingspan::motion::DURATION_MS;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::scenarios_core::*;
 use crate::scenarios_life::*;
+use crate::scenarios_rules::GRACE_MARGIN;
 use crate::windows::*;
 
 /// The settings that pick the Mac-style animation.
 const MAC: &str = "animation = mac\n";
-
-/// What an `anim: failed` line says when the freeze-frame was not on
-/// screen in time (the guest was slow), not that it failed.
-const LATE: &str = "not on screen within";
 
 /// The log's `anim:` lines, oldest first.
 pub fn anim_lines() -> Vec<String> {
@@ -62,11 +69,18 @@ pub fn overlay_of(pid: u32) -> Option<HWND> {
     None
 }
 
-/// Waits for the overlay of the wingspan `app`: it makes it when it first
-/// reads `animation = mac`.
+/// Waits for the overlay of the wingspan `app`, and for its animation
+/// thread to say it is ready (until then enters are instant): it makes it
+/// when it first reads `animation = mac`.
 fn overlay(app: &App) -> Result<HWND, String> {
     wait_for(TIMEOUT, || {
-        overlay_of(app.pid()).ok_or_else(|| "wingspan has no overlay window".to_owned())
+        let overlay =
+            overlay_of(app.pid()).ok_or_else(|| "wingspan has no overlay window".to_owned())?;
+        ensure!(
+            anim_lines().iter().any(|l| l.starts_with("anim: ready")),
+            "no `anim: ready` line"
+        );
+        Ok(overlay)
     })
 }
 
@@ -151,32 +165,6 @@ fn has_taskbar_button(window: HWND) -> bool {
     visible(window)
         && (ex & WS_EX_APPWINDOW.0 != 0
             || (!owned && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0))
-}
-
-/// How long after a window's death the overlay may still draw anything:
-/// the watchdog's bound, which counts from the freeze (asked for before
-/// the death, or nothing of the window came up), and a little for its
-/// timer, whose `WM_TIMER` comes a tick or so late.
-const DRAWS_NOTHING_WITHIN: Duration = WATCHDOG.saturating_add(Duration::from_millis(100));
-
-/// Whether the overlay draws nothing now, taken from what the user sees:
-/// it is hidden, or wingspan's watchdog took the thumbnail of the window
-/// logged as `id` down (an `anim: watchdog` line naming it, in the log
-/// from line `since` on). The overlay has no content of its own: without
-/// its thumbnail nothing of it shows.
-///
-/// `IsWindowVisible` alone is not the check: when the animation thread
-/// hangs in a DWM call (seen on a CPU-starved guest), the engine's
-/// watchdog unregisters the thumbnail at once, but the hide waits for that
-/// thread (only the thread that owns a window can hide it; the release is
-/// queued to it), so the overlay reads as visible, drawing nothing, until
-/// the thread wakes.
-fn draws_nothing(overlay: HWND, id: &str, since: usize) -> bool {
-    !visible(overlay)
-        || log_lines().get(since..).is_some_and(|new| {
-            new.iter()
-                .any(|l| l.starts_with("anim: watchdog") && l.split(' ').any(|word| word == id))
-        })
 }
 
 /// How long [`look_until`] pauses between two looks.
@@ -322,30 +310,344 @@ fn describe_events(events: &[(u32, isize)], overlay: HWND, w: HWND) -> String {
     named.join(", ")
 }
 
+// ------------------------------------------------- what the log tells
+
+/// The value of `name=` in a log line, if it has one.
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split([' ', ':', ';'])
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// One animation as wingspan's log tells it (see `wingspan::anim`): the
+/// engine's `anim: asked`, the animation thread's `anim: shown`, its last
+/// line (`anim: enter done`, `… cut`, or `anim: failed` before it came
+/// up), the engine's `anim: abort` or `anim: watchdog` if it ended it
+/// early, and the engine's `anim: over`.
+#[derive(Debug, Default, Clone)]
+struct Told {
+    seq: u64,
+    /// `enter` or `leave`.
+    what: String,
+    asked: String,
+    shown: Option<String>,
+    end: Option<String>,
+    abort: Option<String>,
+    watchdog: Option<String>,
+    over: Option<String>,
+}
+
+impl Told {
+    /// How the engine ended it: `done`, `instant`, `released`.
+    fn how(&self) -> &str {
+        self.over
+            .as_deref()
+            .and_then(|l| field(l, "how"))
+            .unwrap_or("")
+    }
+
+    /// What ended it, as the engine's `over` line says (`Done`, `Abort`,
+    /// `Watchdog`, `Failed`, `Ended`).
+    fn cause(&self) -> &str {
+        self.over
+            .as_deref()
+            .and_then(|l| field(l, "cause"))
+            .unwrap_or("")
+    }
+
+    /// It ran its course: the overlay went by itself after the switch.
+    fn done(&self) -> bool {
+        self.how() == "done"
+    }
+
+    /// wingspan gave up on it and finished the instant way: the animation
+    /// thread could not go on or its guard took it down (`Failed`), or the
+    /// engine's watchdog did. Counted, not a failure.
+    fn gave_up(&self) -> bool {
+        self.how() == "instant" && matches!(self.cause(), "Failed" | "Watchdog")
+    }
+
+    /// The engine ended it early because the window changed, or wingspan
+    /// quit or stopped.
+    fn aborted(&self) -> bool {
+        self.cause() == "Abort"
+    }
+
+    /// How long its overlay was up, as the animation thread says.
+    fn up_ms(&self) -> Option<u64> {
+        self.end
+            .as_deref()
+            .and_then(|l| field(l, "up_ms"))
+            .and_then(|v| v.parse().ok())
+    }
+
+    /// From the maximize to the grow's end, as the animation thread says
+    /// (an enter that reached its end).
+    fn total_ms(&self) -> Option<u64> {
+        self.end
+            .as_deref()
+            .and_then(|l| field(l, "ms"))
+            .and_then(|v| v.parse().ok())
+    }
+
+    /// One word for a note: how it ended.
+    fn outcome(&self) -> String {
+        match (self.how(), self.cause()) {
+            ("done", _) => "done".to_owned(),
+            ("", _) => "not over".to_owned(),
+            (how, cause) => format!("{how}/{cause}"),
+        }
+    }
+}
+
+/// The animations of the window logged as `id` in `lines`, in the order
+/// they were asked for.
+fn told(lines: &[String], id: &str) -> Vec<Told> {
+    let mut all: Vec<Told> = Vec::new();
+    let about = |l: &String| l.split(' ').any(|word| word == id);
+    for line in lines.iter().filter(|l| l.starts_with("anim: ") && about(l)) {
+        let Some(seq) = field(line, "seq").and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        if line.starts_with("anim: asked ") {
+            all.push(Told {
+                seq,
+                what: field(line, "what").unwrap_or("").to_owned(),
+                asked: line.clone(),
+                ..Told::default()
+            });
+            continue;
+        }
+        let Some(one) = all.iter_mut().rev().find(|t| t.seq == seq) else {
+            continue;
+        };
+        let slot = if line.starts_with("anim: shown ") {
+            &mut one.shown
+        } else if line.starts_with("anim: abort ") {
+            &mut one.abort
+        } else if line.starts_with("anim: watchdog ") {
+            &mut one.watchdog
+        } else if line.starts_with("anim: over ") {
+            &mut one.over
+        } else {
+            &mut one.end
+        };
+        *slot = Some(line.clone());
+    }
+    all
+}
+
+/// A count of how `all` ended, and the times they took, for a note:
+/// `N animations: D done, G gave up, A aborted; enter ms […], up_ms […]`.
+fn tally(all: &[Told]) -> String {
+    let count = |f: fn(&Told) -> bool| all.iter().filter(|t| f(t)).count();
+    let totals: Vec<String> = all
+        .iter()
+        .filter_map(|t| t.total_ms())
+        .map(|ms| ms.to_string())
+        .collect();
+    let ups: Vec<String> = all
+        .iter()
+        .filter_map(|t| t.up_ms())
+        .map(|ms| ms.to_string())
+        .collect();
+    format!(
+        "{} animations: {} done, {} gave up, {} aborted; enter ms (maximize to the grow's end) [{}]; overlay up_ms [{}]",
+        all.len(),
+        count(Told::done),
+        count(Told::gave_up),
+        count(Told::aborted),
+        totals.join(","),
+        ups.join(",")
+    )
+}
+
+/// Waits until every animation of `id` asked for since log line `since`
+/// is over (its `anim: over` line), and returns them.
+fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
+    wait_for(TIMEOUT, || {
+        let lines = log_lines().split_off(since.min(log_lines().len()));
+        let all = told(&lines, id);
+        let open: Vec<u64> = all
+            .iter()
+            .filter(|t| t.over.is_none())
+            .map(|t| t.seq)
+            .collect();
+        ensure!(open.is_empty(), "animations {open:?} not over yet: {all:?}");
+        Ok(all)
+    })
+}
+
+/// An animation that ran its course or was given up on (and so finished
+/// the instant way): a done one must have its lines in order, the
+/// overlay up across the window's move and the switch (Windows' own
+/// reports in `events`: the overlay shown, the window cloaked, uncloaked,
+/// the overlay hidden, once each), and, for an enter, every edge going
+/// the one way to the maximized frame. Returns a note.
+fn ran_its_course(
+    t: &Told,
+    lines: &[String],
+    switch_to: GUID,
+    events: &[(u32, isize)],
+    overlay: HWND,
+    w: HWND,
+) -> Result<String, String> {
+    if t.gave_up() {
+        return Ok(format!(
+            "{} gave up ({}), finished the instant way: {:?}",
+            t.what,
+            t.cause(),
+            t.end
+        ));
+    }
+    ensure!(t.done(), "the {} did not run its course: {t:?}", t.what);
+    let end = t.end.as_deref().unwrap_or("");
+    ensure!(
+        end.starts_with(&format!("anim: {} done ", t.what)),
+        "its last line is not `{} done`: {t:?}",
+        t.what
+    );
+    if t.what == "enter" {
+        ensure!(
+            field(end, "monotonic") == Some("true") && field(end, "reached") == Some("true"),
+            "the grow did not go one way to the maximized frame: {end}"
+        );
+    }
+    let at = |line: &Option<String>| {
+        line.as_ref()
+            .and_then(|l| lines.iter().position(|x| x == l))
+    };
+    let switch = lines
+        .iter()
+        .position(|l| l.starts_with(&format!("switch to={switch_to:?} ")));
+    ensure!(
+        at(&t.shown).is_some() && at(&t.shown) < switch && switch < at(&t.end),
+        "want `anim: shown`, the switch, the last line in that order: {lines:?}"
+    );
+    let ours: Vec<(u32, isize)> = events
+        .iter()
+        .copied()
+        .filter(|&(_, window)| window == overlay.0 as isize || window == w.0 as isize)
+        .collect();
+    let story = describe_events(&ours, overlay, w);
+    let first = |event: u32, window: HWND| {
+        ours.iter()
+            .position(|&(e, h)| e == event && h == window.0 as isize)
+    };
+    let up = first(EVENT_OBJECT_SHOW, overlay);
+    let cloaked = first(EVENT_OBJECT_CLOAKED, w);
+    let uncloaked = first(EVENT_OBJECT_UNCLOAKED, w);
+    let down = first(EVENT_OBJECT_HIDE, overlay);
+    ensure!(
+        up.is_some() && up < cloaked && cloaked < uncloaked && uncloaked < down,
+        "want the overlay shown, the window cloaked (moved) and uncloaked (the switch), the overlay hidden, in that order: {story}"
+    );
+    let overlay_events = ours
+        .iter()
+        .filter(|&&(_, h)| h == overlay.0 as isize)
+        .count();
+    ensure!(
+        overlay_events == 2,
+        "want the overlay shown and hidden once: {story}"
+    );
+    Ok(format!("{end}; {story}"))
+}
+
+/// The enter or leave line without its own desktop and the focus note
+/// (which says how the focus came, not where it ended).
+fn shape(line: &str, own: GUID) -> String {
+    line.replace(&format!("{own:?}"), "<own>")
+        .split(" focus=")
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether the overlay is down now: hidden, or drawing nothing (the
+/// engine took its thumbnail down: an `anim: over … taken_down=true` line
+/// for the window logged as `id` from log line `since` on). The overlay
+/// has no content of its own: without its thumbnail nothing of it shows.
+///
+/// `IsWindowVisible` alone is not the check: when the animation thread
+/// hangs in a DWM call (seen on a CPU-starved guest), the engine takes the
+/// thumbnail down at once, but the hide waits for that thread (only the
+/// thread that owns a window can hide it), so the overlay reads as
+/// visible, drawing nothing, until the thread wakes.
+fn overlay_down(overlay: HWND, id: &str, since: usize) -> bool {
+    !visible(overlay)
+        || log_lines().get(since..).is_some_and(|new| {
+            new.iter().any(|l| {
+                l.starts_with("anim: over ")
+                    && l.split(' ').any(|word| word == id)
+                    && field(l, "taken_down") == Some("true")
+            })
+        })
+}
+
+/// Whether Windows reported the overlay shown and, after its last show,
+/// hidden again, in `events` (`None`: it was never shown).
+fn came_up_and_went_down(events: &[(u32, isize)], overlay: HWND) -> Option<bool> {
+    let mine: Vec<u32> = events
+        .iter()
+        .filter(|&&(_, h)| h == overlay.0 as isize)
+        .map(|&(e, _)| e)
+        .collect();
+    let last_up = mine.iter().rposition(|&e| e == EVENT_OBJECT_SHOW)?;
+    Some(mine[last_up..].contains(&EVENT_OBJECT_HIDE))
+}
+
+/// A number from `seed` (xorshift), for moments to try at random; the
+/// seed is noted, so a run can be told apart.
+fn next_random(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+/// A seed from the clock.
+fn random_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+        | 1
+}
+
+/// Waits until the log has `anim: shown` for the window logged as `id`
+/// from log line `since` on (looking every [`LOOK_EVERY`]); whether it
+/// came.
+fn shown_since(id: &str, since: usize) -> bool {
+    let shown = format!("anim: shown {id} ");
+    look_until(TIMEOUT, || {
+        log_lines()
+            .get(since..)
+            .is_some_and(|new| new.iter().any(|l| l.starts_with(&shown)))
+    })
+}
+
 // --------------------------------------------------------------- scenarios
 
-/// With `animation = mac`, an enter is a freeze-frame over the instant
-/// path, and ends exactly as the instant path does. The same window is
-/// maximized and restored with `animation = off`, then with `mac` (a
-/// settings reload): both times it gets its own desktop right of home, on
-/// screen, maximized to the same frame and focused, with the same enter
-/// line (its own desktop aside), and restored it is back home at its old
-/// place, focused. With `off` wingspan has no overlay and logs no `anim:`
-/// line. With `mac`:
+/// With `animation = mac`, an enter is a grow over the instant path, and
+/// ends exactly as the instant path does. The same window is maximized
+/// and restored with `animation = off`, then with `mac` (a settings
+/// reload): both times it gets its own desktop right of home, on screen,
+/// maximized to the same frame and focused, with the same enter line (its
+/// own desktop and the focus note aside), and restored it is back home at
+/// its old place, focused. With `off` wingspan has no overlay and logs no
+/// `anim:` line. With `mac`, unless wingspan gave up on the grow (counted,
+/// see [`Told::gave_up`]):
 ///
+/// - The log: `anim: shown` before the switch, then `anim: enter done`
+///   saying every edge went one way to the maximized frame
+///   (`monotonic=true reached=true`), and `anim: over … how=done`.
 /// - What Windows reported, in order: the overlay shown, then the window
 ///   cloaked (moved to its own desktop), then uncloaked (the switch), then
 ///   the overlay hidden; once each.
-/// - The log: one `anim: shown` line before the switch line, one
-///   `anim: hidden` line after it.
 ///
-/// A freeze-frame the guest's compositor is too slow for is given up (the
-/// enter goes the instant way): that round is tried again, at most
-/// [`SET_UP_TRIES`] times in all.
-pub fn freeze_frame_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
+/// The total time (maximize to the grow's end) is noted, not judged.
+pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
-    let w = TestWindow::open("e2e freeze-frame");
+    let w = TestWindow::open("e2e animated enter");
     let id = log_id(&w);
     let restored = w.rect();
     let mut ends = Vec::new();
@@ -362,105 +664,44 @@ pub fn freeze_frame_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
             );
             None
         };
-        let mut tries = 0;
-        let (own, maximized, events, lines) = loop {
-            tries += 1;
-            if foreground() != w.hwnd() {
-                w.activate();
-            }
-            let before = log_lines().len();
-            let events = WindowEvents::start();
-            maximize_by_api(&w);
-            let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
-            let maximized = w.rect();
-            restore_by_api(&w);
-            back_home(&w, s.home, &s.desktops, Some(restored))
-                .map_err(|e| format!("{what}, after the restore: {e}"))?;
-            let events = events.stop();
-            let lines = log_lines().split_off(before);
-            // A freeze-frame given up as late went the instant way: the
-            // guest's compositor was slow, which says nothing here.
-            let late = lines
-                .iter()
-                .any(|l| l.starts_with(&format!("anim: failed {id} ")) && l.contains(LATE));
-            if late && tries < SET_UP_TRIES {
-                note(format!(
-                    "{what}: try {tries}: the freeze-frame was late; trying again"
-                ));
-                continue;
-            }
-            break (own, maximized, events, lines);
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let before = log_lines().len();
+        let events = WindowEvents::start();
+        maximize_by_api(&w);
+        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
+        let maximized = w.rect();
+        let events = events.stop();
+        let all = if mac {
+            all_over(&id, before)?
+        } else {
+            Vec::new()
         };
-
+        let lines = log_lines().split_off(before);
         let enter = lines
             .iter()
             .find(|l| l.starts_with(&format!("enter {id} ")))
             .ok_or_else(|| format!("{what}: no enter line: {lines:?}"))?;
-        // The enter line without its own desktop and the focus note (which
-        // says how the focus came, not where it ended).
-        let shape = enter
-            .replace(&format!("{own:?}"), "<own>")
-            .split(" focus=")
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        ends.push((shape, maximized));
+        ends.push((shape(enter, own), maximized));
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, Some(restored))
+            .map_err(|e| format!("{what}, after the restore: {e}"))?;
 
         let Some(overlay) = overlay else {
             let anim: Vec<&String> = lines.iter().filter(|l| l.starts_with("anim:")).collect();
             ensure!(anim.is_empty(), "off: `anim:` lines {anim:?}");
             continue;
         };
-        let anim: Vec<&String> = lines
-            .iter()
-            .filter(|l| l.starts_with("anim:") && l.split(' ').any(|word| word == id))
-            .collect();
-        let at = |start: String| lines.iter().position(|l| l.starts_with(&start));
-        let (shown, switch, hidden) = (
-            at(format!("anim: shown {id} ")),
-            at(format!("switch to={own:?} ")),
-            at(format!("anim: hidden {id} ")),
-        );
         ensure!(
-            anim.len() == 2 && shown.is_some() && hidden.is_some(),
-            "mac: want one `anim: shown` and one `anim: hidden` line: {anim:?}"
+            all.len() == 1 && all[0].what == "enter",
+            "mac: want one enter animation: {all:?}"
         );
-        ensure!(
-            switch.is_some() && shown < switch && switch < hidden,
-            "mac: want `anim: shown`, the switch, `anim: hidden` in that order: {lines:?}"
+        notes.push(
+            ran_its_course(&all[0], &lines, own, &events, overlay, w.hwnd())
+                .map_err(|e| format!("mac: {e}"))?,
         );
-        let ours: Vec<(u32, isize)> = events
-            .into_iter()
-            .filter(|&(_, window)| window == overlay.0 as isize || window == w.hwnd().0 as isize)
-            .collect();
-        let story = describe_events(&ours, overlay, w.hwnd());
-        let first = |event: u32, window: HWND| {
-            ours.iter()
-                .position(|&(e, h)| e == event && h == window.0 as isize)
-        };
-        let up = first(EVENT_OBJECT_SHOW, overlay);
-        let cloaked = first(EVENT_OBJECT_CLOAKED, w.hwnd());
-        let uncloaked = first(EVENT_OBJECT_UNCLOAKED, w.hwnd());
-        let down = first(EVENT_OBJECT_HIDE, overlay);
-        ensure!(
-            up.is_some() && up < cloaked && cloaked < uncloaked && uncloaked < down,
-            "mac: want the overlay shown, the window cloaked and uncloaked, the overlay hidden, in that order: {story}"
-        );
-        let overlay_events = ours
-            .iter()
-            .filter(|&&(_, h)| h == overlay.0 as isize)
-            .count();
-        ensure!(
-            overlay_events == 2,
-            "mac: want the overlay shown and hidden once: {story}"
-        );
-        notes.push(format!(
-            "{}; {story}",
-            anim.iter()
-                .map(|l| l.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
-        ));
+        notes.push(tally(&all));
     }
     ensure!(
         ends[0] == ends[1],
@@ -474,7 +715,89 @@ pub fn freeze_frame_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The overlay, while it shows a freeze-frame, is click-through and
+/// With `animation = mac`, a restore's leave is a freeze-frame hand-over
+/// and ends exactly as the instant path does. The same window is entered,
+/// then restored with `animation = off`, and again with `mac`: both times
+/// it is back home at its old place, focused, with the same leave line
+/// (the focus note aside). With `off` no `anim:` line comes with the
+/// leave. With `mac`, unless wingspan gave up on it (counted):
+///
+/// - The log: `anim: shown` before the switch home, then `anim: leave
+///   done`, and `anim: over … how=done`.
+/// - The overlay was up across the move and the switch: Windows reported
+///   the overlay shown, then the window cloaked (moved home, which is not
+///   on screen yet), then uncloaked (the switch home), then the overlay
+///   hidden; once each.
+///
+/// Windows shrinks the window itself on its own desktop before wingspan
+/// acts on the restore (its second look, `RESTORE_SETTLE` later), so there
+/// is no shrinking rectangle to check.
+pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("animation = off\n"));
+    let s = Start::now();
+    let w = TestWindow::open("e2e animated leave");
+    let id = log_id(&w);
+    let restored = w.rect();
+    let mut ends = Vec::new();
+    let mut notes = Vec::new();
+    for mac in [false, true] {
+        let what = if mac { "mac" } else { "off" };
+        let overlay = if mac {
+            app.write_settings(MAC)?;
+            Some(overlay(&app)?)
+        } else {
+            None
+        };
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        maximize_by_api(&w);
+        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
+        let before = log_lines().len();
+        let events = WindowEvents::start();
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, Some(restored))
+            .map_err(|e| format!("{what}, after the restore: {e}"))?;
+        let all = if mac {
+            all_over(&id, before)?
+        } else {
+            Vec::new()
+        };
+        let events = events.stop();
+        let lines = log_lines().split_off(before);
+        let leave = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("leave {id} ")))
+            .ok_or_else(|| format!("{what}: no leave line: {lines:?}"))?;
+        ends.push((shape(leave, own), w.rect()));
+
+        let Some(overlay) = overlay else {
+            let anim: Vec<&String> = lines.iter().filter(|l| l.starts_with("anim:")).collect();
+            ensure!(anim.is_empty(), "off: `anim:` lines {anim:?}");
+            continue;
+        };
+        ensure!(
+            all.len() == 1 && all[0].what == "leave",
+            "mac: want one leave animation: {all:?}"
+        );
+        notes.push(
+            ran_its_course(&all[0], &lines, s.home, &events, overlay, w.hwnd())
+                .map_err(|e| format!("mac: {e}"))?,
+        );
+    }
+    ensure!(
+        ends[0] == ends[1],
+        "the ends differ: off {:?}, mac {:?}",
+        ends[0],
+        ends[1]
+    );
+    for line in notes {
+        note(line);
+    }
+    finish(&s)
+}
+
+/// The overlay, while it shows an animation, is click-through and
 /// invisible to the shell's window lists: what is under the middle of the
 /// monitor is not the overlay, Alt+Tab would not list it, and it has no
 /// taskbar button (see [`in_alt_tab`], [`has_taskbar_button`]; the same
@@ -647,29 +970,117 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     ))
 }
 
-/// The window an enter is about to freeze dies around it, at moments from
-/// just after its maximize to half a second later: M1's
+/// wingspan is killed at a random moment of an animated enter, ten times:
+/// from the moment the log says `anim: shown` for the window, after a
+/// random pause of up to [`DURATION_MS`] (so anywhere from the grow's
+/// start to its end and the switch). Each time no window of the dead
+/// process is left, the overlay with them, nothing of it is under the
+/// window; the next start removes what the enter left (rule 7): the
+/// window is back home, maximized, and nothing is left over. Each kill's
+/// moment, and whether the overlay was up just before it, is noted.
+pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> {
+    const ROUNDS: u32 = 10;
+    let s = Start::now();
+    let w = TestWindow::open("e2e kill during animation");
+    let id = log_id(&w);
+    let mut seed = random_seed();
+    note(format!("seed {seed:#x}"));
+    let mut kills = Vec::new();
+    for round in 1..=ROUNDS {
+        let app = App::start_with(&ctx.app, Some(MAC));
+        let (pid, overlay) = (app.pid(), overlay(&app)?);
+        if w.is_maximized() {
+            restore_by_api(&w);
+            ensure!(
+                wait_until(TIMEOUT, || !w.is_maximized()),
+                "round {round}: set-up: the window did not restore"
+            );
+            // wingspan logs nothing when it sees an untracked window
+            // restored; a maximize before it has seen that would be no
+            // change to it.
+            thread::sleep(OPEN_WAIT);
+        }
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let pause = Duration::from_millis(next_random(&mut seed) % u64::from(DURATION_MS + 1));
+        maximize_by_api(&w);
+        ensure!(
+            shown_since(&id, 0),
+            "round {round}: the enter was never animated: {:?}",
+            log_lines()
+        );
+        thread::sleep(pause);
+        let up = visible(overlay);
+        app.terminate();
+        let last = anim_about(&id).last().cloned().unwrap_or_default();
+
+        wait_for(TIMEOUT, || {
+            let left = windows_of(pid);
+            ensure!(
+                left.is_empty(),
+                "{} windows of the killed wingspan are left (its overlay among them: {})",
+                left.len(),
+                left.contains(&overlay)
+            );
+            Ok(())
+        })
+        .map_err(|e| format!("round {round}: {e}"))?;
+        // SAFETY: plain query.
+        let under = unsafe { WindowFromPoint(w.client_middle()) };
+        ensure!(
+            window_pid(under) != pid,
+            "round {round}: a window of the killed wingspan is on screen"
+        );
+
+        // A kill between creating the own desktop and naming it leaves an
+        // empty desktop without the marker, which no start can tell from
+        // the user's own: removed here, and said.
+        let unnamed: Vec<_> = desktops()
+            .into_iter()
+            .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
+            .collect();
+        let again = App::start_again(&ctx.app);
+        for desktop in &unnamed {
+            note(format!(
+                "round {round}: the kill left an unnamed desktop {:08X}; removed by the driver",
+                desktop.data1
+            ));
+            let _ = winvd::remove_desktop(*desktop, s.home);
+        }
+        wait_for(TIMEOUT, || all_home_maximized(&s, &[("the window", &w)]))
+            .map_err(|e| format!("round {round}, after the next start: {e}"))?;
+        again.quit();
+        let last = last.split(" us=").next().unwrap_or_default().to_owned();
+        kills.push(format!(
+            "{round}: {} ms after `shown`, overlay up {up}, last `{last}`",
+            pause.as_millis()
+        ));
+    }
+    note(kills.join("; "));
+    finish(&s)
+}
+
+/// The window an enter is about to animate dies around it, at moments
+/// from just after its maximize to half a second later: M1's
 /// `close_during_enter_leaves_nothing` (the driver closes it some ms after
 /// maximizing it) with `animation = mac`, and before that windows that
 /// destroy themselves on their own thread µs after their maximize, the
 /// nearest the driver gets to the thumbnail's registration. After each:
-/// the overlay draws nothing within [`DRAWS_NOTHING_WITHIN`] of the
-/// window's end (hidden, or its thumbnail taken down by the watchdog: see
-/// [`draws_nothing`] for why visibility alone is not the check), the
-/// desktops are as at the start, at most one `anim: failed` line names the
-/// window, never together with `anim: shown` unless it says the freeze was
-/// late, and an enter that went through is followed by its leave. At least
-/// one freeze must have been under way.
+/// the overlay, if Windows reported it shown, was hidden again (or its
+/// thumbnail taken down by the engine, see [`overlay_down`]), the desktops
+/// are as at the start, at most one `anim: failed` line names the window,
+/// and an enter that went through is followed by its leave. At least one
+/// animation must have been under way.
 ///
 /// Despite its name, no registration fails here: a failed registration
 /// could not be provoked from outside wingspan. The window would have to
 /// die between wingspan's look at it and the registration, about a
 /// millisecond apart, and the guest's timing wanders more than that (48
 /// tries of a search for that moment in the VM: none landed). Where one
-/// lands, the checks above cover it (one `anim: failed` line, instant).
-/// The transition itself (registration `Err` → overlay hidden → one
-/// `anim: failed` line → the instant enter) has no pure part in Task 1; it
-/// is left to the unit tests of Task 2's animation state machine (`step`).
+/// lands, the checks above cover it. The transition itself (registration
+/// failed → `FAILED` before `UP` → the enter the instant way, overlay
+/// down) is unit-tested in `wingspan::motion` (`step`).
 pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
     /// How a try's window ends: destroyed by its own thread this many µs
     /// after its maximize, or closed by the driver this many ms after.
@@ -685,7 +1096,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         .into_iter()
         .chain([0, 25, 50, 100, 200, 300, 500].map(Death::Closed));
     let mut outcomes = Vec::new();
-    let mut freezes = 0;
+    let mut under_way = 0;
     for (round, death) in deaths.enumerate() {
         let (what, mut w) = match death {
             Death::Own(us) => (
@@ -699,6 +1110,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         };
         let id = log_id(&w);
         let since = log_lines().len();
+        let events = WindowEvents::start();
         match death {
             Death::Own(us) => {
                 w.maximize_then_destroy(Duration::from_micros(us));
@@ -714,31 +1126,29 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
         }
         w.close();
         let died = Instant::now();
+        // Whatever came of it is over, and the overlay is down.
+        let all = all_over(&id, since).map_err(|e| format!("{what}: {e}"))?;
         ensure!(
-            wait_until(DRAWS_NOTHING_WITHIN, || draws_nothing(overlay, &id, since)),
-            "{what}: the overlay still draws {DRAWS_NOTHING_WITHIN:?} after the window died"
+            wait_until(WATCHDOG, || overlay_down(overlay, &id, since)),
+            "{what}: the overlay still draws after the window died and every animation of it was over"
         );
         let down_ms = died.elapsed().as_millis();
-        let down = if visible(overlay) {
-            "drawing nothing (watchdog)"
-        } else {
-            "overlay down"
-        };
+        let events = events.stop();
+        let came = came_up_and_went_down(&events, overlay);
+        ensure!(
+            came != Some(false) || overlay_down(overlay, &id, since),
+            "{what}: Windows reported the overlay shown but not hidden again: {}",
+            describe_events(&events, overlay, w.hwnd())
+        );
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("{what}: {e}"))?;
         let about = anim_about(&id);
         let failed: Vec<&String> = about
             .iter()
             .filter(|l| l.starts_with("anim: failed"))
             .collect();
-        let shown = about.iter().any(|l| l.starts_with("anim: shown"));
-        let late = failed.iter().any(|l| l.contains(LATE));
         ensure!(
             failed.len() <= 1,
             "{what}: more than one `anim: failed` line: {about:?}"
-        );
-        ensure!(
-            !(shown && !failed.is_empty() && !late),
-            "{what}: a failure line and a shown line: {about:?}"
         );
         let enters = logged("enter", &id);
         if enters.iter().any(|l| !l.starts_with("enter failed")) {
@@ -752,22 +1162,562 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
             })
             .map_err(|e| format!("{what}: {e}"))?;
         }
-        if shown || !failed.is_empty() {
-            freezes += 1;
+        if !all.is_empty() {
+            under_way += 1;
         }
-        let outcome = match (failed.first(), shown) {
-            (Some(_), _) if late => "late",
-            (Some(line), _) => line.as_str(),
-            (None, true) => "shown",
-            (None, false) => "not entered",
+        let outcome = match (all.first(), failed.first()) {
+            (Some(t), _) => t.outcome(),
+            (None, Some(line)) => (*line).clone(),
+            (None, None) => "not animated".to_owned(),
         };
-        outcomes.push(format!("{what}: {outcome} ({down} {down_ms} ms)"));
+        let up = match came {
+            Some(true) => "overlay up and down",
+            Some(false) => "overlay drawing nothing",
+            None => "overlay never up",
+        };
+        outcomes.push(format!("{what}: {outcome} ({up}, {down_ms} ms)"));
     }
     note(outcomes.join("; "));
     ensure!(
-        freezes > 0,
-        "no freeze-frame was ever under way: {:?}",
+        under_way > 0,
+        "no animation was ever under way: {:?}",
         log_lines()
     );
+    finish(&s)
+}
+
+/// The window is closed at moments from the overlay's first frame to
+/// 300 ms after it, while its enter is animated: the animation ends at
+/// once (`anim: abort … closed`, the rest the instant way), the overlay
+/// goes, and the end state is the instant path's: nothing left over, the
+/// user on home. At least one close must land while the animation is
+/// under way (the guest's timing may let some come after it).
+pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let mut outcomes = Vec::new();
+    let mut aborted = 0;
+    for delay in [0, 25, 50, 100, 200, 300] {
+        let mut w = TestWindow::open(&format!("e2e close during animation {delay}"));
+        let id = log_id(&w);
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        let seen = shown_since(&id, since);
+        thread::sleep(Duration::from_millis(delay));
+        w.close();
+        settles(|| at_start(&s))
+            .map_err(|e| format!("closed {delay} ms after the overlay came up: {e}"))?;
+        let all = all_over(&id, since).map_err(|e| format!("closed {delay} ms after: {e}"))?;
+        ensure!(
+            wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
+            "closed {delay} ms after: the overlay is still up"
+        );
+        if all.iter().any(Told::aborted) {
+            aborted += 1;
+        }
+        let how: Vec<String> = all.iter().map(Told::outcome).collect();
+        outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}"));
+    }
+    note(outcomes.join("; "));
+    ensure!(
+        aborted > 0,
+        "no close landed while an animation was under way: {:?}",
+        anim_lines()
+    );
+    finish(&s)
+}
+
+/// The window is restored at moments from the overlay's first frame to
+/// 300 ms after it, while its enter is animated: the enter ends at once
+/// the instant way (`anim: abort … restored`), the overlay goes, and the
+/// restore then has its turn: the window is back home at its old place,
+/// focused, nothing left over (the instant path's end for the same two
+/// steps). At least one restore must land while the enter is under way.
+pub fn restore_during_animation(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let mut outcomes = Vec::new();
+    let mut aborted = 0;
+    for delay in [0, 25, 50, 100, 200, 300] {
+        let w = TestWindow::open(&format!("e2e restore during animation {delay}"));
+        let id = log_id(&w);
+        let rect = w.rect();
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        let seen = shown_since(&id, since);
+        thread::sleep(Duration::from_millis(delay));
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, Some(rect))
+            .map_err(|e| format!("restored {delay} ms after the overlay came up: {e}"))?;
+        let all = all_over(&id, since).map_err(|e| format!("restored {delay} ms after: {e}"))?;
+        ensure!(
+            wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
+            "restored {delay} ms after: the overlay is still up"
+        );
+        if all.iter().any(|t| t.what == "enter" && t.aborted()) {
+            aborted += 1;
+        }
+        let how: Vec<String> = all
+            .iter()
+            .map(|t| format!("{} {}", t.what, t.outcome()))
+            .collect();
+        outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}"));
+    }
+    note(outcomes.join("; "));
+    ensure!(
+        aborted > 0,
+        "no restore landed while an enter was under way: {:?}",
+        anim_lines()
+    );
+    finish(&s)
+}
+
+/// An enter followed at once by the leave, five times: restored as soon
+/// as the maximize is done (rounds 1, 3, 5), or as soon as wingspan has
+/// asked for the grow (rounds 2, 4). Each time the window is back home at
+/// its old place, focused, nothing left over. All along, Windows reported
+/// the overlay shown and hidden in turn, never shown again while up (one
+/// action at a time: never two overlays, never a stuck one), it is hidden
+/// at the end, no animation was replaced while up (`… cut … the next one
+/// came`), and every animation asked for is over.
+pub fn enter_then_leave_back_to_back(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e back to back");
+    let id = log_id(&w);
+    let rect = w.rect();
+    let since = log_lines().len();
+    let events = WindowEvents::start();
+    for round in 1..=5 {
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let before = log_lines().len();
+        maximize_by_api(&w);
+        if round % 2 == 0 {
+            let asked = format!("anim: asked {id} ");
+            look_until(TIMEOUT, || {
+                log_lines()
+                    .get(before..)
+                    .is_some_and(|new| new.iter().any(|l| l.starts_with(&asked)))
+            });
+        }
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, Some(rect))
+            .map_err(|e| format!("round {round}: {e}"))?;
+    }
+    let all = all_over(&id, since)?;
+    ensure!(
+        wait_until(TIMEOUT, || !visible(overlay)),
+        "the overlay is still up after the last round"
+    );
+    let events = events.stop();
+    let mine: Vec<u32> = events
+        .iter()
+        .filter(|&&(_, h)| h == overlay.0 as isize)
+        .map(|&(e, _)| e)
+        .collect();
+    let story = describe_events(&events, overlay, w.hwnd());
+    ensure!(
+        mine.windows(2).all(|pair| pair[0] != pair[1]) && mine.last() != Some(&EVENT_OBJECT_SHOW),
+        "the overlay was not shown and hidden in turn: {story}"
+    );
+    let replaced: Vec<String> = anim_lines()
+        .into_iter()
+        .filter(|l| l.contains("the next one came"))
+        .collect();
+    ensure!(
+        replaced.is_empty(),
+        "an animation was replaced while up: {replaced:?}"
+    );
+    note(tally(&all));
+    finish(&s)
+}
+
+/// A window whose restored frame is mostly off its monitor (placed so
+/// that only 100 px of it are on the screen) is maximized by hand: it
+/// enters the instant way, with one `anim: failed … mostly off its
+/// monitor; instant` line and no animation asked for, and ends as any
+/// enter does. (A window that opened maximized and was never restored has
+/// no restored frame either, but then it cannot be maximized by hand.)
+pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let _overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e mostly off screen");
+    let id = log_id(&w);
+    let monitor = w.monitor();
+    w.place(monitor.right - 100, monitor.top + 100, 640, 420);
+    // wingspan notes the window's frame as it hears of the move (one
+    // event, handled at once while it is idle); a moment for that.
+    thread::sleep(OPEN_WAIT);
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    let since = log_lines().len();
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    let lines = log_lines().split_off(since);
+    let about: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("anim:") && l.split(' ').any(|word| word == id))
+        .collect();
+    ensure!(
+        about.len() == 1
+            && about[0].starts_with(&format!("anim: failed {id} "))
+            && about[0].contains("mostly off its monitor; instant"),
+        "want one `anim: failed … mostly off its monitor; instant` line and no animation: {about:?}"
+    );
+    note(about[0]);
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// Fifty animated round trips (maximize, restore), each waited for by its
+/// enter and leave lines: every animation asked for says the watchdog was
+/// armed (`anim: asked … watchdog=armed`) and, once over, that it was
+/// disarmed (`anim: over … watchdog=disarmed`), and its overlay was up
+/// for about a second at most (`up_ms` in the animation thread's last
+/// line; no more than twice [`WATCHDOG`]: in this VM a starved thread may
+/// be late to its own guard, see the module doc). How many were taken down
+/// by a watchdog or guard, and the overlay times, are noted. A stuck
+/// animation cannot be provoked from outside the product; the watchdog's
+/// transitions themselves are unit-tested (`wingspan::motion::step`).
+pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
+    const CYCLES: usize = 50;
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e watchdog");
+    let id = log_id(&w);
+    let since = log_lines().len();
+    for cycle in 1..=CYCLES {
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        maximize_by_api(&w);
+        wait_for(TIMEOUT, || {
+            let enters = logged("enter", &id);
+            ensure!(enters.len() >= cycle, "no enter line yet");
+            ensure!(
+                !enters[cycle - 1].starts_with("enter failed"),
+                "the enter failed: {}",
+                enters[cycle - 1]
+            );
+            ensure!(current() != s.home, "home is still on screen");
+            Ok(())
+        })
+        .map_err(|e| format!("cycle {cycle}, enter: {e}"))?;
+        restore_by_api(&w);
+        wait_for(TIMEOUT, || {
+            ensure!(logged("leave", &id).len() >= cycle, "no leave line yet");
+            ensure!(current() == s.home, "home is not on screen");
+            Ok(())
+        })
+        .map_err(|e| format!("cycle {cycle}, leave: {e}"))?;
+    }
+    let all = all_over(&id, since)?;
+    ensure!(
+        wait_until(TIMEOUT, || !visible(overlay)),
+        "the overlay is still up after the last cycle"
+    );
+    ensure!(
+        all.len() >= CYCLES,
+        "only {} animations in {CYCLES} round trips: {:?}",
+        all.len(),
+        anim_lines()
+    );
+    let mut longest = 0;
+    for t in &all {
+        ensure!(
+            t.asked.contains("watchdog=armed"),
+            "animation {} was asked for without arming the watchdog: {}",
+            t.seq,
+            t.asked
+        );
+        let over = t.over.as_deref().unwrap_or_default();
+        ensure!(
+            over.contains("watchdog=disarmed"),
+            "animation {} ended without disarming the watchdog: {over}",
+            t.seq
+        );
+        if let Some(up) = t.up_ms() {
+            longest = longest.max(up);
+            ensure!(
+                u128::from(up) <= 2 * WATCHDOG.as_millis(),
+                "animation {}'s overlay was up {up} ms: {t:?}",
+                t.seq
+            );
+        }
+    }
+    let late: Vec<String> = all
+        .iter()
+        .filter_map(|t| {
+            t.up_ms()
+                .filter(|&up| u128::from(up) >= WATCHDOG.as_millis())
+        })
+        .map(|up| up.to_string())
+        .collect();
+    note(format!(
+        "{}; overlay up a second or more: [{}] ms; longest {longest} ms",
+        tally(&all),
+        late.join(",")
+    ));
+    finish(&s)
+}
+
+/// Explorer is restarted between two animated round trips of the same
+/// window: the second enter and leave are still animated (the overlay is
+/// wingspan's, not the shell's: it is shown again after the restart) and
+/// end as ever: own desktop, then back home at the old place, focused.
+pub fn animation_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e animation and Explorer");
+    let id = log_id(&w);
+    let rect = w.rect();
+    let mut notes = Vec::new();
+    for round in ["before the restart", "after the restart"] {
+        if round == "after the restart" {
+            notes.push(restart_shell()?.to_string());
+        }
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        entered(&w, s.home, &s.desktops).map_err(|e| format!("{round}: {e}"))?;
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, Some(rect)).map_err(|e| format!("{round}: {e}"))?;
+        let all = all_over(&id, since).map_err(|e| format!("{round}: {e}"))?;
+        ensure!(
+            all.len() == 2 && all.iter().all(|t| t.shown.is_some()),
+            "{round}: want an animated enter and leave, each shown: {all:?}"
+        );
+        ensure!(
+            wait_until(TIMEOUT, || !visible(overlay)),
+            "{round}: the overlay is still up"
+        );
+        notes.push(format!("{round}: {}", tally(&all)));
+    }
+    for line in notes {
+        note(line);
+    }
+    finish(&s)
+}
+
+/// Rule 8, quit, during an animation: M2's `quit_sends_everything_home`
+/// with `animation = mac`, the quit asked for the moment the second
+/// window's grow is on screen (`anim: shown`). The animation ends first
+/// (`anim: abort … wingspan quits`, the rest of the enter the instant
+/// way), then the quit does what it always does: wingspan is gone within
+/// `QUIT_WITHIN`, no window of it is left (the overlay with them), both
+/// windows are on home and still maximized, no desktop carries the
+/// marker, and the user is on home with the second window focused. If the
+/// animation was over before the quit came, that is a set-up miss, tried
+/// again (at most `SET_UP_TRIES` times).
+pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let landed = set_up_tries(&s, || {
+        let app = App::start_with(&ctx.app, Some(MAC));
+        let (pid, overlay) = (app.pid(), overlay(&app)?);
+        let a = TestWindow::open("e2e quit during animation A");
+        maximize_by_api(&a);
+        entered(&a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
+        go_to(s.home);
+        let b = TestWindow::open("e2e quit during animation B");
+        let id = log_id(&b);
+        let since = log_lines().len();
+        maximize_by_api(&b);
+        ensure!(
+            shown_since(&id, since),
+            "B's grow never came up: {:?}",
+            anim_lines()
+        );
+        let took = app.quit();
+        ensure!(
+            took < QUIT_WITHIN,
+            "quit took {} ms, want under {} ms",
+            took.as_millis(),
+            QUIT_WITHIN.as_millis()
+        );
+        ensure!(!process_alive(pid), "process {pid} still exists");
+        ensure!(
+            windows_of(pid).is_empty() && overlay_of(pid).is_none(),
+            "windows of the quit wingspan are left (its overlay among them: {})",
+            windows_of(pid).contains(&overlay)
+        );
+        settles(|| {
+            all_home_maximized(&s, &[("A", &a), ("B", &b)])?;
+            ensure!(
+                foreground() == b.hwnd(),
+                "B, the window the user was looking at, is not focused (foreground: {})",
+                foreground_text()
+            );
+            Ok(())
+        })
+        .map_err(|e| format!("after the quit: {e}"))?;
+        let lines = log_lines();
+        ensure!(
+            lines.last().map(String::as_str) == Some("quit"),
+            "last log line {:?}, want \"quit\"",
+            lines.last()
+        );
+        let aborted = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("anim: abort {id} ")) && l.contains("wingspan quits"));
+        match aborted {
+            Some(line) => Ok(Ok(format!("quit took {} ms; {line}", took.as_millis()))),
+            None => Ok(Err(format!(
+                "B's animation was over before the quit came ({:?})",
+                told(&lines, &id)
+                    .iter()
+                    .map(Told::outcome)
+                    .collect::<Vec<_>>()
+            ))),
+        }
+    })?;
+    note(landed);
+    finish(&s)
+}
+
+/// A window B opens and maximizes itself (a helper started with
+/// `--maximize-after-ms`, as an app putting back the state it remembered)
+/// while window A's animated enter is under way, so B's events wait
+/// behind it: B is left alone (no enter line, no desktop of its own) and
+/// A's enter ends as ever (A on its own desktop, tracked). wingspan judges
+/// B's opening grace by when B's events happened, not by when their turn
+/// came.
+///
+/// The set-up: B is started and, once it has shown and taken the
+/// foreground, the driver clicks A and maximizes it; B maximizes itself
+/// [`B_MAXIMIZES_AFTER`] after it had the foreground, by when A's enter is
+/// asked for. It wants A's animation asked for before B maximized itself
+/// and over (`anim: over`) only after; else it is a miss, tried again (at
+/// most `SET_UP_TRIES` times). (With the constraints' 100 ms the helper's
+/// maximize comes before the driver can have clicked A: a guest's click
+/// takes longer than that.)
+///
+/// After A's switch B is no longer on the desktop on screen and so not in
+/// the foreground; a maximize of it would be left alone for that as well.
+/// The judging by the events' own times is unit-tested in
+/// `wingspan::decide` (`ticks_ago`); what this proves is the mix: an
+/// opening window's events waiting behind an animation never make it
+/// enter, nor disturb the animated enter.
+pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    /// How long after it has the foreground B maximizes itself: time for
+    /// the driver to click A and maximize it (B's maximize must come
+    /// after A's enter is asked for), well within wingspan's grace.
+    const B_MAXIMIZES_AFTER: Duration = Duration::from_millis(300);
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let _overlay = overlay(&app)?;
+    let a = TestWindow::open("e2e animated while B opens");
+    let a_id = log_id(&a);
+    // Right and below of where a helper's window opens, so a corner of A
+    // stays free to click while B is up.
+    let monitor = a.monitor();
+    a.place(monitor.right - 660, monitor.top + 260, 640, 420);
+    let note_of = set_up_tries(&s, || {
+        let b = TestWindow::open_helper(
+            "e2e opens maximized during animation",
+            &Helper {
+                flags: &[
+                    "--maximize-after-ms",
+                    &B_MAXIMIZES_AFTER.as_millis().to_string(),
+                ],
+                no_wait: true,
+                takes_foreground: true,
+                ..Helper::default()
+            },
+        );
+        let since = log_lines().len();
+        a.activate();
+        maximize_by_api(&a);
+        let asked = format!("anim: asked {a_id} ");
+        let over = format!("anim: over {a_id} ");
+        let a_said = |what: &str| {
+            log_lines()
+                .get(since..)
+                .is_some_and(|new| new.iter().any(|l| l.starts_with(what)))
+        };
+        let (mut asked_first, mut over_first) = (false, false);
+        let maximized = wait_until(TIMEOUT, || {
+            asked_first |= a_said(&asked);
+            over_first |= a_said(&over);
+            b.is_maximized()
+        });
+        let b_id = log_id(&b);
+        // A's enter ends as ever: on its own desktop, tracked.
+        let own = wait_for(TIMEOUT, || {
+            let enters = logged("enter", &a_id);
+            let line = enters
+                .last()
+                .filter(|l| !l.starts_with("enter failed"))
+                .ok_or_else(|| format!("A has no enter line: {enters:?}"))?;
+            let own = desktops()
+                .into_iter()
+                .find(|d| line.contains(&format!("own={d:?}")))
+                .ok_or_else(|| format!("A's own desktop is gone: {line}"))?;
+            ensure!(
+                desktop_of(a.hwnd()) == Some(own),
+                "A is not on its own desktop"
+            );
+            Ok(own)
+        })
+        .map_err(|e| format!("A: {e}"))?;
+        // B is left alone: no enter, no desktop of its own.
+        holds(OBSERVE, || {
+            let enters = logged("enter", &b_id);
+            ensure!(enters.is_empty(), "wingspan entered B: {enters:?}");
+            let extra: Vec<GUID> = desktops()
+                .into_iter()
+                .filter(|d| !s.desktops.contains(d) && *d != own)
+                .collect();
+            ensure!(extra.is_empty(), "a desktop for B: {}", order(&extra));
+            Ok(())
+        })
+        .map_err(|e| format!("B: {e}"))?;
+        let b_where = if desktop_of(b.hwnd()) == Some(own) {
+            "on A's own desktop"
+        } else {
+            "on home"
+        };
+        let b_maximized = b.is_maximized();
+        let b_after = b.maximized_after();
+        drop(b);
+        restore_by_api(&a);
+        wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A restored: {e}"))?;
+        if !maximized {
+            return Ok(Err("B did not maximize itself".to_owned()));
+        }
+        let after = b_after.unwrap_or(OPEN_GRACE);
+        if after + GRACE_MARGIN >= OPEN_GRACE {
+            return Ok(Err(format!(
+                "B maximized {} ms after it began to show, not well within wingspan's grace of {} ms",
+                after.as_millis(),
+                OPEN_GRACE.as_millis()
+            )));
+        }
+        if !asked_first {
+            return Ok(Err(
+                "B maximized itself before A's enter was asked for".to_owned()
+            ));
+        }
+        if over_first {
+            return Ok(Err(
+                "A's animation was over before B maximized itself".to_owned()
+            ));
+        }
+        Ok(Ok(format!(
+            "B maximized itself while A's animation was under way; left alone {b_where}, maximized {b_maximized}"
+        )))
+    })?;
+    note(note_of);
     finish(&s)
 }
