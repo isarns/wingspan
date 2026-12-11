@@ -40,9 +40,10 @@
 //! was away are instant.
 //!
 //! For a few seconds after each enter, at moments it handles anyway (a
-//! foreground change, a window cloaked or uncloaked, the late reorder, the
-//! look), wingspan reads the desktop on screen and logs a change it did
-//! not make (see [`desktops::look_at_screen`]).
+//! foreground change, a window cloaked or uncloaked, the late reorder, and
+//! the look, which runs only while Explorer is away), wingspan reads the
+//! desktop on screen and logs a change it did not make (see
+//! [`desktops::look_at_screen`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -423,9 +424,10 @@ pub fn start(window: HWND, at_login: bool) {
 /// The start, once the desktop API answered with `count` desktops: rule 7
 /// (leftovers removed, then the windows that exist recorded), the hooks,
 /// `ready:`, the settings; then, on the first run, the question about
-/// start at login (it does not hold anything up). Fails, saying nothing, if the window events cannot be
-/// hooked: wingspan stays idle. A sweep that finds Explorer away or just
-/// starting is logged once and left to the look.
+/// start at login (it does not hold anything up). Fails, saying nothing,
+/// if the window events cannot be hooked: wingspan stays idle. A sweep
+/// that finds Explorer away or just starting is logged once and left to
+/// the look.
 fn begin(count: u32) -> Result<(), String> {
     let swept = desktops::sweep_leftovers(&[]);
     STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
@@ -1637,8 +1639,8 @@ fn sliding() -> bool {
 /// does when the animation thread is not ready; so does every window
 /// while Windows' animation effects or its minimize and maximize animation
 /// are off, read at each enter, and a Chromium window (`anim: skipped …`,
-/// see [`motion::skip`]). A leave
-/// stays the freeze-frame hand-over either way: it adds no motion.
+/// see [`motion::skip`]). A leave stays the freeze-frame hand-over either
+/// way: it adds no motion.
 ///
 /// The instant way: see [`enter_now`].
 fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
