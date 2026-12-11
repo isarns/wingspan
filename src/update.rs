@@ -341,6 +341,20 @@ fn comment_matches(comment: &str, wanted: &Version, running: &Version) -> Result
     }
 }
 
+/// The words for a WinHTTP error code (12000 and up) that a check or a
+/// download meets on an ordinary bad day; `None` for any other code.
+pub fn network_error_text(code: u32) -> Option<&'static str> {
+    Some(match code {
+        12002 => "the server did not answer in time",
+        12007 => "the server's name could not be found",
+        12029 => "could not connect to the server",
+        12030 => "the connection was broken",
+        12152 => "the server's answer could not be read",
+        12157 | 12175 => "the secure connection failed",
+        _ => return None,
+    })
+}
+
 // ------------------------------------------------------- addresses
 
 /// An `http` or `https` address, as the HTTPS client uses it.
@@ -1191,6 +1205,24 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn network_errors_in_words() {
+        assert_eq!(
+            network_error_text(12029),
+            Some("could not connect to the server")
+        );
+        assert_eq!(
+            network_error_text(12002),
+            Some("the server did not answer in time")
+        );
+        assert_eq!(
+            network_error_text(12175),
+            Some("the secure connection failed")
+        );
+        assert_eq!(network_error_text(5), None);
+        assert_eq!(network_error_text(12001), None);
     }
 
     #[test]
