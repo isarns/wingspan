@@ -1,7 +1,7 @@
 //! The core decision: what to do with one top-level window, given what is
 //! known about it right now. Pure, no Windows imports (PRD section 8).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Everything [`decide`] needs to know about one top-level window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,17 @@ pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 /// for one by hand because it was handled after the grace ran out.
 pub fn opening(since_first_seen: Duration) -> bool {
     since_first_seen < OPEN_GRACE
+}
+
+/// How long after its first sight a window's event that happened at
+/// `happened` came, if the window was still opening then (see
+/// [`opening`]); `None` if its opening was over. `first_seen` is when the
+/// event happened at which wingspan first saw it. Judged by the events'
+/// own times, whenever their turn comes; an event stamped a little before
+/// the first sight (the tick count's steps) counts as at it.
+pub fn opening_at(first_seen: Instant, happened: Instant) -> Option<Duration> {
+    let since = happened.saturating_duration_since(first_seen);
+    opening(since).then_some(since)
 }
 
 /// How long ago an event happened that Windows stamped `then` (a window
@@ -368,6 +379,21 @@ pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_is_judged_by_when_the_events_happened() {
+        let ms = Duration::from_millis;
+        let seen = Instant::now();
+        // Maximized 300 ms after it was first seen: opening, however late
+        // its turn came (the turn is not an input at all).
+        assert_eq!(opening_at(seen, seen + ms(300)), Some(ms(300)));
+        assert_eq!(opening_at(seen, seen + ms(999)), Some(ms(999)));
+        // A second or more after: a maximize by hand.
+        assert_eq!(opening_at(seen, seen + ms(1000)), None);
+        assert_eq!(opening_at(seen, seen + ms(1300)), None);
+        // Stamped a tick before the first sight: at it.
+        assert_eq!(opening_at(seen + ms(16), seen), Some(ms(0)));
+    }
 
     #[test]
     fn ticks_ago_counts_across_the_wrap() {
