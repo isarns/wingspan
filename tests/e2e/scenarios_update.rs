@@ -730,7 +730,9 @@ fn download_paths(version: &str) -> Vec<String> {
 }
 
 /// The app under test, started against a server naming [`NEWER`] as the
-/// latest release, with its automatic check offering it.
+/// latest release, with its automatic check offering it. Keep `server`
+/// bound (`server: _server` at least): a field left to `..` is dropped at
+/// once, and the server with it, so a download then cannot connect.
 struct Offered {
     fx: Fixtures,
     server: Server,
@@ -1519,6 +1521,7 @@ pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         mut app,
         s,
         folder,
+        server: _server,
         ..
     } = offered_newer(ctx, |fx, plan| {
         plan.exe = fx.read("broken.exe");
@@ -1623,7 +1626,11 @@ impl Drop for WriteDenied {
 /// its folder holds what it held). Nothing is retried elevated.
 pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     let Offered {
-        mut app, s, folder, ..
+        mut app,
+        s,
+        folder,
+        server: _server,
+        ..
     } = offered_newer(ctx, |_, _| {})?;
     let denied = WriteDenied::on(&folder.dir)?;
     ensure!(
@@ -1662,7 +1669,11 @@ pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
 /// maximized again, it enters with the new version.
 pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String> {
     let Offered {
-        mut app, s, folder, ..
+        mut app,
+        s,
+        folder,
+        server: _server,
+        ..
     } = offered_newer(ctx, |_, _| {})?;
     let w = TestWindow::open("e2e update tracked");
     maximize_by_api(&w);
@@ -1894,6 +1905,7 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
         mut app,
         s,
         folder,
+        server: _server,
         ..
     } = offered_newer(ctx, |fx, plan| {
         plan.exe = fx.read("slow-broken.exe");
@@ -2007,6 +2019,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         mut app,
         s,
         folder,
+        server: _server,
         ..
     } = offered_newer(ctx, |fx, plan| {
         plan.exe = fx.read("crashes.exe");
