@@ -67,7 +67,7 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, opening, ticks_ago,
+    Above, Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, opening_at, ticks_ago,
     was_maximized_after,
 };
 use crate::desktops::{self, Pair};
@@ -106,7 +106,7 @@ struct WindowState {
     /// (once per window).
     above_logged: bool,
     /// When the event happened at which wingspan first saw it (see
-    /// [`opening`]); `None` when that is unknown and its opening is over
+    /// [`opening_at`]); `None` when that is unknown and its opening is over
     /// (see [`record_existing`]).
     first_seen: Option<Instant>,
     /// Its frame as last seen (see [`Frames`]).
@@ -1334,7 +1334,7 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 /// One window, for events that happened as `seen` says: record it on
 /// first sight (as first seen when the first of them happened), or while
 /// it is still opening (judged by when the last of them happened, see
-/// [`opening`]); otherwise decide and act. A tracked window seen restored
+/// [`opening_at`]); otherwise decide and act. A tracked window seen restored
 /// (still there, not closed or hidden) is looked at again
 /// [`RESTORE_SETTLE`] later, and only that second answer is acted on. An
 /// animated action (see [`enter`], [`start_leave`]) is recorded once it is
@@ -1357,8 +1357,8 @@ fn handle(hwnd: HWND, seen: Seen) {
     let mut above_logged = known.above_logged;
     let opening_since = known
         .first_seen
-        .map(|first| seen.last.saturating_duration_since(first))
-        .filter(|&since| known.tracked.is_none() && opening(since));
+        .filter(|_| known.tracked.is_none())
+        .and_then(|first| opening_at(first, seen.last));
     let mut action = if let Some(since_seen) = opening_since {
         // Still opening (the note "By hand only"): an app that shows its
         // window and then puts back the maximized state it remembered.
