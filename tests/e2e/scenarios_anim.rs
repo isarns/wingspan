@@ -7,13 +7,17 @@
 //! judged there (M4 Task 1, F6); it is noted, not checked. An animation
 //! that wingspan gave up on (the animation thread's guard, or the engine's
 //! watchdog) and finished the instant way passes if the end state is
-//! right; such give-ups are counted in the notes.
+//! right; such give-ups are counted in the notes. The two scenarios that
+//! check one animation run its course (`animated_enter_matches_instant`,
+//! `animated_leave_matches_instant`) take a give-up for a set-up miss and
+//! try again, at most three times, so a build whose animation always fails
+//! cannot pass.
 
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, TRUE, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -363,7 +367,8 @@ impl Told {
 
     /// wingspan gave up on it and finished the instant way: the animation
     /// thread could not go on or its guard took it down (`Failed`), or the
-    /// engine's watchdog did. Counted, not a failure.
+    /// engine's watchdog did. Counted, not a failure; a set-up miss where
+    /// a scenario checks the animation itself (see [`gave_up_miss`]).
     fn gave_up(&self) -> bool {
         self.how() == "instant" && matches!(self.cause(), "Failed" | "Watchdog")
     }
@@ -509,12 +514,13 @@ fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
     })
 }
 
-/// An animation that ran its course or was given up on (and so finished
-/// the instant way): a done one must have its lines in order, the
-/// overlay up across the window's move and the switch (Windows' own
-/// reports in `events`: the overlay shown, the window cloaked, uncloaked,
-/// the overlay hidden, once each), and, for an enter, every edge going
-/// the one way to the maximized frame. Returns a note.
+/// An animation that ran its course: its lines in order, the overlay up
+/// across the window's move and the switch (Windows' own reports in
+/// `events`: the overlay shown, the window cloaked, uncloaked, the overlay
+/// hidden, once each), and, for an enter, every edge going the one way to
+/// the maximized frame, and the move's time and DWM's counts in its last
+/// line. One wingspan gave up on is no such animation: the callers try
+/// their set-up again (see [`Told::gave_up`]). Returns a note.
 fn ran_its_course(
     t: &Told,
     lines: &[String],
@@ -523,14 +529,6 @@ fn ran_its_course(
     overlay: HWND,
     w: HWND,
 ) -> Result<String, String> {
-    if t.gave_up() {
-        return Ok(format!(
-            "{} gave up ({}), finished the instant way: {:?}",
-            t.what,
-            t.cause(),
-            t.end
-        ));
-    }
     ensure!(t.done(), "the {} did not run its course: {t:?}", t.what);
     let end = t.end.as_deref().unwrap_or("");
     ensure!(
@@ -691,6 +689,141 @@ fn shown_since(id: &str, since: usize) -> bool {
 
 // --------------------------------------------------------------- scenarios
 
+/// One round of [`animated_enter_matches_instant`] or
+/// [`animated_leave_matches_instant`]: how it ended, and what the log and
+/// Windows told of it.
+struct Round {
+    /// The enter or leave line (its own desktop and the focus note aside,
+    /// see [`shape`]), and the window's frame after it.
+    end: (String, RECT),
+    own: GUID,
+    /// The animations asked for (none with `animation = off`).
+    all: Vec<Told>,
+    /// What Windows reported from just before the action to its end.
+    events: Vec<(u32, isize)>,
+    /// The log from just before the action.
+    lines: Vec<String>,
+}
+
+impl Round {
+    /// Its one animation, of the kind `what` (`enter`, `leave`).
+    fn only(&self, what: &str) -> Result<&Told, String> {
+        match &self.all[..] {
+            [t] if t.what == what => Ok(t),
+            all => Err(format!("want one {what} animation: {all:?}")),
+        }
+    }
+
+    /// With `animation = off`: no `anim:` line came with it.
+    fn no_animation(&self) -> Result<(), String> {
+        let anim: Vec<&String> = self
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("anim:"))
+            .collect();
+        ensure!(anim.is_empty(), "`anim:` lines {anim:?}");
+        Ok(())
+    }
+}
+
+/// A set-up miss: wingspan gave up on `t` (see [`Told::gave_up`]) and
+/// finished it the instant way, so it shows nothing of the animation a
+/// scenario checks.
+fn gave_up_miss(t: &Told) -> String {
+    format!(
+        "wingspan gave up on the {} ({}) and finished it the instant way: {:?}",
+        t.what,
+        t.cause(),
+        t.end
+    )
+}
+
+/// `w` (logged as `id`, restored at `restored`) maximized and restored
+/// again, with `mac` (`animation = mac`) or not, the enter recorded: see
+/// [`animated_enter_matches_instant`].
+fn enter_round(
+    w: &TestWindow,
+    s: &Start,
+    id: &str,
+    restored: RECT,
+    mac: bool,
+) -> Result<Round, String> {
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    let before = log_lines().len();
+    let events = WindowEvents::start();
+    maximize_by_api(w);
+    let own = entered(w, s.home, &s.desktops)?;
+    let maximized = w.rect();
+    // Recording stops once the animation is over: the overlay hides two
+    // compositor frames after the switch, which `entered` may see before
+    // that.
+    let all = if mac {
+        all_over(id, before)?
+    } else {
+        Vec::new()
+    };
+    let events = events.stop();
+    let lines = log_lines().split_off(before);
+    let enter = lines
+        .iter()
+        .find(|l| l.starts_with(&format!("enter {id} ")))
+        .ok_or_else(|| format!("no enter line: {lines:?}"))?;
+    let end = (shape(enter, own), maximized);
+    restore_by_api(w);
+    back_home(w, s.home, &s.desktops, Some(restored))
+        .map_err(|e| format!("after the restore: {e}"))?;
+    Ok(Round {
+        end,
+        own,
+        all,
+        events,
+        lines,
+    })
+}
+
+/// `w` (logged as `id`, restored at `restored`) maximized and restored
+/// again, with `mac` (`animation = mac`) or not, the leave recorded: see
+/// [`animated_leave_matches_instant`].
+fn leave_round(
+    w: &TestWindow,
+    s: &Start,
+    id: &str,
+    restored: RECT,
+    mac: bool,
+) -> Result<Round, String> {
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    maximize_by_api(w);
+    let own = entered(w, s.home, &s.desktops)?;
+    let before = log_lines().len();
+    let events = WindowEvents::start();
+    restore_by_api(w);
+    back_home(w, s.home, &s.desktops, Some(restored))
+        .map_err(|e| format!("after the restore: {e}"))?;
+    let all = if mac {
+        all_over(id, before)?
+    } else {
+        Vec::new()
+    };
+    let events = events.stop();
+    let lines = log_lines().split_off(before);
+    let leave = lines
+        .iter()
+        .find(|l| l.starts_with(&format!("leave {id} ")))
+        .ok_or_else(|| format!("no leave line: {lines:?}"))?;
+    let end = (shape(leave, own), w.rect());
+    Ok(Round {
+        end,
+        own,
+        all,
+        events,
+        lines,
+    })
+}
+
 /// With `animation = mac`, an enter is a grow over the instant path, and
 /// ends exactly as the instant path does. The same window is maximized
 /// and restored with `animation = off`, then with `mac` (a settings
@@ -698,88 +831,52 @@ fn shown_since(id: &str, since: usize) -> bool {
 /// maximized to the same frame and focused, with the same enter line (its
 /// own desktop and the focus note aside), and restored it is back home at
 /// its old place, focused. With `off` wingspan has no overlay and logs no
-/// `anim:` line. With `mac`, unless wingspan gave up on the grow (counted,
-/// see [`Told::gave_up`]):
+/// `anim:` line. With `mac` the grow must run its course:
 ///
 /// - The log: `anim: shown` before the switch, then `anim: enter done`
 ///   saying every edge went one way to the maximized frame
-///   (`monotonic=true reached=true`), and `anim: over … how=done`.
+///   (`monotonic=true reached=true`), with the move's time and DWM's
+///   counts, and `anim: over … how=done`.
 /// - What Windows reported, in order: the overlay shown, then the window
 ///   cloaked (moved to its own desktop), then uncloaked (the switch), then
 ///   the overlay hidden; once each.
 ///
-/// The total time (maximize to the grow's end) is noted, not judged.
+/// A grow wingspan gave up on (see [`Told::gave_up`]) is a set-up miss:
+/// the `mac` round is tried again, at most `SET_UP_TRIES` times, so a
+/// build whose grow always fails cannot pass. The total time (maximize to
+/// the grow's end) is noted, not judged.
 pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
     let w = TestWindow::open("e2e animated enter");
     let id = log_id(&w);
     let restored = w.rect();
-    let mut ends = Vec::new();
-    let mut notes = Vec::new();
-    for mac in [false, true] {
-        let what = if mac { "mac" } else { "off" };
-        let overlay = if mac {
-            app.write_settings(MAC)?;
-            Some(overlay(&app)?)
-        } else {
-            ensure!(
-                overlay_of(app.pid()).is_none(),
-                "off: wingspan has an overlay window"
-            );
-            None
-        };
-        if foreground() != w.hwnd() {
-            w.activate();
-        }
-        let before = log_lines().len();
-        let events = WindowEvents::start();
-        maximize_by_api(&w);
-        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
-        let maximized = w.rect();
-        // Recording stops once the animation is over: the overlay hides
-        // two compositor frames after the switch, which `entered` may see
-        // before that.
-        let all = if mac {
-            all_over(&id, before)?
-        } else {
-            Vec::new()
-        };
-        let events = events.stop();
-        let lines = log_lines().split_off(before);
-        let enter = lines
-            .iter()
-            .find(|l| l.starts_with(&format!("enter {id} ")))
-            .ok_or_else(|| format!("{what}: no enter line: {lines:?}"))?;
-        ends.push((shape(enter, own), maximized));
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, Some(restored))
-            .map_err(|e| format!("{what}, after the restore: {e}"))?;
-
-        let Some(overlay) = overlay else {
-            let anim: Vec<&String> = lines.iter().filter(|l| l.starts_with("anim:")).collect();
-            ensure!(anim.is_empty(), "off: `anim:` lines {anim:?}");
-            continue;
-        };
-        ensure!(
-            all.len() == 1 && all[0].what == "enter",
-            "mac: want one enter animation: {all:?}"
-        );
-        notes.push(
-            ran_its_course(&all[0], &lines, own, &events, overlay, w.hwnd())
-                .map_err(|e| format!("mac: {e}"))?,
-        );
-        notes.push(tally(&all));
-    }
     ensure!(
-        ends[0] == ends[1],
-        "the ends differ: off {:?}, mac {:?}",
-        ends[0],
-        ends[1]
+        overlay_of(app.pid()).is_none(),
+        "off: wingspan has an overlay window"
     );
-    for line in notes {
-        note(line);
-    }
+    let off = enter_round(&w, &s, &id, restored, false).map_err(|e| format!("off: {e}"))?;
+    off.no_animation().map_err(|e| format!("off: {e}"))?;
+    app.write_settings(MAC)?;
+    let overlay = overlay(&app)?;
+    let (mac, ran) = set_up_tries(&s, || {
+        let mac = enter_round(&w, &s, &id, restored, true).map_err(|e| format!("mac: {e}"))?;
+        let t = mac.only("enter").map_err(|e| format!("mac: {e}"))?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        let ran = ran_its_course(t, &mac.lines, mac.own, &mac.events, overlay, w.hwnd())
+            .map_err(|e| format!("mac: {e}"))?;
+        Ok(Ok((mac, ran)))
+    })?;
+    ensure!(
+        off.end == mac.end,
+        "the ends differ: off {:?}, mac {:?}",
+        off.end,
+        mac.end
+    );
+    note(ran);
+    note(tally(&mac.all));
     finish(&s)
 }
 
@@ -788,7 +885,7 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
 /// then restored with `animation = off`, and again with `mac`: both times
 /// it is back home at its old place, focused, with the same leave line
 /// (the focus note aside). With `off` no `anim:` line comes with the
-/// leave. With `mac`, unless wingspan gave up on it (counted):
+/// leave. With `mac` the freeze-frame must run its course:
 ///
 /// - The log: `anim: shown` before the switch home, then `anim: leave
 ///   done`, and `anim: over … how=done`.
@@ -797,71 +894,38 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
 ///   on screen yet), then uncloaked (the switch home), then the overlay
 ///   hidden; once each.
 ///
-/// Windows shrinks the window itself on its own desktop before wingspan
-/// acts on the restore (its second look, `RESTORE_SETTLE` later), so there
-/// is no shrinking rectangle to check.
+/// A leave wingspan gave up on (see [`Told::gave_up`]) is a set-up miss:
+/// the `mac` round is tried again, at most `SET_UP_TRIES` times. Windows
+/// shrinks the window itself on its own desktop before wingspan acts on
+/// the restore (its second look, `RESTORE_SETTLE` later), so there is no
+/// shrinking rectangle to check.
 pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
     let w = TestWindow::open("e2e animated leave");
     let id = log_id(&w);
     let restored = w.rect();
-    let mut ends = Vec::new();
-    let mut notes = Vec::new();
-    for mac in [false, true] {
-        let what = if mac { "mac" } else { "off" };
-        let overlay = if mac {
-            app.write_settings(MAC)?;
-            Some(overlay(&app)?)
-        } else {
-            None
-        };
-        if foreground() != w.hwnd() {
-            w.activate();
+    let off = leave_round(&w, &s, &id, restored, false).map_err(|e| format!("off: {e}"))?;
+    off.no_animation().map_err(|e| format!("off: {e}"))?;
+    app.write_settings(MAC)?;
+    let overlay = overlay(&app)?;
+    let (mac, ran) = set_up_tries(&s, || {
+        let mac = leave_round(&w, &s, &id, restored, true).map_err(|e| format!("mac: {e}"))?;
+        let t = mac.only("leave").map_err(|e| format!("mac: {e}"))?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
         }
-        maximize_by_api(&w);
-        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
-        let before = log_lines().len();
-        let events = WindowEvents::start();
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, Some(restored))
-            .map_err(|e| format!("{what}, after the restore: {e}"))?;
-        let all = if mac {
-            all_over(&id, before)?
-        } else {
-            Vec::new()
-        };
-        let events = events.stop();
-        let lines = log_lines().split_off(before);
-        let leave = lines
-            .iter()
-            .find(|l| l.starts_with(&format!("leave {id} ")))
-            .ok_or_else(|| format!("{what}: no leave line: {lines:?}"))?;
-        ends.push((shape(leave, own), w.rect()));
-
-        let Some(overlay) = overlay else {
-            let anim: Vec<&String> = lines.iter().filter(|l| l.starts_with("anim:")).collect();
-            ensure!(anim.is_empty(), "off: `anim:` lines {anim:?}");
-            continue;
-        };
-        ensure!(
-            all.len() == 1 && all[0].what == "leave",
-            "mac: want one leave animation: {all:?}"
-        );
-        notes.push(
-            ran_its_course(&all[0], &lines, s.home, &events, overlay, w.hwnd())
-                .map_err(|e| format!("mac: {e}"))?,
-        );
-    }
+        let ran = ran_its_course(t, &mac.lines, s.home, &mac.events, overlay, w.hwnd())
+            .map_err(|e| format!("mac: {e}"))?;
+        Ok(Ok((mac, ran)))
+    })?;
     ensure!(
-        ends[0] == ends[1],
+        off.end == mac.end,
         "the ends differ: off {:?}, mac {:?}",
-        ends[0],
-        ends[1]
+        off.end,
+        mac.end
     );
-    for line in notes {
-        note(line);
-    }
+    note(ran);
     finish(&s)
 }
 
