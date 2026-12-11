@@ -17,7 +17,8 @@
 //! engine does with them is [`motion::step`]'s choreography:
 //!
 //! - **Enter** ([`Animator::enter`]): the thumbnail comes up where
-//!   Windows' own maximize is estimated to be (the catch-up, see
+//!   Windows' own maximize is estimated to be by the time it is on screen
+//!   (the catch-up, counted from the maximize's event, see
 //!   [`motion::Grow`]) and grows along the Mac's curve, one rectangle per
 //!   compositor frame, to the maximized frame (`AT_END`). Meanwhile the
 //!   engine moves the window to its own desktop (`MOVED`) and, at the
@@ -46,10 +47,10 @@ use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TIMING_INFO, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DwmFlush, DwmGetWindowAttribute, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties,
+    DwmFlush, DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DwmRegisterThumbnail,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -70,6 +71,10 @@ use windows::core::{PCWSTR, w};
 
 use crate::log;
 use crate::motion::{self, Event, Grow, Rect};
+
+/// The compositor's frame interval when DWM does not say: 60 Hz, the
+/// longest usual one (a longer guess only puts the grow further ahead).
+const FRAME_GUESS: Duration = Duration::from_micros(16_667);
 
 /// The overlay's window class (the end-to-end driver looks for it).
 pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
@@ -482,6 +487,18 @@ fn run(engine: isize, commands: Receiver<Command>, shared: Arc<Shared>) {
     }
 }
 
+/// What an animation is to show, before it is up.
+enum Plan {
+    /// A grow from `from` to `to`, of a maximize reported at `event_at`.
+    Enter {
+        from: Rect,
+        to: Rect,
+        event_at: Instant,
+    },
+    /// A freeze-frame at `at`.
+    Leave { at: Rect },
+}
+
 /// What an animation is.
 enum Kind {
     /// A grow from `from` to `to`.
@@ -490,6 +507,10 @@ enum Kind {
         from: Rect,
         to: Rect,
         event_at: Instant,
+        /// The compositor's frame interval.
+        frame: Duration,
+        /// When its first rectangle was worked out, since `event_at`.
+        drawn: Duration,
         /// The grow's progress in its first frame.
         start: f64,
         /// When the grow reached `to` (`AT_END` was posted).
@@ -500,6 +521,62 @@ enum Kind {
     },
     /// A freeze-frame at `at`.
     Leave { at: Rect },
+}
+
+impl Kind {
+    /// The animation `plan` asks for, its first rectangle worked out now:
+    /// for an enter, the grow counted from the maximize's event, with the
+    /// compositor's frame interval (see [`motion::Grow`]).
+    fn first(plan: Plan) -> Kind {
+        match plan {
+            Plan::Enter { from, to, event_at } => {
+                let frame = frame_interval();
+                let drawn = event_at.elapsed();
+                let mut grow = Grow::new(drawn, frame);
+                let start = grow.at(drawn);
+                Kind::Enter {
+                    grow,
+                    from,
+                    to,
+                    event_at,
+                    frame,
+                    drawn,
+                    start,
+                    reached: None,
+                    frames: vec![motion::lerp_rect(from, to, start)],
+                }
+            }
+            Plan::Leave { at } => Kind::Leave { at },
+        }
+    }
+
+    /// The rectangle of its first frame.
+    fn first_rect(&self) -> Rect {
+        match self {
+            Kind::Enter { from, frames, .. } => frames.first().copied().unwrap_or(*from),
+            Kind::Leave { at } => *at,
+        }
+    }
+}
+
+/// The compositor's frame interval, as DWM says (its refresh rate), or
+/// [`FRAME_GUESS`].
+fn frame_interval() -> Duration {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query into a struct that outlives it; the window must
+    // be null (Windows 8.1 and later).
+    if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.is_err() {
+        return FRAME_GUESS;
+    }
+    let rate = info.rateRefresh;
+    let (per, seconds) = (rate.uiNumerator, rate.uiDenominator);
+    if per == 0 || seconds == 0 {
+        return FRAME_GUESS;
+    }
+    Duration::from_secs_f64(f64::from(seconds) / f64::from(per))
 }
 
 /// The animation on screen.
@@ -608,31 +685,26 @@ impl Overlay {
                 monitor,
                 event_at,
                 asked,
-            } => {
-                let kind = Kind::Enter {
-                    grow: Grow::new(event_at.elapsed()),
-                    from,
-                    to,
-                    event_at,
-                    start: 0.0,
-                    reached: None,
-                    frames: Vec::new(),
-                };
-                self.begin(seq, source, monitor, asked, kind);
-            }
+            } => self.begin(
+                seq,
+                source,
+                monitor,
+                asked,
+                Plan::Enter { from, to, event_at },
+            ),
             Command::Leave {
                 seq,
                 source,
                 at,
                 monitor,
                 asked,
-            } => self.begin(seq, source, monitor, asked, Kind::Leave { at }),
+            } => self.begin(seq, source, monitor, asked, Plan::Leave { at }),
             Command::Moved { seq } => {
                 if let Some(running) = self.running.as_mut()
                     && running.seq == seq
-                    && let Kind::Enter { grow, .. } = &mut running.kind
+                    && let Kind::Enter { grow, event_at, .. } = &mut running.kind
                 {
-                    grow.moved(running.shown.elapsed());
+                    grow.moved(event_at.elapsed());
                 }
             }
             Command::Switched { seq } => {
@@ -649,46 +721,42 @@ impl Overlay {
         }
     }
 
-    /// Puts animation `seq` up: the overlay over `monitor`, `source`'s
-    /// thumbnail at its first rectangle, shown without activation, and
-    /// waits for the compositor to show it; then `UP` (and `AT_END` if the
-    /// grow starts at its end). A failure leaves nothing up and is
-    /// `FAILED` (logged once). One the engine gave up on meanwhile is
-    /// dropped without a word: the engine has ended it.
-    fn begin(&mut self, seq: u64, source: isize, monitor: Rect, asked: Instant, mut kind: Kind) {
+    /// Puts animation `seq` up as `plan` says: the overlay over `monitor`,
+    /// `source`'s thumbnail at its first rectangle (worked out once the
+    /// overlay is placed and the thumbnail registered, see [`Kind::first`]),
+    /// shown without activation, and waits for the compositor to show it;
+    /// then `UP` (and `AT_END` if the grow starts at its end). A failure
+    /// leaves nothing up and is `FAILED` (logged once). One the engine
+    /// gave up on meanwhile is dropped without a word: the engine has
+    /// ended it.
+    fn begin(&mut self, seq: u64, source: isize, monitor: Rect, asked: Instant, plan: Plan) {
         // One at a time.
         self.cut("the next one came", false);
         if !self.wanted(seq) {
             return;
         }
-        let first = match &mut kind {
-            Kind::Enter {
-                grow,
-                from,
-                to,
-                start,
-                frames,
-                ..
-            } => {
-                *start = grow.at(Duration::ZERO);
-                let rect = motion::lerp_rect(*from, *to, *start);
-                frames.push(rect);
-                rect
+        let made = self
+            .put_up(seq, HWND(source as *mut _), monitor)
+            .and_then(|()| {
+                let kind = Kind::first(plan);
+                self.place(kind.first_rect(), monitor, true)
+                    .map_err(|e| format!("place the thumbnail: {e}"))?;
+                Ok(kind)
+            });
+        let kind = match made {
+            Ok(kind) => kind,
+            Err(why) => {
+                self.hide();
+                if self.wanted(seq) {
+                    log!(
+                        "anim: failed hwnd={source:#x} us={} seq={seq}: {why}; instant",
+                        log::micros()
+                    );
+                    self.tell(FAILED, seq);
+                }
+                return;
             }
-            Kind::Leave { at } => *at,
         };
-        let shown_ok = self.put_up(seq, HWND(source as *mut _), monitor, first);
-        if let Err(why) = shown_ok {
-            self.hide();
-            if self.wanted(seq) {
-                log!(
-                    "anim: failed hwnd={source:#x} us={} seq={seq}: {why}; instant",
-                    log::micros()
-                );
-                self.tell(FAILED, seq);
-            }
-            return;
-        }
         if !self.wanted(seq) {
             // The engine gave up on it meanwhile: never shown.
             self.hide();
@@ -705,10 +773,16 @@ impl Overlay {
         let ended = matches!(&kind, Kind::Enter { grow, .. } if grow.ended());
         let detail = match &kind {
             Kind::Enter {
-                event_at, start, ..
+                event_at,
+                frame,
+                drawn,
+                start,
+                ..
             } => format!(
-                " what=enter since_ms={} start={start:.3}",
-                shown.duration_since(*event_at).as_millis()
+                " what=enter since_ms={} drawn_ms={} frame_us={} start={start:.3}",
+                shown.duration_since(*event_at).as_millis(),
+                drawn.as_millis(),
+                frame.as_micros()
             ),
             Kind::Leave { .. } => " what=leave".to_owned(),
         };
@@ -736,9 +810,9 @@ impl Overlay {
     }
 
     /// The overlay over `monitor` (topmost), `source`'s thumbnail
-    /// registered and placed at `at`, visible: all but showing the
-    /// overlay. Says which step failed.
-    fn put_up(&self, seq: u64, source: HWND, monitor: Rect, at: Rect) -> Result<(), String> {
+    /// registered: all but placing the thumbnail and showing the overlay.
+    /// Says which step failed.
+    fn put_up(&self, seq: u64, source: HWND, monitor: Rect) -> Result<(), String> {
         // SAFETY: calls on the overlay, on its own thread.
         unsafe {
             SetWindowPos(
@@ -755,8 +829,7 @@ impl Overlay {
                 .map_err(|e| format!("register the thumbnail: {e}"))?;
             *lock(&self.shared.thumbnail) = Some(Thumbnail { seq, handle });
         }
-        self.place(at, monitor, true)
-            .map_err(|e| format!("place the thumbnail: {e}"))
+        Ok(())
     }
 
     /// The thumbnail registered now drawn at `at` on the overlay covering
@@ -786,25 +859,26 @@ impl Overlay {
         unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &props) }.map_err(|e| e.to_string())
     }
 
-    /// One frame of the grow: the next rectangle, drawn, and waited for;
-    /// `AT_END` once it is the maximized frame.
+    /// One frame of the grow: the next rectangle (worked out for the
+    /// composition that shows it, see [`motion::Grow`]), drawn, and waited
+    /// for; `AT_END` once it is the maximized frame.
     fn frame(&mut self) {
         let Some(running) = self.running.as_mut() else {
             return;
         };
         let monitor = running.monitor;
-        let run = running.shown.elapsed();
         let Kind::Enter {
             grow,
             from,
             to,
+            event_at,
             frames,
             ..
         } = &mut running.kind
         else {
             return;
         };
-        let rect = motion::lerp_rect(*from, *to, grow.at(run));
+        let rect = motion::lerp_rect(*from, *to, grow.at(event_at.elapsed()));
         let changed = frames.last() != Some(&rect);
         frames.push(rect);
         let ended = grow.ended();

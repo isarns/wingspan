@@ -102,13 +102,17 @@ pub fn ease_inverse(p: f64) -> f64 {
 /// How long Windows' own maximize animation is taken to run, in ms, from
 /// the event that reports the maximize to the window drawn at full size.
 ///
-/// An estimate, for the catch-up only (see [`Grow`]); Task 3 tunes it on a
-/// real PC. Measured so far only in the test VM, which has no GPU: the
-/// native maximize took about 150–200 ms from its first change to full
-/// size (`m4-results.md`, E2), and the native restore ended 175–210 ms
-/// after the click, the event coming 3–30 ms after it (E3). The short end
-/// is taken on purpose: the estimate must never be behind the real thing
-/// (see [`AHEAD`]).
+/// An estimate, for the catch-up only (see [`Grow`]); the owner's
+/// real-PC recording tunes it. Measured so far only in the test VM, which
+/// has no GPU and drops frames: the native maximize took about 150–200 ms
+/// from its first change to full size (`m4-results.md`, E2), and the
+/// native restore ended 175–210 ms after the click, the event coming
+/// 3–30 ms after it (E3). The short end is taken on purpose: a shorter
+/// native time puts the estimate further along, and the estimate must
+/// never be behind the real thing (see [`AHEAD`]). It also has to absorb
+/// the one error of the event's own time that can go behind: Windows
+/// stamps the event on the tick count, whose 15.6 ms steps can make it
+/// look up to one step younger than it is.
 pub const NATIVE_MS: u32 = 150;
 
 /// How far ahead of Windows' own maximize, as estimated by [`native`], the
@@ -117,9 +121,14 @@ pub const NATIVE_MS: u32 = 150;
 /// restored frame to the maximized one, so a thumbnail at least as far
 /// along as the native window covers it, and no double image shows; a
 /// thumbnail too far ahead only makes the start a little quicker. So the
-/// errors all go one way: a short native time ([`NATIVE_MS`]), a native
-/// curve that front-loads its motion (the Mac's own, half-way at a fifth
-/// of its time), and this margin on top. An estimate; Task 3 tunes it.
+/// errors all go one way: the time is counted from the maximize's event
+/// to the moment a frame is on screen (see [`on_screen`]), the native time
+/// is short ([`NATIVE_MS`]), its curve front-loads its motion (the Mac's
+/// own, half-way at a fifth of its time), and this margin comes on top.
+/// A twentieth of the way (8 px per edge for the test VM's 640×420 window
+/// on 1024×720; tens of pixels on a large screen): a rectangle the
+/// estimate puts exactly on the native window still lies a few pixels
+/// outside it. An estimate; the owner's real-PC recording tunes it.
 pub const AHEAD: f64 = 0.05;
 
 /// How far (0 to 1) Windows' own maximize is estimated to be `since` after
@@ -128,24 +137,42 @@ pub fn native(since: Duration) -> f64 {
     ease(since.as_secs_f64() * 1000.0 / f64::from(NATIVE_MS))
 }
 
+/// When a rectangle drawn now is on screen, as time since the maximize's
+/// event: `now` (the time since the event now) plus one compositor frame
+/// `frame`. The compositor shows what is placed now at its next
+/// composition, at most a frame away: the animation thread draws each
+/// rectangle right after a composition (it waits for one between two),
+/// and its first one before the overlay is shown, which the next
+/// composition then shows. A rectangle worked out for this moment is
+/// never on screen later than the moment it was worked out for (unless
+/// the compositor drops frames, as the test VM's does).
+pub fn on_screen(now: Duration, frame: Duration) -> Duration {
+    now + frame
+}
+
 /// The grow of an enter, frame by frame: how far along (0 to 1) the
-/// thumbnail is at each moment, from the restored frame (0) to the
-/// maximized one (1).
+/// thumbnail is in each frame, from the restored frame (0) to the
+/// maximized one (1). Every time is counted from the maximize's event, and
+/// each rectangle is worked out for the moment it will be on screen, a
+/// compositor frame after it is drawn (see [`on_screen`]): so the time
+/// the overlay takes to come up, and the frame each rectangle waits for,
+/// both count.
 ///
-/// It starts where Windows' own maximize is estimated to be when the
-/// overlay comes up, plus [`AHEAD`], and goes on along the Mac's curve
+/// It starts where Windows' own maximize is estimated to be when the first
+/// frame is on screen, plus [`AHEAD`], and goes on along the Mac's curve
 /// from that point: the rest of its [`DURATION_MS`]. Until the window is
 /// on its own desktop (cloaked, see [`Grow::moved`]), it is never behind
 /// the native estimate plus [`AHEAD`]; from then on it follows the Mac's
 /// curve from wherever it is. It never goes back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grow {
-    /// The event's age when the overlay came up.
-    since_up: Duration,
-    /// The curve's time share at `base_run`.
+    /// The compositor's frame interval.
+    frame: Duration,
+    /// The curve's time share at `base`.
     base_t: f64,
-    /// Time since the overlay came up at which `base_t` applies.
-    base_run: Duration,
+    /// The time since the event at which `base_t` applies (on screen):
+    /// the first frame's, then the move's.
+    base: Duration,
     /// The window is on its own desktop.
     moved: bool,
     /// The progress last given out.
@@ -153,14 +180,14 @@ pub struct Grow {
 }
 
 impl Grow {
-    /// The grow of a window whose maximize was reported `since_event` ago,
-    /// as the overlay comes up now.
-    pub fn new(since_event: Duration) -> Grow {
-        let start = Grow::ahead_of_native(since_event);
+    /// The grow whose first rectangle is drawn `now` after the maximize's
+    /// event, the compositor's frames coming `frame` apart.
+    pub fn new(now: Duration, frame: Duration) -> Grow {
+        let first = on_screen(now, frame);
         Grow {
-            since_up: since_event,
-            base_t: ease_inverse(start),
-            base_run: Duration::ZERO,
+            frame,
+            base_t: ease_inverse(Grow::ahead_of_native(first)),
+            base: first,
             moved: false,
             last: 0.0,
         }
@@ -172,14 +199,16 @@ impl Grow {
         (native(since) + AHEAD).min(1.0)
     }
 
-    /// How far along the grow is `run` after the overlay came up (never
-    /// less than it said last; exactly 1 at the end).
-    pub fn at(&mut self, run: Duration) -> f64 {
-        let along = run.saturating_sub(self.base_run).as_secs_f64() * 1000.0;
+    /// How far along the grow is in the rectangle drawn `now` after the
+    /// maximize's event (never less than it said last; exactly 1 at the
+    /// end).
+    pub fn at(&mut self, now: Duration) -> f64 {
+        let since = on_screen(now, self.frame);
+        let along = since.saturating_sub(self.base).as_secs_f64() * 1000.0;
         let t = self.base_t + along / f64::from(DURATION_MS);
         let mut p = if t >= 1.0 { 1.0 } else { ease(t) };
         if !self.moved {
-            p = p.max(Grow::ahead_of_native(self.since_up + run));
+            p = p.max(Grow::ahead_of_native(since));
         }
         if p >= 1.0 - 1e-9 {
             p = 1.0;
@@ -188,16 +217,16 @@ impl Grow {
         self.last
     }
 
-    /// The window is on its own desktop, `run` after the overlay came up:
-    /// from here on the grow follows the Mac's curve from where it is
-    /// then (whether a frame showed it or not). So it never takes longer
-    /// than the curve it started on.
-    pub fn moved(&mut self, run: Duration) {
+    /// The window is on its own desktop, as of the rectangle drawn `now`
+    /// after the maximize's event: from here on the grow follows the Mac's
+    /// curve from where it is then (whether a frame showed it or not). So
+    /// it never takes longer than the curve it started on.
+    pub fn moved(&mut self, now: Duration) {
         if !self.moved {
-            let now = self.at(run);
+            let p = self.at(now);
             self.moved = true;
-            self.base_t = ease_inverse(now);
-            self.base_run = run;
+            self.base_t = ease_inverse(p);
+            self.base = on_screen(now, self.frame);
         }
     }
 
@@ -538,28 +567,35 @@ mod tests {
         assert!((native(half) - 0.5).abs() < 1e-3);
     }
 
-    /// Steps a grow frame by frame (`frame` apart), the window moved at
-    /// `moved_at` (if ever), until it ends or `limit` passes; the
-    /// progress of every frame and when it ended.
+    /// A frame interval for the tests that are not about it: 60 Hz.
+    const F: Duration = Duration::from_micros(16_667);
+
+    /// Steps a grow frame by frame: its first rectangle drawn `first`
+    /// after the maximize's event, every next one `frame` later, the
+    /// window moved as of the rectangle drawn `moved_at` after the first
+    /// (if ever), until it ends or `limit` after the first passes. Returns
+    /// each rectangle's time drawn (since the event) and progress, and
+    /// when (after the first) it ended.
     fn run_grow(
-        since: Duration,
+        first: Duration,
         frame: Duration,
         moved_at: Option<Duration>,
         limit: Duration,
     ) -> (Vec<(Duration, f64)>, Option<Duration>) {
-        let mut grow = Grow::new(since);
+        let mut grow = Grow::new(first, frame);
         let mut frames = Vec::new();
         let mut run = Duration::ZERO;
         let mut moved = false;
         while run <= limit {
+            let now = first + run;
             if let Some(at) = moved_at
                 && !moved
                 && run >= at
             {
-                grow.moved(run);
+                grow.moved(now);
                 moved = true;
             }
-            frames.push((run, grow.at(run)));
+            frames.push((now, grow.at(now)));
             if grow.ended() {
                 return (frames, Some(run));
             }
@@ -569,54 +605,123 @@ mod tests {
     }
 
     #[test]
+    fn on_screen_is_one_frame_after_now() {
+        assert_eq!(
+            on_screen(ms(40), Duration::from_micros(6_944)),
+            Duration::from_micros(46_944)
+        );
+        assert_eq!(on_screen(Duration::ZERO, ms(16)), ms(16));
+    }
+
+    #[test]
     fn grow_starts_ahead_of_the_native_maximize() {
-        for since in [0, 10, 23, 48, 100] {
-            let since = ms(since);
-            let mut grow = Grow::new(since);
-            let first = grow.at(Duration::ZERO);
-            let want = (native(since) + AHEAD).min(1.0);
+        for drawn in [0, 10, 23, 48, 100] {
+            let drawn = ms(drawn);
+            let mut grow = Grow::new(drawn, F);
+            let start = grow.at(drawn);
+            let want = (native(drawn + F) + AHEAD).min(1.0);
             assert!(
-                (first - want).abs() < 1e-6,
-                "{since:?} after the event: starts at {first}, want {want}"
+                (start - want).abs() < 1e-6,
+                "drawn {drawn:?} after the event: starts at {start}, want {want}"
             );
         }
         // Past the native estimate's end it starts (and ends) full size.
-        let mut late = Grow::new(ms(u64::from(NATIVE_MS)));
-        assert_eq!(late.at(Duration::ZERO), 1.0);
-        assert!(late.ended());
+        let late = ms(u64::from(NATIVE_MS));
+        let mut grow = Grow::new(late, F);
+        assert_eq!(grow.at(late), 1.0);
+        assert!(grow.ended());
+    }
+
+    /// Compositor frame intervals from 144 Hz to 60 Hz, in µs.
+    const FRAMES_US: [u64; 6] = [6_944, 8_333, 11_111, 13_889, 15_625, 16_667];
+
+    /// Where in a frame (a share of it) the composition after the first
+    /// rectangle comes: the first one follows no composition.
+    const PHASES: [f64; 4] = [0.01, 0.25, 0.5, 1.0];
+
+    #[test]
+    fn grow_starts_ahead_of_the_native_maximize_whatever_the_put_up() {
+        // The animation thread draws the first rectangle `put_up` after
+        // the maximize's event (the command's way there, placing the
+        // overlay, registering the thumbnail); the next composition shows
+        // it, at most a frame later.
+        for put_up in 0..=100 {
+            for frame in FRAMES_US.map(Duration::from_micros) {
+                let drawn = ms(put_up);
+                let mut grow = Grow::new(drawn, frame);
+                let start = grow.at(drawn);
+                for phase in PHASES {
+                    let shown = drawn + frame.mul_f64(phase);
+                    let native = native(shown);
+                    assert!(
+                        start >= (native + AHEAD).min(1.0) - 1e-9,
+                        "put-up {put_up} ms, frame {frame:?}, shown {shown:?}: starts at {start:.3}, native at {native:.3}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grow_stays_ahead_of_the_native_maximize_in_every_frame() {
+        // After the first rectangle the thread draws each one as a
+        // composition ends; the next composition, a frame later, shows it.
+        // Until the window is moved, every frame is ahead of the native
+        // maximize when it is on screen.
+        for put_up in 0..=100 {
+            for frame in FRAMES_US.map(Duration::from_micros) {
+                for phase in PHASES {
+                    let drawn = ms(put_up);
+                    let mut grow = Grow::new(drawn, frame);
+                    let mut p = grow.at(drawn);
+                    let mut shown = drawn + frame.mul_f64(phase);
+                    while shown < ms(600) {
+                        let native = native(shown);
+                        assert!(
+                            p >= (native + AHEAD).min(1.0) - 1e-9,
+                            "put-up {put_up} ms, frame {frame:?}, phase {phase}: {p:.3} on screen at {shown:?}, native at {native:.3}"
+                        );
+                        p = grow.at(shown);
+                        shown += frame;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn grow_is_never_behind_the_native_maximize_until_moved() {
-        let since = ms(20);
-        let (frames, _) = run_grow(since, ms(4), None, ms(600));
-        for (run, p) in frames {
-            let native = (native(since + run) + AHEAD).min(1.0);
-            assert!(p + 1e-9 >= native, "at {run:?}: {p} behind {native}");
+        let (frames, _) = run_grow(ms(20), ms(4), None, ms(600));
+        for (drawn, p) in frames {
+            let native = (native(drawn + ms(4)) + AHEAD).min(1.0);
+            assert!(
+                p + 1e-9 >= native,
+                "drawn at {drawn:?}: {p} behind {native}"
+            );
         }
     }
 
     #[test]
     fn grow_never_goes_back_and_ends_at_the_maximized_frame() {
-        for since in [0, 20, 60] {
+        for first in [0, 20, 60] {
             for moved_at in [None, Some(0), Some(30), Some(100), Some(300)] {
                 for frame in [1, 16, 33, 120] {
                     let (frames, ended) =
-                        run_grow(ms(since), ms(frame), moved_at.map(ms), ms(2000));
+                        run_grow(ms(first), ms(frame), moved_at.map(ms), ms(2000));
                     let ended = ended.unwrap_or_else(|| {
-                        panic!("since {since} moved {moved_at:?} frame {frame}: never ended")
+                        panic!("first {first} moved {moved_at:?} frame {frame}: never ended")
                     });
                     for pair in frames.windows(2) {
                         assert!(
                             pair[1].1 >= pair[0].1,
-                            "since {since} moved {moved_at:?} frame {frame}: goes back {pair:?}"
+                            "first {first} moved {moved_at:?} frame {frame}: goes back {pair:?}"
                         );
                     }
                     assert_eq!(frames.last().map(|f| f.1), Some(1.0));
                     // Never longer than the Mac's whole grow (plus a frame).
                     assert!(
                         ended <= ms(u64::from(DURATION_MS) + frame),
-                        "since {since} moved {moved_at:?} frame {frame}: ended after {ended:?}"
+                        "first {first} moved {moved_at:?} frame {frame}: ended after {ended:?}"
                     );
                 }
             }
@@ -626,16 +731,16 @@ mod tests {
     #[test]
     fn grow_moved_at_once_runs_the_rest_of_the_macs_curve() {
         // Moved as it comes up: the rest of the curve, from where it starts.
-        let since = ms(10);
-        let mut grow = Grow::new(since);
-        let start = grow.at(Duration::ZERO);
-        grow.moved(Duration::ZERO);
+        let first = ms(10);
+        let mut grow = Grow::new(first, F);
+        let start = grow.at(first);
+        grow.moved(first);
         let t0 = ease_inverse(start);
         let half = Duration::from_secs_f64((1.0 - t0) * f64::from(DURATION_MS) / 2000.0);
         let want = ease(t0 + (1.0 - t0) / 2.0);
-        assert!((grow.at(half) - want).abs() < 1e-3);
+        assert!((grow.at(first + half) - want).abs() < 1e-3);
         let rest = Duration::from_secs_f64((1.0 - t0) * f64::from(DURATION_MS) / 1000.0);
-        assert_eq!(grow.at(rest + ms(1)), 1.0);
+        assert_eq!(grow.at(first + rest + ms(1)), 1.0);
         assert!(grow.ended());
     }
 
@@ -643,7 +748,7 @@ mod tests {
     fn grow_goes_on_from_where_it_is_once_moved() {
         // The native estimate pulled it ahead of the curve; moved, it
         // goes on from there, not back to the curve.
-        let mut grow = Grow::new(ms(5));
+        let mut grow = Grow::new(ms(5), F);
         let before = grow.at(ms(60));
         grow.moved(ms(60));
         let after = grow.at(ms(61));
