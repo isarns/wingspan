@@ -867,8 +867,13 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
         patient(OLD_GONE_WITHIN),
         log_tail(8)
     );
+    // How long the old copy took to end once the new version was ready:
+    // the new version deletes the file as soon as that process is gone.
+    let deleted = lines_starting_with(&format!("update: deleted {}", names.old))
+        .pop()
+        .unwrap_or_default();
     note(format!(
-        "v{version} runs (pid {pid}); {} gone {} ms after that",
+        "v{version} runs (pid {pid}); {} gone {} ms after that; {deleted}",
         names.old,
         gone.elapsed().as_millis()
     ));
@@ -1742,11 +1747,14 @@ pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
         lines_starting_with("hand-over")
     );
     run_value_is(Some(&value))?;
-    let running = running_wingspans()?;
+    // Windows keeps naming the process after the file it was started from
+    // (`wingspan.old.exe`): no process named `wingspan.exe` runs.
+    let others = running_wingspans()?;
     ensure!(
-        running == [app.pid()],
-        "wingspans running: {running:?}, want {}",
-        app.pid()
+        app.is_running() && others.is_empty(),
+        "want only the repaired copy (pid {}) running: it runs {}, wingspan.exe processes {others:?}",
+        app.pid(),
+        app.is_running()
     );
     note(format!(
         "Windows names the running exe {:?}",
