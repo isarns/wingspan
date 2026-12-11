@@ -35,10 +35,12 @@
 //!    [`FAILED_ARG`] (it tells the user, see `update::started`); then this
 //!    copy ends.
 //!
-//! A quit while the worker has an update in hand waits for it (see
-//! `update::puts_off_quit`), and the end of the session undoes a swap
-//! under way first (see [`stop_swap`]): neither cuts the swap or its
-//! roll-back short.
+//! A quit once the swap has begun (its first write in the exe's folder)
+//! waits until wingspan's window has handled what came of it (see
+//! [`close_swaps`], `update::puts_off_quit`); before that only memory holds
+//! the update, and a quit ends the process at once. The end of the session
+//! undoes a swap under way first (see [`stop_swap`]). Neither cuts the swap
+//! or its roll-back short.
 //!
 //! At every start that holds the mutex ([`tidy_at_start`]): a copy that
 //! runs as `wingspan.old.exe` puts itself back as `wingspan.exe` if that is
@@ -290,7 +292,7 @@ mod windows_glue {
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::process::Child;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -320,21 +322,47 @@ mod windows_glue {
     /// is told to.
     const END_WITHIN: Duration = Duration::from_secs(5);
 
-    /// The files of the swap are being changed or put back, from the first
-    /// rename until [`install`] returns (see [`stop_swap`]).
+    /// Whether a swap may begin, has begun, or may never begin (see
+    /// [`SWAP`]).
+    const FREE: u8 = 0;
+    const BEGUN: u8 = 1;
+    const CLOSED: u8 = 2;
+
+    /// The swap: [`FREE`] (none under way; one may begin), [`BEGUN`] (from
+    /// the first write in the exe's folder until wingspan's window has
+    /// handled what came of it: see [`swap_handled`]), or [`CLOSED`]
+    /// (wingspan quits, or the session ends: none begins any more). Until
+    /// the swap begins, only memory holds the update, and a quit may end
+    /// the process at once (see [`close_swaps`]).
+    static SWAP: AtomicU8 = AtomicU8::new(FREE);
+
+    /// The swap's files are being changed or put back: from the moment it
+    /// begins until [`install`] returns (see [`stop_swap`]).
     static SWAPPING: AtomicBool = AtomicBool::new(false);
 
     /// The session ends: a swap under way is undone at once (see
     /// [`stop_swap`]).
     static STOP: AtomicBool = AtomicBool::new(false);
 
-    /// Marks the swap under way while it lives.
+    /// Marks the swap's files as being changed while it lives (see
+    /// [`SWAPPING`]).
     struct Swapping;
 
     impl Swapping {
-        fn begin() -> Swapping {
+        /// The swap begins, unless wingspan quits (see [`close_swaps`]).
+        fn begin() -> Option<Swapping> {
+            // Set first, so that whoever finds the swap begun (see
+            // `stop_swap`) also finds its files being changed.
             SWAPPING.store(true, Ordering::SeqCst);
-            Swapping
+            if SWAP
+                .compare_exchange(FREE, BEGUN, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                Some(Swapping)
+            } else {
+                SWAPPING.store(false, Ordering::SeqCst);
+                None
+            }
         }
     }
 
@@ -344,13 +372,32 @@ mod windows_glue {
         }
     }
 
+    /// wingspan quits: true if no swap has begun (and none ever will: the
+    /// process may end now, taking the worker with it, whatever it is
+    /// downloading or checking); false if one has begun, and the quit must
+    /// wait until wingspan's window has handled what came of it (see
+    /// [`swap_handled`]).
+    pub fn close_swaps() -> bool {
+        matches!(
+            SWAP.compare_exchange(FREE, CLOSED, Ordering::SeqCst, Ordering::SeqCst),
+            Ok(_) | Err(CLOSED)
+        )
+    }
+
+    /// wingspan's window has handled what came of the swap (the new
+    /// version runs, or the version before is back, or is to be started
+    /// again): a quit need not wait for it any more.
+    pub fn swap_handled() {
+        let _ = SWAP.compare_exchange(BEGUN, FREE, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
     /// The session ends (`WM_ENDSESSION`): if a swap is under way, it is
     /// told to stop (the new version is ended and the version before put
     /// back in its place), and this waits up to `limit` for that. A swap
     /// not yet begun never begins.
     pub fn stop_swap(limit: Duration) {
         STOP.store(true, Ordering::SeqCst);
-        if !SWAPPING.load(Ordering::SeqCst) {
+        if close_swaps() || !SWAPPING.load(Ordering::SeqCst) {
             return;
         }
         log!("update: the session ends during the swap; it is undone first");
@@ -518,15 +565,14 @@ mod windows_glue {
         if old.exists() && retrying(|| fs::remove_file(&old)).is_err() {
             return Err(Refusal::Unfinished);
         }
+        // From its first write on, a quit waits for the swap (see
+        // `close_swaps`), and the end of the session undoes it (see
+        // `stop_swap`); once either has come, it never begins.
+        let Some(_swapping) = Swapping::begin() else {
+            return Err(Refusal::NotPlaced("wingspan quits".to_owned()));
+        };
         log!("update: writing v{version} to {}", new.display());
         write_checked(&new, verified_exe)?;
-        // From the first rename on, the end of the session undoes the swap
-        // (see `stop_swap`); after it has begun, none begins.
-        let _swapping = Swapping::begin();
-        if STOP.load(Ordering::SeqCst) {
-            let _ = fs::remove_file(&new);
-            return Err(Refusal::NotPlaced("the session ends".to_owned()));
-        }
         if let Err(e) = retrying(|| rename(&exe, &old, false)) {
             let _ = fs::remove_file(&new);
             return Err(not_placed(&e, &format!("{exe_name} to {}", names.old)));
