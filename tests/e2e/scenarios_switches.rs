@@ -583,7 +583,7 @@ pub fn late_reorder_leaves_placed_desktops_alone(ctx: &Ctx) -> Result<(), String
 }
 
 /// The log's lines for changes of the current desktop that wingspan did
-/// not make (see `wingspan::desktops::watch_changes`), oldest first.
+/// not make (see `wingspan::desktops::look_at_screen`), oldest first.
 fn unasked_changes() -> Vec<String> {
     log_lines()
         .into_iter()
@@ -591,36 +591,49 @@ fn unasked_changes() -> Vec<String> {
         .collect()
 }
 
+/// For a while after an enter (`wingspan::switches::WATCH_AFTER_ENTER`),
 /// wingspan logs each change of the current desktop it did not make (by
 /// Windows, or by the user): one `desktop changed to=<desktop> … from=
 /// <desktop> …: not by wingspan` line (see
-/// `wingspan::desktops::watch_changes`). A window is entered and restored
-/// first: wingspan's own two switches (to the window's own desktop, back
-/// home) have no such line. Then the driver switches to a desktop of its
-/// own and back home, as a user would with Ctrl+Win+arrow: two lines, to
-/// that desktop from home and to home from it, in that order, and no
-/// other.
+/// `wingspan::desktops::look_at_screen`). A window is maximized; the moment
+/// its enter is over (its line logged, and its animation over if it had
+/// one: wingspan's own switch, which has no such line), the driver
+/// switches home and back to the window's own desktop, as a user would
+/// with Ctrl+Win+arrow, well within that while: two lines, to home from
+/// the own desktop and back, in that order. The restore's switch home,
+/// wingspan's own again, adds none.
 pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e unasked switch");
+    let id = log_id(&w);
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
-    let ours = unasked_changes();
-    ensure!(
-        ours.is_empty(),
-        "wingspan's own switches were logged as not its own: {ours:?}"
-    );
-
-    let other = winvd::create_desktop()
-        .and_then(|d| d.get_id())
-        .map_err(|e| format!("create a desktop: {e:?}"))?;
-    go_to(other);
+    let own = wait_for(TIMEOUT, || {
+        let enters = logged("enter", &id);
+        let line = enters
+            .last()
+            .filter(|l| !l.starts_with("enter failed"))
+            .ok_or_else(|| format!("no enter line: {enters:?}"))?;
+        let own = desktops()
+            .into_iter()
+            .find(|d| line.contains(&format!("own={d:?}")))
+            .ok_or_else(|| format!("its own desktop is gone: {line}"))?;
+        ensure!(current() == own, "its own desktop is not on screen");
+        // An animated enter is over once its overlay is (`anim: over`):
+        // wingspan looks only between actions.
+        let lines = log_lines();
+        let count = |verb: &str| {
+            let start = format!("anim: {verb} {id} ");
+            lines.iter().filter(|l| l.starts_with(&start)).count()
+        };
+        ensure!(count("asked") == count("over"), "its animation is not over");
+        Ok(own)
+    })?;
+    let since_enter = Instant::now();
     go_to(s.home);
-    winvd::remove_desktop(other, s.home).map_err(|e| format!("remove the desktop: {e:?}"))?;
-    let want = [(other, s.home), (s.home, other)];
+    go_to(own);
+    let switched_ms = since_enter.elapsed().as_millis();
+    let want = [(s.home, own), (own, s.home)];
     let is_one = |line: &str, (to, from): (GUID, GUID)| {
         line.starts_with(&format!("desktop changed to={to:?} "))
             && field(line, "from") == Some(format!("{from:?}").as_str())
@@ -630,12 +643,14 @@ pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
         let lines = unasked_changes();
         ensure!(
             lines.len() >= want.len(),
-            "{} `desktop changed` lines, want {}: {lines:?}",
+            "{} `desktop changed` lines, want {} (the driver's switches took {switched_ms} ms from the enter line): {lines:?}",
             lines.len(),
             want.len()
         );
         Ok(())
     })?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
     holds(OBSERVE, || {
         let lines = unasked_changes();
         ensure!(
@@ -644,12 +659,14 @@ pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
                     .iter()
                     .zip(want)
                     .all(|(line, change)| is_one(line, change)),
-            "want a `desktop changed` line to {:08X} from home, then one to home from it, and no other: {lines:?}",
-            other.data1
+            "want a `desktop changed` line to home from the own desktop, then one back, and no other: {lines:?}"
         );
         Ok(())
     })?;
-    note(unasked_changes().join("; "));
+    note(format!(
+        "the driver's two switches within {switched_ms} ms of the enter line; {}",
+        unasked_changes().join("; ")
+    ));
     finish(&s)
 }
 
