@@ -365,9 +365,10 @@ pub fn watch_after_enter() {
 /// after_enter_ms=<ms> us=<µs>: not by wingspan`, the place counted from 1
 /// (a desktop with no name shows as "Desktop <place>"). Its time is when
 /// wingspan looked: called at moments it handles anyway (a window's
-/// events, the late reorder, the look), so it comes soon after the change,
-/// not at it. A read that fails is ignored. No thread of its own; on the
-/// engine thread.
+/// events, which every switch brings, the late reorder, and the look,
+/// which runs only while Explorer is away), so it comes soon after the
+/// change, not at it. A read that fails is ignored. No thread of its own;
+/// on the engine thread.
 pub fn look_at_screen() {
     let Some(after) = ON_SCREEN.with_borrow_mut(|seen| seen.look(Instant::now())) else {
         return;
