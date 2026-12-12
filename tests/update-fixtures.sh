@@ -13,6 +13,9 @@
 #   newer.exe                 the same build at version 9.9.9
 #   older.exe                 the same build at version 0.0.0
 #   newest.exe                the same build at version 10.0.0
+#   rc.exe                    the same build at version 0.1.0-rc.1, a release
+#                             candidate newer than wingspan.exe (start at
+#                             login's hand-over compares the two)
 #   broken.exe                tests/fixtures/broken-updates, exits-at-handover:
 #                             ends at once when started with --handover (a
 #                             new version that cannot start)
@@ -125,6 +128,7 @@ build 0.0.1 wingspan.exe
 build 9.9.9 newer.exe
 build 0.0.0 older.exe
 build 10.0.0 newest.exe
+build 0.1.0-rc.1 rc.exe
 # Arrays in cargo's configuration add up, and the linker takes the last
 # /DEPENDENTLOADFLAG it is given: this one undoes .cargo/config.toml's.
 build 0.0.1 nodllflag.exe "$build_dir/no-dll-flag" \
@@ -152,7 +156,7 @@ sign test "$out/slow-broken.exe" "$out/slow-broken.exe.minisig" "$(comment 9.9.9
 
 # The wingspan builds must say what they are (a build that ignored the
 # feature or the version would make every scenario meaningless).
-for exe in wingspan.exe newer.exe older.exe newest.exe nodllflag.exe; do
+for exe in wingspan.exe newer.exe older.exe newest.exe rc.exe nodllflag.exe; do
     grep -q -a -F 'TEST BUILD: trusts a test key' "$out/$exe" \
         || { echo "$exe does not announce itself as a test build" >&2; exit 1; }
     grep -q -a -F "$test_key" "$out/$exe" \
