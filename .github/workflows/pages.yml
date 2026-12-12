@@ -61,14 +61,58 @@ jobs:
           java -jar vnu.jar --version
 
       # --Werror: a warning fails the step as an error does.
+      #
+      # vnu checks the page against its own Content-Security-Policy, and
+      # 'self' needs a real origin: a page read from disk (a file: URL) has
+      # none, so its stylesheet and images would all count as blocked. So
+      # the HTML is checked over HTTP, from a server on 127.0.0.1 that lives
+      # only as long as this step. vnu fetches from 127.0.0.1 only when told
+      # it may (nu.validator.servlet.allow-forbidden-hosts). The CSS and SVG
+      # have no policy of their own and are checked as files. Both checks
+      # run, so one run reports every problem.
       - name: Check the HTML, CSS and SVG
         run: |
-          mapfile -t files < <(find site -type f \( -name '*.html' -o -name '*.css' -o -name '*.svg' \) | sort)
-          (( ${#files[@]} > 0 )) || { echo "::error::no HTML, CSS or SVG files in site/"; exit 1; }
-          printf '%s\n' "${files[@]}"
-          java -jar "$RUNNER_TEMP/vnu.jar" --Werror --also-check-css --also-check-svg "${files[@]}"
+          port=8000
+          base="http://127.0.0.1:$port"
+          mapfile -t pages < <(cd site && find . -type f -name '*.html' | sed 's|^\./||' | sort)
+          mapfile -t assets < <(find site -type f \( -name '*.css' -o -name '*.svg' \) | sort)
+          (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in site/"; exit 1; }
+          urls=()
+          for page in "${pages[@]}"; do
+            urls+=("$base/$page")
+          done
 
+          # Ready once it serves the first page exactly as it is in site/.
+          python3 -m http.server --bind 127.0.0.1 --directory site "$port" > "$RUNNER_TEMP/http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2> /dev/null || true' EXIT
+          serves_site() { curl -fs --max-time 2 "$base/${pages[0]}" | cmp -s - "site/${pages[0]}"; }
+          for _ in {1..50}; do
+            serves_site && break
+            sleep 0.2
+          done
+          if ! serves_site; then
+            echo "::error::could not serve site/ on $base for the HTML check"
+            cat "$RUNNER_TEMP/http.log"
+            exit 1
+          fi
+
+          status=0
+          printf '%s\n' "${urls[@]}"
+          java -Dnu.validator.servlet.allow-forbidden-hosts=true -jar "$RUNNER_TEMP/vnu.jar" \
+            --Werror "${urls[@]}" || status=1
+          if (( ${#assets[@]} > 0 )); then
+            printf '%s\n' "${assets[@]}"
+            java -jar "$RUNNER_TEMP/vnu.jar" --Werror --also-check-css --also-check-svg "${assets[@]}" || status=1
+          fi
+          exit "$status"
+
+      # This step and the ones after it run even when a check above failed,
+      # so one run reports every problem; only the upload needs them all to
+      # pass.
       - name: Install lychee
+        id: lychee
+        if: ${{ !cancelled() }}
         run: |
           cd "$RUNNER_TEMP"
           curl --proto '=https' --tlsv1.2 -fsSL -o lychee.tar.gz \
@@ -82,6 +126,7 @@ jobs:
       # private). Every link to a file of the page, and every #fragment, must
       # resolve.
       - name: Check the links within the page
+        if: ${{ !cancelled() && steps.lychee.outcome == 'success' }}
         run: |
           mapfile -t pages < <(find site -type f -name '*.html' | sort)
           (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in site/"; exit 1; }
@@ -91,6 +136,7 @@ jobs:
       # a reader downloads (with reduced motion they get the still picture
       # instead of the recording, never both).
       - name: Check the page weight
+        if: ${{ !cancelled() }}
         run: |
           file_limit=5000000
           page_limit=8000000
