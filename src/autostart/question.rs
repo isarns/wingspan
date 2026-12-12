@@ -1,13 +1,7 @@
-//! The first-run question (PRD section 6): asked once, on the first run,
-//! with a plain yes/no, on a thread of its own. A yes turns start at login
-//! on in the background (see `change`) and then quits to hand over to the
-//! installed copy; a no turns it off if a `Run` value is there. Either way
-//! the settings file is written at once, so the question never comes again.
+//! The first-run question (PRD section 6), on its own thread; the answer is saved at once, so it is asked once.
 
-/// The first-run question's title.
 pub const QUESTION_TITLE: &str = "wingspan";
 
-/// The first-run question.
 pub const QUESTION: &str =
     "Start wingspan when you sign in?\nYou can change this later from the tray icon.";
 
@@ -29,9 +23,7 @@ mod windows_glue {
     use super::{QUESTION, QUESTION_TITLE};
     use crate::{log, settings};
 
-    /// The first-run question's answer, posted to wingspan's window by the
-    /// thread that asks it: `wParam` 1 for yes, 0 for no (see
-    /// `autostart::handle`).
+    /// The first-run answer, posted by the asking thread: `wParam` 1 for yes, 0 for no.
     pub const WM_FIRST_RUN: u32 = WM_APP + 2;
 
     thread_local! {
@@ -39,19 +31,7 @@ mod windows_glue {
         static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// The first-run question, once wingspan is ready, if there is no
-    /// settings file (the first run): `Start wingspan when you sign in?`,
-    /// yes or no, in a plain message box titled `wingspan`.
-    ///
-    /// It is asked on a thread of its own: the message box's modal loop
-    /// then pumps only that thread's messages, so wingspan's thread keeps
-    /// running its own loop (the window events, the timers, the tray),
-    /// and no handler of wingspan's window ever runs inside another. The
-    /// thread touches none of wingspan's state: it posts the answer to
-    /// `window` ([`WM_FIRST_RUN`], see `autostart::handle`). If wingspan
-    /// quits first, the process ends with the question still open: no
-    /// answer, no settings file, and the question comes again at the next
-    /// start.
+    /// On its own thread, so the message box's modal loop never runs wingspan's handlers inside another.
     pub fn ask_if_first_run(window: HWND) {
         if settings::path().exists() {
             return;
@@ -61,8 +41,7 @@ mod windows_glue {
         let asked = std::thread::Builder::new()
             .name("first-run".to_owned())
             .spawn(move || {
-                // SAFETY: plain calls; the strings outlive them. A message
-                // box with no owner, on this thread.
+                // SAFETY: plain calls; the strings outlive them; an ownerless message box on this thread.
                 let answer = unsafe {
                     MessageBoxW(
                         HWND::default(),
@@ -79,8 +58,7 @@ mod windows_glue {
                     return;
                 }
                 let yes = usize::from(answer == IDYES);
-                // SAFETY: posting to wingspan's window; no pointers. Fails
-                // harmlessly if the window is gone.
+                // SAFETY: posting to wingspan's window; no pointers; fails harmlessly if the window is gone.
                 let _ = unsafe {
                     PostMessageW(
                         HWND(target as *mut _),
@@ -95,21 +73,13 @@ mod windows_glue {
         }
     }
 
-    /// The answer ([`WM_FIRST_RUN`], `yes` or no): start at login is turned
-    /// on (yes) or, if a `Run` value is there, off (no), in the background,
-    /// and the settings file is written at once with what the user chose,
-    /// so the question never comes again. Once a yes is done (see
-    /// `change`), the file follows the registry (if turning it on failed),
-    /// and wingspan quits to hand over to the installed copy (see
-    /// [`quit_to_hand_over`]).
+    /// Turns start at login on (yes) or off if a `Run` value is there (no), and writes the file at once.
     pub(in crate::autostart) fn on_answer(yes: bool) {
         log!(
             "first run: start at login? {}",
             if yes { "yes" } else { "no" }
         );
-        // The answer's own change first: if writing the file takes a hand
-        // edit with it (see `settings::change`), the `Run` value is already
-        // on its way to what the file will say.
+        // The answer's own change first: if writing the file takes a hand edit with it, `Run` is already moving.
         if yes {
             change::in_background(true, Request::FirstRunYes);
         } else if registered().is_some() {
@@ -118,13 +88,7 @@ mod windows_glue {
         settings::change(|s| s.start_at_login = yes);
     }
 
-    /// After a yes to the first-run question: if start at login is `on` and
-    /// this is not the installed copy, wingspan quits as `Quit` does (rule
-    /// 8), and once its message loop has ended, `main` hands over (see
-    /// [`hands_over_at_quit`], `autostart::hand_over`). Nothing else is done
-    /// here: reading the installed copy's version and starting it happen
-    /// then, off the event engine, and the new copy starts only once this
-    /// one has stopped working, so it never has to wait for it.
+    /// Quits as `Quit` does (rule 8); `main` hands over after the message loop, off the event engine.
     pub(in crate::autostart) fn quit_to_hand_over(window: HWND, on: bool) {
         let installed = installed_path();
         let Ok(current) = super::super::current_exe() else {
@@ -146,9 +110,7 @@ mod windows_glue {
         }
     }
 
-    /// Whether wingspan quit to hand over to the installed copy (see
-    /// [`quit_to_hand_over`]): then `main`, once the message loop has ended,
-    /// calls `autostart::hand_over`.
+    /// Then `main`, once the message loop has ended, calls `autostart::hand_over`.
     pub fn hands_over_at_quit() -> bool {
         HAND_OVER_AT_QUIT.get()
     }
