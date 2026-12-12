@@ -12,9 +12,9 @@ pub struct Facts {
     pub tracked: bool,
     /// The window was destroyed or hidden.
     pub gone: bool,
-    /// Tracked, but its own desktop is gone or it is off it; when `gone`, only if the desktop is gone.
+    /// Tracked, but its desktop is gone or it left it; when `gone`, only if the desktop is gone.
     pub displaced: bool,
-    /// Last known maximized state (see [`was_maximized_after`]), so a re-shown window is no maximize by hand.
+    /// Last maximized state ([`was_maximized_after`]), so a re-shown window is no maximize by hand.
     pub was_maximized: bool,
     pub maximized: bool,
     pub minimized: bool,
@@ -27,14 +27,14 @@ pub struct Facts {
 pub enum Action {
     /// Rule 1 (Maximize): give the window its own desktop, go there, start tracking.
     Enter,
-    /// Rules 2 and 3: go home (after a close, only if on its desktop), remove its desktop, stop tracking.
+    /// Rules 2 and 3: go home (after a close, only if on its desktop), remove its desktop, untrack.
     Leave,
-    /// Rule 6 (Reality disagrees): its own desktop is gone or it was moved off it; just stop tracking.
+    /// Rule 6 (Reality disagrees): its desktop is gone or it was moved off it; just stop tracking.
     Forget,
     Nothing,
 }
 
-/// First match wins; pausing or excluding stops only rule 1, tracked windows still follow rules 2 to 6.
+/// First match wins; pausing or excluding stops only rule 1: tracked windows still follow 2 to 6.
 pub fn decide(facts: Facts) -> Action {
     let Facts {
         enabled,
@@ -103,20 +103,20 @@ pub struct Bounds {
     pub bottom: i32,
 }
 
-/// Full monitor rect and no `WS_CAPTION`: a window just filling a taskbar-less monitor keeps its caption.
+/// Full monitor rect, no `WS_CAPTION`: a window merely filling a taskbar-less monitor keeps one.
 pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool {
     window == monitor && !has_caption
 }
 
-/// A maximize this soon after first sight is the app restoring its state ("By hand only"): recorded only.
+/// A maximize this soon after first sight is the app restoring state ("By hand only"): recorded.
 pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 
-/// Measured between event times (see [`ticks_ago`]), not handling times: events wait while an animation runs.
+/// Measured between event times ([`ticks_ago`]), not handling times: events wait while animating.
 pub fn opening(since_first_seen: Duration) -> bool {
     since_first_seen < OPEN_GRACE
 }
 
-/// Time since first sight if still opening at `happened`; an event stamped a tick early counts as at it.
+/// Time since first sight if still opening at `happened`; a stamp a tick early counts as at it.
 pub fn opening_at(first_seen: Instant, happened: Instant) -> Option<Duration> {
     let since = happened.saturating_duration_since(first_seen);
     opening(since).then_some(since)
@@ -138,7 +138,7 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
-/// Moves (applied in turn, as `move_desktop` takes them) putting each own desktop right of its home.
+/// Moves (applied in turn, as `move_desktop` takes them) putting each own desktop right of home.
 pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<(T, u32)> {
     let mut live: Vec<(T, T)> = Vec::new();
     for &(home, own) in pairs {
@@ -149,7 +149,7 @@ pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<
     }
     let is_own = |d: T| live.iter().any(|&(_, own)| own == d);
 
-    // Other desktops as they are, then each own desktop right of its home in entry order (newest nearest).
+    // Other desktops stay; each own desktop goes right of its home in entry order, newest nearest.
     let mut want: Vec<T> = order.iter().copied().filter(|&d| !is_own(d)).collect();
     for &(home, own) in &live {
         let at = want
@@ -186,7 +186,7 @@ pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<
     moves
 }
 
-/// Ends every desktop name wingspan gives, so a later start finds leftovers (rule 7); invisible in Task View.
+/// Ends each desktop name wingspan gives, for rule 7's sweep; invisible in Task View.
 pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
 
 pub fn own_desktop_name(app: &str) -> String {
@@ -197,7 +197,7 @@ pub fn is_own_desktop_name(name: &str) -> bool {
     name.ends_with(MARKER)
 }
 
-/// Rule 7, one step: the first marked desktop and the neighbour that takes its windows (left, else right).
+/// Rule 7 step: the first marked desktop and the neighbour taking its windows (left, else right).
 pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
     if desktops.len() < 2 {
         return None;
@@ -251,7 +251,7 @@ impl Above {
     }
 }
 
-/// Such windows are left alone as if excluded (PRD section 13); an unreadable own level counts as [`MEDIUM`].
+/// Left alone as if excluded (PRD section 13); an unreadable own level counts as [`MEDIUM`].
 pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
     match other {
         None => Some(Above::Denied),
@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn was_maximized_is_kept_or_set_while_fullscreen() {
-        // Goes fullscreen without staying maximized (a browser after F11): still the maximized window it was.
+        // Fullscreen, no longer maximized (a browser after F11): still the maximized window it was.
         assert!(was_maximized_after(true, false, false, true));
         assert!(!was_maximized_after(false, false, false, true));
         assert!(was_maximized_after(false, true, false, true));
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn more_than_the_monitor_is_not_fullscreen() {
-        // Captionless and maximized with a sizing frame, taskbar hidden: past the edges, so maximized.
+        // Captionless, maximized with a sizing frame, taskbar hidden: past the edges, so maximized.
         let frame = Bounds {
             left: -8,
             top: -8,
@@ -626,7 +626,7 @@ mod tests {
             (["h", "x", "a"], ["h", "b", "x", "a"]),
             (["a", "h", "x"], ["a", "h", "b", "x"]),
         ] {
-            // 3. B is maximized from h; Windows puts its desktop at the end, and B's pass is handed B only.
+            // 3. B maximized from h: its desktop goes at the end, and B's pass is handed B only.
             let mut order = by_user.to_vec();
             order.push("b");
             let moves = reorder_moves(&order, &[("h", "b")]);

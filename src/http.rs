@@ -34,7 +34,7 @@ fn is_redirect(status: u32) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// On its own thread: WinHTTP's timeouts bound each step, not the call, and no other thread can stop it.
+/// Own thread: WinHTTP's timeouts bound each step, not the call, and no other thread can stop it.
 fn within<T: Send + 'static>(call: impl FnOnce(Instant) -> T + Send + 'static) -> Option<T> {
     let deadline = Instant::now() + TOTAL_TIMEOUT;
     let (sent, received) = mpsc::channel();
@@ -66,7 +66,7 @@ fn location_of(url: &Url, deadline: Instant) -> Result<Option<String>, String> {
     }
 }
 
-/// Each redirect is checked against `update::redirect_allowed`; a body too large or cut short is refused.
+/// Redirects pass `update::redirect_allowed`; a body too large or cut short is refused.
 pub fn download(url: &str, max_bytes: usize) -> Result<Vec<u8>, Refusal> {
     let first = Url::parse(url)
         .ok_or_else(|| Refusal::Network(format!("not an address wingspan fetches: {url:?}")))?;
@@ -140,7 +140,7 @@ fn left_ms(deadline: Instant) -> Result<u32, String> {
     Ok(u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1))
 }
 
-/// Status and headers arrived, body still to read; fields drop in order: request, connection, session.
+/// Status and headers in, body still to read; fields drop in order: request, connection, session.
 struct Response {
     request: Handle,
     _connection: Handle,
@@ -156,7 +156,7 @@ impl Response {
         let connect =
             i32::try_from(left.min(CONNECT_TIMEOUT.as_millis() as u32)).unwrap_or(i32::MAX);
         let send = i32::try_from(left).unwrap_or(i32::MAX);
-        // SAFETY: plain calls on handles made here, which outlive them; every buffer outlives its call.
+        // SAFETY: plain calls on handles made here, which outlive them, as buffers outlive calls.
         unsafe {
             let session = Handle::made(
                 WinHttpOpen(

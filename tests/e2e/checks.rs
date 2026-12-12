@@ -21,7 +21,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::windows::*;
 
-/// The x64 exes run emulated on the ARM64 VM: a new exe's first start, and its first window, are slow.
+/// The x64 exes run emulated on the ARM64 VM: a new exe's first start and first window are slow.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The late reorder runs a second after the enter.
 pub const REORDER_WAIT: Duration = Duration::from_secs(3);
@@ -54,12 +54,12 @@ pub fn set_patience(factor: u32) {
     PATIENCE.store(factor.max(1), Ordering::Relaxed);
 }
 
-/// Every wait for an outcome goes through here; hold periods and timing windows do not: they are what is checked.
+/// Every outcome wait goes through here; hold periods and timing windows do not (they are checked).
 pub fn patient(timeout: Duration) -> Duration {
     timeout.saturating_mul(PATIENCE.load(Ordering::Relaxed))
 }
 
-/// The last look starts after the deadline, so a driver stalled mid-look never fails a condition that held.
+/// The last look starts after the deadline: a driver stalled mid-look never fails what held.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + patient(timeout);
     loop {
@@ -74,7 +74,7 @@ pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// The error is `check`'s last complaint; as in [`wait_until`], the last look starts after the deadline.
+/// The error is `check`'s last complaint; the last look starts after the deadline.
 pub fn wait_for<T>(
     timeout: Duration,
     mut check: impl FnMut() -> Result<T, String>,
@@ -130,7 +130,7 @@ pub fn log_lines() -> Vec<String> {
         .collect()
 }
 
-/// Returns how long the quiet took to come; an error if lines keep coming past [`LOG_QUIET_TIMEOUT`].
+/// How long the quiet took to come; an error if lines still come after [`LOG_QUIET_TIMEOUT`].
 pub fn log_goes_quiet() -> Result<Duration, String> {
     let started = Instant::now();
     let mut lines = log_lines().len();
@@ -250,7 +250,7 @@ pub fn reset() -> Leftovers {
             panic!("reset: the Start menu does not close");
         }
     }
-    // A hand-over's copy no scenario followed may still wait for its turn with no window (only if a wingspan).
+    // A hand-over's copy no scenario followed may still wait with no window (if it is a wingspan).
     let mut stray = false;
     for pid in handed_over_pids() {
         if process_alive(pid) && exe_name(pid).eq_ignore_ascii_case("wingspan.exe") {
@@ -337,7 +337,7 @@ impl ForegroundLog {
             .clear();
         let (sent, received) = mpsc::channel();
         let pump = thread::spawn(move || {
-            // SAFETY: `on_foreground` matches WINEVENTPROC; this thread pumps messages until told to quit.
+            // SAFETY: `on_foreground` is a WINEVENTPROC; this thread pumps messages until told.
             let hook = unsafe {
                 SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
@@ -408,7 +408,7 @@ pub fn logged(verb: &str, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// `None` if the window was in front without asking; an error for anything that is not a valid focus note.
+/// `None` if the window was in front without asking; an error for any invalid focus note.
 pub fn focus_requests(line: &str) -> Result<Option<Vec<u64>>, String> {
     ensure!(
         (line.starts_with("enter ") && !line.starts_with("enter failed"))
@@ -466,7 +466,7 @@ impl Start {
 /// Tries for a set-up that rests on the guest's timing (see [`set_up_tries`]).
 pub const SET_UP_TRIES: u32 = 3;
 
-/// `Ok(Err(why))`: the guest was too slow for the set-up (retried; says nothing of wingspan); `Err` fails.
+/// `Ok(Err(why))`: the guest was too slow (retried; says nothing of wingspan); `Err` fails.
 pub fn set_up_tries<T>(
     s: &Start,
     attempt: impl FnMut() -> Result<Result<T, String>, String>,
@@ -508,7 +508,7 @@ pub fn own_desktop_place(before: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
     want
 }
 
-/// A new desktop named after the app, on screen, holding `w` maximized and focused, then right of home.
+/// A new app-named desktop on screen with `w` maximized and focused, then placed right of home.
 pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, String> {
     let name = own_desktop_name(w.app());
     let own = wait_for(TIMEOUT, || {
@@ -573,7 +573,7 @@ fn keeps_focus(w: &TestWindow) -> Result<(), String> {
     })
 }
 
-/// Restored on `home`, home on screen, `w` focused, the desktops exactly `want`, and `w` at `rect` if given.
+/// Restored on `home`, home on screen, `w` focused, desktops exactly `want`, at `rect` if given.
 pub fn back_home(
     w: &TestWindow,
     home: GUID,

@@ -19,7 +19,7 @@ use crate::windows::*;
 /// The file name the exclusion scenarios give a copy of the driver.
 const EXCLUDED_EXE: &str = "Excluded App.EXE";
 
-/// For [`OBSERVE`]: desktops as at the start, `w` on home, no enter line beyond the `enters_before` it had.
+/// For [`OBSERVE`]: desktops as at the start, `w` on home, no enter beyond `enters_before`.
 pub fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
     left_alone_for(OBSERVE, s, w, enters_before)
 }
@@ -168,7 +168,7 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A stalling guest can stretch the 30 ms restore past [`RESTORE_SETTLE`]: then a new window tries again.
+/// A stalling guest can stretch the 30 ms restore past [`RESTORE_SETTLE`]: then a new window.
 pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -300,7 +300,7 @@ pub fn own_deleted_forgets(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 6: Windows cloaks the moved window, so wingspan forgets it at once; the abandoned desktop stays marked.
+/// Rule 6: Windows cloaks the moved window, so it is forgotten at once; the desktop stays marked.
 pub fn moved_off_own_forgets(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -425,10 +425,10 @@ pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The driver finds a new window after wingspan does, so it must maximize this much before the grace ends.
+/// The driver finds a new window after wingspan does: maximize this much before the grace ends.
 pub const GRACE_MARGIN: Duration = Duration::from_millis(200);
 
-/// A helper not maximized in time is a set-up miss (a stalled guest), unless wingspan entered it (an error).
+/// A helper not maximized in time is a set-up miss, unless wingspan entered it (an error).
 fn not_maximized(w: &TestWindow) -> Result<String, String> {
     let (held, visible, said) = (foreground_text(), w.is_visible(), w.maximized_after());
     let enters = logged("enter", &log_id(w));
@@ -446,7 +446,7 @@ fn not_maximized(w: &TestWindow) -> Result<String, String> {
     ))
 }
 
-/// The helper measures its own maximize time; a guest stalling past the grace misses the set-up and retries.
+/// The helper times its own maximize; a guest stalling past the grace misses and retries.
 pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -478,7 +478,7 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
             )
         } else if foreground() != w.hwnd() {
             let held = foreground_text();
-            // Within the grace an enter is wingspan's failure: its switch would have taken the foreground.
+            // Within the grace, an enter is wingspan's failure: its switch takes the foreground.
             let id = log_id(&w);
             if wait_until(OBSERVE, || !logged("enter", &id).is_empty()) {
                 return Err(format!(
@@ -696,7 +696,7 @@ pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
 /// How long the excluded window stays maximized each round.
 const ROUND: Duration = Duration::from_millis(300);
 
-/// Rounds of `x` maximized in front, left alone for [`ROUND`], restored, until `until`; returns the rounds.
+/// Rounds of `x` maximized in front, left alone [`ROUND`], restored, until `until`; the count.
 fn left_alone_until(s: &Start, x: &TestWindow, until: Instant) -> Result<usize, String> {
     let mut rounds = 0;
     while Instant::now() + ROUND < until {
@@ -722,7 +722,7 @@ fn left_alone_until(s: &Start, x: &TestWindow, until: Instant) -> Result<usize, 
     Ok(rounds)
 }
 
-/// An editor's stepwise save (empty, half, whole): wingspan reads only once it stops changing, one reload.
+/// An editor's stepwise save (empty, half, whole): read only once it stops changing, once.
 pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
     const WHOLE: &str = "enabled = true\nexclude = excluded app.exe\n";
     const HALF: &str = "enabled = true\nexcl";

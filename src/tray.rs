@@ -1,4 +1,4 @@
-//! The tray icon and its menu, the whole settings UI (PRD section 6); a failing call is logged and skipped.
+//! Tray icon and menu, the whole settings UI (PRD section 6); a failed call is logged and skipped.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ use crate::settings::{self, Animation, Settings};
 use crate::update::{self, Version};
 use crate::{autostart, log, watch};
 
-/// The icon's callback: `lParam`'s low word says what happened (`NOTIFYICON_VERSION_4`), `wParam` the point.
+/// Icon callback: low word of `lParam` is the event (`NOTIFYICON_VERSION_4`), `wParam` the point.
 pub const WM_TRAY: u32 = WM_APP + 1;
 
 pub const ICON_ID: u32 = 1;
@@ -50,7 +50,7 @@ pub const CMD_QUIT: u16 = 108;
 pub const CMD_CHECK_NOW: u16 = 109;
 /// `Update to vX.Y.Z…`: does something only while a version is offered.
 pub const CMD_UPDATE: u16 = 110;
-/// `CMD_EXCLUDE_FIRST + n` toggles the n-th app (from 0) of `Excluded apps` (see `settings::excluded_menu`).
+/// Plus n: toggles the n-th (from 0) `Excluded apps` app (see `settings::excluded_menu`).
 pub const CMD_EXCLUDE_FIRST: u16 = 200;
 
 /// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings 2, the updater 6.
@@ -103,7 +103,7 @@ thread_local! {
     static TRAY: RefCell<Tray> = RefCell::new(Tray::default());
 }
 
-/// `window`'s procedure must pass its messages to [`handle`] first; a failure is logged and retried.
+/// `window`'s procedure must pass messages to [`handle`] first; a failure is logged and retried.
 pub fn install(window: HWND) {
     // SAFETY: a static, NUL-terminated name.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -117,7 +117,7 @@ pub fn install(window: HWND) {
         t.window = window;
         t.taskbar_created = taskbar_created;
     });
-    // Explorer runs as the user; a wingspan started as administrator would not get these from it otherwise.
+    // Explorer runs as the user: a wingspan running as administrator would not get these otherwise.
     for message in [taskbar_created, WM_TRAY] {
         if message == 0 {
             continue;
@@ -133,7 +133,7 @@ pub fn install(window: HWND) {
     }
 }
 
-/// Retries quietly: adding an icon can time out while the shell is busy, and no `TaskbarCreated` follows.
+/// Retries quietly: adding an icon can time out while the shell is busy, with no `TaskbarCreated`.
 fn not_added(error: &str) {
     log!(
         "tray: not installed: {error}; trying again every {} s for a minute, and when the taskbar comes back",
@@ -270,7 +270,7 @@ pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     let taskbar_created = TRAY.with_borrow(|t| t.taskbar_created);
     if taskbar_created != 0 && msg == taskbar_created {
-        // A retry may have added the icon to this taskbar already; a restarted Explorer knows nothing of it.
+        // A retry may have added it to this taskbar already; a new Explorer knows nothing of it.
         if TRAY.with_borrow(|t| t.installed) && still_there() {
             return true;
         }
@@ -353,7 +353,7 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// The exe's icon 1 at tray size, else Windows' stock icon; the bool says whether it is ours to destroy.
+/// The exe's icon 1 at tray size, else the stock icon; the bool says whether it is ours to destroy.
 fn picture() -> (HICON, bool) {
     // SAFETY: the module handle of this exe; icon 1 as an integer resource.
     let loaded = unsafe {
@@ -435,9 +435,9 @@ fn open_menu(window: HWND, at: POINT) {
     TRAY.with_borrow_mut(|t| t.menu_open = true);
     // SAFETY: plain calls on our own window and menu.
     let (chosen, failed) = unsafe {
-        // So the menu closes on a click elsewhere; Windows lets the clicked icon's program take the foreground.
+        // So a click elsewhere closes it; the clicked icon's program may take the foreground.
         let _ = SetForegroundWindow(window);
-        // As in Microsoft's sample, not held to the work area: a point on the taskbar is outside it.
+        // As Microsoft's sample, not held to the work area: a point on the taskbar is outside it.
         let side = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
             TPM_RIGHTALIGN
         } else {
@@ -484,7 +484,7 @@ fn build_menu(
     start_at_login: bool,
     (offered, updating): (Option<Version>, bool),
 ) -> windows::core::Result<HMENU> {
-    // SAFETY: plain calls; every menu made here is destroyed with `menu` (an unattached submenu on its own).
+    // SAFETY: plain calls; each menu made here is destroyed with `menu` (an unattached one alone).
     unsafe {
         let menu = CreatePopupMenu()?;
         let filled = (|| {

@@ -1,4 +1,4 @@
-//! Tray scenarios (PRD section 6): commands posted as `WM_COMMAND` with `wingspan::tray`'s ids; exe resources.
+//! Tray scenarios (PRD section 6): `WM_COMMAND` posts with `wingspan::tray` ids; exe resources.
 
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
@@ -138,21 +138,21 @@ pub fn middle(rect: &RECT) -> POINT {
     }
 }
 
-/// As Explorer does for a right click: the driver hands wingspan the foreground (after an empty input), then posts.
+/// As Explorer does for a right click: hand wingspan the foreground (after an empty input), post.
 pub fn open_menu(app: &App) -> Result<HWND, String> {
     open_menu_at(app).map(|(menu, _, _)| menu)
 }
 
-/// A toast left up (the VM never gives the input that dismisses it) can hold the foreground and eat Esc.
+/// A toast left up (the VM never gives the input dismissing it) can hold the foreground, eat Esc.
 fn foreground_for_the_menu() -> Option<TestWindow> {
     let now = foreground();
     (!test_windows().contains(&now)).then(|| TestWindow::open("e2e menu focus"))
 }
 
-/// How long the menu's window must stay put before the driver takes it as placed (see [`menu_settles`]).
+/// How long the menu window must stay put to count as placed (see [`menu_settles`]).
 const MENU_STILL: Duration = Duration::from_millis(250);
 
-/// Measured: Windows briefly shows the menu's window at (0, 0) before placing it, 9 to 77 ms after the message.
+/// Measured: Windows shows the menu window at (0, 0) briefly, placing it 9 to 77 ms later.
 fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
     let state_now = || {
         let mut rect = RECT::default();
@@ -215,7 +215,7 @@ fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
 /// How far, in pixels, the menu's edges may be from where [`menu_is_at`] wants them.
 const MENU_PLACE_TOLERANCE: i32 = 4;
 
-/// Bottom edge at the point (or monitor bottom) or on the taskbar's top, the point within its width; returns it.
+/// Bottom at the point (or monitor bottom) or the taskbar's top, the point within its width.
 fn menu_is_at(menu: HWND, at: POINT) -> Result<RECT, String> {
     let mut rect = RECT::default();
     // SAFETY: plain query; `rect` outlives it.
@@ -257,7 +257,7 @@ fn menu_is_at(menu: HWND, at: POINT) -> Result<RECT, String> {
     Ok(rect)
 }
 
-/// Esc reaches the menu only if wingspan took the foreground, as it must for a click elsewhere to close it.
+/// Esc reaches the menu only if wingspan took the foreground, as a click elsewhere also needs.
 pub fn close_menu(app: &App) -> Result<(), String> {
     for _ in 0..3 {
         let open = menus_shown(app.pid()).len();
@@ -319,7 +319,7 @@ pub fn shown_menu(menu: HWND) -> Result<(HMENU, Vec<Item>), String> {
     Ok((handle, items(handle)))
 }
 
-/// Against PRD section 6's order and `settings`' ticks; returns the apps under `Excluded apps` with their ticks.
+/// Against PRD section 6's order and `settings`' ticks; returns `Excluded apps` with their ticks.
 pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, bool)>, String> {
     let texts: Vec<&str> = menu.iter().map(|i| i.text.as_str()).collect();
     let label = format!("wingspan v{}", env!("CARGO_PKG_VERSION"));
@@ -504,7 +504,7 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The menu's own message loop hands wingspan the window's events, so the engine keeps working under it.
+/// The menu's own message loop hands wingspan the window's events: the engine keeps working.
 pub fn menu_open_engine_keeps_working(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -580,7 +580,7 @@ pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Only home exists, so the slide reaches the own desktop; the reload never reads the menu's own saves back.
+/// Only home exists, so the slide reaches the own desktop; the reload never reads the menu's saves.
 pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -690,10 +690,10 @@ pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login is left out: it would write the user's real `Run` value and hand over at the next start.
+/// Start at login is left out: it writes the user's real `Run` value and hands over next start.
 pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(OTHER_EXE);
-    // Checking on at first (wingspan's default), so the menu turns it off and the restarted copy does not check.
+    // Checking on at first (the default), so the menu turns it off and the restart does not check.
     let checking = wingspan::settings::render(&with(|x| x.check_for_updates = true));
     let app = App::start_with(&ctx.app, Some(&checking));
     let s = Start::now();
@@ -903,7 +903,7 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let quit = (shown.len() - 1) as u32;
     chord(&[VK_UP]);
     wait_for(TIMEOUT, || {
-        // SAFETY: plain query on a menu handle; a gone menu answers u32::MAX, MF_HILITE set too: never "selected".
+        // SAFETY: plain query; a gone menu answers u32::MAX, MF_HILITE included: never "selected".
         let state = unsafe { GetMenuState(handle, quit, MF_BYPOSITION) };
         ensure!(
             state != u32::MAX && state & MF_HILITE.0 != 0,
@@ -950,7 +950,7 @@ fn icon_back(window: HWND) -> Result<(), String> {
     icon_rect(window).map(|_| ())
 }
 
-/// Watches for [`icon_back`] on its own thread while the driver waits for Explorer; stops when dropped.
+/// Watches for [`icon_back`] on its own thread while the driver waits for Explorer; stops on drop.
 struct IconWatch {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Option<Instant>>>,
@@ -1060,7 +1060,7 @@ pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
     // SAFETY: the module loaded above; nothing points into it any more.
     let _ = unsafe { FreeLibrary(module) };
     let group = group.map_err(|e| format!("icon group 1: {e}"))?;
-    // GRPICONDIR: reserved, type, count; then 14 bytes per size, width first (0 meaning 256), then height.
+    // GRPICONDIR: reserved, type, count; then 14 bytes per size: width (0 means 256), height.
     let sizes: Vec<(u32, u32)> = group
         .get(6..)
         .unwrap_or_default()
@@ -1178,7 +1178,7 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
             close_menu(&app)?;
         }
         Show::Tooltip => {
-            // Windows 11 puts a new icon in the overflow and may misreport where (45 px off in the VM).
+            // Windows 11 puts a new icon in the overflow and may misreport where (45 px off, VM).
             let window = app.window()?;
             let button = icon_rect(window)?;
             click_at(middle(&button));
@@ -1194,7 +1194,7 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
                 (button.left, button.top, button.right, button.bottom),
                 (rect.left, rect.top, rect.right, rect.bottom)
             );
-            // A tooltip shows on hover and fades after a few seconds: the pointer comes back every 2 s.
+            // A tooltip shows on hover and fades after seconds: the pointer comes back every 2 s.
             println!("e2e: pointer on the icon for {} s", hold.as_secs());
             let holding = Instant::now();
             while holding.elapsed() < hold {

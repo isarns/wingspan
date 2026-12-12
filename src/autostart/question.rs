@@ -1,4 +1,4 @@
-//! The first-run question (PRD section 6), on its own thread; the answer is saved at once, so it is asked once.
+//! The first-run question (PRD section 6), on its own thread; the answer is saved at once.
 
 pub const QUESTION_TITLE: &str = "wingspan";
 
@@ -31,7 +31,7 @@ mod windows_glue {
         static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// On its own thread, so the message box's modal loop never runs wingspan's handlers inside another.
+    /// On its own thread, so the message box's modal loop never nests wingspan's handlers.
     pub fn ask_if_first_run(window: HWND) {
         if settings::path().exists() {
             return;
@@ -41,7 +41,7 @@ mod windows_glue {
         let asked = std::thread::Builder::new()
             .name("first-run".to_owned())
             .spawn(move || {
-                // SAFETY: plain calls; the strings outlive them; an ownerless message box on this thread.
+                // SAFETY: plain calls; the strings outlive them; an ownerless box on this thread.
                 let answer = unsafe {
                     MessageBoxW(
                         HWND::default(),
@@ -58,7 +58,7 @@ mod windows_glue {
                     return;
                 }
                 let yes = usize::from(answer == IDYES);
-                // SAFETY: posting to wingspan's window; no pointers; fails harmlessly if the window is gone.
+                // SAFETY: posting to wingspan's window; no pointers; harmless if it is gone.
                 let _ = unsafe {
                     PostMessageW(
                         HWND(target as *mut _),
@@ -73,13 +73,13 @@ mod windows_glue {
         }
     }
 
-    /// Turns start at login on (yes) or off if a `Run` value is there (no), and writes the file at once.
+    /// Start at login on (yes) or off if a `Run` value exists (no); the file is written at once.
     pub(in crate::autostart) fn on_answer(yes: bool) {
         log!(
             "first run: start at login? {}",
             if yes { "yes" } else { "no" }
         );
-        // The answer's own change first: if writing the file takes a hand edit with it, `Run` is already moving.
+        // The answer's change first: if saving takes a hand edit along, `Run` is already moving.
         if yes {
             change::in_background(true, Request::FirstRunYes);
         } else if registered().is_some() {
@@ -88,7 +88,7 @@ mod windows_glue {
         settings::change(|s| s.start_at_login = yes);
     }
 
-    /// Quits as `Quit` does (rule 8); `main` hands over after the message loop, off the event engine.
+    /// Quits as `Quit` does (rule 8); `main` hands over after the message loop, off the engine.
     pub(in crate::autostart) fn quit_to_hand_over(window: HWND, on: bool) {
         let installed = installed_path();
         let Ok(current) = super::super::current_exe() else {

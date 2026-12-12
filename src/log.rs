@@ -1,4 +1,4 @@
-//! `%TEMP%\wingspan.log`, cleared each start; each line is one unbuffered write, on disk before the next call.
+//! `%TEMP%\wingspan.log`, cleared each start; each line is one unbuffered write, on disk at once.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -29,12 +29,12 @@ pub fn path_in(temp: &Path) -> PathBuf {
     temp.join("wingspan.log")
 }
 
-/// Clears the log and installs the panic hook; call once, first. If the file cannot open, logging is off.
+/// Clears the log, installs the panic hook; call once, first. A file that will not open: no log.
 pub fn init() {
     start(open_cleared(&path()));
 }
 
-/// [`init`], but keeps what is in it: a hand-over's copy continues the log of the one that handed over.
+/// [`init`], but appending: a hand-over's copy continues the log of the one that handed over.
 pub fn init_appending() {
     start(open_appending(&path()));
 }
@@ -71,7 +71,7 @@ pub fn micros() -> u128 {
     START.get().map_or(0, |start| start.elapsed().as_micros())
 }
 
-/// Reopened for appending after the truncate, so lines from several threads land whole and in order.
+/// Reopened for appending after truncating, so lines from several threads land whole, in order.
 fn open_cleared(path: &Path) -> io::Result<File> {
     File::create(path)?;
     open_appending(path)
