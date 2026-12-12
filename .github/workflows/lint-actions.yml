@@ -182,10 +182,35 @@ jobs:
             printf '  %s\n' "${due[@]}"
           fi
 
+  # A scheduled run's event has no repository, so the public gate asks the API instead.
+  visibility:
+    name: Visibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-visibility
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      public: ${{ steps.probe.outputs.public }}
+    steps:
+      - name: Read whether the repository is public
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          public=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.visibility == "public"')
+          [[ "$public" == true || "$public" == false ]] || { echo "::error::unexpected answer '$public'"; exit 1; }
+          echo "public=$public" | tee -a "$GITHUB_OUTPUT"
+
   # Not on pull requests (a fork's gets no write token); the zizmor job is the gate.
   zizmor-sarif:
     name: zizmor (code scanning)
-    if: ${{ github.event_name != 'pull_request' && github.event.repository.visibility == 'public' }}
+    needs: visibility
+    if: ${{ github.event_name != 'pull_request' && needs.visibility.outputs.public == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
