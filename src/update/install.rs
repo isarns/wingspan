@@ -53,6 +53,35 @@
 //!
 //! The names and the arguments are pure and tested on any host; the rest
 //! is Windows glue.
+//!
+//! ## Wire contract: never change
+//!
+//! These strings pass between versions: a version that installs an update
+//! starts the next one and waits on it, and every released version stays
+//! in use somewhere, so 0.1.0 and every later version must find them as
+//! they are. Renaming one makes every update from an older version roll
+//! back, or be refused, for good. `the_wire_contract_never_changes` pins
+//! them as written here, and `the_release_side_signs_what_wingspan_expects`
+//! reads the release workflow and `task release:check`.
+//!
+//! - `--handover --updated <stem>`: how the new version is started
+//!   (`autostart::HANDOVER_ARG`, [`UPDATED_ARG`]).
+//! - `Local\wingspan-update-<pid>-<nonce>-runs` and `…-ready`, `<nonce>`
+//!   16 lower-case hex digits: the events it sets ([`event_stem`]).
+//! - `Local\wingspan-single-instance`: the mutex it waits for
+//!   ([`INSTANCE_MUTEX`]).
+//! - `--handover --update-failed <X.Y.Z> <how>`, `<how>` an exit code or
+//!   `ended`, `late`, `silent`, `not-started`, `unwatched`, `not-placed`:
+//!   the version before, started again ([`failed_args`]; today it starts
+//!   itself so, and it is kept as fixed as the rest).
+//! - `wingspan.exe` and `wingspan.exe.minisig` under
+//!   `https://github.com/isarns/wingspan/releases/download/vX.Y.Z/`: the
+//!   release's files (`update::EXE_NAME`, `update::SIG_NAME`).
+//! - `https://github.com/isarns/wingspan/releases/latest`, read from its
+//!   redirect to `…/releases/tag/vX.Y.Z` (`update::latest_from_answer`).
+//! - The signed trusted comment `wingspan vX.Y.Z wingspan.exe
+//!   x86_64-pc-windows-msvc` (`update::expected_comment`), which
+//!   `.github/workflows/release.yml` signs and `task release:check` checks.
 
 use std::ffi::OsStr;
 use std::time::Duration;
@@ -74,6 +103,10 @@ pub const FAILED_ARG: &str = "--update-failed";
 
 /// How every such event's name starts.
 const EVENT_PREFIX: &str = r"Local\wingspan-update-";
+
+/// The single-instance mutex (PRD section 6: one copy only), which the new
+/// version an update started waits for.
+pub const INSTANCE_MUTEX: &str = r"Local\wingspan-single-instance";
 
 /// How long the copy that installs an update waits for the new version to
 /// say it runs (step 1).
@@ -1241,5 +1274,136 @@ mod tests {
             "The new version could not be put in place (a rename failed)."
         );
         assert_eq!(exit_code_text(3), "exit code 3");
+    }
+
+    // ---------------------------------------------------- wire contract
+
+    /// The module's "Wire contract: never change", as literals: a test
+    /// that compared the constants with themselves would pass a rename.
+    #[test]
+    fn the_wire_contract_never_changes() {
+        use crate::update::{
+            EXE_NAME, RELEASES, SIG_NAME, download_url, expected_comment, latest_from_answer,
+            latest_url,
+        };
+
+        // How the new version is started, and the events it sets.
+        assert_eq!(crate::autostart::HANDOVER_ARG, "--handover");
+        assert_eq!(UPDATED_ARG, "--updated");
+        let stem = event_stem(4242, 0x0123_4567_89ab_cdef);
+        assert_eq!(stem, r"Local\wingspan-update-4242-0123456789abcdef");
+        assert_eq!(
+            runs_event(&stem),
+            r"Local\wingspan-update-4242-0123456789abcdef-runs"
+        );
+        assert_eq!(
+            ready_event(&stem),
+            r"Local\wingspan-update-4242-0123456789abcdef-ready"
+        );
+        assert_eq!(
+            updated_from(&[
+                "--handover",
+                "--updated",
+                r"Local\wingspan-update-4242-0123456789abcdef"
+            ]),
+            Some(r"Local\wingspan-update-4242-0123456789abcdef".to_owned())
+        );
+        assert_eq!(INSTANCE_MUTEX, r"Local\wingspan-single-instance");
+
+        // The version before, started again.
+        assert_eq!(FAILED_ARG, "--update-failed");
+        for (failure, how) in [
+            (Failure::Ended(Some(4)), "4"),
+            (Failure::Ended(Some(-1_073_741_819)), "-1073741819"),
+            (Failure::Ended(None), "ended"),
+            (Failure::Late, "late"),
+            (Failure::Silent, "silent"),
+            (Failure::NotStarted, "not-started"),
+            (Failure::Unwatched, "unwatched"),
+            (Failure::NotPlaced, "not-placed"),
+        ] {
+            assert_eq!(
+                failed_args(&v("0.2.0"), failure),
+                ["--update-failed", "0.2.0", how].map(str::to_owned)
+            );
+            assert_eq!(
+                failed_from(&["--handover", "--update-failed", "0.2.0", how]),
+                Some((v("0.2.0"), failure))
+            );
+        }
+
+        // Where releases come from, and what they hold.
+        assert_eq!(RELEASES, "https://github.com/isarns/wingspan");
+        assert_eq!(EXE_NAME, "wingspan.exe");
+        assert_eq!(SIG_NAME, "wingspan.exe.minisig");
+        assert_eq!(
+            latest_url(RELEASES),
+            "https://github.com/isarns/wingspan/releases/latest"
+        );
+        assert_eq!(
+            latest_from_answer(
+                RELEASES,
+                Some("https://github.com/isarns/wingspan/releases/tag/v0.2.0")
+            ),
+            Ok(Some(v("0.2.0")))
+        );
+        assert_eq!(
+            download_url(RELEASES, &v("0.2.0"), "wingspan.exe"),
+            "https://github.com/isarns/wingspan/releases/download/v0.2.0/wingspan.exe"
+        );
+        assert_eq!(
+            download_url(RELEASES, &v("0.2.0"), "wingspan.exe.minisig"),
+            "https://github.com/isarns/wingspan/releases/download/v0.2.0/wingspan.exe.minisig"
+        );
+        assert_eq!(
+            expected_comment(&v("0.2.0")),
+            "wingspan v0.2.0 wingspan.exe x86_64-pc-windows-msvc"
+        );
+    }
+
+    /// The double-quoted strings in `text` that start with `start`.
+    fn quoted(text: &str, start: &str) -> Vec<String> {
+        text.match_indices(&format!("\"{start}"))
+            .filter_map(|(at, _)| {
+                let rest = &text[at + 1..];
+                rest.find('"').map(|end| rest[..end].to_owned())
+            })
+            .collect()
+    }
+
+    /// The release workflow signs, and checks, the trusted comment that
+    /// `update::expected_comment` wants, and `task release:check` checks
+    /// the same: each spells it with the tag (`vX.Y.Z`) in a shell
+    /// variable, so with the variable put in, each must be exactly what
+    /// wingspan compares a signature's comment with.
+    #[test]
+    fn the_release_side_signs_what_wingspan_expects() {
+        let read = |file: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        };
+        let want = crate::update::expected_comment(&v("1.22.333-rc.4"));
+        for (file, variable, count) in [
+            // The `sign` step's `-t`, and the check after it.
+            (".github/workflows/release.yml", "$TAG", 2),
+            // `release:check`'s `want`.
+            ("Taskfile.yml", "$tag", 1),
+        ] {
+            let text = read(file);
+            let comments = quoted(&text, &format!("wingspan {variable} "));
+            assert_eq!(
+                comments.len(),
+                count,
+                "{file}: the trusted comments it spells: {comments:?}"
+            );
+            for comment in comments {
+                assert_eq!(
+                    comment.replace(variable, "v1.22.333-rc.4"),
+                    want,
+                    "{file}: {comment:?}"
+                );
+            }
+        }
     }
 }

@@ -211,10 +211,13 @@ impl Instance {
     fn take() -> Option<Instance> {
         use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows::Win32::System::Threading::CreateMutexW;
-        use windows::core::w;
+        use windows::core::HSTRING;
 
-        // SAFETY: plain call with a static name.
-        let mutex = unsafe { CreateMutexW(None, false, w!(r"Local\wingspan-single-instance")) };
+        // Bound here, so that nothing is freed between the call and the
+        // read of its last error.
+        let name = HSTRING::from(wingspan::update::INSTANCE_MUTEX);
+        // SAFETY: plain call; the name outlives it.
+        let mutex = unsafe { CreateMutexW(None, false, &name) };
         // SAFETY: reads this thread's last error, set by the call above.
         let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         match mutex {
