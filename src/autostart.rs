@@ -25,6 +25,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::update::Version;
+
 mod change;
 mod question;
 
@@ -102,17 +104,33 @@ pub fn should_hand_over(start_at_login: bool, current_exe: &str, installed_exe: 
     start_at_login && !same_path(current_exe, installed_exe)
 }
 
-/// Whether version `candidate` (dotted numbers, such as `0.2.10`) is newer
-/// than `installed`. Missing parts count as 0 (`1.2` is `1.2.0`). An
-/// `installed` version that is not dotted numbers counts as older (a copy
-/// whose version cannot be read is replaced); a `candidate` that is not
-/// is never newer.
+/// Whether version `candidate` is newer than `installed`. When both are
+/// release versions (`X.Y.Z` or `X.Y.Z-rc.N`, as every wingspan's is), they
+/// are compared as the update compares them (see `update::Version`: a
+/// release candidate comes before its release). Otherwise: an `installed`
+/// version that cannot be read (neither a release version nor dotted
+/// numbers) counts as older (a copy whose version cannot be read is
+/// replaced), a `candidate` that cannot be read is never newer, two
+/// versions of dotted numbers are compared number by number (missing parts
+/// count as 0: `1.2` is `1.2.0`), and a release candidate against dotted
+/// numbers that are not `X.Y.Z` (no wingspan ever had such a version) is
+/// not newer either way.
 pub fn is_newer(candidate: &str, installed: &str) -> bool {
-    let Some(candidate) = numbers(candidate) else {
+    let (candidate, installed) = (candidate.trim(), installed.trim());
+    if let (Some(candidate), Some(installed)) =
+        (Version::parse(candidate), Version::parse(installed))
+    {
+        return candidate > installed;
+    }
+    let readable = |version: &str| Version::parse(version).is_some() || numbers(version).is_some();
+    if !readable(candidate) {
         return false;
-    };
-    let Some(installed) = numbers(installed) else {
+    }
+    if !readable(installed) {
         return true;
+    }
+    let (Some(candidate), Some(installed)) = (numbers(candidate), numbers(installed)) else {
+        return false;
     };
     let at = |parts: &[u64], i: usize| parts.get(i).copied().unwrap_or(0);
     (0..candidate.len().max(installed.len()))
@@ -151,7 +169,6 @@ pub fn replace_because(mine: &str, installed: &Installed) -> Option<String> {
 /// every part is a number.
 fn numbers(version: &str) -> Option<Vec<u64>> {
     version
-        .trim()
         .split('.')
         .map(|part| {
             part.bytes()
@@ -726,6 +743,32 @@ mod tests {
     }
 
     #[test]
+    fn version_compares_release_candidates() {
+        // As the update compares them: the numbers, then a pre-release
+        // before its release.
+        assert!(is_newer("0.1.0-rc.1", "0.0.0"));
+        assert!(is_newer("0.1.0-rc.2", "0.1.0-rc.1"));
+        assert!(is_newer("0.1.0-rc.10", "0.1.0-rc.9"));
+        assert!(is_newer("0.1.0", "0.1.0-rc.1"));
+        assert!(is_newer("0.1.0-rc.1", "0.0.9"));
+        assert!(!is_newer("0.0.9", "0.1.0-rc.1"));
+        assert!(!is_newer("0.1.0-rc.1", "0.1.0-rc.1"));
+        assert!(!is_newer("0.1.0-rc.1", "0.1.0"));
+        assert!(!is_newer("0.1.0-rc.1", "0.1.0-rc.2"));
+        assert!(is_newer(" 0.1.0-rc.2 ", "0.1.0-rc.1"));
+        // An installed copy whose version cannot be read is replaced by a
+        // pre-release too.
+        for unreadable in ["", "stub", "1.x.0", "0.1.0-beta"] {
+            assert!(is_newer("0.1.0-rc.1", unreadable), "{unreadable:?}");
+        }
+        // A pre-release against a version of dotted numbers that is not
+        // X.Y.Z (no wingspan ever had one): the installed copy is kept.
+        assert!(!is_newer("0.1.0-rc.1", "0.0.0.1"));
+        assert!(!is_newer("9.0.0-rc.1", "0.1"));
+        assert!(!is_newer("0.1", "0.1.0-rc.1"));
+    }
+
+    #[test]
     fn installed_copy_is_replaced_only_by_a_newer_one() {
         let version = |v: &str| Installed::Version(v.to_owned());
         assert_eq!(
@@ -755,6 +798,17 @@ mod tests {
         assert!(replace_because("0.2.0-dev", &Installed::Missing).is_some());
         assert!(replace_because("0.2.0-dev", &Installed::NoVersion).is_some());
         assert_eq!(replace_because("0.2.0-dev", &version("0.0.1")), None);
+        // Release candidates (every build is one until a release).
+        assert_eq!(
+            replace_because("0.1.0-rc.1", &version("0.0.0")).as_deref(),
+            Some("it is version 0.0.0")
+        );
+        assert_eq!(
+            replace_because("0.1.0-rc.2", &version("0.1.0-rc.1")).as_deref(),
+            Some("it is version 0.1.0-rc.1")
+        );
+        assert_eq!(replace_because("0.0.1", &version("0.1.0-rc.1")), None);
+        assert_eq!(replace_because("0.1.0-rc.1", &version("0.1.0")), None);
     }
 
     #[test]

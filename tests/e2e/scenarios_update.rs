@@ -66,6 +66,10 @@ const OLDER: &str = "0.0.0";
 /// The version of `newest.exe` in the fixtures (the second of two updates).
 const NEWEST: &str = "10.0.0";
 
+/// The version of `rc.exe` in the fixtures: a release candidate, newer
+/// than [`APP_VERSION`].
+const RC: &str = "0.1.0-rc.1";
+
 /// The exit code of `broken.exe` in the fixtures, which ends at once when
 /// it is started with `--handover` (see `tests/fixtures/broken-updates`).
 const BROKEN_EXIT: i32 = 3;
@@ -1458,6 +1462,84 @@ pub fn update_keeps_start_at_login(ctx: &Ctx) -> Result<(), String> {
         "a second hand-over: {:?}",
         lines_starting_with("hand-over:")
     );
+    app.quit();
+    finish(&s)
+}
+
+/// Start at login on, with the fixture `on_disk` as the installed copy;
+/// the user starts the fixture `started` from a folder of its own, and it
+/// hands over to the installed copy (see `App::follow_handover`). Returns
+/// the wingspan that runs then, the installed copy's path and the log's
+/// `hand-over:` lines.
+fn hand_over_between(
+    fx: &Fixtures,
+    on_disk: &str,
+    started: &str,
+) -> Result<(App, PathBuf, Vec<String>), String> {
+    fresh_folders(Some(&wingspan::settings::render(&written_at_login(true))));
+    let place = installed()?;
+    let folder = place.parent().ok_or("the installed copy has no folder")?;
+    fs::create_dir_all(folder).map_err(|e| format!("set-up: {e}"))?;
+    fs::copy(fx.path(on_disk), &place).map_err(|e| format!("set-up: {e}"))?;
+    set_run_value(&wanted(&place))?;
+    let download = AppFolder::of(fx, started);
+    let mut app = App::launch_here(&download.exe(), &[]);
+    let handed = app.follow_handover()?;
+    run_value_is(Some(&wanted(&place)))?;
+    Ok((app, place, handed))
+}
+
+/// Start at login on, and the installed copy is a release candidate,
+/// v0.1.0-rc.1 (`rc.exe`), newer than the copy the user starts, v0.0.1:
+/// that copy keeps the installed one (an installed copy is never replaced
+/// by an older one), says so, and hands over to it. The installed copy,
+/// with its own bytes, is what runs, and it says it is v0.1.0-rc.1.
+pub fn handover_keeps_newer_installed_rc(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let fx = Fixtures::of(ctx)?;
+    let s = Start::now();
+    let (app, installed, handed) = hand_over_between(&fx, "rc.exe", "wingspan.exe")?;
+    let kept = format!(
+        "hand-over: kept {} (version {RC}, not older than {APP_VERSION})",
+        installed.display()
+    );
+    ensure!(
+        handed.contains(&kept),
+        "want {kept:?} among the hand-over lines: {handed:?}"
+    );
+    same_bytes(&installed, &fx.path("rc.exe"))?;
+    logs(&format!("wingspan {RC} started"))?;
+    note(handed.join("; "));
+    app.quit();
+    finish(&s)
+}
+
+/// Start at login on, and the installed copy is v0.0.1 (`wingspan.exe`);
+/// the user starts a release candidate, v0.1.0-rc.1 (`rc.exe`), which is
+/// newer: it copies itself over the installed copy, says why, and hands
+/// over to it. The installed copy, now `rc.exe`'s exact bytes, is what
+/// runs, and v0.0.1 never started.
+pub fn handover_rc_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let fx = Fixtures::of(ctx)?;
+    let s = Start::now();
+    let (app, installed, handed) = hand_over_between(&fx, "wingspan.exe", "rc.exe")?;
+    let copied = format!(
+        "hand-over: copied version {RC} over {} (it is version {APP_VERSION})",
+        installed.display()
+    );
+    ensure!(
+        handed.contains(&copied),
+        "want {copied:?} among the hand-over lines: {handed:?}"
+    );
+    same_bytes(&installed, &fx.path("rc.exe"))?;
+    let started = format!("wingspan {RC} started");
+    ensure!(
+        count(&started) == 2 && count(&format!("wingspan {APP_VERSION} started")) == 0,
+        "want {started:?} twice (the copy started, then the installed one) and no v{APP_VERSION}: {:?}",
+        log_lines()
+    );
+    note(handed.join("; "));
     app.quit();
     finish(&s)
 }
