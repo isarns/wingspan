@@ -697,6 +697,18 @@ fn menu_texts(app: &App) -> Result<Vec<String>, String> {
     Ok(shown?.into_iter().map(|item| item.text).collect())
 }
 
+/// The tray menu's `Update to v…` item, as it shows: its text, and whether
+/// it is greyed out (`None`: the menu has none).
+fn update_item(app: &App) -> Result<Option<(String, bool)>, String> {
+    let menu = open_menu(app)?;
+    let shown = shown_menu(menu).map(|(_, items)| items);
+    close_menu(app)?;
+    Ok(shown?
+        .into_iter()
+        .find(|item| item.text.starts_with("Update to v"))
+        .map(|item| (item.text, item.grayed)))
+}
+
 /// The menu, as PRD section 6 orders it, with `Update to v<offered>…` when
 /// a version is offered.
 fn want_menu(offered: Option<&str>) -> Vec<String> {
@@ -790,8 +802,10 @@ fn updated(version: &str) -> String {
 
 /// Picks `Update to v9.9.9…` and waits for the `n`-th download outcome;
 /// checks it is the refusal `code` with its sentence, said in a new
-/// notification, that the same wingspan runs on, and that nothing in its
-/// folder was touched. Returns the paths asked for since the pick.
+/// notification (`Could not download v9.9.9: …` for a download cut off,
+/// `wingspan v9.9.9 was refused. …` for the rest), that the same wingspan
+/// runs on, and that nothing in its folder was touched. Returns the paths
+/// asked for since the pick.
 fn refused(
     app: &mut App,
     server: &Server,
@@ -804,9 +818,12 @@ fn refused(
     let pid = app.pid();
     let before = folder.listing();
     let exe = fs::read(folder.exe()).map_err(|e| format!("read the exe: {e}"))?;
-    let told = notified(&format!(
-        "wingspan v{NEWER} was refused. {sentence} You still have v{APP_VERSION}."
-    ));
+    let told = notified(&match code {
+        "truncated" => {
+            format!("Could not download v{NEWER}: it was cut off. You still have v{APP_VERSION}.")
+        }
+        _ => format!("wingspan v{NEWER} was refused. {sentence} You still have v{APP_VERSION}."),
+    });
     let told_before = count(&told);
     command(app, CMD_UPDATE)?;
     let got = verdict(n)?;
@@ -1734,7 +1751,9 @@ pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     );
     let got = line_starting(&format!("update: v{NEWER} not installed"), INSTALL_TIMEOUT)?;
     ensure!(got == want, "outcome {got:?}, want {want:?}");
-    logs(&notified(&failed_text(&Refusal::NotWritable, APP_VERSION)))?;
+    logs(&notified(&format!(
+        "Update failed: the folder wingspan runs from cannot be written to. Still running v{APP_VERSION}. Get the new version from https://github.com/isarns/wingspan/releases."
+    )))?;
     ensure!(
         app.is_running() && app.pid() == pid,
         "the wingspan that ran is not running on"
@@ -2009,7 +2028,7 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
     ask_to_quit(&app)?;
     logs(put_off)?;
     logs(&notified(
-        "wingspan quits once the update under way is done.",
+        "Quitting waits for the update under way. If the update works, the new version keeps running.",
     ))?;
     app.ends_within(patient(UPDATE_HANDOVER_TIMEOUT))
         .ok_or("wingspan still runs long after the quit")?;
@@ -2135,7 +2154,8 @@ pub fn start_at_login_waits_for_the_swap(ctx: &Ctx) -> Result<(), String> {
 /// second half) goes ahead at once: only memory holds the update, so
 /// nothing waits for it. wingspan is gone within the usual quit time, the
 /// download was still under way, its exe and folder are as they were, and
-/// its log has neither a put-off quit nor a swap.
+/// its log has neither a put-off quit nor a swap. Before the quit, while
+/// the update runs, the menu's `Update to v9.9.9…` is greyed out.
 pub fn quit_during_download_quits_at_once(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -2155,6 +2175,11 @@ pub fn quit_during_download_quits_at_once(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
+    let item = update_item(&app)?;
+    ensure!(
+        item == Some((format!("Update to v{NEWER}…"), true)),
+        "while the update runs, the menu's item is {item:?}, want it greyed out"
+    );
     let took = app.quit();
     let download = server
         .hits()
@@ -2191,19 +2216,23 @@ pub fn quit_during_download_quits_at_once(ctx: &Ctx) -> Result<(), String> {
 /// version before runs again, from the same path, with its own bytes, no
 /// `wingspan.old.exe` (nor anything else) is left in its folder, the window
 /// is home and still maximized, the user is told by the version that runs
-/// again, and that version works (a maximize enters).
+/// again, and that version works (a maximize enters). It offers v9.9.9
+/// again at once (`Update to v9.9.9…`, not greyed out), though its own
+/// check fails (the server's latest release no longer has a version tag).
 pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
         mut app,
         s,
         folder,
-        server: _server,
-        ..
+        server,
     } = offered_newer(ctx, |fx, plan| {
         plan.exe = fx.read("crashes.exe");
         plan.sig = fx.read("crashes.exe.minisig");
     })?;
+    // The download does not ask for the latest release: only the check of
+    // the version that runs again does.
+    server.set(|plan| plan.latest = Latest::Tag("nightly"));
     let w = TestWindow::open("e2e update crashed");
     maximize_by_api(&w);
     entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
@@ -2259,6 +2288,16 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     settles(|| all_home_maximized(&s, &[("the window", &w)]))
         .map_err(|e| format!("after the roll-back: {e}"))?;
     still_enters(&s, &w).map_err(|e| format!("with the version before again: {e}"))?;
+    let checked = outcome(2)?;
+    ensure!(
+        checked.starts_with("update: could not check: "),
+        "set-up: the check of the version that runs again: {checked:?}"
+    );
+    let item = update_item(&app)?;
+    ensure!(
+        item == Some((format!("Update to v{NEWER}…"), false)),
+        "the version that runs again shows the menu's item as {item:?}, want it offered"
+    );
     app.quit();
     finish(&s)
 }

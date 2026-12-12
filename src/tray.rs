@@ -11,7 +11,8 @@
 //! Start at login                     tick
 //! Check for updates automatically    tick
 //! Check for updates now
-//! Update to vX.Y.Z…                  only while a newer version is offered
+//! Update to vX.Y.Z…                  only while a newer version is offered;
+//!                                    greyed out while an update runs
 //! Open log
 //! Quit                               rule 8
 //! ```
@@ -496,7 +497,8 @@ fn open_menu(window: HWND, at: POINT) {
     }
     let settings = settings::in_force();
     let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
-    let menu = match build_menu(&settings, &apps, autostart::is_enabled(), update::offered()) {
+    let offer = (update::offered(), update::updating());
+    let menu = match build_menu(&settings, &apps, autostart::is_enabled(), offer) {
         Ok(menu) => menu,
         Err(e) => {
             log!("tray: no menu: {e}");
@@ -556,12 +558,13 @@ pub fn label() -> String {
 /// The menu for `settings`, with `apps` (see `settings::excluded_menu`)
 /// under `Excluded apps`; `Start at login` ticked as `start_at_login`
 /// says (the registry: see `autostart::is_enabled`); `Update to vX.Y.Z…`
-/// for the version `offered`, if any (see `update::offered`).
+/// for the version `offered`, if any (see `update::offered`), greyed out
+/// while an update is under way (`updating`).
 fn build_menu(
     settings: &Settings,
     apps: &[(String, bool)],
     start_at_login: bool,
-    offered: Option<Version>,
+    (offered, updating): (Option<Version>, bool),
 ) -> windows::core::Result<HMENU> {
     // SAFETY: plain calls; every menu made here is destroyed with `menu`,
     // or with it on failure (a submenu not yet attached, on its own).
@@ -628,7 +631,13 @@ fn build_menu(
             )?;
             item(menu, CMD_CHECK_NOW, "Check for updates now", false)?;
             if let Some(version) = offered {
-                item(menu, CMD_UPDATE, &format!("Update to v{version}…"), false)?;
+                let grey = if updating { MF_GRAYED } else { MF_STRING };
+                AppendMenuW(
+                    menu,
+                    MF_STRING | grey,
+                    usize::from(CMD_UPDATE),
+                    &HSTRING::from(format!("Update to v{version}…")),
+                )?;
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
             item(menu, CMD_OPEN_LOG, "Open log", false)?;
