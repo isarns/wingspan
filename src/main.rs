@@ -141,9 +141,14 @@ fn run() -> u32 {
     watch::stop();
     // A yes to the first-run question quit to hand over: rule 8 is done,
     // so the installed copy is started only now, from here, not from the
-    // event engine.
-    if autostart::hands_over_at_quit() && !autostart::hand_over(release) {
-        log!("hand-over: not done; the installed copy starts at the next sign-in");
+    // event engine. Not if wingspan quit for an update as well (the quit
+    // waited for its swap): the version it started takes over.
+    if autostart::hands_over_at_quit() {
+        if let Some(busy) = update::holds_start_at_login() {
+            log!("hand-over: not done: {busy}; the installed copy starts at the next sign-in");
+        } else if !autostart::hand_over(release) {
+            log!("hand-over: not done; the installed copy starts at the next sign-in");
+        }
     }
     // Quit for the new version an update started: wait for it to be ready,
     // or put the version before back and start it again.

@@ -44,8 +44,8 @@ pub use self::install::{
 };
 #[cfg(windows)]
 pub use self::install::{
-    HandOver, UNDO_AT_SESSION_END_WITHIN, close_swaps, install, say_runs, stop_swap, swap_handled,
-    tidy_at_start,
+    HandOver, UNDO_AT_SESSION_END_WITHIN, close_swaps, install, say_runs, stop_swap, swap_begun,
+    swap_handled, tidy_at_start, unready,
 };
 #[cfg(windows)]
 pub use glue::*;
@@ -205,6 +205,32 @@ pub fn latest_from_answer(base: &str, location: Option<&str>) -> Result<Option<V
 /// than the running one. A pre-release is never offered.
 pub fn offer(latest: Option<Version>, running: &Version) -> Option<Version> {
     latest.filter(|v| !v.is_prerelease() && v > running)
+}
+
+/// Why start at login may not put a copy of this wingspan in place, nor
+/// hand over to the installed copy, now (`None`: it may). The exe this
+/// wingspan was started from holds a version that has not proven itself
+/// while an update's swap is under way (`swap_begun`: from its first write
+/// until wingspan's window has handled what came of it) or wingspan quits
+/// for the version an update started (`quits_for_update`); and the new
+/// version an update started has not proven itself until it says it is
+/// ready (`unready`). Start at login never takes such a version: if it
+/// then failed and was rolled back, the installed copy and the `Run` value
+/// would point at it.
+pub fn start_at_login_waits(
+    swap_begun: bool,
+    quits_for_update: bool,
+    unready: bool,
+) -> Option<&'static str> {
+    if swap_begun {
+        Some("not while an update is being installed")
+    } else if quits_for_update {
+        Some("not while wingspan quits for an update")
+    } else if unready {
+        Some("not before this new version says it is ready")
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------- the signature check
@@ -599,8 +625,9 @@ pub const TRUSTED_KEYS: &[&str] = &[match option_env!("WINGSPAN_TEST_PUBKEY") {
 /// user asked, said in a notification), and wingspan carries on.
 #[cfg(windows)]
 mod glue {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, PoisonError};
     use std::thread;
@@ -614,7 +641,8 @@ mod glue {
         EXE_NAME, Failure, HandOver, MAX_EXE_BYTES, MAX_SIG_BYTES, RELEASES, Refusal, SIG_NAME,
         SwapNames, TEST_BUILD, TRUSTED_KEYS, UNDO_AT_SESSION_END_WITHIN, VERSION, Version,
         close_swaps, download_url, failed_text, install, latest_from_answer, latest_url, offer,
-        restored_name, running, stem_pid, stop_swap, swap_handled, verify,
+        restored_name, running, start_at_login_waits, stem_pid, stop_swap, swap_begun,
+        swap_handled, unready, verify,
     };
     use crate::{http, log, settings, tray};
 
@@ -668,6 +696,11 @@ mod glue {
     /// The worker's news not yet handled on wingspan's window.
     static NEWS: Mutex<VecDeque<News>> = Mutex::new(VecDeque::new());
 
+    /// wingspan quits for the version an update started, or to start the
+    /// version before again (see [`hands_over_at_quit`]). Set on wingspan's
+    /// window; read from any thread (see [`holds_start_at_login`]).
+    static HAND_OVER_AT_QUIT: AtomicBool = AtomicBool::new(false);
+
     #[derive(Default)]
     struct State {
         /// wingspan's window.
@@ -702,8 +735,6 @@ mod glue {
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
-        /// wingspan quits for the new version (see [`hands_over_at_quit`]).
-        static HAND_OVER_AT_QUIT: Cell<bool> = const { Cell::new(false) };
         /// What is left to do once wingspan's window is gone (see
         /// [`finish_hand_over`]).
         static AFTER_QUIT: RefCell<Option<AfterQuit>> = const { RefCell::new(None) };
@@ -878,7 +909,16 @@ mod glue {
     /// every window is home (rule 8), before anything that may be slow, so
     /// the new version can take it.
     pub fn hands_over_at_quit() -> bool {
-        HAND_OVER_AT_QUIT.get()
+        HAND_OVER_AT_QUIT.load(Ordering::SeqCst)
+    }
+
+    /// Why start at login may not put a copy of this wingspan in place, nor
+    /// hand over to the installed copy, now (see `start_at_login_waits`):
+    /// a swap is under way, wingspan quits for an update, or this is the
+    /// new version an update started and it is not ready yet. From any
+    /// thread.
+    pub fn holds_start_at_login() -> Option<&'static str> {
+        start_at_login_waits(swap_begun(), hands_over_at_quit(), unready())
     }
 
     /// A quit (`WM_CLOSE`: the tray's `Quit`, or any other) once a swap has
@@ -1094,13 +1134,15 @@ mod glue {
                 log!(
                     "update: v{version} runs; wingspan quits for it, every tracked window going home first (rule 8)"
                 );
+                // Before the swap counts as handled: start at login finds
+                // this wingspan busy throughout (see `holds_start_at_login`).
+                HAND_OVER_AT_QUIT.store(true, Ordering::SeqCst);
                 swap_done(true);
                 AFTER_QUIT.set(Some(AfterQuit::Wait(hand_over)));
-                HAND_OVER_AT_QUIT.set(true);
                 if !post_close() {
                     // No quit to wait behind: the new version is given up
                     // on at once, as when it does not start.
-                    HAND_OVER_AT_QUIT.set(false);
+                    HAND_OVER_AT_QUIT.store(false, Ordering::SeqCst);
                     if let Some(AfterQuit::Wait(hand_over)) = AFTER_QUIT.take() {
                         let failure =
                             Refusal::DidNotStart("wingspan could not quit for it".to_owned());
@@ -1119,13 +1161,15 @@ mod glue {
                     "update: v{version} not installed (not-back): {}",
                     Refusal::NotBack(failure).sentence()
                 );
-                swap_done(true);
+                // The restart is set up before the swap counts as handled
+                // (see the branch above).
                 match old_copy() {
                     Some(old) => restart_after_quit(old, version, failure),
                     None => {
                         log!("update: the version before cannot be named; nothing is started again")
                     }
                 }
+                swap_done(true);
             }
             Err(refusal) => {
                 STATE.with_borrow_mut(|s| s.updating = false);
@@ -1162,7 +1206,7 @@ mod glue {
             version,
             failure,
         }));
-        HAND_OVER_AT_QUIT.set(true);
+        HAND_OVER_AT_QUIT.store(true, Ordering::SeqCst);
         if !post_close() {
             log!("update: it is started again at the next quit");
         }
@@ -1356,6 +1400,33 @@ mod tests {
         assert_eq!(offer(None, &running), None);
         // An rc build is offered its final release.
         assert_eq!(offer(Some(v("1.0.0")), &v("1.0.0-rc.2")), Some(v("1.0.0")));
+    }
+
+    #[test]
+    fn start_at_login_waits_for_an_update() {
+        assert_eq!(start_at_login_waits(false, false, false), None);
+        assert_eq!(
+            start_at_login_waits(true, false, false),
+            Some("not while an update is being installed")
+        );
+        assert_eq!(
+            start_at_login_waits(false, true, false),
+            Some("not while wingspan quits for an update")
+        );
+        assert_eq!(
+            start_at_login_waits(false, false, true),
+            Some("not before this new version says it is ready")
+        );
+        // Any of them is enough; the swap says the most.
+        for (begun, quits, unready) in
+            [(true, true, false), (true, false, true), (true, true, true)]
+        {
+            assert_eq!(
+                start_at_login_waits(begun, quits, unready),
+                Some("not while an update is being installed")
+            );
+        }
+        assert!(start_at_login_waits(false, true, true).is_some());
     }
 
     #[test]
