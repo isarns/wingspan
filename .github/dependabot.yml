@@ -19,6 +19,9 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
+    # windows must stay on winvd's version (PRD section 8): it moves with winvd, by hand.
+    ignore:
+      - dependency-name: "windows"
     commit-message:
       prefix: "build"
       include: "scope"
