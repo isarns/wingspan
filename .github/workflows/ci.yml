@@ -87,29 +87,117 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}-build
       cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      # A test build's first log line (TEST_BUILD_LINE in src/update.rs).
+      TEST_BUILD_LINE: 'TEST BUILD: trusts a test key'
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build the release wingspan.exe
-        run: cargo build --release --target x86_64-pc-windows-msvc --locked
-
-      # A test build says so in its first log line (TEST_BUILD_LINE in
-      # src/update.rs); one must never be uploaded.
-      - name: Check wingspan.exe is not a test build
-        shell: bash
+      # From the control build to the DLL check, these steps are release.yml's
+      # build job's, word for word: keep the two in step. A change that would
+      # fail the release (a test build, a key the exe does not trust, a lost
+      # /DEPENDENTLOADFLAG) then fails here first, on its pull request. (A
+      # reusable workflow shared by both cannot pass actionlint and zizmor
+      # together today.)
+      #
+      # The control for the test-build check below: built first and set
+      # aside, so the release build that follows is the last to write
+      # target/.../release/wingspan.exe. It is never uploaded.
+      - name: Build a test build (the control for the test-build check)
         run: |
-          if grep -q -a -F 'TEST BUILD: trusts a test key' target/x86_64-pc-windows-msvc/release/wingspan.exe; then
-            echo "::error::wingspan.exe is a test build (feature update-test-key); it is not uploaded"
+          cargo build --release --target "$TARGET" --locked --features update-test-key
+          cp "target/$TARGET/release/wingspan.exe" "$RUNNER_TEMP/test-build.exe"
+
+      - name: Build the release wingspan.exe
+        run: |
+          cargo build --release --target "$TARGET" --locked
+          mkdir dist
+          cp "target/$TARGET/release/wingspan.exe" dist/wingspan.exe
+
+      # Both sides: the release exe must not say it is a test build, and the
+      # test build must, or the string looked for is not the one a test build
+      # carries and the first check would pass whatever it was given. A file
+      # that is missing, empty or unreadable fails the step: it never counts
+      # as "not a test build".
+      - name: Check wingspan.exe is not a test build
+        run: |
+          [[ -n "$TEST_BUILD_LINE" ]] || { echo "::error::TEST_BUILD_LINE is empty"; exit 1; }
+          says_test_build() { # 0: it does, 1: it does not; anything else ends the step
+            [[ -s "$1" ]] || { echo "::error::$1 is missing or empty"; exit 1; }
+            local status=0
+            grep -q -a -F "$TEST_BUILD_LINE" "$1" || status=$?
+            (( status <= 1 )) || { echo "::error::could not read $1"; exit 1; }
+            return "$status"
+          }
+          if ! says_test_build "$RUNNER_TEMP/test-build.exe"; then
+            echo "::error::a test build does not contain '$TEST_BUILD_LINE': this check no longer tells a test build apart"
+            exit 1
+          fi
+          if says_test_build dist/wingspan.exe; then
+            echo "::error::wingspan.exe is a test build (feature update-test-key); it is not released"
             exit 1
           fi
 
+      # The key the sign job signs with must be the one this exe trusts, or
+      # the release could not verify the next one. The key line must be a
+      # whole Ed25519 public key (56 base64 characters, as src/update.rs
+      # demands): an empty or short one would be found in any file.
+      - name: Check wingspan.exe trusts keys/release.pub
+        run: |
+          key=$(sed -n 2p keys/release.pub)
+          if [[ ! "$key" =~ ^[A-Za-z0-9+/]{56}$ ]]; then
+            echo "::error::keys/release.pub has no Ed25519 public key on its second line"
+            exit 1
+          fi
+          [[ -s dist/wingspan.exe ]] || { echo "::error::dist/wingspan.exe is missing or empty"; exit 1; }
+          status=0
+          grep -q -a -F "$key" dist/wingspan.exe || status=$?
+          case $status in
+            0) ;;
+            1) echo "::error::wingspan.exe does not contain the key in keys/release.pub"; exit 1 ;;
+            *) echo "::error::could not read dist/wingspan.exe"; exit 1 ;;
+          esac
+
+      # /DEPENDENTLOADFLAG:0x800 (.cargo/config.toml): the DLLs wingspan
+      # imports load from System32 only. LLVM is on the runner image.
+      - name: Check wingspan.exe loads its DLLs from System32 only
+        run: |
+          llvm-readobj --version
+          flags=$(llvm-readobj --coff-load-config dist/wingspan.exe | sed -n 's/^ *DependentLoadFlags: *\([^ ]*\).*/\1/p')
+          if [[ "$flags" != 0x800 ]]; then
+            echo "::error::wingspan.exe has DependentLoadFlags '${flags:-none}', not 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32)"
+            exit 1
+          fi
+
+      - name: Write the job summary
+        run: |
+          hash=$(sha256sum dist/wingspan.exe | cut -d ' ' -f 1)
+          size=$(( $(wc -c < dist/wingspan.exe) ))
+          rust=$(rustc -V)
+          {
+            echo '## wingspan.exe'
+            echo
+            echo '| | |'
+            echo '|---|---|'
+            echo "| SHA-256 | \`$hash\` |"
+            echo "| Size | $size bytes |"
+            echo "| Rust | \`$rust\` |"
+            echo "| Commit | \`$GITHUB_SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The exe itself, not a zip (archive: false); the artifact takes the
+      # file's name, wingspan.exe.
       - name: Upload wingspan.exe
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wingspan-exe
-          path: target/x86_64-pc-windows-msvc/release/wingspan.exe
+          path: dist/wingspan.exe
+          archive: false
           if-no-files-found: error
           retention-days: 14

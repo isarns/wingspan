@@ -63,6 +63,9 @@ jobs:
       - name: Run the tests
         run: cargo test --locked
 
+      # From here to the DLL check, ci.yml's build job runs the same steps on
+      # every push and pull request: keep the two in step.
+      #
       # The control for the test-build check below: built first and set
       # aside, so the release build that follows is the last to write
       # target/.../release/wingspan.exe. It is never uploaded.
