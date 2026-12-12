@@ -1,4 +1,4 @@
-//! Life-cycle scenarios: start (rule 7), quit and crash (rule 8), session end, elevated windows, Explorer away.
+//! Life-cycle scenarios: rule 7, rule 8, crash, session end, elevated windows, Explorer away.
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -26,7 +26,7 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 /// wingspan looks every 10 s while it waits for Explorer, then catches up.
 const CATCH_UP: Duration = Duration::from_secs(30);
 
-/// The log's desktop API errors meaning Explorer is away or starting (wingspan's `StepError::shell_away`).
+/// The log's desktop API errors for Explorer away or starting (`StepError::shell_away`).
 const SHELL_AWAY: [&str; 5] = [
     "ClassNotRegistered",
     "RpcServerNotAvailable",
@@ -81,13 +81,13 @@ pub fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
     Ok(leaves[0].clone())
 }
 
-/// Explorer stopped on purpose while this lives; dropped (the scenario failed), it starts Explorer again.
+/// Explorer stopped on purpose while this lives; dropped (a failed scenario), it restarts it.
 struct ShellDown {
     up: bool,
 }
 
 impl ShellDown {
-    /// Waits until the taskbar and the desktop API are gone; tells the watchdog the restart is on purpose.
+    /// Waits until the taskbar and the desktop API are gone; tells the watchdog it is on purpose.
     fn kill() -> Result<ShellDown, String> {
         expect_shell_restart();
         let down = ShellDown { up: false };
@@ -167,7 +167,7 @@ fn start_shell() -> Result<ShellBack, String> {
     })
 }
 
-/// A busy guest's Explorer answers desktop calls slowly long after its taskbar is back: 30 quick answers in a row.
+/// A busy guest's Explorer answers slowly long after its taskbar is back: 30 quick answers needed.
 fn shell_settled() -> Result<Duration, String> {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
@@ -203,7 +203,7 @@ fn shell_settled() -> Result<Duration, String> {
     Err("Explorer did not settle within 120 s".into())
 }
 
-/// For ~200 ms after the API answers, moves fail `WindowNotFound` (VM): wait until it knows every test window.
+/// For ~200 ms after the API answers, moves fail `WindowNotFound` (VM): wait till it knows all.
 fn shell_back() -> Result<(), String> {
     ensure!(shell_pid().is_some(), "no taskbar");
     winvd::get_desktop_count().map_err(|e| format!("desktop API: {e:?}"))?;
@@ -219,7 +219,7 @@ pub fn restart_shell() -> Result<ShellBack, String> {
     ShellDown::kill()?.start()
 }
 
-/// Rule 7: two marked leftovers with a gap between; each goes, the desktop left of it taking its windows.
+/// Rule 7: two marked leftovers with a gap; each goes, the desktop left of it taking its windows.
 pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     ensure!(
@@ -291,7 +291,7 @@ pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 7's second half: recorded, not acted on, even when un-minimized; a later maximize by hand enters.
+/// Rule 7's second half: recorded, not acted on, even un-minimized; a later hand maximize enters.
 pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e existing maximized");
@@ -460,7 +460,7 @@ pub fn kill_then_restart_cleans(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Windows sends these to the hidden top-level window at a real sign-out; the driver sends them itself.
+/// Windows sends these to the hidden top-level window at a sign-out; the driver sends them.
 pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     /// `lParam` of both messages: the user is signing out.
     const ENDSESSION_LOGOFF: isize = 0x8000_0000;
@@ -550,7 +550,7 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     })
     .map_err(|e| format!("set-up: {e}"))?;
     let w = TestWindow::adopt(hwnd, ELEVATED_TITLE, &test_app_name());
-    // SAFETY: a message the window ignores; Windows refuses it from a non-elevated program (and says so).
+    // SAFETY: a message the window ignores; Windows refuses it from a non-elevated program.
     let posted = unsafe { PostMessageW(hwnd, WM_APP + 2, WPARAM(0), LPARAM(0)) };
     ensure!(
         posted.is_err(),
@@ -732,7 +732,7 @@ pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
     .map_err(|e| format!("after Explorer is back: {e}"))?;
     let took = caught_up.elapsed();
     holds(OBSERVE, || at_start(&s)).map_err(|e| format!("after catching up: {e}"))?;
-    // A catch-up in Explorer's starting moment may log another failure (`WindowNotFound`); the outcome counts.
+    // A catch-up as Explorer starts may log another failure (`WindowNotFound`); outcomes count.
     for id in [&id_a, &id_b] {
         let done: Vec<String> = logged("leave", id)
             .into_iter()

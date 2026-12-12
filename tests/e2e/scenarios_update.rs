@@ -1,4 +1,4 @@
-//! Update scenarios (PRD section 7) against a release server in the driver; they run the `--fixtures` test build.
+//! Update scenarios (PRD section 7), against the driver's release server, on the fixtures build.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -42,7 +42,7 @@ const NEWEST: &str = "10.0.0";
 /// The version of `rc.exe` in the fixtures: a release candidate, newer than [`APP_VERSION`].
 const RC: &str = "0.1.0-rc.1";
 
-/// `broken.exe`'s exit code: it ends at once when started with `--handover` (see `tests/fixtures/broken-updates`).
+/// `broken.exe`'s exit code: it ends at once when started with `--handover`.
 const BROKEN_EXIT: i32 = 3;
 
 /// `crashes.exe`'s exit code: it says it runs, then ends before it is ready.
@@ -60,7 +60,7 @@ const DECLINED_FOR: Duration = Duration::from_secs(5);
 /// The first check comes 2 s after `ready:`, and the emulated exe's first HTTP request is slow.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// No request may reach the server this long after `ready:` (a test build's first check is due after 2 s).
+/// No request may reach the server this long after `ready:` (a test build checks after 2 s).
 const QUIET_AFTER_READY: Duration = Duration::from_secs(10);
 
 /// How many bytes the server sends at most for an endless download.
@@ -127,7 +127,7 @@ fn listing(dir: &Path) -> Vec<(String, u64)> {
 /// App folders made so far, for their names.
 static APP_FOLDERS: AtomicU32 = AtomicU32::new(0);
 
-/// A copy of the fixtures' `wingspan.exe` in its own folder: an update replaces the exe it runs from.
+/// A copy of the fixtures' `wingspan.exe` in its own folder: an update replaces its exe.
 struct AppFolder {
     dir: PathBuf,
 }
@@ -148,7 +148,7 @@ impl AppFolder {
         folder
     }
 
-    /// The exe's Mark-of-the-Web (its `Zone.Identifier` stream, as a browser writes for a download).
+    /// The exe's Mark-of-the-Web (`Zone.Identifier` stream, as a browser writes for downloads).
     fn mark(&self) -> PathBuf {
         let mut path = self.exe().into_os_string();
         path.push(":Zone.Identifier");
@@ -228,7 +228,7 @@ struct Shared {
     hits: Vec<Hit>,
 }
 
-/// A release server on `127.0.0.1`, a thread per connection, `Connection: close`; stopped when dropped.
+/// A release server on `127.0.0.1`, a thread per connection, `Connection: close`; stops on drop.
 struct Server {
     port: u16,
     shared: Arc<Mutex<Shared>>,
@@ -543,7 +543,7 @@ fn checking() -> Settings {
     }
 }
 
-/// A copy in its own folder with `settings` ([`checking`] if `None`) and the server at `base`; waits for ready.
+/// Its own folder, `settings` ([`checking`] if `None`), the server at `base`; waits until ready.
 fn start_app(fx: &Fixtures, base: &str, settings: Option<&Settings>) -> (App, AppFolder) {
     start_app_after(fx, base, settings, |_| {})
 }
@@ -681,7 +681,7 @@ fn download_paths(version: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// Keep `server` bound (`server: _server` at least): left to `..` it drops at once and downloads cannot connect.
+/// Keep `server` bound (at least `server: _server`): left to `..` it drops and downloads fail.
 struct Offered {
     fx: Fixtures,
     server: Server,
@@ -732,7 +732,7 @@ fn updated(version: &str) -> String {
     notified(&format!("wingspan was updated to v{version}"))
 }
 
-/// Picks the update and checks the `n`-th outcome is refusal `code`, told the user; returns the paths since.
+/// Picks the update; the `n`-th outcome must be refusal `code`, told the user; returns paths since.
 fn refused(
     app: &mut App,
     server: &Server,
@@ -781,7 +781,7 @@ fn line_starting(start: &str, timeout: Duration) -> Result<String, String> {
     })
 }
 
-/// Follows the hand-over to the new version at `exe`; `wingspan.old.exe` goes within [`OLD_GONE_WITHIN`].
+/// Follows the hand-over to the version at `exe`; the old exe goes within [`OLD_GONE_WITHIN`].
 fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     let before = count(&format!("wingspan {version} started"));
     command(app, CMD_UPDATE)?;
@@ -811,7 +811,7 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
         patient(OLD_GONE_WITHIN),
         log_tail(8)
     );
-    // How long the old copy took to end once the new one was ready: the file goes as soon as that process does.
+    // How long the old copy took to end after the new one was ready: its file goes with it.
     let deleted = lines_starting_with(&format!("update: deleted {}", names.old))
         .pop()
         .unwrap_or_default();
@@ -1250,7 +1250,7 @@ pub fn redirect_to_other_host_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The installed exe carries no Mark-of-the-Web (wingspan writes its bytes), so Windows asks nothing at start.
+/// The installed exe has no Mark-of-the-Web (wingspan writes its bytes): Windows asks nothing.
 pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1349,7 +1349,7 @@ pub fn update_keeps_start_at_login(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login on with fixture `on_disk` installed; `started`, run from its own folder, hands over to it.
+/// Start at login on with fixture `on_disk` installed; `started`, from its own folder, hands over.
 fn hand_over_between(
     fx: &Fixtures,
     on_disk: &str,
@@ -1517,7 +1517,7 @@ pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A deny entry for the folder's "add a file" (as Program Files gives a user in effect); removed when dropped.
+/// Denies the folder's "add a file" (as Program Files does a user, in effect); removed on drop.
 struct WriteDenied {
     dir: PathBuf,
     who: String,
@@ -1736,7 +1736,7 @@ unsafe extern "system" {
 /// The planted `winhttp.dll` of `planted_dll_is_ignored`.
 const PLANTED_DLL: &str = "not a DLL: a planted winhttp.dll that wingspan must never load\n";
 
-/// Fails only if `winhttp.dll` is no KnownDLL and the control (`nodllflag.exe`) does not start beside the plant.
+/// Fails only if `winhttp.dll` is no KnownDLL and the control (`nodllflag.exe`) cannot start.
 pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let known = Command::new("reg")
@@ -1860,7 +1860,7 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Mid-swap the app's exe is the unproven new version, so start at login refuses until the old one is back.
+/// Mid-swap the app's exe is the unproven new version: start at login refuses until it is back.
 pub fn start_at_login_waits_for_the_swap(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let Offered {
@@ -2076,7 +2076,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// For a screenshot (`--hold-update-menu <secs>`): the update menu open for `hold`, then all put back.
+/// For a screenshot (`--hold-update-menu <secs>`): the update menu open for `hold`, then undone.
 pub fn hold_update_menu(ctx: &Ctx, hold: Duration) -> Result<(), String> {
     let Offered {
         server: _server,

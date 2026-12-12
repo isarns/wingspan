@@ -1,4 +1,4 @@
-//! Scenarios for Windows' own slide (`animation = slide`) and for where the late reorder puts own desktops.
+//! Scenarios for Windows' slide (`animation = slide`) and the late reorder's placement.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ pub fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|t| t.strip_prefix(prefix.as_str()))
 }
 
-/// Waits for wingspan's line about its switch to `to` and checks it went by `path`; returns the line.
+/// Waits for the switch line to `to` and checks it went by `path`; returns the line.
 pub fn switched_by(to: GUID, path: &str) -> Result<String, String> {
     let line = wait_for(TIMEOUT, || {
         switch_line(to).ok_or_else(|| format!("no switch line for {:08X}", to.data1))
@@ -52,7 +52,7 @@ pub fn took(line: &str) -> String {
     field(line, "ms").map_or_else(|| "?".to_owned(), |ms| format!("{ms} ms"))
 }
 
-/// Windows reports the new desktop current when its slide starts; in the VM the slide then plays ~1.5 s.
+/// Windows reports the new desktop when its slide starts; in the VM the slide plays ~1.5 s.
 pub const SLIDE_PLAYS: Duration = Duration::from_millis(2500);
 
 /// Home is the only desktop, so the own desktop is made right of it, where the slide reaches.
@@ -143,7 +143,7 @@ pub fn slide_with_modifiers_held_arrives(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A late slide must not carry the user past home; which path ran is noted, the late one cannot be forced.
+/// A late slide must not carry the user past home; the path is noted (late cannot be forced).
 pub fn slide_leave_during_slide_stays_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(SLIDE));
     let home = winvd::create_desktop()
@@ -194,7 +194,7 @@ pub fn slide_falls_back_when_not_adjacent(ctx: &Ctx) -> Result<(), String> {
         ((&b, own_b), (&a, own_a))
     };
     go_to(own_far);
-    // As when the user goes there: the driver's API switch does not always focus the window there (measured).
+    // As a user going there: the driver's API switch does not always focus that window.
     far.activate();
     restore_by_api(far);
     let only_near = inserted_after(&s.desktops, home, own_near);
@@ -211,7 +211,7 @@ pub fn slide_falls_back_when_not_adjacent(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `w` and `guest` on `home`, `w` restored at `rect`, home on screen, desktops exactly `want`, and it stays so.
+/// `w`, `guest` on `home`, `w` at `rect`, home on screen, desktops `want`, and it stays so.
 fn landed(
     w: &TestWindow,
     guest: &TestWindow,
@@ -248,7 +248,7 @@ fn landed(
     Ok(took)
 }
 
-/// Focus afterwards is reported, not required: removing the desktop, Windows may activate the other window.
+/// Focus is reported, not required: removing the desktop, Windows may activate the other.
 pub fn other_window_on_own_desktop_goes_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -279,7 +279,7 @@ pub fn other_window_on_own_desktop_goes_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// What `decide::reorder_moves` assumes and winvd does not document: `move_desktop(d, i)` also moves right.
+/// What `decide::reorder_moves` assumes, undocumented by winvd: `move_desktop` moves right too.
 pub fn move_desktop_index_is_the_new_place(_: &Ctx) -> Result<(), String> {
     let create = || {
         winvd::create_desktop()
@@ -524,7 +524,7 @@ pub fn late_reorder_leaves_placed_desktops_alone(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
-/// Lines for desktop changes wingspan did not make (see `wingspan::desktops::look_at_screen`), oldest first.
+/// Lines for desktop changes wingspan did not make (`desktops::look_at_screen`), oldest first.
 fn unasked_changes() -> Vec<String> {
     log_lines()
         .into_iter()
@@ -549,7 +549,7 @@ pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
             .find(|d| line.contains(&format!("own={d:?}")))
             .ok_or_else(|| format!("its own desktop is gone: {line}"))?;
         ensure!(current() == own, "its own desktop is not on screen");
-        // An animated enter is over once its overlay is (`anim: over`): wingspan looks only between actions.
+        // An animated enter ends with its overlay (`anim: over`); wingspan looks between actions.
         let lines = log_lines();
         let count = |verb: &str| {
             let start = format!("anim: {verb} {id} ");
@@ -560,7 +560,7 @@ pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
     })?;
     let since_enter = Instant::now();
     go_to(s.home);
-    // wingspan reads the desktop when it handles events, not as they happen: switch back after its first line.
+    // wingspan reads the desktop as it handles events: switch back only after its first line.
     wait_for(TIMEOUT, || {
         ensure!(
             !unasked_changes().is_empty(),

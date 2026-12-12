@@ -1,4 +1,4 @@
-//! Mac-style animation scenarios; the GPU-less VM judges correctness only, never speed or smoothness.
+//! Mac-style animation scenarios; the GPU-less VM judges correctness only, never speed.
 
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
@@ -61,7 +61,7 @@ pub fn overlay_of(pid: u32) -> Option<HWND> {
     None
 }
 
-/// Also waits for its animation thread to be ready (enters are instant until then); made on `animation = mac`.
+/// Also waits for its animation thread to be ready (enters are instant until then).
 fn overlay(app: &App) -> Result<HWND, String> {
     wait_for(TIMEOUT, || {
         let overlay =
@@ -150,7 +150,7 @@ fn has_taskbar_button(window: HWND) -> bool {
 /// How long [`look_until`] pauses between two looks.
 const LOOK_EVERY: Duration = Duration::from_millis(1);
 
-/// Sleeps 1 ms rather than spinning: a spinning driver takes CPU from the animation thread these scenarios time.
+/// Sleeps 1 ms, not spinning: a spinning driver takes CPU from the animation thread being timed.
 fn look_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + patient(timeout);
     while Instant::now() < end {
@@ -181,7 +181,7 @@ unsafe extern "system" fn on_event(
     }
 }
 
-/// Shows, hides, cloaks and uncloaks in Windows' order, via out-of-context hooks on a thread of its own.
+/// Shows, hides, cloaks and uncloaks in Windows' order, via out-of-context hooks on its own thread.
 struct WindowEvents {
     thread: u32,
     pump: Option<JoinHandle<()>>,
@@ -195,7 +195,7 @@ impl WindowEvents {
             .clear();
         let (sent, received) = mpsc::channel();
         let pump = thread::spawn(move || {
-            // SAFETY: `on_event` matches WINEVENTPROC; this thread pumps messages until it is told to quit.
+            // SAFETY: `on_event` is a WINEVENTPROC; this thread pumps messages until told to quit.
             let hooks = [
                 (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
@@ -276,7 +276,7 @@ fn describe_events(events: &[(u32, isize)], overlay: HWND, w: HWND) -> String {
     named.join(", ")
 }
 
-/// Words end at a space, colon or semicolon (unlike `scenarios_switches::field`, which splits at spaces only).
+/// Words end at a space, colon or semicolon (`scenarios_switches::field` splits at spaces only).
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split([' ', ':', ';'])
         .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
@@ -318,7 +318,7 @@ impl Told {
         self.how() == "done"
     }
 
-    /// Finished the instant way after `Failed` or the watchdog: counted; a set-up miss where animation is checked.
+    /// Finished the instant way after `Failed` or the watchdog: counted; a miss where it matters.
     fn gave_up(&self) -> bool {
         self.how() == "instant" && matches!(self.cause(), "Failed" | "Watchdog")
     }
@@ -336,7 +336,7 @@ impl Told {
             .and_then(|v| v.parse().ok())
     }
 
-    /// From the maximize to the grow's end, as the animation thread says (an enter that reached its end).
+    /// From the maximize to the grow's end, as the animation thread says (an enter that got there).
     fn total_ms(&self) -> Option<u64> {
         self.end
             .as_deref()
@@ -354,7 +354,7 @@ impl Told {
     }
 }
 
-/// Tied by `seq=`, not order: the thread can log `anim: shown` before the engine logs `anim: asked`.
+/// Tied by `seq=`: the thread can log `anim: shown` before the engine logs `anim: asked`.
 fn told(lines: &[String], id: &str) -> Vec<Told> {
     let about = |l: &&String| l.starts_with("anim: ") && l.split(' ').any(|word| word == id);
     let seq_of = |l: &String| field(l, "seq").and_then(|v| v.parse::<u64>().ok());
@@ -448,7 +448,7 @@ fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
     })
 }
 
-/// Lines in order, overlay up across move and switch (each event once), an enter monotonic; a give-up is a miss.
+/// Lines in order, overlay up across move and switch (each event once), enters monotonic.
 fn ran_its_course(
     t: &Told,
     lines: &[String],
@@ -516,7 +516,7 @@ fn ran_its_course(
     Ok(format!("{end}; {story}"))
 }
 
-/// The line without its own desktop and focus note (which says how the focus came, not where it ended).
+/// The line without its own desktop and focus note (how the focus came, not where it ended).
 fn shape(line: &str, own: GUID) -> String {
     line.replace(&format!("{own:?}"), "<own>")
         .split(" focus=")
@@ -525,7 +525,7 @@ fn shape(line: &str, own: GUID) -> String {
         .to_owned()
 }
 
-/// Hidden, or its thumbnail taken down: a hide waits for a thread hung in DWM, so `IsWindowVisible` lags.
+/// Hidden, or thumbnail taken down: a hide waits for a thread hung in DWM, so it reads visible.
 fn overlay_down(overlay: HWND, id: &str, since: usize) -> bool {
     !visible(overlay)
         || log_lines().get(since..).is_some_and(|new| {
@@ -564,7 +564,7 @@ fn random_seed() -> u64 {
         | 1
 }
 
-/// An enter aborted at `EnterAsked` (window closed) is not carried out: no `enter` line follows; true if one came.
+/// An enter aborted at `EnterAsked` (window closed) is not carried out; true if one came.
 fn no_enter_after_closed_abort(id: &str, since: usize) -> Result<bool, String> {
     let lines = log_lines().split_off(since.min(log_lines().len()));
     let abort = format!("anim: abort {id} ");
@@ -586,7 +586,7 @@ fn no_enter_after_closed_abort(id: &str, since: usize) -> Result<bool, String> {
     Ok(true)
 }
 
-/// An enter aborted at `EnterMoved` (window closed) is undone without a switch; true if such an abort came.
+/// An enter aborted at `EnterMoved` (window closed) is undone with no switch; true if one came.
 fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, String> {
     let lines = log_lines().split_off(since.min(log_lines().len()));
     let abort = format!("anim: abort {id} ");
@@ -615,7 +615,7 @@ fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, Str
     Ok(true)
 }
 
-/// Waits (every [`LOOK_EVERY`]) for `anim: shown` about `id` from log line `since` on; whether it came.
+/// Waits (every [`LOOK_EVERY`]) for `anim: shown` about `id` from line `since`; whether it came.
 fn shown_since(id: &str, since: usize) -> bool {
     let shown = format!("anim: shown {id} ");
     look_until(TIMEOUT, || {
@@ -625,7 +625,7 @@ fn shown_since(id: &str, since: usize) -> bool {
     })
 }
 
-/// One round of an `animated_*_matches_instant` scenario: how it ended, and what the log and Windows told.
+/// One round of an `animated_*_matches_instant` scenario: its end, and what log and Windows told.
 struct Round {
     /// The enter or leave line (see [`shape`]), and the window's frame after it.
     end: (String, RECT),
@@ -685,7 +685,7 @@ fn enter_round(
     maximize_by_api(w);
     let own = entered(w, s.home, &s.desktops)?;
     let maximized = w.rect();
-    // Recording stops once the animation is over: the overlay hides two compositor frames after the switch.
+    // Recording stops once the animation is over: the overlay hides two frames after the switch.
     let all = if mac {
         all_over(id, before)?
     } else {
@@ -749,7 +749,7 @@ fn leave_round(
     })
 }
 
-/// A grow wingspan gave up on is a set-up miss, retried up to `SET_UP_TRIES` times: one always failing fails.
+/// A grow given up on is a set-up miss, retried up to `SET_UP_TRIES` times: always failing fails.
 pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
@@ -785,7 +785,7 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Windows shrinks the window itself before wingspan acts (its second look), so there is no shrink to check.
+/// Windows shrinks the window itself before wingspan acts, so there is no shrink to check.
 pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
@@ -816,7 +816,7 @@ pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `WindowFromPoint` is the real click-through check; the Alt+Tab and taskbar checks are re-built style rules.
+/// `WindowFromPoint` is the real click-through check; Alt+Tab and taskbar are re-built rules.
 pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), String> {
     const TRIES: u32 = 5;
     let app = App::start_with(&ctx.app, Some(MAC));
@@ -905,7 +905,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
             );
-            // wingspan logs nothing on seeing an untracked window restored: give it a moment before the maximize.
+            // wingspan logs nothing on seeing an untracked window restored: pause first.
             thread::sleep(OPEN_WAIT);
         }
         if foreground() != w.hwnd() {
@@ -943,7 +943,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
             "round {round}: a window of the killed wingspan is on screen"
         );
 
-        // A kill between creating and naming the own desktop leaves an unmarked empty desktop: removed, and said.
+        // A kill between creating and naming leaves an unmarked empty desktop: removed, and said.
         let unnamed: Vec<_> = desktops()
             .into_iter()
             .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
@@ -973,7 +973,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     ))
 }
 
-/// At least one kill must land while the overlay is up; else up to five more rounds kill at `anim: shown`.
+/// One kill must land while the overlay is up; else up to five more rounds kill at `anim: shown`.
 pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> {
     const ROUNDS: u32 = 10;
     /// Rounds added, each killing at once, while no kill has landed with the overlay up.
@@ -997,7 +997,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
             );
-            // wingspan logs nothing on seeing an untracked window restored: give it a moment before the maximize.
+            // wingspan logs nothing on seeing an untracked window restored: pause first.
             thread::sleep(OPEN_WAIT);
         }
         if foreground() != w.hwnd() {
@@ -1051,7 +1051,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
             "round {round}: a window of the killed wingspan is on screen"
         );
 
-        // A kill between creating and naming the own desktop leaves an unmarked empty desktop: removed, and said.
+        // A kill between creating and naming leaves an unmarked empty desktop: removed, and said.
         let unnamed: Vec<_> = desktops()
             .into_iter()
             .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
@@ -1082,9 +1082,9 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
     finish(&s)
 }
 
-/// No registration actually fails here (unprovokable from outside); `wingspan::motion::step` unit-tests that path.
+/// No registration really fails here (unprovokable); `wingspan::motion::step` tests that path.
 pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
-    /// Destroyed by its own thread this many µs after its maximize, or closed by the driver this many ms after.
+    /// Destroyed by its own thread this many µs after its maximize, or closed this many ms after.
     enum Death {
         Own(u64),
         Closed(u64),
@@ -1203,7 +1203,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// One close must land in `EnterMoved` (on the own desktop); a round of six with none is a miss, retried.
+/// A close must land in `EnterMoved` (on the own desktop); six with none is a miss, retried.
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1267,7 +1267,7 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Many VM grows start at their end, leaving `EnterMoved` no time; twelve rounds keep a full miss under 1 in 100.
+/// Many VM grows start at their end, leaving `EnterMoved` no time: 12 rounds miss under 1 in 100.
 const CLOSE_TRIES: u32 = 12;
 
 pub fn restore_during_animation(ctx: &Ctx) -> Result<(), String> {
@@ -1438,7 +1438,7 @@ fn windows_animation() -> Result<(bool, bool), String> {
         cbSize: size,
         iMinAnimate: 1,
     };
-    // SAFETY: plain queries into a BOOL and an ANIMATIONINFO that outlive them, the latter sized as Windows asks.
+    // SAFETY: plain queries into a BOOL and an ANIMATIONINFO that outlive them, sized as asked.
     unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -1466,7 +1466,7 @@ fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String>
         cbSize: size,
         iMinAnimate: i32::from(min_max),
     };
-    // SAFETY: plain calls; effects take the BOOL in the pointer's place; the ANIMATIONINFO outlives its call.
+    // SAFETY: plain calls; effects take the BOOL as the pointer; the ANIMATIONINFO outlives it.
     unsafe {
         SystemParametersInfoW(
             SPI_SETCLIENTAREAANIMATION,
@@ -1485,7 +1485,7 @@ fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String>
     }
 }
 
-/// Puts the settings back when dropped, whatever happens; memory-only, so a killed driver's change ends at sign-out.
+/// Put back when dropped; memory only, so even a killed driver's change ends at sign-out.
 struct WindowsAnimation {
     found: (bool, bool),
 }
@@ -1599,7 +1599,7 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A guest stall can freeze both threads for seconds (VM); stuck animations are unit-tested in `wingspan::motion`.
+/// A guest stall can freeze both threads for seconds (VM); `wingspan::motion` tests stuck ones.
 pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
     const CYCLES: usize = 50;
     let app = App::start_with(&ctx.app, Some(MAC));
@@ -1799,7 +1799,7 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// B's grace must be judged by when its maximize happened, not when its turn came behind A's animated enter.
+/// B's grace is judged by when its maximize happened, not when its turn came behind A's enter.
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1826,7 +1826,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         let b = TestWindow::open_maximizing("e2e opens maximized during animation", told);
         thread::sleep(FIRST_SIGHT);
         maximize_by_api(&a);
-        // A's maximize is in wingspan's queue now: B's comes after it, so its turn comes after A's enter.
+        // A's maximize is queued now: B's comes after it, so its turn comes after A's enter.
         let _ = go.send(());
         // The window says when it maximized just after it did.
         let maximized = wait_until(TIMEOUT, || {
@@ -1869,7 +1869,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             Ok(own)
         })
         .map_err(|e| format!("A: {e}"))?;
-        // B is left alone; B's maximize made it foreground, so one after the grace is rightly entered.
+        // B left alone; its maximize made it foreground, so one after the grace is rightly entered.
         let b_after = b_after.unwrap_or_default().as_millis();
         let late = |what: String| {
             format!(
@@ -1933,7 +1933,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             line_of(&grace_prefix) > line_of(&entered),
             "B's maximize had its turn before A's enter was done: A's enter did not hold the turn"
         );
-        // B opened FIRST_SIGHT or more before A's maximize, before A's ask: its turn came this much later, or more.
+        // B opened FIRST_SIGHT or more before A's maximize: its turn came this much later, or more.
         let turn = FIRST_SIGHT.as_millis() + u128::from(grace_ms.saturating_sub(began_ms));
         if turn <= (OPEN_GRACE + SIGHT_LAG).as_millis() {
             drop(b);
@@ -1966,5 +1966,5 @@ const FIRST_SIGHT: Duration = Duration::from_millis(300);
 /// A's enter in the VM often starts at its end and is over quickly, so many tries miss.
 const SET_UP_TRIES: u32 = 12;
 
-/// How long wingspan may take to handle B's first event when idle (a handling-time grace would count from then).
+/// How long wingspan may take to handle B's first event when idle (a handling-time grace).
 const SIGHT_LAG: Duration = Duration::from_millis(50);

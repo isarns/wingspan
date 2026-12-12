@@ -38,13 +38,13 @@ use windows::core::{PCWSTR, w};
 use crate::log;
 use crate::motion::{self, Event, Grow, Rect, WindowsAnimates};
 
-/// 60 Hz when DWM does not say, the longest usual interval (a longer guess only puts the grow further ahead).
+/// 60 Hz if DWM won't say: the longest usual interval (longer only puts the grow further ahead).
 const FRAME_GUESS: Duration = Duration::from_micros(16_667);
 
 /// The end-to-end driver looks for this class.
 pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 
-/// PRD section 5: the overlay is gone within about a second, by the engine's watchdog or the thread's guard.
+/// PRD section 5: the overlay goes within about a second, by the engine's watchdog or the guard.
 pub const WATCHDOG: Duration = Duration::from_millis(1000);
 
 /// `wParam` says what (see [`news`]), `lParam` the animation's number; `WM_APP + 1..4`, `+ 6` used.
@@ -75,7 +75,7 @@ pub fn news(wparam: usize) -> Option<Event> {
 
 /// What the engine asks of the animation thread.
 enum Command {
-    /// Grow `source`'s thumbnail from `from` to `to` over `monitor`; the maximize was reported at `event_at`.
+    /// Grow `source`'s thumbnail from `from` to `to` over `monitor`; maximized at `event_at`.
     Enter {
         seq: u64,
         source: isize,
@@ -103,7 +103,7 @@ enum Command {
     Stop,
 }
 
-/// Shared so the engine can unregister it from its thread at once; whoever takes it from the slot does.
+/// Shared so the engine can unregister it at once; whoever takes it from the slot unregisters it.
 #[derive(Clone, Copy)]
 struct Thumbnail {
     seq: u64,
@@ -187,7 +187,7 @@ impl Animator {
         Ok((seq, Instant::now()))
     }
 
-    /// Does not wait; the grow's start depends on `event_at` (see [`motion::Grow`]); on error nothing happens.
+    /// Does not wait; its start depends on `event_at` ([`motion::Grow`]); on error nothing happens.
     pub fn enter(
         &self,
         hwnd: HWND,
@@ -224,7 +224,7 @@ impl Animator {
         Ok((seq, asked))
     }
 
-    /// The window is cloaked on its own desktop, so the grow need no longer stay ahead of Windows' own maximize.
+    /// The window is cloaked on its desktop: the grow need not stay ahead of Windows' maximize now.
     pub fn moved(&self, seq: u64, took: Duration) {
         let _ = self.send(Command::Moved { seq, took });
     }
@@ -234,9 +234,9 @@ impl Animator {
         let _ = self.send(Command::Switched { seq });
     }
 
-    /// From the engine's thread, not waiting for the animation thread (it may hang in DWM); true if one was up.
+    /// From the engine's thread without waiting (the animation thread may hang in DWM); true if up.
     pub fn take_down(&self, seq: u64) -> bool {
-        // Not wanted first, then the slot: a thread that saw it wanted registered its thumbnail before.
+        // Not wanted first, then the slot: a thread that saw it wanted already filled the slot.
         let _ = self
             .shared
             .wanted
@@ -249,7 +249,7 @@ impl Animator {
             }
         };
         if let Some(thumbnail) = taken {
-            // SAFETY: a thumbnail of this process, taken out of the shared slot, so unregistered once.
+            // SAFETY: a thumbnail of this process, taken out of the shared slot: unregistered once.
             let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
         }
         let _ = self.send(Command::Abort { seq });
@@ -380,7 +380,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Pumps messages all along so Windows' messages to the overlay never wait; one rect per frame while growing.
+/// Pumps messages throughout so Windows' messages to the overlay never wait; a rect per frame.
 fn run(engine: isize, commands: Receiver<Command>, shared: Arc<Shared>) {
     // SAFETY: plain call for this thread. Physical pixels, whatever the process was given.
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -474,7 +474,7 @@ enum Kind {
     Leave { at: Rect },
 }
 
-/// DWM's running frame and refresh counts: a compositor that keeps up composes a frame at every refresh.
+/// DWM's running frame and refresh counts: a compositor keeping up composes one per refresh.
 #[derive(Debug, Clone, Copy)]
 struct Counts {
     composed: u64,
@@ -486,7 +486,7 @@ fn timing() -> Option<DWM_TIMING_INFO> {
         cbSize: size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain query into a struct that outlives it; the window must be null (Windows 8.1 and later).
+    // SAFETY: plain query into a struct that outlives it; the window must be null (Windows 8.1+).
     unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.ok()?;
     Some(info)
 }
@@ -511,7 +511,7 @@ fn composed_between(up: Option<Counts>, end: Option<Counts>) -> String {
 }
 
 impl Kind {
-    /// An enter's grow counts from the maximize's event, at the compositor's interval (see [`motion::Grow`]).
+    /// An enter's grow counts from the maximize's event, per compositor frame ([`motion::Grow`]).
     fn first(plan: Plan) -> Kind {
         match plan {
             Plan::Enter { from, to, event_at } => {
@@ -565,7 +565,7 @@ struct Running {
     monitor: Rect,
     shown: Instant,
     kind: Kind,
-    /// An enter's: how long the engine took to create and name the desktop and move the window (`MOVED`).
+    /// An enter's: how long the engine took to create, name and move to the desktop (`MOVED`).
     moved_in: Option<Duration>,
     /// An enter's DWM counts just before the overlay showed, and when the grow reached its end.
     counts_up: Option<Counts>,
@@ -626,11 +626,11 @@ struct Overlay {
     engine: HWND,
     shared: Arc<Shared>,
     running: Option<Running>,
-    /// Waits for the compositor on its own thread (see [`Overlay::composed`]); `None` if it could not start.
+    /// Waits on the compositor in its own thread ([`Overlay::composed`]); `None` if not started.
     flusher: Option<Flusher>,
 }
 
-/// Waits for the compositor (`DwmFlush`) so the animation thread can keep placing the thumbnail meanwhile.
+/// Waits for the compositor (`DwmFlush`) so the animation thread keeps placing the thumbnail.
 struct Flusher {
     /// Asks for one wait; the number comes back with its answer.
     ask: Sender<u64>,
@@ -647,7 +647,7 @@ impl Flusher {
             .name("compositor wait".to_owned())
             .spawn(move || {
                 for n in asks {
-                    // SAFETY: plain call; it waits for the next composed frame, showing what this process placed.
+                    // SAFETY: plain call; waits for the next frame, which shows what we placed.
                     let done = unsafe { DwmFlush() }.map_err(|e| e.to_string());
                     if answer.send((n, done)).is_err() {
                         return;
@@ -689,7 +689,7 @@ impl Overlay {
         if msg.hwnd == self.window && msg.message == WM_TIMER && msg.wParam.0 == GUARD_TIMER {
             self.expire();
         } else if msg.hwnd != self.window || msg.message != WAKE {
-            // SAFETY: dispatches a message GetMessageW or PeekMessageW just filled in (a wake-up needs no more).
+            // SAFETY: dispatches what Get/PeekMessageW just filled in (a wake-up needs no more).
             unsafe { DispatchMessageW(msg) };
         }
     }
@@ -741,7 +741,7 @@ impl Overlay {
         }
     }
 
-    /// A failure leaves nothing up and is `FAILED` (logged once); one given up on meanwhile is dropped silently.
+    /// A failure leaves nothing up and is `FAILED` (logged once); one given up on is dropped.
     fn begin(&mut self, seq: u64, source: isize, monitor: Rect, asked: Instant, plan: Plan) {
         // One at a time.
         self.cut("the next one came", false);
@@ -832,7 +832,7 @@ impl Overlay {
         )
     }
 
-    /// Keeps the thumbnail on the grow while waiting: a stalled compositor would show it behind the maximize.
+    /// Keeps the thumbnail on the grow while waiting: a stalled compositor would show it behind.
     fn composed(&mut self) -> Result<(), String> {
         let keep = match &self.running {
             Some(Running {
@@ -870,7 +870,7 @@ impl Overlay {
         }
     }
 
-    /// Moves the thumbnail to where the grow is now, if that changed; an error if it cannot be placed.
+    /// Moves the thumbnail to where the grow is now, if that changed; an error if it cannot.
     fn keep_ahead(&mut self) -> Result<(), String> {
         let Some(running) = self.running.as_mut() else {
             return Ok(());
@@ -916,7 +916,7 @@ impl Overlay {
         Ok(())
     }
 
-    /// `all`: every property, for the first frame; an error if the engine took it down or DWM says no.
+    /// `all`: every property, for the first frame; an error if taken down or DWM says no.
     fn place(&self, at: Rect, monitor: Rect, all: bool) -> Result<(), String> {
         let Some(thumbnail) = *lock(&self.shared.thumbnail) else {
             return Err("taken down by the engine".to_owned());
@@ -936,11 +936,11 @@ impl Overlay {
             fSourceClientAreaOnly: false.into(),
             ..Default::default()
         };
-        // SAFETY: a thumbnail of this process; `props` outlives the call; DWM refuses an unregistered one.
+        // SAFETY: a thumbnail of ours; `props` outlives the call; DWM refuses an unregistered one.
         unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &props) }.map_err(|e| e.to_string())
     }
 
-    /// The next rectangle, for the composition that shows it (see [`motion::Grow`]); `AT_END` at the end.
+    /// The next rect, for the composition that shows it ([`motion::Grow`]); `AT_END` at the end.
     fn frame(&mut self) {
         let Some(running) = self.running.as_mut() else {
             return;
@@ -1035,7 +1035,7 @@ impl Overlay {
         }
     }
 
-    /// The engine's watchdog cannot act while the engine is stuck (in a desktop call, say); this guard can.
+    /// The engine's watchdog cannot act while the engine is stuck (in a desktop call); this can.
     fn expire(&mut self) {
         let Some(running) = self.running.as_ref() else {
             self.hide();
@@ -1043,7 +1043,7 @@ impl Overlay {
         };
         let up = running.shown.elapsed();
         if up < WATCHDOG / 2 {
-            // A fire for an earlier animation, posted before `KillTimer` (which does not take it back).
+            // A fire for an earlier animation, posted before `KillTimer`, which leaves it.
             return;
         }
         self.cut(
@@ -1057,7 +1057,7 @@ impl Overlay {
 
     /// Returns whether this took the thumbnail down (`false`: none, or the engine took it first).
     fn hide(&mut self) -> bool {
-        // SAFETY: the overlay, on its own thread; a thumbnail taken out of the shared slot is unregistered once.
+        // SAFETY: the overlay, on its thread; a thumbnail taken from the slot is unregistered once.
         unsafe {
             let _ = KillTimer(self.window, GUARD_TIMER);
             let _ = ShowWindow(self.window, SW_HIDE);
@@ -1070,7 +1070,7 @@ impl Overlay {
     }
 }
 
-/// Layered and transparent (click-through), a non-activating topmost tool window; `GWL_EXSTYLE` is `0x082800A8`.
+/// Click-through, topmost, non-activating tool window (`GWL_EXSTYLE` reads `0x082800A8`).
 fn create_overlay() -> Result<HWND, String> {
     // SAFETY: static class name and title; `overlay_proc` matches WNDPROC.
     unsafe {

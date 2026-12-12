@@ -1,4 +1,4 @@
-//! Start-at-login scenarios (PRD section 6); the `Run` value is the user's real one, so each removes it again.
+//! Start-at-login scenarios (PRD section 6); the `Run` value is the user's real one: removed again.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ pub fn set_run_value(value: &str) -> Result<(), String> {
     .map_err(|e| format!("set-up: write the Run value: {e}"))
 }
 
-/// wingspan copies the exe before writing the value, which can wait for a scan: hence the generous limit.
+/// wingspan copies the exe before writing the value, which can wait for a scan: a long limit.
 pub fn run_value_is(want: Option<&str>) -> Result<(), String> {
     wait_for(HANDOVER_TIMEOUT, || {
         let now = autostart::registered();
@@ -119,7 +119,7 @@ fn runs_from(pid: u32, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// First-run questions on screen (dialogs `#32770` titled `wingspan`) of the processes `pid` accepts.
+/// First-run questions on screen (`#32770` titled `wingspan`) of the processes `pid` accepts.
 fn questions(mut pid: impl FnMut(u32) -> bool) -> Vec<HWND> {
     let title = HSTRING::from(QUESTION_TITLE);
     let mut found = Vec::new();
@@ -212,7 +212,7 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
     Ok(())
 }
 
-/// Clicks `Yes` or `No` as a user does; a question needing a second click fails the scenario (a finding).
+/// Clicks `Yes` or `No` as a user does; a question needing a second click fails (a finding).
 fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     let (id, name) = if yes {
         (IDYES.0, "Yes")
@@ -292,7 +292,7 @@ fn rect_of(window: HWND) -> Result<RECT, String> {
     Ok(rect)
 }
 
-/// wingspan's own defaults with start at login `on`: what its first run writes (`--animation` has no say).
+/// wingspan's own defaults, start at login `on`: what its first run writes (no `--animation`).
 fn at_login(on: bool) -> Settings {
     Settings {
         start_at_login: on,
@@ -300,7 +300,7 @@ fn at_login(on: bool) -> Settings {
     }
 }
 
-/// The driver's settings (see [`defaults`]) with start at login `on`, for scenarios writing their own file.
+/// The driver's settings ([`defaults`]), start at login `on`, for scenarios writing their own.
 pub fn written_at_login(on: bool) -> Settings {
     Settings {
         start_at_login: on,
@@ -374,7 +374,7 @@ pub fn first_run_yes_enables(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// wingspan quits first (rule 8), then starts the installed copy, which leaves the pre-existing window alone.
+/// wingspan quits first (rule 8), then starts the installed copy, which leaves the window alone.
 pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -534,7 +534,7 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The menu's command comes right after the edit, well within the reload's two-to-four-second settle.
+/// The menu's command comes right after the edit, well within the reload's 2 to 4 s settle.
 pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let mut app = App::start(&ctx.app);
@@ -549,7 +549,7 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
     let mut notes = Vec::new();
     for on in [true, false] {
         let word = if on { "on" } else { "off" };
-        // The edit leaves `check_for_updates` as the menu left it; the menu's command then turns it the other way.
+        // The edit leaves `check_for_updates` as the menu left it; the command then flips it.
         let edited = with(|x| {
             x.start_at_login = on;
             x.check_for_updates = on;
@@ -566,7 +566,7 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
         })
         .map_err(|e| format!("{word}: {e}"))?;
         let handled = wrote.elapsed();
-        // The reload reads a changed file at its second unchanged look: never sooner than RELOAD_EVERY after it.
+        // The reload reads a changed file at its second unchanged look: not before RELOAD_EVERY.
         ensure!(
             handled < RELOAD_EVERY,
             "{word}: set-up: the menu's change was seen {} ms after the edit, so the reload may have taken the edit first",
@@ -590,7 +590,7 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
                 "{word}: the installed copy is still there"
             );
         }
-        // The change's thread writes this line last, just before it is done (so the next change is not refused).
+        // The change's thread writes this last, as it ends (so the next change is not refused).
         let followed = wait_for(TIMEOUT, || {
             lines_starting(&format!("start at login: the settings file says {word}"))
                 .pop()
@@ -625,7 +625,7 @@ pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     command(&app, CMD_START_AT_LOGIN)?;
     run_value_is(Some(&wanted(&installed)))?;
     app.quit();
-    // Windows may hold an exe a moment after its process ended (access denied right after the quit, in the VM).
+    // Windows may hold an exe a moment after its process ended (access denied after the quit).
     wait_for(TIMEOUT, || {
         fs::remove_dir_all(&downloads).map_err(|e| format!("clean the downloads: {e}"))
     })?;
@@ -771,7 +771,7 @@ pub fn handover_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Still opening for wingspan, so left alone; without `--login` it enters at once (another scenario checks).
+/// Still opening for wingspan, so left alone; without `--login` it would enter at once.
 pub fn login_start_leaves_opening_windows_alone(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e at login");

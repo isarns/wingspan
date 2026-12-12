@@ -1,4 +1,4 @@
-//! A new wingspan crashing in its start (for `crash_after_start_rolls_back`): says it runs, exits 4 0.5 s later.
+//! A new wingspan crashing at start (`crash_after_start_rolls_back`): says it runs, exits 4 later.
 
 // No console window when wingspan starts it.
 #![windows_subsystem = "windows"]
