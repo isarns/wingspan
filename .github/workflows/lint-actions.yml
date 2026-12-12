@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read # actions/checkout reads the repository; gh only downloads a public release
+      contents: read # actions/checkout reads the repository
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-actionlint
       cancel-in-progress: true
@@ -33,33 +33,37 @@ jobs:
         with:
           persist-credentials: false
 
-      # Latest release on purpose, not pinned. The archive must match the
-      # checksums file published in the same release.
+      # Latest release on purpose, not pinned. actionlint's releases carry no
+      # attestation, so it is built from source with the runner's Go: the
+      # module comes from Go's module proxy and must match Go's checksum
+      # database (a public, append-only log), which a replaced release or tag
+      # would not. go version -m prints the version and the checked hash.
       - name: Install the latest actionlint
         env:
-          GH_TOKEN: ${{ github.token }}
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
         run: |
           dir="$RUNNER_TEMP/actionlint"
           mkdir -p "$dir"
-          cd "$dir"
-          gh release download --repo rhysd/actionlint \
-            --pattern 'actionlint_*_linux_amd64.tar.gz' \
-            --pattern 'actionlint_*_checksums.txt'
-          grep -E '  actionlint_[^ ]+_linux_amd64\.tar\.gz$' actionlint_*_checksums.txt \
-            | sha256sum --check --strict
-          tar -xzf actionlint_*_linux_amd64.tar.gz actionlint
-          ./actionlint -version
+          go version
+          GOBIN="$dir" go install github.com/rhysd/actionlint/cmd/actionlint@latest
+          go version -m "$dir/actionlint" | grep -E '^\s+mod\s'
+          "$dir/actionlint" -version
           echo "$dir" >> "$GITHUB_PATH"
 
+      # The problem matcher (actionlint's own, from its repository) turns each
+      # finding into an annotation on its line of the pull request.
       - name: Run actionlint
-        run: actionlint
+        run: |
+          echo "::add-matcher::.github/actionlint-matcher.json"
+          actionlint
 
   zizmor:
     name: zizmor
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read # actions/checkout reads the repository; zizmor's online audits only read public repositories
+      contents: read # actions/checkout reads the repository; gh and zizmor's online audits only read public repositories
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-zizmor
       cancel-in-progress: true
@@ -72,12 +76,30 @@ jobs:
         with:
           persist-credentials: false
 
-      # Latest release on purpose, not pinned.
+      # Latest release on purpose, not pinned. The archive must carry a build
+      # provenance attestation signed by zizmor's release workflow for that
+      # very tag, or nothing runs.
       - name: Install the latest zizmor
-        run: pipx install zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/zizmor"
+          mkdir -p "$dir"
+          cd "$dir"
+          tag=$(gh release view --repo zizmorcore/zizmor --json tagName --jq .tagName)
+          gh release download "$tag" --repo zizmorcore/zizmor \
+            --pattern 'zizmor-x86_64-unknown-linux-gnu.tar.gz'
+          gh attestation verify zizmor-x86_64-unknown-linux-gnu.tar.gz --repo zizmorcore/zizmor \
+            --signer-workflow zizmorcore/zizmor/.github/workflows/release-binaries.yml \
+            --source-ref "refs/tags/$tag"
+          tar -xzf zizmor-x86_64-unknown-linux-gnu.tar.gz zizmor
+          ./zizmor --version
+          echo "$dir" >> "$GITHUB_PATH"
 
-      # GH_TOKEN lets zizmor run its online audits.
+      # GH_TOKEN lets zizmor run its online audits. --format=github turns each
+      # finding into an annotation on its line of the pull request; any
+      # finding still fails the step.
       - name: Run zizmor
         env:
           GH_TOKEN: ${{ github.token }}
-        run: zizmor --pedantic .
+        run: zizmor --pedantic --format=github .
