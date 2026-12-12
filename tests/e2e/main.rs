@@ -459,6 +459,14 @@ mod driver {
         ("prerelease_is_not_offered", prerelease_is_not_offered),
         ("update_installs_and_restarts", update_installs_and_restarts),
         ("update_keeps_start_at_login", update_keeps_start_at_login),
+        (
+            "handover_keeps_newer_installed_rc",
+            handover_keeps_newer_installed_rc,
+        ),
+        (
+            "handover_rc_replaces_older_installed_copy",
+            handover_rc_replaces_older_installed_copy,
+        ),
         ("declining_changes_nothing", declining_changes_nothing),
         ("failed_start_rolls_back", failed_start_rolls_back),
         ("crash_after_start_rolls_back", crash_after_start_rolls_back),
