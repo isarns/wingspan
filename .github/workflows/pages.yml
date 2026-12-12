@@ -18,6 +18,7 @@ on:
       - 'site/**'
       - '.github/workflows/pages.yml'
   pull_request:
+  workflow_dispatch:
 
 permissions: {}
 
@@ -165,7 +166,7 @@ jobs:
   deploy:
     name: Deploy
     needs: check
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' }}
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
