@@ -1,8 +1,8 @@
-//! The slide's key plan (PRD section 5), the late reorder's delay and [`OnScreen`]; pure, no Windows imports.
+//! Slide key plan (PRD section 5), reorder delay and [`OnScreen`]; pure, no Windows imports.
 
 use std::time::{Duration, Instant};
 
-/// Moving a desktop right after creating it is the suspect for an Explorer crash, so a timer does it later.
+/// Moving a desktop right after creating it is the suspect for an Explorer crash: a timer does it.
 pub const REORDER_DELAY: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub enum Key {
     RightAlt,
     LeftArrow,
     RightArrow,
-    /// A code Windows assigns to nothing: pressed inside an Alt press, it stops a lone Alt opening the menu.
+    /// A code Windows assigns to nothing: pressed inside an Alt press, it stops a lone-Alt menu.
     Unassigned,
 }
 
@@ -61,7 +61,7 @@ pub enum Press {
     Up,
 }
 
-/// `Win+Ctrl+arrow`: held Win or Ctrl used as is, held Shift or Alt let go and re-pressed; no lone Win/Alt.
+/// `Win+Ctrl+arrow`: uses a held Win/Ctrl, lifts and re-presses a held Shift/Alt; no lone Win/Alt.
 pub fn slide_keys(direction: Direction, held: &[Key]) -> Vec<(Key, Press)> {
     let arrow = match direction {
         Direction::Left => Key::LeftArrow,
@@ -102,7 +102,7 @@ pub fn slide_keys(direction: Direction, held: &[Key]) -> Vec<(Key, Press)> {
     keys
 }
 
-/// Puts keys back after Windows took only `sent` of `plan`'s events, never making a lone Win or Alt press.
+/// Puts keys back after Windows took only `sent` of `plan`'s events, never with a lone Win or Alt.
 pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, Press)> {
     if sent == 0 || sent >= plan.len() {
         return Vec::new();
@@ -145,10 +145,10 @@ pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, 
 /// On the owner's PC the jumps back to the first desktop came 0.1 to 3 s after an enter.
 pub const WATCH_AFTER_ENTER: Duration = Duration::from_secs(5);
 
-/// Bounds the cost: a switch cloaks every window of both desktops, so a jump away and back takes a few dozen.
+/// Bounds the cost: a switch cloaks every window on both desktops, so a round trip takes dozens.
 pub const LOOKS_PER_WATCH: u32 = 100;
 
-/// The desktop on screen as wingspan knows it; it never reads on its own, the caller hands it reads.
+/// The desktop on screen as wingspan knows it; it never reads itself: the caller hands it reads.
 #[derive(Debug, Clone, Copy)]
 pub struct OnScreen<T> {
     known: Option<T>,
@@ -189,7 +189,7 @@ impl<T: Copy + PartialEq> OnScreen<T> {
         Some(after)
     }
 
-    /// `(from, to)` for a change wingspan did not make; known from then on, so each change is told once.
+    /// `(from, to)` for a change wingspan did not make; known from then on, so each is told once.
     pub fn read(&mut self, current: T) -> Option<(T, T)> {
         let before = self.known.replace(current)?;
         (before != current).then_some((before, current))
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn every_key_pressed_is_let_go_and_held_keys_end_down() {
-        // Any held modifiers: pressed keys end up, held ones down, one arrow press with Win and Ctrl down.
+        // Any held keys: pressed keys end up, held ones down, one arrow with Win and Ctrl down.
         for bits in 0u16..256 {
             let held: Vec<Key> = Key::MODIFIERS
                 .iter()
@@ -389,7 +389,7 @@ mod tests {
         })
     }
 
-    /// Fails on a lone Win or Alt; returns the keys left down, sorted, and if each re-pressed Alt was followed.
+    /// Fails on a lone Win/Alt; returns (keys down, sorted; every re-pressed Alt was followed).
     fn replay(held: &[Key], events: &[(Key, Press)]) -> (Vec<Key>, bool) {
         let lone_matters = |k: Key| matches!(k, LeftWin | RightWin | LeftAlt | RightAlt);
         // Each key that is down, and how many other key events came since.
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn every_cut_short_slide_ends_as_it_began() {
-        // Any held modifiers and cut-off: plan part plus undo leave the held keys down, no lone Win or Alt.
+        // Any held keys and cut-off: plan part plus undo leave held keys down, no lone Win/Alt.
         for held in all_held() {
             for direction in [Direction::Left, Direction::Right] {
                 let plan = slide_keys(direction, &held);

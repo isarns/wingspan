@@ -1,4 +1,4 @@
-//! Start at login (PRD section 6): the installed copy under `%LOCALAPPDATA%`, the `Run` value, the hand-over.
+//! Start at login (PRD section 6): the installed copy in `%LOCALAPPDATA%`, `Run` value, hand-over.
 
 use std::path::{Path, PathBuf};
 
@@ -19,10 +19,10 @@ pub const RUN_NAME: &str = "wingspan";
 /// Under `HKEY_CURRENT_USER`.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// Passed by the `Run` value: windows open at sign-in may still be opening (see `watch::record_existing`).
+/// From the `Run` value: windows open at sign-in may still be opening (`watch::record_existing`).
 pub const LOGIN_ARG: &str = "--login";
 
-/// The started copy keeps the starter's log, never hands over, and waits for the mutex only with `UPDATED_ARG`.
+/// Its copy keeps the starter's log, never hands over, waits for the mutex only with `UPDATED_ARG`.
 pub const HANDOVER_ARG: &str = "--handover";
 
 pub fn run_value(installed_exe: &str) -> String {
@@ -39,7 +39,7 @@ pub fn run_value_path(value: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
-/// As Windows sees them: case-blind, `/` is `\`, repeated or trailing separators and `\\?\` ignored.
+/// As Windows sees them: no case, `/` is `\`, repeated or trailing separators and `\\?\` ignored.
 pub fn same_path(a: &str, b: &str) -> bool {
     !a.is_empty() && normalized(a) == normalized(b)
 }
@@ -66,7 +66,7 @@ pub fn should_hand_over(start_at_login: bool, current_exe: &str, installed_exe: 
     start_at_login && !same_path(current_exe, installed_exe)
 }
 
-/// Releases compare as `update::Version`; an unreadable `installed` is older, an unreadable `candidate` not newer.
+/// Releases compare as `update::Version`; unreadable, `installed` is older, `candidate` not newer.
 pub fn is_newer(candidate: &str, installed: &str) -> bool {
     let (candidate, installed) = (candidate.trim(), installed.trim());
     if let (Some(candidate), Some(installed)) =
@@ -101,7 +101,7 @@ pub enum Installed {
     Version(String),
 }
 
-/// Why to copy over it (for the log), or `None`: an installed copy is never replaced by an older one.
+/// Why to copy over it (for the log); `None` if that would put an older copy in place.
 pub fn replace_because(mine: &str, installed: &Installed) -> Option<String> {
     match installed {
         Installed::Missing => Some("it is missing".to_owned()),
@@ -132,7 +132,7 @@ pub fn installed_under(local_appdata: &Path) -> PathBuf {
 #[cfg(windows)]
 pub use self::windows_glue::*;
 
-/// Every failing call here is logged and skipped; `enable` and `disable` report why to their caller.
+/// Every failing call here is logged and skipped; `enable` and `disable` tell their caller why.
 #[cfg(windows)]
 mod windows_glue {
     use std::fs::{self, File};
@@ -188,7 +188,7 @@ mod windows_glue {
         }
     }
 
-    /// From `LOCALAPPDATA` (always set for a signed-in user); without it, the temp folder stands in.
+    /// From `LOCALAPPDATA` (always set for a signed-in user); else the temp folder stands in.
     pub fn installed_path() -> PathBuf {
         let local = std::env::var_os("LOCALAPPDATA")
             .filter(|value| !value.is_empty())
@@ -207,7 +207,7 @@ mod windows_glue {
         std::env::current_exe().map_err(|e| format!("which exe runs: {e}"))
     }
 
-    /// Windows keeps naming the file the process started from, which no longer exists after startup repair.
+    /// Windows keeps naming the file the process started from, gone after startup repair.
     pub fn moved_to(path: PathBuf) {
         let _ = MOVED_TO.set(path);
     }
@@ -216,7 +216,7 @@ mod windows_glue {
         path.to_string_lossy().into_owned()
     }
 
-    /// When Windows does not say, it counts as running from there, so nothing deletes a running copy.
+    /// If Windows does not say, it counts as running from there, so nothing deletes a running copy.
     fn runs_installed(installed: &Path) -> bool {
         current_exe().map_or(true, |exe| same_path(&text(&exe), &text(installed)))
     }
@@ -305,7 +305,7 @@ mod windows_glue {
         Kept(String),
     }
 
-    /// Never replaces with an older copy; mid-update `current` may be unproven (`update::holds_start_at_login`).
+    /// Never an older copy; mid-update, `current` may be unproven (`update::holds_start_at_login`).
     fn place(current: &Path, installed: &Path) -> Result<Placed, String> {
         let there = installed_state(installed);
         let Some(why) = replace_because(MINE, &there) else {
@@ -323,7 +323,7 @@ mod windows_glue {
         Ok(Placed::Copied(why))
     }
 
-    /// Fails only if the `Run` value is still there; a copy that cannot be deleted is logged and left.
+    /// Fails only if the `Run` value is still there; an undeletable copy is logged and left.
     pub fn disable() -> Result<(), String> {
         let removed = remove_run_value();
         let installed = installed_path();
@@ -378,7 +378,7 @@ mod windows_glue {
             .map_err(|e| format!("delete the Run value: {e}"))
     }
 
-    /// Via a temp file renamed over `to`; content only, so the download's internet mark does not follow it.
+    /// A temp file renamed over `to`; content only, so the download's internet mark stays behind.
     fn install_copy(from: &Path, to: &Path) -> Result<(), String> {
         let folder = to
             .parent()
@@ -471,7 +471,7 @@ mod windows_glue {
         true
     }
 
-    /// Runs at the very end of this copy; `release` drops the single-instance mutex for the copy started next.
+    /// At the very end of this copy; `release` frees the single-instance mutex for the next copy.
     pub fn hand_over(release: impl FnOnce()) -> bool {
         let current = match current_exe() {
             Ok(current) => current,
@@ -523,7 +523,7 @@ mod windows_glue {
             .spawn()
     }
 
-    /// Returns whether the message was [`WM_FIRST_RUN`] or [`WM_AUTOSTART_DONE`] (then it is handled).
+    /// Whether the message was [`WM_FIRST_RUN`] or [`WM_AUTOSTART_DONE`] (then it is handled).
     pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
         match msg {
             WM_FIRST_RUN => {

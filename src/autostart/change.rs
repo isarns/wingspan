@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The turn ends when its thread drops it (even by a panic), so a lost message never blocks later changes.
+/// The turn ends when its thread drops it (a panic too): a lost message never blocks later ones.
 pub struct OneAtATime(AtomicBool);
 
 /// A turn from [`OneAtATime::take`]; dropping it ends the turn.
@@ -99,7 +99,7 @@ mod windows_glue {
         in_background(!is_enabled(), Request::Menu);
     }
 
-    /// Windows may scan the new exe before letting go of it (13 s once in the VM), so this runs off the engine.
+    /// Windows may scan the new exe before freeing it (13 s once, in the VM): off the engine.
     pub(in crate::autostart) fn in_background(on: bool, request: Request) {
         let Some(turn) = CHANGE.take() else {
             log!("start at login: a change is still being made; this one is dropped");
@@ -125,7 +125,7 @@ mod windows_glue {
                 }
                 // Done: the answer below may ask for the next change.
                 drop(turn);
-                // SAFETY: posting to wingspan's window; no pointers; fails harmlessly if the window is gone.
+                // SAFETY: posting to wingspan's window; no pointers; harmless if it is gone.
                 let _ = unsafe {
                     PostMessageW(
                         HWND(target as *mut _),
@@ -140,7 +140,7 @@ mod windows_glue {
         }
     }
 
-    /// After a yes to the first-run question, wingspan quits to hand over (see `question::quit_to_hand_over`).
+    /// After a yes to the first-run question, quits to hand over (`question::quit_to_hand_over`).
     pub(in crate::autostart) fn on_done(window: HWND, code: usize) {
         let now = is_enabled();
         match Request::decode(code) {

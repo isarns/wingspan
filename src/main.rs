@@ -2,14 +2,14 @@
 
 //! wingspan: a hidden window and a message loop until `WM_CLOSE` (quit, rule 8) or `WM_ENDSESSION`.
 
-/// A plain return; in the VM the process has lingered 10 to 20 s after the last line while Explorer starved.
+/// A plain return; the process may linger 10 to 20 s after the last line (VM, Explorer starved).
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let code = run();
     std::process::ExitCode::from(code as u8)
 }
 
-/// Everything up to the last log line; returns the exit code. Only wingspan itself passes arguments.
+/// Everything up to the last log line; returns the exit code. Only wingspan passes arguments.
 #[cfg(windows)]
 fn run() -> u32 {
     use windows::Win32::UI::HiDpi::{
@@ -26,7 +26,7 @@ fn run() -> u32 {
     let failed = update::failed_from(&args).filter(|_| handed_over);
 
     if updated.is_some() || failed.is_some() {
-        // The starter may hold the mutex until every window is home; say "runs" first, or it rolls back.
+        // The starter may hold the mutex until windows are home; say "runs" first or it rolls back.
         log::init_appending();
         announce();
         if let Some(stem) = &updated {
@@ -43,7 +43,7 @@ fn run() -> u32 {
         hold(instance);
         log!("hand-over: this copy has the single-instance mutex");
     } else {
-        // One copy only (PRD section 6), checked before the log opens, so a second copy spares the first's log.
+        // One copy only (PRD section 6), checked before the log opens, sparing the first's log.
         let Some(instance) = Instance::take() else {
             if handed_over {
                 log::init_appending();
@@ -64,7 +64,7 @@ fn run() -> u32 {
     }
     // Before anything looks at where wingspan runs from.
     update::tidy_at_start(failed.is_some());
-    // SAFETY: plain queries. (Rule 5 needs real pixels: the manifest makes wingspan per-monitor DPI aware.)
+    // SAFETY: plain queries. Rule 5 needs real pixels: the manifest asks for per-monitor DPI.
     let aware = unsafe {
         AreDpiAwarenessContextsEqual(
             GetThreadDpiAwarenessContext(),
@@ -74,7 +74,7 @@ fn run() -> u32 {
     if !aware.as_bool() {
         log!("dpi: not per-monitor aware (no manifest?); rectangles may be scaled");
     }
-    // The registry follows the settings file; a copy that is not the installed one hands over and ends here.
+    // The registry follows the settings file; a copy other than the installed one hands over, ends.
     if autostart::at_start(handed_over) {
         if autostart::hand_over(release) {
             log!("quit");
@@ -88,7 +88,7 @@ fn run() -> u32 {
         }
         log!("hand-over: not done; this copy carries on");
     }
-    // Rule 7's start, or idle until the desktop API answers (PRD section 4); then the tray, then update checks.
+    // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
         autostart::set_window(window);
         watch::start(window, login);
@@ -104,7 +104,7 @@ fn run() -> u32 {
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
     watch::stop();
-    // A yes to the first-run question: hand over only now, after rule 8, off the event engine; an update wins.
+    // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
         if let Some(busy) = update::holds_start_at_login() {
             log!("hand-over: not done: {busy}; the installed copy starts at the next sign-in");
@@ -158,7 +158,7 @@ struct Instance(Option<windows::Win32::Foundation::HANDLE>);
 
 #[cfg(windows)]
 impl Instance {
-    /// `None` if another wingspan has it; any failure (say, access denied by an elevated copy) means one exists.
+    /// `None` if another wingspan has it; any failure (such as access denied) means one exists.
     fn take() -> Option<Instance> {
         use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows::Win32::System::Threading::CreateMutexW;
@@ -181,7 +181,7 @@ impl Instance {
         }
     }
 
-    /// It has no other handle, so it is gone at once and a copy started now takes it without waiting.
+    /// It has no other handle, so it goes at once and a copy started now takes it without waiting.
     fn release(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
 
@@ -202,7 +202,7 @@ impl Instance {
         true
     }
 
-    /// Polls every 100 ms up to `limit`: the predecessor lets go once every window is home, or by ending.
+    /// Polls every 100 ms up to `limit`; the predecessor frees it once all is home, or by exiting.
     fn take_within(limit: std::time::Duration) -> Option<Instance> {
         let give_up = std::time::Instant::now() + limit;
         loop {
@@ -235,7 +235,7 @@ mod window {
     };
     use windows::core::w;
 
-    /// Top-level (so it gets `TaskbarCreated` and session messages), never shown; a tool window, not in Alt+Tab.
+    /// Top-level (gets `TaskbarCreated`, session messages), never shown; a tool window, no Alt+Tab.
     pub fn run(ready: impl FnOnce(HWND)) -> Result<(), String> {
         // SAFETY: the class and window name are static strings; `proc` matches WNDPROC.
         let window = unsafe {
@@ -291,14 +291,14 @@ mod window {
     }
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        // The tray's clicks, commands, new taskbar and retry timer; the first-run question's answer.
+        // The tray's clicks, commands, new taskbar, retry timer; the first-run question's answer.
         if wingspan::tray::handle(hwnd, msg, wparam, lparam)
             || wingspan::autostart::handle(hwnd, msg, wparam)
         {
             return LRESULT(0);
         }
         match msg {
-            // Quit (rule 8): every tracked window home, then end the loop; if busy, `WM_CLOSE` comes again.
+            // Quit (rule 8): windows home, then end the loop; if busy, `WM_CLOSE` comes again.
             WM_CLOSE => {
                 // An update in the worker's hands finishes first (it posts `WM_CLOSE` again then).
                 if wingspan::update::puts_off_quit() {
@@ -319,10 +319,10 @@ mod window {
             }
             // Shutdown or sign-out may go ahead.
             WM_QUERYENDSESSION => LRESULT(1),
-            // The session ends (rule 8): exit without cleaning up; the next start removes what is left (rule 7).
+            // Session end (rule 8): exit without clean-up; the next start cleans up (rule 7).
             WM_ENDSESSION if wparam.0 != 0 => {
                 wingspan::log!("session ends: exit without cleaning up");
-                // Except an update's swap: the version before goes back first, for the next sign-in.
+                // Except an update's swap: the old version goes back first, for the next sign-in.
                 wingspan::update::session_ends();
                 wingspan::watch::stop();
                 // SAFETY: our own window, on its own thread.
@@ -335,7 +335,7 @@ mod window {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            // The settings reload; the late reorder, the look and the animation watchdog (`watch::on_timer`).
+            // Settings reload; the reorder, the look, the animation watchdog (`watch::on_timer`).
             WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
                 wingspan::settings::on_timer();
                 LRESULT(0)

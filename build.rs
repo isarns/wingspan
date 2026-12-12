@@ -1,4 +1,4 @@
-//! Compiles `assets/wingspan.rc` (icon, version, manifest); off Windows, no `llvm-rc` means no resources.
+//! Compiles `assets/wingspan.rc` in; off Windows without `llvm-rc` the exe gets no resources.
 
 use std::env;
 use std::fs;
@@ -30,7 +30,7 @@ fn main() {
     }
 }
 
-/// Cargo.toml's, or a test build's `WINGSPAN_TEST_VERSION` (`X.Y.Z` or `X.Y.Z-rc.N`, else the build fails).
+/// Cargo.toml's, or a test build's `WINGSPAN_TEST_VERSION` (`X.Y.Z[-rc.N]`, else the build fails).
 fn version() -> String {
     let package =
         env::var("CARGO_PKG_VERSION").unwrap_or_else(|e| panic!("CARGO_PKG_VERSION: {e}"));
@@ -58,7 +58,7 @@ fn numbers(version: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
-/// Into OUT_DIR, with full paths, so the files are found whatever the resource compiler's working folder.
+/// Into OUT_DIR, with full paths, so the resource compiler finds the files from any folder.
 fn write_header(version: &str) {
     let var = |name: &str| env::var(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     let [major, minor, patch] =

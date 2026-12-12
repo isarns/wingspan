@@ -1,4 +1,4 @@
-//! The driver's test windows, on its own threads or (`--window`) in a copy of the driver, and window queries.
+//! The driver's test windows, on its threads or (`--window`) in a driver copy; window queries.
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -112,7 +112,7 @@ pub fn exe_path(pid: u32) -> String {
     String::from_utf16_lossy(&buffer[..len as usize])
 }
 
-/// A closed Start menu's window can stay foreground, cloaked (seen in the VM after a reboot): it must be shown.
+/// A closed Start menu's window can stay foreground, cloaked (VM, after a reboot): check it shows.
 pub fn start_menu_open() -> bool {
     let window = foreground();
     is_start_menu(window) && !is_cloaked(window)
@@ -151,7 +151,7 @@ const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 /// Chromium's window class, which wingspan does not animate (see `wingspan::motion::grows_stale`).
 pub const CHROMIUM_CLASS: PCWSTR = w!("Chrome_WidgetWin_1");
 
-/// A maximize within [`OPEN_GRACE`] counts as opening maximized, and wingspan may hear of a window 300 ms late.
+/// A maximize within [`OPEN_GRACE`] counts as opening; wingspan may see a window 300 ms late.
 pub const OPEN_WAIT: Duration = Duration::from_millis(OPEN_GRACE.as_millis() as u64 + 500);
 
 /// From this run or an earlier one, in this process or another (an elevated one included).
@@ -236,9 +236,9 @@ pub struct Helper<'a> {
     pub exe: Option<&'a Path>,
     /// `--window` flags for it (see [`host_window`]).
     pub flags: &'a [&'a str],
-    /// Return right after the click, not after [`OPEN_WAIT`]: for windows that maximize themselves as they open.
+    /// Return right after the click, not [`OPEN_WAIT`] later: for windows maximizing as they open.
     pub no_wait: bool,
-    /// The window takes the foreground itself; the driver clicks it only if that fails within [`TIMEOUT`].
+    /// The window takes the foreground itself; clicked only if that fails within [`TIMEOUT`].
     pub takes_foreground: bool,
 }
 
@@ -248,7 +248,7 @@ impl TestWindow {
         TestWindow::open_of(title, TEST_CLASS)
     }
 
-    /// The reset does not know [`CHROMIUM_CLASS`]: the scenario closes the window itself (or drops it).
+    /// The reset does not know [`CHROMIUM_CLASS`]: the scenario closes it (or drops it).
     pub fn open_chromium(title: &str) -> TestWindow {
         TestWindow::open_of(title, CHROMIUM_CLASS)
     }
@@ -284,7 +284,7 @@ impl TestWindow {
         window
     }
 
-    /// Shown without activation; maximizes itself when told through `go` (if within [`TIMEOUT`]); returns at once.
+    /// Shown unactivated; maximizes itself when `go` says so (within [`TIMEOUT`]); returns at once.
     pub fn open_maximizing(title: &str, go: mpsc::Receiver<()>) -> TestWindow {
         let (sent, received) = mpsc::channel();
         let owned = title.to_owned();
@@ -296,7 +296,7 @@ impl TestWindow {
                 return;
             };
             if go.recv_timeout(patient(TIMEOUT)).is_ok() {
-                // SAFETY: calls on this thread's own window; the property is a number, not a handle.
+                // SAFETY: calls on this thread's own window; the property is a number, no handle.
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                     if let Some(showing) = SHOWING.get() {
@@ -394,7 +394,7 @@ impl TestWindow {
         self.appeared
     }
 
-    /// As the helper measured it, from before showing to after maximizing: at least what wingspan sees between.
+    /// As the helper measured it, from before showing to after maximizing: at least what we see.
     pub fn maximized_after(&self) -> Option<Duration> {
         // SAFETY: plain query; a window property is readable from any process.
         let value = unsafe { GetPropW(self.hwnd, MAXIMIZED_AFTER_PROP) }.0 as u64;
@@ -471,7 +471,7 @@ impl TestWindow {
         }
     }
 
-    /// On the window's own thread when the message comes up: maximize, then destroy `after` later; no wait.
+    /// On the window's thread when the message comes up: maximize, destroy `after` later; no wait.
     pub fn maximize_then_destroy(&self, after: Duration) {
         let us = usize::try_from(after.as_micros()).unwrap_or(usize::MAX);
         // SAFETY: posting to a window of this test.
@@ -548,12 +548,12 @@ impl TestWindow {
             x: (button.left + button.right) / 2,
             y: (button.top + button.bottom) / 2,
         };
-        // No hit-test check: `WM_NCHITTEST` from another thread answers with the classic, narrower button layout.
+        // No hit-test: `WM_NCHITTEST` from another thread reports the classic, narrower buttons.
         self.expect_at(point, None, "maximize button");
         point
     }
 
-    /// Panics unless `point` is on this window, uncovered, and (if given) the `WM_NCHITTEST` part `part`.
+    /// Panics unless `point` is on this window, uncovered, and (if given) the hit-test part `part`.
     fn expect_at(&self, point: POINT, part: Option<u32>, what: &str) {
         // Screen x in the low word, y in the high word.
         let lparam = ((point.y as isize) << 16) | (point.x as isize & 0xFFFF);
@@ -635,7 +635,7 @@ impl TestWindow {
         }
     }
 
-    /// A click on an uncovered part of its client area: the driver does not own the foreground to set it.
+    /// A click on an uncovered part of its client area: the driver cannot set the foreground.
     pub fn activate(&self) {
         let mut client = RECT::default();
         // SAFETY: a window of this test; `client` outlives the call.
@@ -660,7 +660,7 @@ impl TestWindow {
             unsafe { GetAncestor(WindowFromPoint(*point), GA_ROOT) == self.hwnd }
         };
         for _ in 0..3 {
-            // The Start menu or its search can hold the foreground (seen in the VM) and eat the click: Esc it.
+            // The Start menu or its search can hold the foreground (VM) and eat the click: Esc it.
             if start_menu_open() {
                 let held = foreground_text();
                 chord(&[VK_ESCAPE]);
@@ -790,11 +790,11 @@ pub fn renamed_driver(file_name: &str) -> std::path::PathBuf {
 pub struct HelperFlags {
     /// `--show-maximized`: shows the window maximized from the start.
     pub show_maximized: bool,
-    /// `--maximize-after-ms <n>`: takes the foreground as it shows, then maximizes itself `n` ms later.
+    /// `--maximize-after-ms <n>`: takes the foreground as it shows, maximizes itself `n` ms later.
     pub maximize_after: Option<Duration>,
-    /// `--fullscreen-toggle`: F11 switches the window to fullscreen and back (see [`toggle_fullscreen`]).
+    /// `--fullscreen-toggle`: F11 toggles the window's fullscreen (see [`toggle_fullscreen`]).
     pub fullscreen_toggle: bool,
-    /// `--self-activate`: for an elevated helper the driver cannot send input to; takes focus, closes later.
+    /// `--self-activate`: an elevated helper the driver cannot send input to; self-focus, close.
     pub self_activate: bool,
 }
 
@@ -802,7 +802,7 @@ pub struct HelperFlags {
 static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
 /// With `--maximize-after-ms`: when the helper began to show its window (see [`SHOWING`]).
 static SHOWN: OnceLock<Instant> = OnceLock::new();
-/// Where a helper says when it maximized, in µs since it began to show the window, plus 1 (0: not yet).
+/// Where a helper says when it maximized: µs since it began showing, plus 1 (0: not yet).
 const MAXIMIZED_AFTER_PROP: PCWSTR = w!("e2e-maximized-after-us");
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
@@ -823,7 +823,7 @@ const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
 /// What [`TestWindow::restore_and_maximize`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]
 pub struct RestoreAndMaximize {
-    /// Between the `WM_SIZE`s saying restored and maximized (the moves wingspan hears of); else all of `took`.
+    /// Between the `WM_SIZE`s saying restored and maximized (the moves we see); else `took`.
     pub restored: Duration,
     /// From before the restore to after the maximize.
     pub took: Duration,
@@ -836,13 +836,13 @@ thread_local! {
     static SIZED: std::cell::Cell<(Option<Instant>, Option<Instant>)> =
         const { std::cell::Cell::new((None, None)) };
 }
-/// Longer than wingspan takes to see a restore (1 to 8 ms in the VM), well short of `RESTORE_SETTLE`.
+/// Longer than wingspan takes to see a restore (1 to 8 ms, VM), well short of `RESTORE_SETTLE`.
 const RESTORED_PAUSE: Duration = Duration::from_millis(30);
 
 /// Longer `--maximize-after-ms` delays, whose timing does not matter, use a timer.
 const SPIN_UP_TO: Duration = Duration::from_millis(500);
 
-/// No timed sleep: in the VM a 30 ms sleep woke 31 to 185 ms later; spinning one of four CPUs holds nothing up.
+/// No timed sleep (a VM 30 ms sleep woke after 31 to 185 ms); spinning one of four CPUs is fine.
 fn spin_for(pause: Duration) {
     let until = Instant::now() + pause;
     while Instant::now() < until {
@@ -850,7 +850,7 @@ fn spin_for(pause: Duration) {
     }
 }
 
-/// Before the message pump starts, with no timer (see [`spin_for`]): foreground, wait `after`, maximize, say when.
+/// Before the pump starts, no timer ([`spin_for`]): foreground, wait `after`, maximize, say when.
 fn maximize_soon(hwnd: HWND, after: Duration) {
     let asking = Instant::now();
     while !take_foreground(hwnd) && asking.elapsed() < TIMEOUT {
@@ -862,7 +862,7 @@ fn maximize_soon(hwnd: HWND, after: Duration) {
     say_maximized(hwnd);
 }
 
-/// Says how long after it began to show its window it maximized (see [`TestWindow::maximized_after`]).
+/// Says how long after it began to show its window it maximized ([`TestWindow::maximized_after`]).
 fn say_maximized(hwnd: HWND) {
     if let Some(shown) = SHOWN.get() {
         let us = shown.elapsed().as_micros() as usize;
@@ -889,7 +889,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                     maximize_soon(hwnd, after);
                 } else {
                     MAXIMIZE_AFTER_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
-                    // As a program just started: asks for the foreground now, then on the timer until it has it.
+                    // As a new program: asks for the foreground, then by timer until it has it.
                     take_foreground(hwnd);
                     // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                     unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
@@ -923,7 +923,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
 }
 
-/// As wingspan does: Windows grants the foreground to the last input's sender, so an empty mouse event goes first.
+/// As wingspan: an empty mouse event first, since only the last input's sender gets the foreground.
 fn take_foreground(hwnd: HWND) -> bool {
     // SAFETY: plain calls on this thread's own window; a refusal changes nothing.
     unsafe {
@@ -942,7 +942,7 @@ fn take_foreground(hwnd: HWND) -> bool {
 /// While fullscreen: its style, rectangle, and whether it was maximized before.
 static BEFORE_FULLSCREEN: Mutex<Option<(isize, RECT, bool)>> = Mutex::new(None);
 
-/// Maximized: restored, frameless, monitor-sized (rule 5 then keeps it); restored: a maximized popup.
+/// Maximized: restored, frameless, monitor-sized (only rule 5 keeps it); restored: maximized popup.
 fn toggle_fullscreen(hwnd: HWND) {
     let saved = BEFORE_FULLSCREEN
         .lock()
@@ -1029,7 +1029,7 @@ fn toggle_fullscreen(hwnd: HWND) {
     }
 }
 
-/// Each new one opens a little lower and to the right of the last, so they are told apart on screen.
+/// Each new one opens a little lower and to the right of the last, so they are told apart.
 fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     create_window_of(TEST_CLASS, title, show)
 }

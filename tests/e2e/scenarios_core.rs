@@ -191,7 +191,7 @@ pub fn restore_by_api(w: &TestWindow) {
     w.show(SW_RESTORE);
 }
 
-/// Maximize with `maximize`, expect the own desktop; restore with `restore`, expect home (old rect if `same_rect`).
+/// Maximize with `maximize`, expect its desktop; restore, expect home (old rect if `same_rect`).
 fn round_trip(
     ctx: &Ctx,
     title: &str,
@@ -432,7 +432,7 @@ pub fn already_tracked_is_not_entered_twice(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// wingspan lags the ten toggles (its last enter may follow a settled-looking window): check once the log is quiet.
+/// wingspan lags the ten toggles (an enter may follow a settled-looking window): wait for quiet.
 pub fn quick_toggle_settles_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -544,7 +544,7 @@ pub fn own_desktop_removed_during_enter(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The own desktop removed after the enter: wingspan forgets the window (rule 6), so its restore moves nothing.
+/// Its desktop removed after the enter: wingspan forgets it (rule 6); its restore moves nothing.
 pub fn forget_when_own_desktop_removed(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -581,7 +581,7 @@ pub fn forget_when_own_desktop_removed(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `w` restored on `home`, desktops exactly `want`, while `on_screen` stays shown and `focused` keeps the focus.
+/// `w` restored on `home`, desktops `want`, while `on_screen` stays shown and `focused` focused.
 pub fn sent_home_quietly(
     w: &TestWindow,
     home: GUID,
@@ -621,7 +621,7 @@ pub fn two_windows_either_order(ctx: &Ctx) -> Result<(), String> {
     let home = s.home;
     let a = TestWindow::open("e2e A");
 
-    // A then B maximized; A restored first: B's own desktop went right of home, pushing A's one place right.
+    // A, B maximized; A restored first: B's own desktop went right of home, pushing A's right.
     maximize_by_api(&a);
     entered(&a, home, &s.desktops).map_err(|e| format!("A: {e}"))?;
     go_to(home);
@@ -705,7 +705,7 @@ pub fn background_restore_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
 /// Later than wingspan may still ask for the focus, sooner than a person usually reacts.
 const LATE_CLICK: Duration = Duration::from_millis(150);
 
-/// Instant switch only: with the slide, a click 150 ms after the switch falls mid-slide and never reaches W.
+/// Instant switch only: with the slide, a click 150 ms after the switch never reaches W.
 pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -848,7 +848,7 @@ pub fn log_tells_the_story(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-/// Closing the window while the Start menu still closes reopens it (VM): hold "closed" for [`OBSERVE`] first.
+/// Closing the window while the Start menu still closes reopens it (VM): hold for [`OBSERVE`].
 pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e start");
     let seen = ForegroundLog::start();

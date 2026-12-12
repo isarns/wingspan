@@ -1,4 +1,4 @@
-//! A new wingspan that cannot start, slowly (for `quit_during_update_waits_for_it`): exits 5 after 5 s, silent.
+//! A new wingspan failing slowly (`quit_during_update_waits_for_it`): exits 5 after 5 s, silent.
 
 // No console window when wingspan starts it.
 #![windows_subsystem = "windows"]

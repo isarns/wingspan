@@ -1,4 +1,4 @@
-//! The settings file (PRD section 6); `#` starts a comment only at line start or after blanks (`c#.exe`).
+//! The settings file (PRD section 6); `#` comments only at line start or after blanks (`c#.exe`).
 
 use std::fs;
 use std::io;
@@ -20,7 +20,7 @@ pub struct Settings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Animation {
-    /// Custom-drawn: an enter grows the window, a restore hands over under a freeze-frame; switches are instant.
+    /// Custom-drawn: enters grow, restores hand over under a freeze-frame; switches are instant.
     Mac,
     /// Windows' own desktop slide (`slide`).
     Slide,
@@ -81,7 +81,7 @@ pub const OWN_EXE: &str = "wingspan.exe";
 /// How many recently seen apps the tray's `Excluded apps` menu lists.
 pub const RECENT_MAX: usize = 10;
 
-/// Recent apps up to [`RECENT_MAX`], then excluded ones not among them so each can be unticked; ours never.
+/// Recent apps up to [`RECENT_MAX`], then excluded ones not among them (so each can be unticked).
 pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, bool)> {
     let mut menu: Vec<(String, bool)> = Vec::new();
     let add = |name: &str, menu: &mut Vec<(String, bool)>| {
@@ -216,7 +216,7 @@ fn boolean(value: &str) -> Option<bool> {
     }
 }
 
-/// Round-trips through [`parse`] for exclusion entries as it makes them (trimmed, no comma, no ` #`).
+/// Round-trips via [`parse`] for exclusion entries as it makes them (trimmed, no comma, no ` #`).
 pub fn render(settings: &Settings) -> String {
     let mut exclude = String::from("exclude =");
     if !settings.exclude.is_empty() {
@@ -238,7 +238,7 @@ pub fn render(settings: &Settings) -> String {
     )
 }
 
-/// Refuses empty text after non-empty: an editor that truncates then writes can be caught in between.
+/// Refuses empty after non-empty text: an editor that truncates then writes can be caught midway.
 pub fn accept_reload(previous_text: &str, new_text: &str) -> bool {
     let blank = |text: &str| text.trim_start_matches('\u{FEFF}').trim().is_empty();
     !blank(new_text) || blank(previous_text)
@@ -400,7 +400,7 @@ impl Reload {
         (reload, settings, warnings)
     }
 
-    /// An empty or gone file (an editor's save in progress) keeps the settings until its next change.
+    /// An empty or gone file (an editor saving) keeps the settings until its next change.
     pub fn poll(&mut self) -> Option<Settings> {
         let now = stamp(&self.path);
         if !self.settle.look(now) {
@@ -443,18 +443,18 @@ impl Reload {
         &self.settings
     }
 
-    /// Not when there was none or it could not be read (its settings are then defaults no file said).
+    /// Not when there was none or it could not be read (its defaults then came from no file).
     pub fn read_a_file(&self) -> bool {
         self.settle.read.is_some()
     }
 
-    /// A hand edit not yet taken, read now so a change made in wingspan goes on top of it, not over it.
+    /// A hand edit not yet taken, read now so a change made in wingspan goes on top of it.
     pub fn take_pending(&mut self) -> Option<Settings> {
         self.settle.hurry(stamp(&self.path));
         self.poll()
     }
 
-    /// In force even if the write fails (until the file changes or the next save); a gone file is made again.
+    /// In force even if writing fails, until the file changes or another save; remakes a gone file.
     pub fn save(&mut self, settings: &Settings) -> Result<(), String> {
         self.settings = settings.clone();
         save_to(&self.path, settings)?;
@@ -472,7 +472,7 @@ thread_local! {
     static RELOAD: std::cell::RefCell<Option<Reload>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Every settings read from the file comes here, so a hand edit of `start_at_login` always moves `Run`.
+/// Every settings read from the file comes here, so a hand edit of `start_at_login` moves `Run`.
 #[cfg(windows)]
 fn apply_from_file(settings: &Settings) {
     crate::watch::set_settings(settings);
