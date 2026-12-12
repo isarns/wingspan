@@ -1,4 +1,4 @@
-//! Installs a verified update (PRD section 7); names and args here are a wire contract: never change them.
+//! Update install (PRD section 7); never change a string `the_wire_contract_never_changes` pins.
 
 use std::ffi::OsStr;
 use std::time::Duration;
@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(exit_code_text(3), "exit code 3");
     }
 
-    /// Literals on purpose: comparing the constants with themselves would pass a rename.
+    /// Released versions update through these: literals, so a rename fails here, not in the field.
     #[test]
     fn the_wire_contract_never_changes() {
         use crate::update::{

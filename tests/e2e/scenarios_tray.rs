@@ -1125,7 +1125,6 @@ fn resource(module: HMODULE, kind: PCWSTR) -> Result<Vec<u8>, String> {
 /// What [`show`] holds on screen.
 #[derive(Debug, Clone, Copy)]
 pub enum Show {
-    /// The tray menu.
     Menu,
     /// The pointer over the tray icon: its tooltip.
     Tooltip,

@@ -1,4 +1,4 @@
-//! HTTPS for the updater through WinHTTP, worker thread only; no cookies or cache, only a user agent sent.
+//! WinHTTP for the updater, worker thread only: sends only a user agent, never relaxes a TLS check.
 
 use std::ffi::c_void;
 use std::sync::mpsc;

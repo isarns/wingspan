@@ -464,7 +464,7 @@ impl Reload {
     }
 }
 
-/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, the tray 4.
+/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, the tray 4, the updater 6.
 pub const RELOAD_TIMER: usize = 2;
 
 #[cfg(windows)]
@@ -514,7 +514,7 @@ pub fn on_timer() {
     }
 }
 
-/// Before [`start_reload`] (idle), makes a timerless reload from the file so the tray still works.
+/// A timerless reload before [`start_reload`]; the caller applies `made` once the borrow ends.
 #[cfg(windows)]
 fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) {
     RELOAD.with_borrow_mut(|slot| {

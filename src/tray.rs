@@ -53,7 +53,7 @@ pub const CMD_UPDATE: u16 = 110;
 /// `CMD_EXCLUDE_FIRST + n` toggles the n-th app (from 0) of `Excluded apps` (see `settings::excluded_menu`).
 pub const CMD_EXCLUDE_FIRST: u16 = 200;
 
-/// Timer ids share wingspan's window: 1, 3 and 5 are `watch`'s, 2 the settings reload's.
+/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings 2, the updater 6.
 pub const RETRY_TIMER: usize = 4;
 
 pub const RETRY_EVERY: Duration = Duration::from_secs(5);
@@ -446,6 +446,7 @@ fn open_menu(window: HWND, at: POINT) {
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | side;
         // 0 is a cancel too; only an error says it failed.
         SetLastError(WIN32_ERROR(0));
+        // The modal loop runs the engine, timers and updater, which borrow TRAY: none held here.
         let chosen = TrackPopupMenuEx(menu, flags.0, at.x, at.y, window, None);
         let failed = (chosen.0 == 0)
             .then(windows::core::Error::from_win32)
