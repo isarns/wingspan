@@ -1,22 +1,15 @@
-# Git hooks managed by pre-commit (https://pre-commit.com). Install them with
-# `task hooks`. Fast checks run on every commit; Clippy and the tests run on
-# push. CI runs the same tools directly and does not read this file.
-#
-# Remote hooks are pinned to a commit SHA, as `pre-commit autoupdate --freeze`
-# writes them. Dependabot keeps them current.
+# Install with `task hooks`. CI runs the same tools itself and does not read this file.
 
-# `language: unsupported` (the new name of `language: system`) needs 4.4.0.
+# `language: unsupported` needs pre-commit 4.4.0.
 minimum_pre_commit_version: "4.4.0"
 default_install_hook_types: [pre-commit, pre-push]
-# A hook runs on commit only, unless it sets `stages` itself.
 default_stages: [pre-commit]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
-      # Three of these default to running on push as well; `stages` keeps
-      # them to commit like the rest.
+      # The three hooks given `stages` default to push as well; it keeps them to commit.
       - id: trailing-whitespace
         stages: [pre-commit]
       - id: end-of-file-fixer
@@ -30,14 +23,13 @@ repos:
   - repo: https://github.com/rhysd/actionlint
     rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
     hooks:
-      # Builds actionlint from source; pre-commit fetches Go if it is missing.
       - id: actionlint
 
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
     rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
     hooks:
       - id: zizmor
-        # These args replace the hook's own, so its --no-progress stays.
+        # These replace the hook's own args, so --no-progress is repeated.
         args: [--no-progress, --pedantic]
 
   - repo: local

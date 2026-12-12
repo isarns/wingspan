@@ -15,7 +15,6 @@ tasks:
 
   fmt:
     desc: Format all Rust code in place
-    # Every cargo task reuses this precondition through the *cargo alias.
     preconditions: &cargo
       - sh: command -v cargo
         msg: 'Rust is missing: see https://rustup.rs'
@@ -67,8 +66,7 @@ tasks:
       SIZES: 16 20 24 32 48 256
     cmds:
       - rm -rf .task/icon && mkdir -p .task/icon
-      # Each size is rendered from the SVG on its own, not scaled down from
-      # the largest.
+      # Each size from the SVG itself, not scaled down from the largest.
       - for: { var: SIZES, split: ' ' }
         cmd: sips -s format png -z {{.ITEM}} {{.ITEM}} assets/icon.svg --out .task/icon/{{.ITEM}}.png > /dev/null
       - >-
@@ -150,7 +148,6 @@ tasks:
         msg: 'Missing python3 (serves the page): brew install python'
       - sh: printf '%s\n' {{q .PORT}} | grep -E -q -x '[0-9]{1,5}'
         msg: 'PORT must be a port number, for example task site PORT=8080'
-    # Bound to 127.0.0.1, so only this computer can open it.
     cmd: python3 -m http.server --bind 127.0.0.1 --directory site {{q .PORT}}
 
   verify:

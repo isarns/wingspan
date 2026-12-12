@@ -1,9 +1,7 @@
 # Options: https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
 version: 2
 updates:
-  # Crates in Cargo.toml. Minor and patch updates share one pull request;
-  # majors arrive alone. Cargo counts any 0.0.x bump as major, so each new
-  # winvd release gets its own pull request.
+  # Cargo counts any 0.0.x bump as major, so each winvd release gets a pull request of its own.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
@@ -26,8 +24,6 @@ updates:
       prefix: "build"
       include: "scope"
 
-  # Actions in .github/workflows, pinned by SHA. Minor and patch updates share
-  # one pull request; majors arrive alone.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -46,7 +42,6 @@ updates:
       prefix: "ci"
       include: "scope"
 
-  # The Rust version pinned in rust-toolchain.toml.
   - package-ecosystem: "rust-toolchain"
     directory: "/"
     schedule:
@@ -58,8 +53,7 @@ updates:
       prefix: "build"
       include: "scope"
 
-  # Hook repos in .pre-commit-config.yaml, pinned by SHA. Each repo gets its
-  # own pull request. This ecosystem only supports default-days in cooldown.
+  # This ecosystem supports only default-days in cooldown.
   - package-ecosystem: "pre-commit"
     directory: "/"
     schedule:
