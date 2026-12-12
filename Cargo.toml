@@ -8,51 +8,38 @@ repository = "https://github.com/isarns/wingspan"
 publish = false
 
 [features]
-# Test builds only, never a release (CI's build job fails if the exe says it
-# is one): wingspan trusts the one minisign key given in WINGSPAN_TEST_PUBKEY
-# at build time instead of keys/release.pub, reports the version given in
-# WINGSPAN_TEST_VERSION, takes its update source from WINGSPAN_UPDATE_URL at
-# run time, checks 2 s after it is ready instead of 30 s, and says it is a
-# test build (first log line, tray label). See tests/update-fixtures.sh.
+# Test builds only, never released (CI checks): a test key, version and URL (update-fixtures.sh).
 update-test-key = []
 
 [dependencies]
-# Verifies the signature of a downloaded update against the key built into
-# wingspan (PRD section 7); no dependencies of its own.
+# Verifies an update's signature against the key built in (PRD section 7); it has no dependencies.
 minisign-verify = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-# The undocumented virtual-desktop API (PRD section 8).
-# unreleased upstream: adds move_desktop (reorder), needed for 'right next to home'
+# Virtual-desktop API (PRD section 8); an unreleased rev for move_desktop (right next to home).
 winvd = { git = "https://github.com/Ciantic/VirtualDesktopAccessor", rev = "ceb648849dcc5760a7f4ed223308ffe3de0b51c6" }
 # Win32 calls; must stay on the version winvd uses so HWND and GUID are the same types.
 windows = { version = "0.58", features = [
     "Win32_Foundation",
-    # The Mac-style animation's overlay (live window thumbnails, frame
-    # bounds); the end-to-end driver (is the Start menu on screen).
+    # The overlay's live thumbnails and frame bounds; the driver's Start-menu check.
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     # Updates: HTTPS through WinHTTP (no HTTP or TLS crate).
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
-    # The tray opens the settings file and the log in a COM apartment of
-    # their own (ShellExecute wants one).
+    # The tray opens files in a COM apartment of their own (ShellExecute wants one).
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     # Start at login: the current user's Run value.
     "Win32_System_Registry",
-    # GetTickCount: the clock window events are stamped by (when an event
-    # happened, for the opening grace and the animation's catch-up).
+    # GetTickCount: the clock window events are stamped by (opening grace, catch-up).
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     # LoadIconMetric: the tray icon at the notification area's size.
     "Win32_UI_Controls",
-    # Per-monitor DPI awareness, so window and monitor rectangles are real
-    # pixels on a scaled display (rule 5 compares them exactly): the exe's
-    # manifest asks for it and wingspan checks it has it; the driver, which
-    # has no manifest, asks for it itself.
+    # Per-monitor DPI: real pixels on scaled displays, for rule 5's exact rectangle check.
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     # The tray icon (Shell_NotifyIcon) and opening files (ShellExecute).
@@ -61,8 +48,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [build-dependencies]
-# Compiles the icon, version information and manifest (assets/wingspan.rc)
-# into the exe (see build.rs).
+# Compiles assets/wingspan.rc (icon, version info, manifest) into the exe; see build.rs.
 embed-resource = "3.0.12"
 
 # The end-to-end driver: runs the real exe in the Windows VM (see tests/e2e/main.rs).
