@@ -7,8 +7,10 @@ name: Release
 # sign     The only job with the signing key (environment `release`, which
 #          GitHub gives to v* tags only). It runs minisign, pinned by hash,
 #          and no crate build scripts.
-# publish  Creates the release with the three files.
 # attest   Build provenance for wingspan.exe, once the repository is public.
+# publish  Creates the release with the three files, after attest, so a public
+#          release never goes out without its attestation; while the
+#          repository is private attest is skipped and publish still runs.
 #
 # Nothing here sets RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS: either would replace
 # the rustflags in .cargo/config.toml, among them /DEPENDENTLOADFLAG:0x800
@@ -229,7 +231,12 @@ jobs:
 
   publish:
     name: Publish
-    needs: sign
+    needs: [sign, attest]
+    # After the attestation, so a public release never goes out without one.
+    # A job whose need was skipped is skipped too unless its if says
+    # otherwise: while the repository is private attest is skipped, and
+    # publish runs; if attest fails, publish does not.
+    if: ${{ !cancelled() && needs.sign.result == 'success' && (needs.attest.result == 'success' || needs.attest.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -259,6 +266,37 @@ jobs:
           fi
           gh release create "$TAG" "${args[@]}" \
             dist/wingspan.exe dist/wingspan.exe.minisig dist/wingspan.exe.sha256
+
+      - name: Write the job summary
+        env:
+          TAG: ${{ github.ref_name }}
+          ATTEST_RESULT: ${{ needs.attest.result }}
+        run: |
+          {
+            echo "## wingspan $TAG"
+            echo
+            echo "Released: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo
+            echo '```'
+            cat dist/wingspan.exe.sha256
+            echo '```'
+            echo
+            echo 'Check the signature (keys/release.pub from this repository):'
+            echo
+            echo '```'
+            echo 'minisign -V -H -p keys/release.pub -m wingspan.exe'
+            echo '```'
+            echo
+            if [[ "$ATTEST_RESULT" == success ]]; then
+              echo 'Check the build provenance:'
+              echo
+              echo '```'
+              echo "gh attestation verify wingspan.exe --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/$TAG"
+              echo '```'
+            else
+              echo "No build provenance attestation: attest was $ATTEST_RESULT (it runs only while the repository is public)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   attest:
     name: Attest
