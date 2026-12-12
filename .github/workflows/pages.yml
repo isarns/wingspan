@@ -133,8 +133,7 @@ jobs:
           "$RUNNER_TEMP/lychee" --offline --include-fragments --no-progress "${pages[@]}"
 
       # site/ holds only the page and what it loads, so its total is the most
-      # a reader downloads (with reduced motion they get the still picture
-      # instead of the recording, never both).
+      # a reader downloads (the video loads only when they play it).
       - name: Check the page weight
         if: ${{ !cancelled() }}
         run: |

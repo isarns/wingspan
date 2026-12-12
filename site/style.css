@@ -42,9 +42,10 @@ body {
   line-height: 1.6;
 }
 
-/* Explicit width and height in the HTML give each image its shape before
-   it loads, so nothing moves. */
-img {
+/* Explicit width and height in the HTML give each image and the video
+   their shape before they load, so nothing moves. */
+img,
+video {
   display: block;
   max-width: 100%;
   height: auto;
@@ -174,10 +175,18 @@ main {
 }
 
 .demo {
-  display: block;
+  margin: 0;
 }
 
-.demo img,
+.demo video {
+  background: var(--surface);
+}
+
+.demo figcaption {
+  text-align: center;
+}
+
+.demo video,
 figure img {
   border: 1px solid var(--line);
   border-radius: 10px;

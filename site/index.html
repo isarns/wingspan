@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <!-- The page loads its own stylesheet and images and nothing else. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <!-- The page loads its own stylesheet, images and video and nothing else. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -26,10 +26,14 @@
   </header>
 
   <main>
-    <picture class="demo">
-      <source media="(prefers-reduced-motion: reduce)" srcset="media/demo-still.png" width="960" height="720">
-      <img src="media/demo.webp" width="960" height="720" alt="Notepad is maximized and moves to a desktop of its own, named Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.">
-    </picture>
+    <!-- No autoplay: the still is what everyone sees first, and the video
+         plays, pauses and stops with the browser's own controls. -->
+    <figure class="demo">
+      <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="720" controls loop muted playsinline preload="none">
+        <p>This browser cannot play the video. <a href="media/demo-still.png">Here is a still from it</a>.</p>
+      </video>
+      <figcaption>Notepad is maximized and moves to a desktop of its own, named Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.</figcaption>
+    </figure>
 
     <section aria-labelledby="behaves">
       <h2 id="behaves">How it behaves</h2>
