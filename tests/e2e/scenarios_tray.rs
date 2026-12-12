@@ -1253,6 +1253,10 @@ pub enum Show {
     Tooltip,
     /// File Explorer showing wingspan.exe: its icon.
     ExeIcon,
+    /// The tray menu of the update scenarios' test build, offering
+    /// `Update to v9.9.9…` (needs `--fixtures`; see
+    /// `scenarios_update::hold_update_menu`).
+    UpdateMenu,
 }
 
 /// For screenshots: starts wingspan (excluding `game.exe`, with a window
@@ -1260,6 +1264,9 @@ pub enum Show {
 /// everything back. `submenu` (`animation` or `excluded`) opens that
 /// submenu of the menu, by clicking its item as a user does.
 pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Result<(), String> {
+    if let Show::UpdateMenu = what {
+        return crate::scenarios_update::hold_update_menu(ctx, hold);
+    }
     let exe = renamed_driver(OTHER_EXE);
     let app = App::start_with(&ctx.app, Some("exclude = game.exe\n"));
     let s = Start::now();
@@ -1343,6 +1350,7 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
                 chord(&[VK_ESCAPE]);
             }
         }
+        Show::UpdateMenu => {}
         Show::ExeIcon => {
             let before = folder_windows();
             Command::new("explorer.exe")

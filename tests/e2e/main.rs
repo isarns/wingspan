@@ -9,6 +9,7 @@
 //!         [--fixtures C:\ws\fx] [--list]
 //! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
 //! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
+//! e2e.exe --app C:\ws\wingspan.exe --fixtures C:\ws\fx --hold-update-menu <secs>
 //! e2e.exe --attach maximize | answer-yes | start-at-login
 //! ```
 //!
@@ -176,7 +177,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -586,10 +587,11 @@ mod driver {
                 }
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
-                flag @ ("--hold-menu" | "--hover-icon" | "--show-exe") => {
+                flag @ ("--hold-menu" | "--hover-icon" | "--show-exe" | "--hold-update-menu") => {
                     let what = match flag {
                         "--hold-menu" => Show::Menu,
                         "--hover-icon" => Show::Tooltip,
+                        "--hold-update-menu" => Show::UpdateMenu,
                         _ => Show::ExeIcon,
                     };
                     let secs = value(&mut args, flag, "seconds")?;
