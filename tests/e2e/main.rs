@@ -479,6 +479,10 @@ mod driver {
             quit_during_download_quits_at_once,
         ),
         (
+            "start_at_login_waits_for_the_swap",
+            start_at_login_waits_for_the_swap,
+        ),
+        (
             "read_only_folder_changes_nothing",
             read_only_folder_changes_nothing,
         ),

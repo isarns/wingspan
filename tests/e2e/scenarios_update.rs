@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 use wingspan::settings::Settings;
-use wingspan::tray::{CMD_CHECK_NOW, CMD_UPDATE};
+use wingspan::tray::{CMD_CHECK_NOW, CMD_START_AT_LOGIN, CMD_UPDATE};
 use wingspan::update::{
     Failure, MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
 };
@@ -2039,6 +2039,95 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
         !process_alive(pid) && running_wingspans()?.is_empty(),
         "a wingspan still runs"
     );
+    finish(&s)
+}
+
+/// `Start at login` picked while an update's swap is under way (the new
+/// version, `slow-broken.exe`, ends 5 s after it was started, never saying
+/// it runs): the exe in the app's folder is the new version then, which has
+/// not proven itself, so the pick is refused, said in the log, and nothing
+/// is copied or registered. Once the version before is back and runs on,
+/// the same pick turns start at login on, with the version before's exe as
+/// the installed copy.
+pub fn start_at_login_waits_for_the_swap(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let Offered {
+        fx,
+        app,
+        s,
+        server: _server,
+        ..
+    } = offered_newer(ctx, |fx, plan| {
+        plan.exe = fx.read("slow-broken.exe");
+        plan.sig = fx.read("slow-broken.exe.minisig");
+    })?;
+    let installed = installed()?;
+    let registered = wingspan::autostart::registered;
+    ensure!(
+        registered().is_none() && !installed.exists(),
+        "set-up: a Run value or an installed copy is there"
+    );
+    let whose = |path: &Path| match fs::read(path) {
+        Err(_) => "none".to_owned(),
+        Ok(bytes) if bytes == *fx.read("slow-broken.exe") => {
+            "slow-broken.exe's bytes (the new version, not yet proven)".to_owned()
+        }
+        Ok(bytes) if bytes == *fx.read("wingspan.exe") => "wingspan.exe's bytes".to_owned(),
+        Ok(bytes) => format!("{} other bytes", bytes.len()),
+    };
+    // The `n`-th (from 0) outcome of a change of start at login.
+    let change = |n: usize| {
+        wait_for(TIMEOUT, || {
+            log_lines()
+                .into_iter()
+                .filter(|l| {
+                    l.starts_with("start at login: turned ")
+                        || l.starts_with("start at login: cannot turn it ")
+                })
+                .nth(n)
+                .ok_or_else(|| {
+                    format!(
+                        "no outcome #{} of a change of start at login; tail: {:?}",
+                        n + 1,
+                        log_tail(6)
+                    )
+                })
+        })
+    };
+    command(&app, CMD_UPDATE)?;
+    // The new version runs, and nothing has said it runs yet: the swap is
+    // under way, and stays so for about 5 s.
+    line_starting("update: started ", INSTALL_TIMEOUT)?;
+    command(&app, CMD_START_AT_LOGIN)?;
+    let during = change(0)?;
+    ensure!(
+        during == "start at login: cannot turn it on: not while an update is being installed"
+            && !installed.exists()
+            && registered().is_none(),
+        "the pick during the swap: {during:?}; the installed copy: {}; the Run value: {:?}",
+        whose(&installed),
+        registered()
+    );
+    line_starting(&format!("update: v{NEWER} not installed"), INSTALL_TIMEOUT)?;
+    let lines = log_lines();
+    let at = |want: &str| lines.iter().position(|l| l == want);
+    let back = at(&format!(
+        "update: rolled back: wingspan.exe is v{APP_VERSION} again"
+    ));
+    ensure!(
+        at(&during).is_some() && at(&during) < back,
+        "set-up: the pick did not come while the swap was under way: {lines:?}"
+    );
+    logs("menu: start_at_login=false")?;
+    command(&app, CMD_START_AT_LOGIN)?;
+    let after = change(1)?;
+    ensure!(
+        after.starts_with("start at login: turned on in "),
+        "the pick once the version before is back: {after:?}"
+    );
+    run_value_is(Some(&wanted(&installed)))?;
+    same_bytes(&installed, &fx.app())?;
+    app.quit();
     finish(&s)
 }
 

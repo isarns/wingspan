@@ -344,6 +344,10 @@ mod windows_glue {
     /// [`stop_swap`]).
     static STOP: AtomicBool = AtomicBool::new(false);
 
+    /// This is the new version an update started, and it has said it runs
+    /// but not yet that it is ready (see [`say_runs`], [`say_ready`]).
+    static UNREADY: AtomicBool = AtomicBool::new(false);
+
     /// Marks the swap's files as being changed while it lives (see
     /// [`SWAPPING`]).
     struct Swapping;
@@ -382,6 +386,19 @@ mod windows_glue {
             SWAP.compare_exchange(FREE, CLOSED, Ordering::SeqCst, Ordering::SeqCst),
             Ok(_) | Err(CLOSED)
         )
+    }
+
+    /// Whether a swap has begun and wingspan's window has not handled what
+    /// came of it yet (see [`SWAP`]): the exe this wingspan was started from
+    /// may be the new version then. From any thread.
+    pub fn swap_begun() -> bool {
+        SWAP.load(Ordering::SeqCst) == BEGUN
+    }
+
+    /// Whether this is the new version an update started and it has not
+    /// said it is ready yet (see [`say_runs`]). From any thread.
+    pub fn unready() -> bool {
+        UNREADY.load(Ordering::SeqCst)
     }
 
     /// wingspan's window has handled what came of the swap (the new
@@ -866,8 +883,10 @@ mod windows_glue {
     }
 
     /// The new version an update started says it runs (step 1): sets the
-    /// first of the events of `stem` (see [`install`]).
+    /// first of the events of `stem` (see [`install`]). Until it says it is
+    /// ready, it has not proven itself (see [`unready`]).
     pub fn say_runs(stem: &str) {
+        UNREADY.store(true, Ordering::SeqCst);
         match set_event(&runs_event(stem)) {
             Ok(()) => log!("hand-over: this copy told the update that started it that it runs"),
             Err(e) => {
@@ -885,6 +904,7 @@ mod windows_glue {
                 "hand-over: cannot tell the update that started this copy that it is ready: {e}"
             ),
         }
+        UNREADY.store(false, Ordering::SeqCst);
     }
 
     /// At every start that holds the single-instance mutex: a copy that
