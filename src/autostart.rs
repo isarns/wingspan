@@ -389,7 +389,9 @@ mod windows_glue {
     /// Puts this copy (`current`) in place of the installed copy (see
     /// [`install_copy`]) if that is missing, has no version or is older;
     /// otherwise keeps it: an installed copy is never replaced by an older
-    /// one. The error says what failed and why the copy was wanted.
+    /// one. The error says what failed and why the copy was wanted, or why
+    /// no copy is made now: during an update, `current` may hold a version
+    /// that has not proven itself (see `update::holds_start_at_login`).
     fn place(current: &Path, installed: &Path) -> Result<Placed, String> {
         let there = installed_state(installed);
         let Some(why) = replace_because(MINE, &there) else {
@@ -400,6 +402,9 @@ mod windows_glue {
             };
             return Ok(Placed::Kept(theirs));
         };
+        if let Some(busy) = crate::update::holds_start_at_login() {
+            return Err(busy.to_owned());
+        }
         install_copy(current, installed).map_err(|e| format!("{e} ({why})"))?;
         Ok(Placed::Copied(why))
     }
