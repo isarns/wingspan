@@ -34,7 +34,9 @@ defaults:
 jobs:
   build:
     name: Build (Windows)
-    runs-on: windows-latest
+    # A fixed image, as ci.yml's build: -latest moves over weeks, and the
+    # release should build where CI last built.
+    runs-on: windows-2025
     timeout-minutes: 40
     permissions:
       contents: read # actions/checkout reads the repository
@@ -42,11 +44,19 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       # A test build's first log line (TEST_BUILD_LINE in src/update.rs).
       TEST_BUILD_LINE: 'TEST BUILD: trusts a test key'
+      # The next step installs the toolchain; a cargo call that wants any
+      # other toolchain fails instead of installing it on the side.
+      RUSTUP_AUTO_INSTALL: '0'
     steps:
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc -vV
 
       # wingspan reads only vX.Y.Z or vX.Y.Z-rc.N, and the version a release
       # is signed for, its tag and the exe's own version must be the same.

@@ -7,9 +7,24 @@ on:
 
 permissions: {}
 
+env:
+  CARGO_TERM_COLOR: always
+  # Nothing is cached between runs, so incremental files are pure overhead.
+  CARGO_INCREMENTAL: '0'
+  # Each job installs the toolchain in a step of its own; a cargo call that
+  # wants any other toolchain fails instead of installing it on the side.
+  RUSTUP_AUTO_INSTALL: '0'
+
 # One job per check, each with its own status. Rust comes from
-# rust-toolchain.toml: on the first cargo call the runner's rustup installs the
+# rust-toolchain.toml: each job's first step after the checkout installs the
 # pinned toolchain with rustfmt, clippy and the Windows target.
+#
+# Windows jobs run on windows-2025, not windows-latest: -latest moves to a new
+# image over weeks, during which two runs (this build and a release's) can
+# land on different images. windows-2025 still takes Visual Studio updates,
+# so the install step logs rustc -vV, and the job log names the image.
+# Linux jobs stay on ubuntu-latest: what they check does not depend on the
+# image, and actionlint does not know the ubuntu-26.04 label yet.
 jobs:
   fmt:
     name: Format
@@ -28,6 +43,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc -vV
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -50,6 +70,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc -vV
+
       # Linux on purpose: Clippy only type-checks the Windows target, so it
       # needs no Windows linker.
       - name: Run Clippy on the Windows target
@@ -62,25 +87,33 @@ jobs:
 
   test:
     name: Tests (Windows)
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout reads the repository
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}-test
       cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc -vV
+
       - name: Run the tests
         run: cargo test --locked
 
   build:
     name: Build (Windows)
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout reads the repository
@@ -99,6 +132,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc -vV
 
       # From the control build to the DLL check, these steps are release.yml's
       # build job's, word for word: keep the two in step. A change that would
