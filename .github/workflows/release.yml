@@ -1,0 +1,263 @@
+name: Release
+
+# A pushed tag vX.Y.Z (or vX.Y.Z-rc.N) becomes a GitHub release holding
+# wingspan.exe, its minisign signature and its SHA-256 (PRD section 7).
+#
+# build    Windows, no secrets, no caches: tests, the release exe, its checks.
+# sign     The only job with the signing key (environment `release`, which
+#          GitHub gives to v* tags only). It runs minisign, pinned by hash,
+#          and no crate build scripts.
+# publish  Creates the release with the three files.
+# attest   Build provenance for wingspan.exe, once the repository is public.
+#
+# Nothing here sets RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS: either would replace
+# the rustflags in .cargo/config.toml, among them /DEPENDENTLOADFLAG:0x800
+# (the build job checks the exe has it).
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+# One run per tag.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+
+jobs:
+  build:
+    name: Build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read # actions/checkout reads the repository
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      # A test build's first log line (TEST_BUILD_LINE in src/update.rs).
+      TEST_BUILD_LINE: 'TEST BUILD: trusts a test key'
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # wingspan reads only vX.Y.Z or vX.Y.Z-rc.N, and the version a release
+      # is signed for, its tag and the exe's own version must be the same.
+      - name: Check the tag is vX.Y.Z or vX.Y.Z-rc.N and is Cargo.toml's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          [[ "$TAG" =~ $re ]] || { echo "::error::tag $TAG is not vX.Y.Z or vX.Y.Z-rc.N"; exit 1; }
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -j '.packages[] | select(.name == "wingspan") | .version')
+          [[ "$TAG" == "v$version" ]] || { echo "::error::tag $TAG is not Cargo.toml's version $version"; exit 1; }
+
+      - name: Run the tests
+        run: cargo test --locked
+
+      # The control for the test-build check below: built first and set
+      # aside, so the release build that follows is the last to write
+      # target/.../release/wingspan.exe. It is never uploaded.
+      - name: Build a test build (the control for the test-build check)
+        run: |
+          cargo build --release --target "$TARGET" --locked --features update-test-key
+          cp "target/$TARGET/release/wingspan.exe" "$RUNNER_TEMP/test-build.exe"
+
+      - name: Build the release wingspan.exe
+        run: |
+          cargo build --release --target "$TARGET" --locked
+          mkdir dist
+          cp "target/$TARGET/release/wingspan.exe" dist/wingspan.exe
+
+      # Both sides: the release exe must not say it is a test build, and the
+      # test build must, or the string looked for is not the one a test build
+      # carries and the first check would pass whatever it was given.
+      - name: Check wingspan.exe is not a test build
+        run: |
+          if ! grep -q -a -F "$TEST_BUILD_LINE" "$RUNNER_TEMP/test-build.exe"; then
+            echo "::error::a test build does not contain '$TEST_BUILD_LINE': this check no longer tells a test build apart"
+            exit 1
+          fi
+          if grep -q -a -F "$TEST_BUILD_LINE" dist/wingspan.exe; then
+            echo "::error::wingspan.exe is a test build (feature update-test-key); it is not released"
+            exit 1
+          fi
+
+      # The key the sign job signs with must be the one this exe trusts, or
+      # the release could not verify the next one.
+      - name: Check wingspan.exe trusts keys/release.pub
+        run: |
+          key=$(sed -n 2p keys/release.pub)
+          if ! grep -q -a -F "$key" dist/wingspan.exe; then
+            echo "::error::wingspan.exe does not contain the key in keys/release.pub"
+            exit 1
+          fi
+
+      # /DEPENDENTLOADFLAG:0x800 (.cargo/config.toml): the DLLs wingspan
+      # imports load from System32 only. LLVM is on the runner image.
+      - name: Check wingspan.exe loads its DLLs from System32 only
+        run: |
+          llvm-readobj --version
+          flags=$(llvm-readobj --coff-load-config dist/wingspan.exe | sed -n 's/^ *DependentLoadFlags: *\([^ ]*\).*/\1/p')
+          if [[ "$flags" != 0x800 ]]; then
+            echo "::error::wingspan.exe has DependentLoadFlags '${flags:-none}', not 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32)"
+            exit 1
+          fi
+
+      - name: Upload the unsigned wingspan.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: dist/wingspan.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release # the only place MINISIGN_SECRET_KEY exists; GitHub gives it to v* tags only
+    permissions:
+      contents: read # actions/checkout reads keys/release.pub
+    env:
+      # The author's static build, pinned by version and SHA-256 (the hash
+      # checked against the author's minisign signature of the archive).
+      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+      MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the unsigned wingspan.exe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: dist
+
+      - name: Install minisign 0.12
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSL -o minisign.tar.gz "$MINISIGN_URL"
+          echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum --check --strict
+          # The archive was made on macOS; GNU tar would warn about its Apple
+          # extended attributes.
+          tar -xzf minisign.tar.gz --warning=no-unknown-keyword \
+            --strip-components=2 minisign-linux/x86_64/minisign
+          ./minisign -v
+
+      # The secret is line 2 of an unencrypted minisign secret key; minisign
+      # skips line 1 of a key file, whatever it says. The rebuilt file is
+      # private to this step and removed when it ends, failed or not.
+      - name: Sign wingspan.exe
+        env:
+          TAG: ${{ github.ref_name }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          secret=${MINISIGN_SECRET_KEY//[$' \t\r\n']/}
+          if [[ ! "$secret" =~ ^[A-Za-z0-9+/]+=*$ ]]; then
+            echo "::error::MINISIGN_SECRET_KEY must be line 2 (base64) of an unencrypted minisign secret key"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf 'untrusted comment: wingspan release key\n%s\n' "$secret" > "$key")
+          "$RUNNER_TEMP/minisign" -S -s "$key" -m dist/wingspan.exe -x dist/wingspan.exe.minisig \
+            -t "wingspan $TAG wingspan.exe x86_64-pc-windows-msvc"
+
+      # As wingspan will check it: made with the key it trusts, prehashed
+      # (it refuses legacy signatures), for exactly this version.
+      - name: Check the signature against keys/release.pub
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          want="wingspan $TAG wingspan.exe x86_64-pc-windows-msvc"
+          if ! comment=$("$RUNNER_TEMP/minisign" -V -H -Q -p keys/release.pub -m dist/wingspan.exe -x dist/wingspan.exe.minisig); then
+            echo "::error::the signature does not verify against keys/release.pub"
+            exit 1
+          fi
+          if [[ "$comment" != "$want" ]]; then
+            echo "::error::the trusted comment is '$comment', not '$want'"
+            exit 1
+          fi
+          echo "Signature by keys/release.pub verified; trusted comment: $comment"
+
+      - name: Write wingspan.exe.sha256
+        working-directory: dist
+        run: |
+          sha256sum wingspan.exe > wingspan.exe.sha256
+          cat wingspan.exe.sha256
+
+      - name: Upload the signed files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: |
+            dist/wingspan.exe
+            dist/wingspan.exe.minisig
+            dist/wingspan.exe.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # gh release create makes the release and uploads its files
+    steps:
+      - name: Download the signed files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: dist
+
+      - name: Check wingspan.exe against its SHA-256
+        working-directory: dist
+        run: sha256sum --check --strict wingspan.exe.sha256
+
+      # gh uploads the files to a draft and publishes it once all are there,
+      # so no one sees the release without them.
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          args=(--verify-tag --title "wingspan $TAG" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}" \
+            dist/wingspan.exe dist/wingspan.exe.minisig dist/wingspan.exe.sha256
+
+  attest:
+    name: Attest
+    needs: sign
+    # Attestations need a public repository on GitHub's Free, Pro and Team
+    # plans; while this one is private the job is skipped.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # actions/attest gets a short-lived Sigstore certificate
+      attestations: write # actions/attest stores the build provenance attestation
+    steps:
+      - name: Download the signed files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: dist
+
+      - name: Attest the build provenance of wingspan.exe
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/wingspan.exe
