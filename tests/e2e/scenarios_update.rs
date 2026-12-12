@@ -2091,3 +2091,20 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     app.quit();
     finish(&s)
 }
+
+/// For a screenshot (`--hold-update-menu <secs>`): the test build offered
+/// v9.9.9 (as `check_finds_newer` sets it up), its tray menu open with
+/// `Update to v9.9.9…` for `hold`; then everything is put back.
+pub fn hold_update_menu(ctx: &Ctx, hold: Duration) -> Result<(), String> {
+    let Offered {
+        server: _server,
+        app,
+        s,
+        ..
+    } = offered_newer(ctx, |_, _| {})?;
+    open_menu(&app)?;
+    thread::sleep(hold);
+    close_menu(&app)?;
+    app.quit();
+    finish(&s)
+}
