@@ -38,9 +38,9 @@ use minisign_verify::{Error as SignatureError, PublicKey, Signature};
 mod install;
 
 pub use self::install::{
-    FAILED_ARG, Failure, MUTEX_WITHIN, READY_WITHIN, RUNS_WITHIN, SwapNames, UPDATED_ARG,
-    event_stem, exit_code_text, failed_args, failed_from, ready_event, restored_name, runs_event,
-    stem_pid, updated_from,
+    FAILED_ARG, Failure, INSTANCE_MUTEX, MUTEX_WITHIN, READY_WITHIN, RUNS_WITHIN, SwapNames,
+    UPDATED_ARG, event_stem, exit_code_text, failed_args, failed_from, ready_event, restored_name,
+    runs_event, stem_pid, updated_from,
 };
 #[cfg(windows)]
 pub use self::install::{
