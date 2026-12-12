@@ -1,34 +1,20 @@
-//! The Mac-style animation's motion (PRD section 5): the timing and easing
-//! measured from the Mac, window rectangles in between, where the grow
-//! starts so that it hides Windows' own maximize (the catch-up), the
-//! choreography of an animated enter or leave between the event engine
-//! and the animation thread ([`step`]), and when the watchdog takes an
-//! animation down. Pure, no Windows imports.
+//! The Mac-style motion (PRD section 5): easing, the catch-up, the enter/leave choreography ([`step`]); pure.
 
 use std::time::Duration;
 
-/// How long the Mac's grow (and shrink) takes, in ms, measured from a
-/// screen recording of the green button (both directions).
+/// Measured from a screen recording of the Mac's green button (both directions).
 pub const DURATION_MS: u32 = 465;
 
-/// The Mac's easing, `cubic-bezier(0.2, 0, 0.05, 1)`: its two inner control
-/// points (the outer ones are (0, 0) and (1, 1)).
+/// `cubic-bezier(0.2, 0, 0.05, 1)`: the inner control points (the outer are (0, 0) and (1, 1)).
 const CONTROL: [(f64, f64); 2] = [(0.2, 0.0), (0.05, 1.0)];
 
-/// One coordinate of the cubic Bezier from 0 to 1 with inner control
-/// values `a` and `b`, at curve parameter `s`.
+/// One coordinate of the cubic Bezier from 0 to 1 with inner control values `a` and `b`, at parameter `s`.
 fn bezier(a: f64, b: f64, s: f64) -> f64 {
     let r = 1.0 - s;
     3.0 * r * r * s * a + 3.0 * r * s * s * b + s * s * s
 }
 
-/// How far along the animation is (0 to 1) when `t` of its time has passed
-/// (0 to 1; clamped): the Mac's easing curve. `ease(0) = 0`, `ease(1) = 1`,
-/// never decreasing.
-///
-/// The curve's x is time and y progress, both given by one parameter `s`.
-/// Its x rises with `s` (both inner x values lie in 0..1), so `s` for `t`
-/// is found by halving the interval: 50 halvings put it within 1e-15.
+/// Progress (0 to 1) at time share `t` (clamped); x rises with `s`, so 50 halvings find `s` within 1e-15.
 pub fn ease(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     let [(x1, y1), (x2, y2)] = CONTROL;
@@ -44,8 +30,7 @@ pub fn ease(t: f64) -> f64 {
     bezier(y1, y2, (low + high) / 2.0)
 }
 
-/// A rectangle on screen in physical pixels, edges as Windows gives them
-/// (`right` and `bottom` just outside).
+/// Physical pixels, edges as Windows gives them (`right` and `bottom` just outside).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub left: i32,
@@ -55,9 +40,7 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// This rectangle with `origin`'s top-left corner as (0, 0): where it
-    /// lies on a window that covers `origin` (a thumbnail's place on the
-    /// overlay that covers the monitor).
+    /// Where it lies on a window covering `origin` (a thumbnail's place on the monitor-sized overlay).
     pub fn relative_to(self, origin: Rect) -> Rect {
         Rect {
             left: self.left - origin.left,
@@ -68,8 +51,7 @@ impl Rect {
     }
 }
 
-/// The rectangle `p` of the way (0 to 1) from `from` to `to`: every edge
-/// moves by the same share, rounded to the nearest pixel.
+/// Every edge moves by the same share `p`, rounded to the nearest pixel.
 pub fn lerp_rect(from: Rect, to: Rect, p: f64) -> Rect {
     let edge = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * p).round() as i32;
     Rect {
@@ -80,9 +62,7 @@ pub fn lerp_rect(from: Rect, to: Rect, p: f64) -> Rect {
     }
 }
 
-/// [`ease`] backwards: the earliest time share (0 to 1) at which the curve
-/// reaches the share of the way `p` (`p` clamped to 0..1). Found by
-/// halving, as [`ease`] never decreases.
+/// The earliest time share at which [`ease`] reaches `p` (clamped to 0..1).
 pub fn ease_inverse(p: f64) -> f64 {
     let p = p.clamp(0.0, 1.0);
     let (mut low, mut high) = (0.0, 1.0);
@@ -97,81 +77,30 @@ pub fn ease_inverse(p: f64) -> f64 {
     high
 }
 
-// ------------------------------------------------------------- catch-up
-
-/// How long Windows' own maximize animation is taken to run, in ms, from
-/// the event that reports the maximize to the window drawn at full size.
-///
-/// An estimate, for the catch-up only (see [`Grow`]); the owner's
-/// real-PC recording tunes it. Measured so far only in the test VM, which
-/// has no GPU and drops frames: the native maximize took about 150–200 ms
-/// from its first change to full size (`m4-results.md`, E2), and the
-/// native restore ended 175–210 ms after the click, the event coming
-/// 3–30 ms after it (E3). The short end is taken on purpose: a shorter
-/// native time puts the estimate further along, and the estimate must
-/// never be behind the real thing (see [`AHEAD`]). It also has to absorb
-/// the one error of the event's own time that can go behind: Windows
-/// stamps the event on the tick count, whose 15.6 ms steps can make it
-/// look up to one step younger than it is.
+/// An estimate (VM: 150 to 200 ms); the short end on purpose, so the estimate is never behind the real thing.
 pub const NATIVE_MS: u32 = 150;
 
-/// How far ahead of Windows' own maximize, as estimated by [`native`], the
-/// grow stays until the window is on its own desktop (a share of the
-/// way). The research's superset rule: every edge of both moves from the
-/// restored frame to the maximized one, so a thumbnail at least as far
-/// along as the native window covers it, and no double image shows; a
-/// thumbnail too far ahead only makes the start a little quicker. So the
-/// errors all go one way: the time is counted from the maximize's event
-/// to the moment a frame is on screen (see [`on_screen`]), the native time
-/// is short ([`NATIVE_MS`]), its curve front-loads its motion (the Mac's
-/// own, half-way at a fifth of its time), and this margin comes on top.
-/// A twentieth of the way (8 px per edge for the test VM's 640×420 window
-/// on 1024×720; tens of pixels on a large screen): a rectangle the
-/// estimate puts exactly on the native window still lies a few pixels
-/// outside it. An estimate; the owner's real-PC recording tunes it.
+/// Superset rule: a thumbnail at least as far along as the native window covers it, so no double image shows.
 pub const AHEAD: f64 = 0.05;
 
-/// How far (0 to 1) Windows' own maximize is estimated to be `since` after
-/// its event: the Mac's curve over [`NATIVE_MS`] (see [`AHEAD`] for why).
+/// The Mac's curve over [`NATIVE_MS`] (see [`AHEAD`] for why).
 pub fn native(since: Duration) -> f64 {
     ease(since.as_secs_f64() * 1000.0 / f64::from(NATIVE_MS))
 }
 
-/// When a rectangle drawn now is on screen, as time since the maximize's
-/// event: `now` (the time since the event now) plus one compositor frame
-/// `frame`. The compositor shows what is placed now at its next
-/// composition, at most a frame away: the animation thread draws each
-/// rectangle right after a composition (it waits for one between two),
-/// and its first one before the overlay is shown, which the next
-/// composition then shows. A rectangle worked out for this moment is
-/// never on screen later than the moment it was worked out for (unless
-/// the compositor drops frames, as the test VM's does).
+/// Plus one compositor frame: what is placed now shows at the next composition, at most a frame away.
 pub fn on_screen(now: Duration, frame: Duration) -> Duration {
     now + frame
 }
 
-/// The grow of an enter, frame by frame: how far along (0 to 1) the
-/// thumbnail is in each frame, from the restored frame (0) to the
-/// maximized one (1). Every time is counted from the maximize's event, and
-/// each rectangle is worked out for the moment it will be on screen, a
-/// compositor frame after it is drawn (see [`on_screen`]): so the time
-/// the overlay takes to come up, and the frame each rectangle waits for,
-/// both count.
-///
-/// It starts where Windows' own maximize is estimated to be when the first
-/// frame is on screen, plus [`AHEAD`], and goes on along the Mac's curve
-/// from that point: the rest of its [`DURATION_MS`]. Until the window is
-/// on its own desktop (cloaked, see [`Grow::moved`]), it is never behind
-/// the native estimate plus [`AHEAD`]; from then on it follows the Mac's
-/// curve from wherever it is. It never goes back.
+/// Never behind native plus [`AHEAD`] until moved, then the Mac's curve from there; it never goes back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grow {
     /// The compositor's frame interval.
     frame: Duration,
     /// The curve's time share at `base`.
     base_t: f64,
-    /// The time since the event at which `base_t` applies (on screen):
-    /// the first frame's, then the move's.
+    /// The time since the event at which `base_t` applies: the first frame's, then the move's.
     base: Duration,
     /// The window is on its own desktop.
     moved: bool,
@@ -180,8 +109,7 @@ pub struct Grow {
 }
 
 impl Grow {
-    /// The grow whose first rectangle is drawn `now` after the maximize's
-    /// event, the compositor's frames coming `frame` apart.
+    /// First rect drawn `now` after the maximize's event; compositor frames come `frame` apart.
     pub fn new(now: Duration, frame: Duration) -> Grow {
         let first = on_screen(now, frame);
         Grow {
@@ -193,15 +121,12 @@ impl Grow {
         }
     }
 
-    /// Where the native maximize is estimated to be `since` after its
-    /// event, plus [`AHEAD`] (at most the end).
+    /// The native estimate `since` its event, plus [`AHEAD`] (at most the end).
     fn ahead_of_native(since: Duration) -> f64 {
         (native(since) + AHEAD).min(1.0)
     }
 
-    /// How far along the grow is in the rectangle drawn `now` after the
-    /// maximize's event (never less than it said last; exactly 1 at the
-    /// end).
+    /// Never less than it said last; exactly 1 at the end.
     pub fn at(&mut self, now: Duration) -> f64 {
         let since = on_screen(now, self.frame);
         let along = since.saturating_sub(self.base).as_secs_f64() * 1000.0;
@@ -217,10 +142,7 @@ impl Grow {
         self.last
     }
 
-    /// The window is on its own desktop, as of the rectangle drawn `now`
-    /// after the maximize's event: from here on the grow follows the Mac's
-    /// curve from where it is then (whether a frame showed it or not). So
-    /// it never takes longer than the curve it started on.
+    /// From here the grow follows the Mac's curve from where it is, so it never takes longer than the curve.
     pub fn moved(&mut self, now: Duration) {
         if !self.moved {
             let p = self.at(now);
@@ -230,59 +152,40 @@ impl Grow {
         }
     }
 
-    /// Whether the window is on its own desktop (see [`Grow::moved`]).
     pub fn is_moved(&self) -> bool {
         self.moved
     }
 
-    /// Whether the grow has reached the maximized frame.
     pub fn ended(&self) -> bool {
         self.last >= 1.0
     }
 }
 
-/// Whether a window of the window class `class` is left out of the grow
-/// (its enter is instant): Chromium's windows (Edge, Chrome and other
-/// Chromium browsers, Electron apps), class `Chrome_WidgetWin_<n>`. Such a
-/// window stops drawing while it is cloaked, and the grow moves it to its
-/// own desktop right after its maximize, before it has drawn itself at the
-/// new size: its thumbnail then shows a stale picture of mixed old and new
-/// layouts, with holes, until the switch (seen in the test VM for about
-/// 300 ms, against one frame for Edge's own maximize without wingspan).
+/// Chromium windows (`Chrome_WidgetWin_<n>`) stop drawing while cloaked: their thumbnail would show stale holes.
 pub fn grows_stale(class: &str) -> bool {
     class.starts_with("Chrome_WidgetWin_")
 }
 
-/// Whether Windows animates, by the two settings that make its maximize
-/// a jump when off.
+/// The two settings that make Windows' maximize a jump when off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsAnimates {
-    /// Its animation effects (Settings, Accessibility, Visual effects:
-    /// `SPI_GETCLIENTAREAANIMATION`).
+    /// Settings, Accessibility, Visual effects (`SPI_GETCLIENTAREAANIMATION`).
     pub effects: bool,
-    /// Its animation of windows when minimizing and maximizing (System
-    /// Properties, Performance Options: `SPI_GETANIMATION`).
+    /// System Properties, Performance Options (`SPI_GETANIMATION`).
     pub min_max: bool,
 }
 
-/// Why an enter with `animation = mac` is not grown at all, but done the
-/// instant way.
+/// Why an enter with `animation = mac` is done the instant way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
-    /// One of Windows' animations is off, or both (as said). Windows then
-    /// maximizes a window in one jump: it is full size before wingspan
-    /// hears of the maximize, so a grow would show the real window behind
-    /// its small copy (seen on the owner's PC with the animation effects
-    /// off). It is also what the user asked Windows for, as macOS's
-    /// "Reduce motion".
+    /// Windows maximizes in one jump, before wingspan hears of it: a grow would show the real window behind.
     WindowsStill(WindowsAnimates),
     /// A Chromium window (see [`grows_stale`]).
     Stale,
 }
 
 impl Skip {
-    /// Why, for the log line (`anim: skipped …: <reason>; instant`), naming
-    /// the setting that is off.
+    /// For `anim: skipped …: <reason>; instant`, naming the setting that is off.
     pub fn reason(self) -> &'static str {
         match self {
             Skip::WindowsStill(WindowsAnimates {
@@ -298,9 +201,7 @@ impl Skip {
     }
 }
 
-/// Whether an enter of a window of the window class `class` skips the
-/// grow, and why. `windows`: whether Windows animates now (read at each
-/// enter, so a change applies at once).
+/// `windows` is read at each enter, so a change applies at once.
 pub fn skip(windows: WindowsAnimates, class: &str) -> Option<Skip> {
     if !windows.effects || !windows.min_max {
         Some(Skip::WindowsStill(windows))
@@ -311,10 +212,7 @@ pub fn skip(windows: WindowsAnimates, class: &str) -> Option<Skip> {
     }
 }
 
-/// Whether an enter's grow can start from `from`, the window's restored
-/// frame, on `monitor`, the monitor the overlay covers (only the window's
-/// monitor is animated): it is not empty, and at least half of it lies on
-/// that monitor. Otherwise the enter is instant.
+/// Not empty and at least half on `monitor` (only the window's monitor is animated); else the enter is instant.
 pub fn usable_start(from: Rect, monitor: Rect) -> bool {
     let area =
         |r: Rect| i64::from((r.right - r.left).max(0)) * i64::from((r.bottom - r.top).max(0));
@@ -327,10 +225,7 @@ pub fn usable_start(from: Rect, monitor: Rect) -> bool {
     area(from) > 0 && 2 * area(on) >= area(from)
 }
 
-/// Whether the frames an animation drew went the one way: every edge only
-/// ever moved from where it was in `from` toward where it is in `to`, and
-/// stayed between the two. (A grow, and the time-based frames after a
-/// late one, can repeat a rectangle; that counts.)
+/// Every edge only moved from `from` toward `to` and stayed between them; repeated rects count.
 pub fn monotonic(frames: &[Rect], from: Rect, to: Rect) -> bool {
     let edges = |r: Rect| [r.left, r.top, r.right, r.bottom];
     let (start, end) = (edges(from), edges(to));
@@ -347,96 +242,65 @@ pub fn monotonic(frames: &[Rect], from: Rect, to: Rect) -> bool {
         })
 }
 
-// --------------------------------------------------------- choreography
-
-/// Where an animated enter or leave is, as the event engine sees it.
-///
-/// Enter: asked → (`UP`: create, name, move; `MOVED`) → moved → (`AT_END`:
-/// switch; `SWITCHED`; focus) → switched → (`DONE`) → over. Leave (a
-/// freeze-frame hand-over, no motion): asked → (`UP`: move home, switch;
-/// `SWITCHED`; focus; remove) → switched → (`DONE`) → over.
+/// Enter: asked, moved, switched, over; leave (a freeze-frame): asked, switched, over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// Nothing is under way.
     Idle,
-    /// An enter was handed to the animation thread; its overlay is not up
-    /// yet. Nothing of the desktop work is done.
+    /// Handed to the animation thread, overlay not up yet; no desktop work done.
     EnterAsked,
-    /// The window is on its own desktop, under the growing overlay; the
-    /// switch waits for the grow to reach its end.
+    /// On its own desktop under the growing overlay; the switch waits for the grow's end.
     EnterMoved,
-    /// The own desktop is on screen and the window focused; the overlay
-    /// goes two compositor frames after the switch.
+    /// Own desktop on screen, window focused; the overlay goes two compositor frames later.
     EnterSwitched,
-    /// A leave was handed to the animation thread; its freeze-frame is not
-    /// up yet. Nothing of the desktop work is done.
+    /// Handed to the animation thread, freeze-frame not up yet; no desktop work done.
     LeaveAsked,
-    /// The window is home, home is on screen; the freeze-frame goes two
-    /// compositor frames after the switch.
+    /// Window and user home; the freeze-frame goes two compositor frames later.
     LeaveSwitched,
 }
 
-/// What happens to an animated enter or leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// `UP` (animation thread): the overlay is on screen.
     Up,
     /// `AT_END` (animation thread): the grow reached the maximized frame.
     AtEnd,
-    /// `DONE` (animation thread): the overlay is gone, two compositor
-    /// frames after the switch.
+    /// `DONE` (animation thread): the overlay is gone, two compositor frames after the switch.
     Done,
-    /// `FAILED` (animation thread): it cannot go on (a DWM call failed,
-    /// or its own guard took the overlay down after a second); the
-    /// overlay is gone.
+    /// `FAILED` (animation thread): a DWM call failed or its guard fired; the overlay is gone.
     Failed,
-    /// The engine ends it early: the window was closed, hidden, minimized,
-    /// or restored (maximized again, for a leave), or wingspan quits or
-    /// the session ends.
+    /// The engine ends it: the window closed, hid, minimized or restored (re-maximized for a leave), or a quit.
     Abort,
-    /// The engine's watchdog: it was asked for [`crate::anim::WATCHDOG`]
-    /// ago or longer and is still under way.
+    /// The engine's watchdog: asked for [`crate::anim::WATCHDOG`] ago or longer and still under way.
     Watchdog,
-    /// The engine's own step ended it: the step failed and was undone, or
-    /// it left nothing to show (a leave that did not switch).
+    /// The engine's own step ended it: failed and undone, or nothing to show (a leave that did not switch).
     Ended,
 }
 
-/// What the engine does on a [`step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     /// Nothing: the event does not belong to this stage.
     Nothing,
-    /// Enter: create the own desktop, name it, move the window there;
-    /// then tell the animation thread (`MOVED`).
+    /// Enter: create, name and move to the own desktop; then tell the thread (`MOVED`).
     Move,
-    /// Enter: switch to the own desktop; tell the animation thread
-    /// (`SWITCHED`); focus the window.
+    /// Enter: switch to the own desktop, tell the thread (`SWITCHED`), focus the window.
     Switch,
-    /// Leave: move the window home, switch home (telling the animation
-    /// thread, `SWITCHED`), focus it, remove the own desktop.
+    /// Leave: move home, switch home (`SWITCHED`), focus, remove the own desktop.
     GoHome,
     /// It is over; the overlay went by itself.
     Finish,
-    /// The rest of it, from this stage on, the instant way; the overlay
-    /// taken down at once; then it is over.
+    /// The rest, from this stage on, the instant way; the overlay down at once.
     Instant(Stage),
     /// The overlay taken down at once; it is over (nothing is left to do).
     Release,
 }
 
 impl Effect {
-    /// Whether the action is over after this effect.
     pub fn ends(self) -> bool {
         matches!(self, Effect::Finish | Effect::Instant(_) | Effect::Release)
     }
 }
 
-/// The choreography: what the engine does when `event` comes in `stage`,
-/// and the stage after it. Every stage under way has a way out to the
-/// instant path, with the overlay taken down at once: a failure on the
-/// animation thread, an abort and the watchdog. A message that does not
-/// belong to the stage (a late one) changes nothing.
+/// Every stage under way can fall back to the instant path; a late message changes nothing.
 pub fn step(stage: Stage, event: Event) -> (Stage, Effect) {
     use Effect as F;
     use Event as E;
@@ -453,19 +317,12 @@ pub fn step(stage: Stage, event: Event) -> (Stage, Effect) {
     }
 }
 
-/// Whether an animated action can go on with the window as it is now
-/// (`entering`: an enter, else a leave): an enter wants it still shown,
-/// maximized and not minimized; a leave, still shown, restored and not
-/// minimized. Anything else aborts it (see [`Event::Abort`]).
+/// An enter wants the window shown, maximized, not minimized; a leave shown, restored, not minimized.
 pub fn stands(entering: bool, gone: bool, maximized: bool, minimized: bool) -> bool {
     !gone && !minimized && maximized == entering
 }
 
-// ------------------------------------------------------------- watchdog
-
-/// What the engine's watchdog does about one animation when its timer
-/// fires (PRD section 5: the overlay is always removed within about a
-/// second).
+/// The engine watchdog's verdict on one animation (PRD section 5: the overlay gone within about a second).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watchdog {
     /// It was asked for the limit ago or longer: take it down now.
@@ -476,10 +333,7 @@ pub enum Watchdog {
     Done,
 }
 
-/// The watchdog's verdict on an animation asked for `age` ago (`None`:
-/// there is none), `limit` being how long one may stay up. Tied to the
-/// animation, not to the timer: a fire that comes early, or that was due
-/// for an earlier animation, never takes a younger one down.
+/// Tied to the animation, not the timer: an early fire, or one due for an older animation, spares a younger one.
 pub fn watchdog(age: Option<Duration>, limit: Duration) -> Watchdog {
     match age {
         Some(age) if age >= limit => Watchdog::TakeDown,
@@ -509,15 +363,7 @@ mod tests {
 
     #[test]
     fn ease_matches_reference_points() {
-        // From the definition, cubic-bezier(0.2, 0, 0.05, 1) at curve
-        // parameter s:
-        //   x(s) = 3(1-s)²s·0.2 + 3(1-s)s²·0.05 + s³
-        //   y(s) = 3(1-s)s² + s³
-        // s = 0.25: x = 0.084375 + 0.00703125 + 0.015625 = 0.10703125,
-        //           y = 0.140625 + 0.015625 = 0.15625
-        // s = 0.5:  x = 0.075 + 0.01875 + 0.125 = 0.21875, y = 0.5
-        // s = 0.75: x = 0.028125 + 0.02109375 + 0.421875 = 0.47109375,
-        //           y = 0.421875 + 0.421875 = 0.84375
+        // At s = 0.25, 0.5, 0.75: x(s) = 3(1-s)²s·0.2 + 3(1-s)s²·0.05 + s³, y(s) = 3(1-s)s² + s³.
         for (t, want) in [(0.10703125, 0.15625), (0.21875, 0.5), (0.47109375, 0.84375)] {
             let got = ease(t);
             assert!((got - want).abs() < 1e-3, "ease({t}) = {got}, want {want}");
@@ -606,8 +452,7 @@ mod tests {
 
     #[test]
     fn watchdog_never_cuts_a_younger_animation_short() {
-        // A fire that was due for an earlier animation, handled just
-        // after the next one started: that one gets its own second.
+        // A fire due for an earlier animation, handled just after the next started: that one gets its second.
         assert_eq!(watchdog(Some(ms(30)), LIMIT), Watchdog::Wait(ms(970)));
         // A timer that fires a little early.
         assert_eq!(watchdog(Some(ms(990)), LIMIT), Watchdog::Wait(ms(10)));
@@ -645,12 +490,7 @@ mod tests {
     /// A frame interval for the tests that are not about it: 60 Hz.
     const F: Duration = Duration::from_micros(16_667);
 
-    /// Steps a grow frame by frame: its first rectangle drawn `first`
-    /// after the maximize's event, every next one `frame` later, the
-    /// window moved as of the rectangle drawn `moved_at` after the first
-    /// (if ever), until it ends or `limit` after the first passes. Returns
-    /// each rectangle's time drawn (since the event) and progress, and
-    /// when (after the first) it ended.
+    /// Returns each rect's draw time (since the event) and progress, and when (after the first) it ended.
     fn run_grow(
         first: Duration,
         frame: Duration,
@@ -710,16 +550,12 @@ mod tests {
     /// Compositor frame intervals from 144 Hz to 60 Hz, in µs.
     const FRAMES_US: [u64; 6] = [6_944, 8_333, 11_111, 13_889, 15_625, 16_667];
 
-    /// Where in a frame (a share of it) the composition after the first
-    /// rectangle comes: the first one follows no composition.
+    /// Where in a frame the composition after the first rect comes (the first follows no composition).
     const PHASES: [f64; 4] = [0.01, 0.25, 0.5, 1.0];
 
     #[test]
     fn grow_starts_ahead_of_the_native_maximize_whatever_the_put_up() {
-        // The animation thread draws the first rectangle `put_up` after
-        // the maximize's event (the command's way there, placing the
-        // overlay, registering the thumbnail); the next composition shows
-        // it, at most a frame later.
+        // The first rect is drawn `put_up` after the event; the next composition, at most a frame on, shows it.
         for put_up in 0..=100 {
             for frame in FRAMES_US.map(Duration::from_micros) {
                 let drawn = ms(put_up);
@@ -739,10 +575,7 @@ mod tests {
 
     #[test]
     fn grow_stays_ahead_of_the_native_maximize_in_every_frame() {
-        // After the first rectangle the thread draws each one as a
-        // composition ends; the next composition, a frame later, shows it.
-        // Until the window is moved, every frame is ahead of the native
-        // maximize when it is on screen.
+        // Each later rectangle is drawn as a composition ends; until moved, each is ahead of native when shown.
         for put_up in 0..=100 {
             for frame in FRAMES_US.map(Duration::from_micros) {
                 for phase in PHASES {
@@ -823,8 +656,7 @@ mod tests {
 
     #[test]
     fn grow_goes_on_from_where_it_is_once_moved() {
-        // The native estimate pulled it ahead of the curve; moved, it
-        // goes on from there, not back to the curve.
+        // The native estimate pulled it ahead of the curve; moved, it goes on from there, not back.
         let mut grow = Grow::new(ms(5), F);
         let before = grow.at(ms(60));
         grow.moved(ms(60));
@@ -1034,9 +866,7 @@ mod tests {
 
     #[test]
     fn step_registration_failure_goes_instant_overlay_released() {
-        // The thumbnail could not be registered: the animation thread says
-        // FAILED before UP. The whole enter goes the instant way, the
-        // overlay taken down at once.
+        // FAILED before UP (the thumbnail could not be registered): all instant, overlay down at once.
         let (after, effect) = step(Stage::EnterAsked, Event::Failed);
         assert_eq!(after, Stage::Idle);
         assert_eq!(effect, Effect::Instant(Stage::EnterAsked));
@@ -1093,8 +923,7 @@ mod tests {
 
     #[test]
     fn step_covers_every_stage_and_event() {
-        // Every pair has an answer; only the ends end it, and an effect
-        // that does work moves the stage on.
+        // Every pair has an answer; only the ends end it, and an effect that does work moves the stage on.
         for stage in UNDER_WAY {
             for event in ALL_EVENTS {
                 let (after, effect) = step(stage, event);

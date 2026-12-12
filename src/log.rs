@@ -1,8 +1,4 @@
-//! The log file, `%TEMP%\wingspan.log`, cleared on each start. With no
-//! console, it is the only place wingspan reports anything.
-//!
-//! Every line is one unbuffered write, so it is on disk before the next
-//! call into Windows, even if that call ends the process.
+//! `%TEMP%\wingspan.log`, cleared each start; each line is one unbuffered write, on disk before the next call.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -21,8 +17,7 @@ macro_rules! log {
     };
 }
 
-/// Where the log lives: `%TEMP%\wingspan.log`, read from the `TEMP`
-/// variable (without it, the system's temp folder).
+/// From `TEMP` (without it, the system's temp folder).
 pub fn path() -> PathBuf {
     let temp = std::env::var_os("TEMP")
         .filter(|value| !value.is_empty())
@@ -30,20 +25,16 @@ pub fn path() -> PathBuf {
     path_in(&temp)
 }
 
-/// The log file in the temp folder `temp`.
 pub fn path_in(temp: &Path) -> PathBuf {
     temp.join("wingspan.log")
 }
 
-/// Clears the log and installs the panic hook. Call once, first thing.
-/// If the file cannot be opened, logging is silently off.
+/// Clears the log and installs the panic hook; call once, first. If the file cannot open, logging is off.
 pub fn init() {
     start(open_cleared(&path()));
 }
 
-/// [`init`], but the log goes on after what is in it: for the copy a
-/// hand-over started (see `autostart`), so the log keeps the lines of the
-/// copy that handed over. Its times count from this start again.
+/// [`init`], but keeps what is in it: a hand-over's copy continues the log of the one that handed over.
 pub fn init_appending() {
     start(open_appending(&path()));
 }
@@ -67,8 +58,7 @@ fn start(file: io::Result<File>) {
     }));
 }
 
-/// Writes one line: milliseconds since [`init`], a space, `msg`. Safe from
-/// any thread; does nothing before [`init`] or if the file could not be opened.
+/// Safe from any thread; does nothing before [`init`] or if the file could not be opened.
 pub fn line(msg: &str) {
     if let Some(file) = FILE.get() {
         let ms = START.get().map_or(0, |start| start.elapsed().as_millis());
@@ -76,26 +66,21 @@ pub fn line(msg: &str) {
     }
 }
 
-/// Microseconds since [`init`] (0 before it), for lines that need finer
-/// times than the line's own milliseconds. On Windows the clock is
-/// `QueryPerformanceCounter` (what `Instant` uses there).
+/// Microseconds since [`init`] (0 before it), for finer times than a line's milliseconds.
 pub fn micros() -> u128 {
     START.get().map_or(0, |start| start.elapsed().as_micros())
 }
 
-/// Truncates (or creates) the file, then reopens it for appending, so lines
-/// written from several threads land whole and in order.
+/// Reopened for appending after the truncate, so lines from several threads land whole and in order.
 fn open_cleared(path: &Path) -> io::Result<File> {
     File::create(path)?;
     open_appending(path)
 }
 
-/// Opens (or creates) the file for appending.
 fn open_appending(path: &Path) -> io::Result<File> {
     OpenOptions::new().append(true).create(true).open(path)
 }
 
-/// One line as it appears in the file.
 fn format_line(ms: u128, msg: &str) -> String {
     format!("{ms:>7} {msg}\n")
 }

@@ -1,18 +1,4 @@
-//! Compiles `assets/wingspan.rc` into wingspan.exe: its icon, its version
-//! information and its manifest.
-//!
-//! The version is the one in Cargo.toml; a test build (the cargo feature
-//! `update-test-key`) reports the one in `WINGSPAN_TEST_VERSION` instead,
-//! if that is set, so a "newer" exe can be built for the update tests. The
-//! code reads it as `env!("WINGSPAN_VERSION")`, which this script sets, so
-//! the log, the tray, the update check and the version information all say
-//! the same.
-//!
-//! On Windows the resource compiler is the Windows SDK's `rc.exe`; when
-//! cross-compiling it is `llvm-rc` from the PATH (see `embed-resource`).
-//! Only a build on Windows insists on it. Elsewhere, without `llvm-rc` (as
-//! for Clippy on a Linux runner, which links nothing), the exe is built
-//! without resources and a warning says so.
+//! Compiles `assets/wingspan.rc` (icon, version, manifest); off Windows, no `llvm-rc` means no resources.
 
 use std::env;
 use std::fs;
@@ -44,9 +30,7 @@ fn main() {
     }
 }
 
-/// The version wingspan reports: Cargo.toml's, or in a test build the one
-/// in `WINGSPAN_TEST_VERSION` when that is set (`X.Y.Z` or `X.Y.Z-rc.N`;
-/// anything else fails the build).
+/// Cargo.toml's, or a test build's `WINGSPAN_TEST_VERSION` (`X.Y.Z` or `X.Y.Z-rc.N`, else the build fails).
 fn version() -> String {
     let package =
         env::var("CARGO_PKG_VERSION").unwrap_or_else(|e| panic!("CARGO_PKG_VERSION: {e}"));
@@ -74,9 +58,7 @@ fn numbers(version: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
-/// Writes `wingspan-resources.h` into OUT_DIR (on the resource compiler's
-/// include path): the version, and the full paths of the files the script
-/// names, so they are found whatever the compiler's working folder.
+/// Into OUT_DIR, with full paths, so the files are found whatever the resource compiler's working folder.
 fn write_header(version: &str) {
     let var = |name: &str| env::var(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     let [major, minor, patch] =
