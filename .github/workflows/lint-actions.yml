@@ -11,6 +11,9 @@ on:
 
 permissions: {}
 
+# Concurrency: a new push to a pull request cancels the older run of that
+# pull request; a push to main or a scheduled run has a group of its own and
+# always finishes (the two used to share one and could cancel each other).
 jobs:
   actionlint:
     name: actionlint
@@ -19,7 +22,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads the repository; gh only downloads a public release
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-actionlint
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-actionlint
       cancel-in-progress: true
     defaults:
       run:
@@ -58,7 +61,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads the repository; zizmor's online audits only read public repositories
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-zizmor
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-zizmor
       cancel-in-progress: true
     defaults:
       run:

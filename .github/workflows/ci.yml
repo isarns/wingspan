@@ -25,6 +25,10 @@ env:
 # so the install step logs rustc -vV, and the job log names the image.
 # Linux jobs stay on ubuntu-latest: what they check does not depend on the
 # image, and actionlint does not know the ubuntu-26.04 label yet.
+#
+# Concurrency: a new push to a pull request cancels the older run of that
+# pull request; a run on main has a group of its own and always finishes, so
+# every commit on main ends with a status and an exe.
 jobs:
   fmt:
     name: Format
@@ -33,7 +37,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads the repository
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-fmt
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-fmt
       cancel-in-progress: true
     defaults:
       run:
@@ -59,7 +63,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads the repository
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-clippy
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-clippy
       cancel-in-progress: true
     defaults:
       run:
@@ -92,7 +96,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads the repository
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-test
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-test
       cancel-in-progress: true
     defaults:
       run:
@@ -118,7 +122,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads the repository
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-build
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-build
       cancel-in-progress: true
     defaults:
       run:
