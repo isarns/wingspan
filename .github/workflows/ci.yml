@@ -7,9 +7,6 @@ on:
 
 permissions: {}
 
-# One job per check, each with its own status. Rust comes from
-# rust-toolchain.toml: on the first cargo call the runner's rustup installs the
-# pinned toolchain with rustfmt, clippy and the Windows target.
 jobs:
   fmt:
     name: Format
@@ -22,7 +19,7 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,20 +40,17 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Linux on purpose: Clippy only type-checks the Windows target, so it
-      # needs no Windows linker.
+      # Linux on purpose: Clippy only type-checks, so it needs no Windows linker.
       - name: Run Clippy on the Windows target
         run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
 
-      # The update tests' build (the cargo feature update-test-key, which
-      # trusts a test key) has code of its own; it is linted, never released.
       - name: Run Clippy on the update test build
         run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked --features update-test-key -- -D warnings
 
@@ -96,8 +90,7 @@ jobs:
       - name: Build the release wingspan.exe
         run: cargo build --release --target x86_64-pc-windows-msvc --locked
 
-      # A test build says so in its first log line (TEST_BUILD_LINE in
-      # src/update.rs); one must never be uploaded.
+      # The string is a test build's first log line (TEST_BUILD_LINE in src/update.rs).
       - name: Check wingspan.exe is not a test build
         shell: bash
         run: |

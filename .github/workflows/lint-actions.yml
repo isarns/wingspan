@@ -5,8 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Mondays 06:17 UTC. New actionlint and zizmor releases can add rules, and
-    # the bar is zero findings on the latest version.
+    # Weekly: a new actionlint or zizmor release can add rules.
     - cron: '17 6 * * 1'
 
 permissions: {}
@@ -23,15 +22,14 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Latest release on purpose, not pinned. The archive must match the
-      # checksums file published in the same release.
+      # Latest release on purpose, not pinned.
       - name: Install the latest actionlint
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,7 +60,7 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
