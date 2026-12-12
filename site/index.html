@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- The page loads its own stylesheet and images and nothing else. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#151516" media="(prefers-color-scheme: dark)">
+  <title>wingspan: the Mac's green button for Windows 11</title>
+  <meta name="description" content="Maximize a window on Windows 11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac.">
+  <link rel="icon" href="media/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="hero">
+    <img class="logo" src="media/icon.svg" width="72" height="72" alt="">
+    <h1>wingspan</h1>
+    <p class="pitch">Maximize a window on Windows&nbsp;11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore it and it comes back; close it and you come back. Either way the extra desktop goes away.</p>
+    <p class="actions">
+      <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download the latest release</a>
+      <a class="quiet" href="https://github.com/isarns/wingspan/releases">All releases</a>
+    </p>
+    <p class="fine">Windows&nbsp;11 24H2 or later. One exe, no installer, no administrator rights.</p>
+  </header>
+
+  <main>
+    <picture class="demo">
+      <source media="(prefers-reduced-motion: reduce)" srcset="media/demo-still.png" width="960" height="720">
+      <img src="media/demo.webp" width="960" height="720" alt="Notepad is maximized and moves to a desktop of its own, named Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.">
+    </picture>
+
+    <section aria-labelledby="behaves">
+      <h2 id="behaves">How it behaves</h2>
+      <ul>
+        <li><strong>Maximize by hand</strong> (the button, a double-click on the title bar, <kbd class="keys"><kbd>Win</kbd>+<kbd>↑</kbd></kbd>, or a drag to the top of the screen): the window gets a new desktop, named after the app, next to the one you were on, and you go there.</li>
+        <li><strong>Restore:</strong> the window goes back to its old desktop at its old size, you go back with it, and its desktop is removed.</li>
+        <li><strong>Close, or hide to the tray:</strong> its desktop is removed. If you were looking at it, you go back to where the window came from.</li>
+        <li><strong>Minimize, or fullscreen:</strong> nothing happens. The window keeps its desktop.</li>
+        <li><strong>Left alone:</strong> a window that opens already maximized, windows of programs running as administrator, and apps you exclude.</li>
+      </ul>
+      <p>The tray menu sets the animation (Mac-style, Windows slide or off), the apps to exclude, start at login and the update check. <strong>Quit</strong> sends every window back and removes wingspan's desktops.</p>
+      <figure>
+        <img src="media/task-view.webp" width="960" height="720" alt="Task View with Desktop 1, the desktop wingspan made for Notepad, and New desktop.">
+        <figcaption>In Task View, the new desktop carries the app's name and sits next to the desktop the window came from.</figcaption>
+      </figure>
+    </section>
+
+    <section aria-labelledby="install">
+      <h2 id="install">Install</h2>
+      <ol>
+        <li>Download <code>wingspan.exe</code> from the <a href="https://github.com/isarns/wingspan/releases/latest">latest release</a> and double-click it.</li>
+        <li>The exe is not code-signed for Windows. If SmartScreen says <strong>Windows protected your PC</strong>, click <strong>More info</strong>, then <strong>Run anyway</strong>. While Smart App Control is on, Windows blocks wingspan.</li>
+        <li>wingspan asks once whether to start when you sign in. Its icon starts among the hidden icons, behind the <strong>^</strong> arrow at the right end of the taskbar. Click the icon for the menu.</li>
+        <li>Maximize a window to try it.</li>
+      </ol>
+      <p>wingspan looks for a newer version on GitHub shortly after it starts and then once a day. It installs one only when you click, after checking its signature. You can turn the check off in the menu.</p>
+      <p>The <a href="https://github.com/isarns/wingspan#install">README</a> has every step, the settings file and how to remove wingspan.</p>
+    </section>
+
+    <section aria-labelledby="setup">
+      <h2 id="setup">Mac-like setup</h2>
+      <p>None of this is needed, but it makes Windows with wingspan feel closer to a Mac.</p>
+      <ul>
+        <li><strong>Taskbar and <kbd class="keys"><kbd>Alt</kbd>+<kbd>Tab</kbd></kbd> on every desktop:</strong> under Settings → System → Multitasking → Desktops, set <strong>On the taskbar, show all the open windows</strong> and <strong>Show all open windows when I press Alt+Tab</strong> to <strong>On all desktops</strong>.</li>
+        <li><strong>Hide the taskbar:</strong> Settings → Personalization → Taskbar → Taskbar behaviors → <strong>Automatically hide the taskbar</strong>.</li>
+        <li><strong>Desktop keys:</strong> Windows switches desktops with <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd>. The <a href="https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager">Keyboard Manager</a> in PowerToys can remap shortcuts, for example <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>→</kbd></kbd> to those, as on a Mac.</li>
+        <li><strong>Touchpad:</strong> on a PC with a precision touchpad, Settings → Bluetooth &amp; devices → Touchpad sets the swipe gestures, which can switch desktops.</li>
+        <li><strong>Windows slide</strong> needs <strong>Animation effects</strong> turned on under Settings → Accessibility → Visual effects. With it off, pick <strong>Off</strong> instead.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="limits">
+      <h2 id="limits">Limits</h2>
+      <ul>
+        <li>All monitors switch desktops together. That is how Windows' virtual desktops work.</li>
+        <li>wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.</li>
+        <li>The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it.</li>
+        <li>Windows of programs running as administrator are skipped.</li>
+        <li>Restarting wingspan after a crash sends the windows that had their own desktop to a neighbouring desktop. They stay maximized.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <p><a href="https://github.com/isarns/wingspan">Source code and documentation</a> on GitHub. <a href="https://github.com/isarns/wingspan/blob/main/LICENSE">MIT licence</a>.</p>
+    <p>wingspan reaches Windows' virtual desktops through <a href="https://github.com/Ciantic/VirtualDesktopAccessor"><code>winvd</code> / VirtualDesktopAccessor</a> by Jari Pennanen.</p>
+  </footer>
+</body>
+</html>
