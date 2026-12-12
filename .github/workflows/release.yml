@@ -12,6 +12,8 @@ name: Release
 # publish  Creates the release with the three files, after attest, so a public
 #          release never goes out without its attestation; while the
 #          repository is private attest is skipped and publish still runs.
+# verify   The release as users receive it, once the repository is public:
+#          downloaded, checked against its SHA-256 and its attestations.
 #
 # Nothing here sets RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS: either would replace
 # the rustflags in .cargo/config.toml, among them /DEPENDENTLOADFLAG:0x800
@@ -348,3 +350,42 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/wingspan.exe
+
+  verify:
+    name: Verify
+    needs: publish
+    # The attestations it checks exist only once the repository is public;
+    # while it is private the job is skipped. It complements task
+    # release:check, which also checks the signature, and stays local.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # gh release download and gh release view read the published release
+      attestations: read # gh attestation verify reads wingspan.exe's build provenance
+    steps:
+      # GitHub's release attestation (covering the tag and all three files)
+      # exists only when the repository has immutable releases on; without
+      # them this says so and checks the rest.
+      - name: Check the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$TAG" --pattern 'wingspan.exe*'
+          ls -l
+          sha256sum --check --strict wingspan.exe.sha256
+          gh attestation verify wingspan.exe --repo "$GH_REPO" \
+            --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+            --source-ref "refs/tags/$TAG"
+          immutable=$(gh release view "$TAG" --json isImmutable --jq .isImmutable)
+          if [[ "$immutable" == true ]]; then
+            gh release verify "$TAG"
+            gh release verify-asset "$TAG" wingspan.exe
+          else
+            echo "::warning::release $TAG is not immutable (Settings, General, Releases): no release attestation to check"
+          fi

@@ -103,3 +103,61 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: zizmor --pedantic --format=github .
+
+  # zizmor's findings as code scanning alerts, on main and weekly. Code
+  # scanning needs a public repository on GitHub's Free plan: while this one
+  # is private the job is skipped, not failed. It never fails on a finding
+  # (the zizmor job above does that, on pull requests too), and it is the
+  # only job here with security-events: write. Not on pull requests: those
+  # get zizmor's annotations, and a pull request from a fork gets no write
+  # token.
+  zizmor-sarif:
+    name: zizmor (code scanning)
+    if: ${{ github.event_name != 'pull_request' && github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # actions/checkout reads the repository; gh and zizmor's online audits only read public repositories
+      security-events: write # upload-sarif sends zizmor's findings to code scanning
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-zizmor-sarif
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Latest release on purpose, not pinned. The archive must carry a build
+      # provenance attestation signed by zizmor's release workflow for that
+      # very tag, or nothing runs.
+      - name: Install the latest zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/zizmor"
+          mkdir -p "$dir"
+          cd "$dir"
+          tag=$(gh release view --repo zizmorcore/zizmor --json tagName --jq .tagName)
+          gh release download "$tag" --repo zizmorcore/zizmor \
+            --pattern 'zizmor-x86_64-unknown-linux-gnu.tar.gz'
+          gh attestation verify zizmor-x86_64-unknown-linux-gnu.tar.gz --repo zizmorcore/zizmor \
+            --signer-workflow zizmorcore/zizmor/.github/workflows/release-binaries.yml \
+            --source-ref "refs/tags/$tag"
+          tar -xzf zizmor-x86_64-unknown-linux-gnu.tar.gz zizmor
+          ./zizmor --version
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Run zizmor for code scanning
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --pedantic --no-exit-codes --format=sarif . > "$RUNNER_TEMP/zizmor.sarif"
+
+      - name: Upload the findings to code scanning
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/zizmor.sarif
+          category: zizmor

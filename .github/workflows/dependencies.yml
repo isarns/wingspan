@@ -1,9 +1,14 @@
 name: Dependencies
 
-# cargo-deny with deny.toml: RustSec advisories (the winvd git dependency
-# too, which Dependabot alerts do not cover), yanked crates, licences,
-# wildcard versions, and that every crate comes from crates.io or the one
-# allowed git repository at a fixed commit (PRD section 8: few dependencies).
+# cargo-deny      deny.toml: RustSec advisories (the winvd git dependency
+#                 too, which Dependabot alerts do not cover), yanked crates,
+#                 licences, wildcard versions, and that every crate comes
+#                 from crates.io or the one allowed git repository at a
+#                 fixed commit (PRD section 8: few dependencies).
+# dependency-     Pull requests only: GitHub's advisories for every crate and
+# review          action a pull request adds or changes. It needs a public
+#                 repository on GitHub's Free plan: while this one is private
+#                 the job is skipped, not failed.
 on:
   push:
     branches: [main]
@@ -69,3 +74,21 @@ jobs:
 
       - name: Run cargo-deny
         run: cargo deny --locked check
+
+  dependency-review:
+    name: Dependency review
+    if: ${{ github.event_name == 'pull_request' && github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # dependency-review-action reads the pull request's dependency changes
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-dependency-review
+      cancel-in-progress: true
+    steps:
+      # Compares the dependency graph of the pull request's base and head
+      # through the API: no checkout needed.
+      - name: Review the dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low

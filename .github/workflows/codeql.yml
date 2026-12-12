@@ -1,0 +1,74 @@
+name: CodeQL
+
+# CodeQL code scanning, advanced setup (keep the repository's default setup
+# off: the two conflict). Two analyses, neither of which builds anything:
+#
+# actions  The workflows in .github/workflows.
+# rust     wingspan's code. The Rust extractor analyses the host's target by
+#          default, and on this Linux runner that would drop every
+#          cfg(windows) item, which is nearly all of wingspan; it is told to
+#          use the Windows target instead.
+#
+# Code scanning needs a public repository on GitHub's Free plan: while this
+# one is private the jobs are skipped, not failed, and they turn on
+# unchanged once it is public.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays 05:37 UTC: new CodeQL queries run with no change here.
+    - cron: '37 5 * * 1'
+
+permissions: {}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    if: ${{ github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # actions/checkout reads the repository
+      security-events: write # codeql-action/analyze uploads the results to code scanning
+    # A new push to a pull request cancels the older analysis of that pull
+    # request; a run on main has a group of its own and always finishes.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ matrix.language }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, rust]
+    defaults:
+      run:
+        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    env:
+      # Extractor option cargo_target: analyse the code as cargo --target
+      # x86_64-pc-windows-msvc sees it. The first run's log should show the
+      # Windows modules extracted.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Rust extractor runs cargo (and the build scripts) through
+      # rust-analyzer; it gets the pinned toolchain with the Windows target.
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        if: ${{ matrix.language == 'rust' }}
+        run: |
+          rustup toolchain install
+          rustc -vV
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
