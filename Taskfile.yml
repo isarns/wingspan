@@ -141,6 +141,18 @@ tasks:
       key=$(sed -n '1s/^untrusted comment: minisign public key //p' "$pub")
       echo "PASS $tag: SHA-256 matches; signed with keys/release.pub (key $key); trusted comment '$comment'"
 
+  site:
+    desc: 'Serve site/ for a local preview at http://127.0.0.1:8000 until Ctrl+C; another port: task site PORT=8080'
+    vars:
+      PORT: '{{.PORT | default "8000"}}'
+    preconditions:
+      - sh: command -v python3
+        msg: 'Missing python3 (serves the page): brew install python'
+      - sh: printf '%s\n' {{q .PORT}} | grep -E -q -x '[0-9]{1,5}'
+        msg: 'PORT must be a port number, for example task site PORT=8080'
+    # Bound to 127.0.0.1, so only this computer can open it.
+    cmd: python3 -m http.server --bind 127.0.0.1 --directory site {{q .PORT}}
+
   verify:
     desc: 'Run every local check before pushing, in order: fmt:check, lint, test, check, build (lint the workflows with lint:actions)'
     cmds:
