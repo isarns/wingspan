@@ -269,14 +269,14 @@ thread_local! {
 }
 
 const REORDER_TIMER: usize = 1;
-/// The look's timer; ids share wingspan's window (settings reload 2, tray retry 4).
+/// The look's timer; ids share our window (settings reload 2, tray 4, updater 6).
 const PROBE_TIMER: usize = 3;
 const WATCHDOG_TIMER: usize = 5;
 
 /// How often wingspan looks at the desktop API while idle, or while waiting for Explorer to be back.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
 
-/// Runs on this thread, which must run a message loop; `window` passes its `WM_TIMER` on to [`on_timer`].
+/// This thread must run a message loop; `window` passes `watch`'s `WM_TIMER`s to [`on_timer`].
 pub fn start(window: HWND, at_login: bool) {
     STATE.with_borrow_mut(|s| {
         s.timer_window = window;

@@ -458,7 +458,7 @@ pub struct Left {
     pub removed: bool,
 }
 
-/// Every step is tried even if one fails; only a user on the own desktop goes home, and `switched` runs then.
+/// Steps go on past a failure unless Explorer is away; only a user on the own desktop goes home.
 pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce()) -> Left {
     let mut left = Left {
         was_on_screen: false,

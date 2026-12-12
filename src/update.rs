@@ -363,6 +363,7 @@ pub fn verify(
         let Ok(key) = PublicKey::from_base64(key) else {
             continue;
         };
+        // `false`: legacy (not prehashed) signatures are refused.
         match key.verify(exe, &signature, false) {
             // Only now is the trusted comment authentic.
             Ok(()) => return comment_matches(signature.trusted_comment(), wanted, running),
@@ -453,7 +454,7 @@ impl Url {
     }
 }
 
-/// From GitHub: `https`:443 to github.com or `*.githubusercontent.com`; any other source: same origin only.
+/// Assets come from `*.githubusercontent.com`; the signature, not this list, keeps them honest.
 pub fn redirect_allowed(first: &Url, next: &Url) -> bool {
     if first.secure && first.host == "github.com" && first.port == 443 {
         next.secure

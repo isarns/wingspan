@@ -56,7 +56,6 @@ mod windows_glue {
     pub(in crate::autostart) enum Request {
         /// The tray menu's `Start at login`.
         Menu = 1,
-        /// A yes to the first-run question.
         FirstRunYes = 2,
         /// A no to the first-run question, with a `Run` value there.
         FirstRunNo = 3,

@@ -608,7 +608,6 @@ pub fn unasked_switch_is_logged(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Whether a key is down now.
 fn key_is_down(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: plain query.
     let state = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
