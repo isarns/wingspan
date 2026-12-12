@@ -1,45 +1,25 @@
 name: Release
 
-# A pushed tag vX.Y.Z (or vX.Y.Z-rc.N) becomes a GitHub release holding
-# wingspan.exe, its minisign signature and its SHA-256 (PRD section 7).
-#
-# build    Windows, no secrets, no caches: the tagged commit is on main, the
-#          tests, the release exe, its checks.
-# sign     The only job with the signing key (environment `release`, which
-#          GitHub gives to v* tags only). It runs minisign, pinned by hash,
-#          and no crate build scripts.
-# attest   Build provenance for wingspan.exe, once the repository is public.
-# publish  Creates the release with the three files, after attest, so a public
-#          release never goes out without its attestation; while the
-#          repository is private attest is skipped and publish still runs.
-# verify   The release as users receive it, once the repository is public:
-#          downloaded, checked against its SHA-256 and its attestations.
-#
-# Nothing here sets RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS: either would replace
-# the rustflags in .cargo/config.toml, among them /DEPENDENTLOADFLAG:0x800
-# (the build job checks the exe has it).
+# Never set RUSTFLAGS here: it replaces .cargo/config.toml's rustflags, /DEPENDENTLOADFLAG:0x800 among them.
 on:
   push:
     tags: ['v*']
 
 permissions: {}
 
-# One run per tag at a time. A tag pushed again waits for the run in flight
-# rather than cancelling it halfway through signing or publishing.
+# Never cancel a release halfway through signing or publishing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
   run:
-    shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    shell: bash
 
 jobs:
   build:
     name: Build (Windows)
-    # A fixed image, as ci.yml's build: -latest moves over weeks, and the
-    # release should build where CI last built.
-    runs-on: windows-2025
+    runs-on: windows-2025 # as ci.yml's build: -latest moves over weeks
     timeout-minutes: 40
     permissions:
       contents: read # actions/checkout reads the repository
@@ -47,19 +27,15 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       # A test build's first log line (TEST_BUILD_LINE in src/update.rs).
       TEST_BUILD_LINE: 'TEST BUILD: trusts a test key'
-      # The next step installs the toolchain; a cargo call that wants any
-      # other toolchain fails instead of installing it on the side.
+      # A step below installs the toolchain; any other toolchain request fails.
       RUSTUP_AUTO_INSTALL: '0'
     steps:
-      # The whole history, so the next step can see main.
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 0 # the next step needs main's history
 
-      # Only a commit that is on main is released: a tag on an unmerged
-      # branch stops here, before anything is built or signed.
       - name: Check the tagged commit is on main
         run: |
           status=0
@@ -75,8 +51,7 @@ jobs:
           rustup toolchain install
           rustc -vV
 
-      # wingspan reads only vX.Y.Z or vX.Y.Z-rc.N, and the version a release
-      # is signed for, its tag and the exe's own version must be the same.
+      # The updater reads only these tags, and the exe must report the version it is signed for.
       - name: Check the tag is vX.Y.Z or vX.Y.Z-rc.N and is Cargo.toml's version
         env:
           TAG: ${{ github.ref_name }}
@@ -90,12 +65,7 @@ jobs:
       - name: Run the tests
         run: cargo test --locked
 
-      # From here to the DLL check, ci.yml's build job runs the same steps on
-      # every push and pull request: keep the two in step.
-      #
-      # The control for the test-build check below: built first and set
-      # aside, so the release build that follows is the last to write
-      # target/.../release/wingspan.exe. It is never uploaded.
+      # Up to the DLL check, ci.yml's build job runs these steps word for word: keep them in step.
       - name: Build a test build (the control for the test-build check)
         run: |
           cargo build --release --target "$TARGET" --locked --features update-test-key
@@ -107,11 +77,7 @@ jobs:
           mkdir dist
           cp "target/$TARGET/release/wingspan.exe" dist/wingspan.exe
 
-      # Both sides: the release exe must not say it is a test build, and the
-      # test build must, or the string looked for is not the one a test build
-      # carries and the first check would pass whatever it was given. A file
-      # that is missing, empty or unreadable fails the step: it never counts
-      # as "not a test build".
+      # Both sides: if the test build lacks the string, the check proves nothing.
       - name: Check wingspan.exe is not a test build
         run: |
           [[ -n "$TEST_BUILD_LINE" ]] || { echo "::error::TEST_BUILD_LINE is empty"; exit 1; }
@@ -131,10 +97,7 @@ jobs:
             exit 1
           fi
 
-      # The key the sign job signs with must be the one this exe trusts, or
-      # the release could not verify the next one. The key line must be a
-      # whole Ed25519 public key (56 base64 characters, as src/update.rs
-      # demands): an empty or short one would be found in any file.
+      # A whole 56-character key (as src/update.rs demands): an empty or short one matches any file.
       - name: Check wingspan.exe trusts keys/release.pub
         run: |
           key=$(sed -n 2p keys/release.pub)
@@ -151,8 +114,7 @@ jobs:
             *) echo "::error::could not read dist/wingspan.exe"; exit 1 ;;
           esac
 
-      # /DEPENDENTLOADFLAG:0x800 (.cargo/config.toml): the DLLs wingspan
-      # imports load from System32 only. LLVM is on the runner image.
+      # /DEPENDENTLOADFLAG:0x800 is set in .cargo/config.toml; llvm-readobj comes with the image.
       - name: Check wingspan.exe loads its DLLs from System32 only
         run: |
           llvm-readobj --version
@@ -170,6 +132,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # It holds the signing key: never run crate code (cargo, build scripts) in this job.
   sign:
     name: Sign
     needs: build
@@ -179,8 +142,7 @@ jobs:
     permissions:
       contents: read # actions/checkout reads keys/release.pub
     env:
-      # The author's static build, pinned by version and SHA-256 (the hash
-      # checked against the author's minisign signature of the archive).
+      # The hash was checked against the author's minisign signature of the archive.
       MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
       MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
     steps:
@@ -200,15 +162,12 @@ jobs:
           cd "$RUNNER_TEMP"
           curl --proto '=https' --tlsv1.2 -fsSL -o minisign.tar.gz "$MINISIGN_URL"
           echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum --check --strict
-          # The archive was made on macOS; GNU tar would warn about its Apple
-          # extended attributes.
+          # Made on macOS: GNU tar would warn about its Apple extended attributes.
           tar -xzf minisign.tar.gz --warning=no-unknown-keyword \
             --strip-components=2 minisign-linux/x86_64/minisign
           ./minisign -v
 
-      # The secret is line 2 of an unencrypted minisign secret key; minisign
-      # skips line 1 of a key file, whatever it says. The rebuilt file is
-      # private to this step and removed when it ends, failed or not.
+      # The secret is line 2 of an unencrypted minisign key file; minisign ignores line 1.
       - name: Sign wingspan.exe
         env:
           TAG: ${{ github.ref_name }}
@@ -225,8 +184,7 @@ jobs:
           "$RUNNER_TEMP/minisign" -S -s "$key" -m dist/wingspan.exe -x dist/wingspan.exe.minisig \
             -t "wingspan $TAG wingspan.exe x86_64-pc-windows-msvc"
 
-      # As wingspan will check it: made with the key it trusts, prehashed
-      # (it refuses legacy signatures), for exactly this version.
+      # As wingspan checks it: prehashed (-H; it refuses legacy signatures), for exactly this version.
       - name: Check the signature against keys/release.pub
         env:
           TAG: ${{ github.ref_name }}
@@ -262,10 +220,7 @@ jobs:
   publish:
     name: Publish
     needs: [sign, attest]
-    # After the attestation, so a public release never goes out without one.
-    # A job whose need was skipped is skipped too unless its if says
-    # otherwise: while the repository is private attest is skipped, and
-    # publish runs; if attest fails, publish does not.
+    # Never without its attestation once public; while private, attest is skipped and publish runs.
     if: ${{ !cancelled() && needs.sign.result == 'success' && (needs.attest.result == 'success' || needs.attest.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -282,8 +237,6 @@ jobs:
         working-directory: dist
         run: sha256sum --check --strict wingspan.exe.sha256
 
-      # gh uploads the files to a draft and publishes it once all are there,
-      # so no one sees the release without them.
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -331,8 +284,7 @@ jobs:
   attest:
     name: Attest
     needs: sign
-    # Attestations need a public repository on GitHub's Free, Pro and Team
-    # plans; while this one is private the job is skipped.
+    # Attestations need a public repository on GitHub's Free plan.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -354,9 +306,7 @@ jobs:
   verify:
     name: Verify
     needs: publish
-    # The attestations it checks exist only once the repository is public;
-    # while it is private the job is skipped. It complements task
-    # release:check, which also checks the signature, and stays local.
+    # The attestations it checks exist only once the repository is public.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -364,9 +314,6 @@ jobs:
       contents: read # gh release download and gh release view read the published release
       attestations: read # gh attestation verify reads wingspan.exe's build provenance
     steps:
-      # GitHub's release attestation (covering the tag and all three files)
-      # exists only when the repository has immutable releases on; without
-      # them this says so and checks the rest.
       - name: Check the published release
         env:
           GH_TOKEN: ${{ github.token }}

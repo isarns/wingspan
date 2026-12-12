@@ -1,27 +1,15 @@
 name: Dependencies
 
-# cargo-deny      deny.toml: RustSec advisories (the winvd git dependency
-#                 too, which Dependabot alerts do not cover), yanked crates,
-#                 licences, wildcard versions, and that every crate comes
-#                 from crates.io or the one allowed git repository at a
-#                 fixed commit (PRD section 8: few dependencies).
-# dependency-     Pull requests only: GitHub's advisories for every crate and
-# review          action a pull request adds or changes. It needs a public
-#                 repository on GitHub's Free plan: while this one is private
-#                 the job is skipped, not failed.
+# cargo-deny also covers the winvd git dependency, which Dependabot alerts do not.
 on:
   push:
     branches: [main]
   pull_request:
   schedule:
-    # Mondays 06:47 UTC: a new advisory turns this red with no change here.
     - cron: '47 6 * * 1'
 
 permissions: {}
 
-# Concurrency: a new push to a pull request cancels the older run of that
-# pull request; a push to main or a scheduled run has a group of its own and
-# always finishes.
 jobs:
   cargo-deny:
     name: cargo-deny
@@ -29,22 +17,18 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout reads the repository
+    # Pull request runs cancel older runs of the same pull request; other runs always finish.
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-cargo-deny
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     env:
       CARGO_TERM_COLOR: always
-      # The next steps install the toolchain; a cargo call that wants any
-      # other toolchain fails instead of installing it on the side.
+      # A step below installs the toolchain; any other toolchain request fails.
       RUSTUP_AUTO_INSTALL: '0'
-      # cargo-deny's static Linux build, pinned by version and SHA-256
-      # (GitHub's digest of the release asset). Its releases carry no
-      # attestation, and a checksum file from the same release would be
-      # replaced along with the archive; a pinned hash would not. The weekly
-      # pin check in lint-actions.yml reports a newer release.
+      # Pinned by GitHub's SHA-256 digest of the release asset: its releases carry no attestation.
       CARGO_DENY_VERSION: 0.22.3
       CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
@@ -86,8 +70,7 @@ jobs:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-dependency-review
       cancel-in-progress: true
     steps:
-      # Compares the dependency graph of the pull request's base and head
-      # through the API: no checkout needed.
+      # It works through the API: no checkout needed.
       - name: Review the dependency changes
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:

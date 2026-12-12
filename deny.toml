@@ -1,39 +1,26 @@
-# cargo-deny settings, checked by the cargo-deny job in
-# .github/workflows/dependencies.yml (https://embarkstudios.github.io/cargo-deny/).
+# Read by the cargo-deny job in .github/workflows/dependencies.yml.
 
 [graph]
-# Only what the shipped exe is built from, including the test build's
-# feature.
 targets = ["x86_64-pc-windows-msvc"]
 all-features = true
 
 [advisories]
-# Every vulnerability and notice advisory fails the check. On top of that:
 yanked = "deny"
-# Unsound advisories fail for any crate in the graph, not only direct ones.
 unsound = "all"
 
 [licenses]
-# The licences the dependency tree carries (each crate's licence in
-# Cargo.lock as of December 2026): MIT (wingspan, winvd and several crates
-# are MIT only), Apache-2.0 (the other half of the "MIT OR Apache-2.0" most
-# crates carry) and Unicode-3.0 (unicode-ident). Zlib and Unlicense appear
-# only as an alternative to MIT, so they are not needed.
+# Exactly the licences the dependency tree carries (unicode-ident brings Unicode-3.0).
 allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
 confidence-threshold = 0.93
 
 [bans]
-# Two versions of one crate (today syn 2 and 3, both from dependencies) are
-# reported, not failed.
 multiple-versions = "warn"
 wildcards = "deny"
-# The winvd git dependency has no version, which counts as a wildcard; it is
-# allowed because wingspan is not published (publish = false).
+# winvd's git dependency has no version, which counts as a wildcard.
 allow-wildcard-paths = true
 
 [sources]
-# Every crate comes from crates.io or from the one git repository below
-# (PRD section 8: few dependencies), and a git dependency names a commit.
+# PRD section 8 (few dependencies): crates.io and winvd's repository only.
 unknown-registry = "deny"
 unknown-git = "deny"
 required-git-spec = "rev"

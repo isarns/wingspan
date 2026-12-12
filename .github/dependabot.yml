@@ -1,9 +1,7 @@
 # Options: https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
 version: 2
 updates:
-  # Crates in Cargo.toml. Minor and patch updates share one pull request;
-  # majors arrive alone. Cargo counts any 0.0.x bump as major, so each new
-  # winvd release gets its own pull request.
+  # Cargo counts any 0.0.x bump as major, so each winvd release gets a pull request of its own.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
@@ -19,18 +17,13 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
-    # windows must stay on the version winvd uses (PRD section 8), so that
-    # both share one HWND and GUID type; a bump on its own breaks the build.
-    # It moves only together with winvd, by hand. This also holds back
-    # security updates for it, which would break the build the same way.
+    # windows must stay on winvd's version (PRD section 8): it moves with winvd, by hand.
     ignore:
       - dependency-name: "windows"
     commit-message:
       prefix: "build"
       include: "scope"
 
-  # Actions in .github/workflows, pinned by SHA. Minor and patch updates share
-  # one pull request; majors arrive alone.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -49,7 +42,6 @@ updates:
       prefix: "ci"
       include: "scope"
 
-  # The Rust version pinned in rust-toolchain.toml.
   - package-ecosystem: "rust-toolchain"
     directory: "/"
     schedule:
@@ -61,8 +53,7 @@ updates:
       prefix: "build"
       include: "scope"
 
-  # Hook repos in .pre-commit-config.yaml, pinned by SHA. Each repo gets its
-  # own pull request. This ecosystem only supports default-days in cooldown.
+  # This ecosystem supports only default-days in cooldown.
   - package-ecosystem: "pre-commit"
     directory: "/"
     schedule:

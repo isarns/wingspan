@@ -1,18 +1,6 @@
 name: Pages
 
-# The project page in site/, published with GitHub Pages.
-#
-# check   Every pull request, every push to main that changes the page or
-#         this workflow, and every manual run: the HTML, CSS and SVG are valid, every link within
-#         the page leads to a file that is there, and the page stays light.
-#         It then uploads site/ as the Pages artifact, so the deploy job
-#         publishes exactly what was checked.
-# deploy  main only (a push, or a manual run), and only while the repository
-#         is public. The page goes live with the public repository: while it
-#         is private the job is skipped, not failed, and it turns on
-#         unchanged once the repository is public. The first deploy then
-#         needs Settings, Pages, Source: GitHub Actions, and a manual run:
-#         gh workflow run pages.yml --ref main
+# On going public: set Pages' source to GitHub Actions, then run gh workflow run pages.yml --ref main.
 on:
   push:
     branches: [main]
@@ -20,15 +8,13 @@ on:
       - 'site/**'
       - '.github/workflows/pages.yml'
   pull_request:
-  # Checks, and on main deploys, without waiting for a change in site/: the
-  # first deploy once the repository is public.
   workflow_dispatch:
 
 permissions: {}
 
 defaults:
   run:
-    shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+    shell: bash
 
 jobs:
   check:
@@ -37,19 +23,15 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout reads the repository
+    # Pull request runs cancel older runs of the same pull request; other runs always finish.
     concurrency:
-      # A new push to a pull request cancels the older check of that pull
-      # request; a run on main has a group of its own and always finishes.
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-check
       cancel-in-progress: true
     env:
-      # The Nu Html Checker (the W3C's HTML validator) from its npm package,
-      # pinned by version and SHA-512 (the registry's integrity value). It
-      # needs Java 17 or later, which the runner has.
+      # The W3C's HTML validator from npm, pinned by the registry's SHA-512; it needs the runner's Java.
       VNU_VERSION: 26.11.28
       VNU_SHA512: 638e56f42d7f1d799f3c8c41121d9f63e1f9b093149b0ac5e6a17107603315358ef0d8f598ecb89414fccdc0765a9794bc9a254285c67b1b208bffe7f9b7a73c
-      # The lychee link checker, pinned by version and SHA-256 (GitHub's
-      # digest of the release asset).
+      # Pinned by GitHub's SHA-256 digest of the release asset.
       LYCHEE_VERSION: 0.24.2
       LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
     steps:
@@ -67,16 +49,7 @@ jobs:
           tar -xzf vnu-jar.tgz --strip-components=3 package/build/dist/vnu.jar
           java -jar vnu.jar --version
 
-      # --Werror: a warning fails the step as an error does.
-      #
-      # vnu checks the page against its own Content-Security-Policy, and
-      # 'self' needs a real origin: a page read from disk (a file: URL) has
-      # none, so its stylesheet and images would all count as blocked. So
-      # the HTML is checked over HTTP, from a server on 127.0.0.1 that lives
-      # only as long as this step. vnu fetches from 127.0.0.1 only when told
-      # it may (nu.validator.servlet.allow-forbidden-hosts). The CSS and SVG
-      # have no policy of their own and are checked as files. Both checks
-      # run, so one run reports every problem.
+      # The HTML over HTTP: vnu checks the page's CSP, and 'self' needs an origin, which file: lacks.
       - name: Check the HTML, CSS and SVG
         run: |
           port=8000
@@ -89,7 +62,6 @@ jobs:
             urls+=("$base/$page")
           done
 
-          # Ready once it serves the first page exactly as it is in site/.
           python3 -m http.server --bind 127.0.0.1 --directory site "$port" > "$RUNNER_TEMP/http.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2> /dev/null || true' EXIT
@@ -114,9 +86,7 @@ jobs:
           fi
           exit "$status"
 
-      # This step and the ones after it run even when a check above failed,
-      # so one run reports every problem; only the upload needs them all to
-      # pass.
+      # From here on, steps run after a failed check too, so one run reports every problem.
       - name: Install lychee
         id: lychee
         if: ${{ !cancelled() }}
@@ -128,10 +98,7 @@ jobs:
           tar -xzf lychee.tar.gz --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
           ./lychee --version
 
-      # --offline: links to other sites are listed as excluded, not followed
-      # (GitHub's pages for this repository do not answer while it is
-      # private). Every link to a file of the page, and every #fragment, must
-      # resolve.
+      # --offline: GitHub's pages for this repository do not answer while it is private.
       - name: Check the links within the page
         if: ${{ !cancelled() && steps.lychee.outcome == 'success' }}
         run: |
@@ -139,8 +106,7 @@ jobs:
           (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in site/"; exit 1; }
           "$RUNNER_TEMP/lychee" --offline --include-fragments --no-progress "${pages[@]}"
 
-      # site/ holds only the page and what it loads, so its total is the most
-      # a reader downloads (the video loads only when they play it).
+      # site/ holds only the page and what it loads, so its total is the most a reader downloads.
       - name: Check the page weight
         if: ${{ !cancelled() }}
         run: |
@@ -172,8 +138,6 @@ jobs:
   deploy:
     name: Deploy
     needs: check
-    # A manual run on any other branch still checks the page, and deploys
-    # nothing.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -183,7 +147,7 @@ jobs:
     permissions:
       pages: write # configure-pages reads the Pages settings; deploy-pages publishes the artifact
       id-token: write # deploy-pages proves to Pages, with an OIDC token, that this run is from main
-    # One deployment at a time, and never one cancelled halfway.
+    # Never cancel a deployment halfway.
     concurrency:
       group: ${{ github.workflow }}-deploy
       cancel-in-progress: false

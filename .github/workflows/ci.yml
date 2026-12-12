@@ -9,39 +9,25 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
-  # Nothing is cached between runs, so incremental files are pure overhead.
+  # No cache, so incremental files are pure overhead.
   CARGO_INCREMENTAL: '0'
-  # Each job installs the toolchain in a step of its own; a cargo call that
-  # wants any other toolchain fails instead of installing it on the side.
+  # Each job installs the toolchain itself; any other toolchain request fails.
   RUSTUP_AUTO_INSTALL: '0'
 
-# One job per check, each with its own status. Rust comes from
-# rust-toolchain.toml: each job's first step after the checkout installs the
-# pinned toolchain with rustfmt, clippy and the Windows target.
-#
-# Windows jobs run on windows-2025, not windows-latest: -latest moves to a new
-# image over weeks, during which two runs (this build and a release's) can
-# land on different images. windows-2025 still takes Visual Studio updates,
-# so the install step logs rustc -vV, and the job log names the image.
-# Linux jobs stay on ubuntu-latest: what they check does not depend on the
-# image, and actionlint does not know the ubuntu-26.04 label yet.
-#
-# Concurrency: a new push to a pull request cancels the older run of that
-# pull request; a run on main has a group of its own and always finishes, so
-# every commit on main ends with a status and an exe.
 jobs:
   fmt:
     name: Format
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest # not ubuntu-26.04: actionlint does not know that label yet
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout reads the repository
+    # Pull request runs cancel older runs of the same pull request; other runs always finish.
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-fmt
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +53,7 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,19 +65,16 @@ jobs:
           rustup toolchain install
           rustc -vV
 
-      # Linux on purpose: Clippy only type-checks the Windows target, so it
-      # needs no Windows linker.
+      # Linux on purpose: Clippy only type-checks, so it needs no Windows linker.
       - name: Run Clippy on the Windows target
         run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
 
-      # The update tests' build (the cargo feature update-test-key, which
-      # trusts a test key) has code of its own; it is linted, never released.
       - name: Run Clippy on the update test build
         run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked --features update-test-key -- -D warnings
 
   test:
     name: Tests (Windows)
-    runs-on: windows-2025
+    runs-on: windows-2025 # not windows-latest, which moves over weeks: CI and releases build on one image
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout reads the repository
@@ -100,7 +83,7 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,7 +109,7 @@ jobs:
       cancel-in-progress: true
     defaults:
       run:
-        shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+        shell: bash
     env:
       TARGET: x86_64-pc-windows-msvc
       # A test build's first log line (TEST_BUILD_LINE in src/update.rs).
@@ -142,16 +125,7 @@ jobs:
           rustup toolchain install
           rustc -vV
 
-      # From the control build to the DLL check, these steps are release.yml's
-      # build job's, word for word: keep the two in step. A change that would
-      # fail the release (a test build, a key the exe does not trust, a lost
-      # /DEPENDENTLOADFLAG) then fails here first, on its pull request. (A
-      # reusable workflow shared by both cannot pass actionlint and zizmor
-      # together today.)
-      #
-      # The control for the test-build check below: built first and set
-      # aside, so the release build that follows is the last to write
-      # target/.../release/wingspan.exe. It is never uploaded.
+      # Up to the DLL check, these steps are release.yml's build job's word for word: keep them in step.
       - name: Build a test build (the control for the test-build check)
         run: |
           cargo build --release --target "$TARGET" --locked --features update-test-key
@@ -163,11 +137,7 @@ jobs:
           mkdir dist
           cp "target/$TARGET/release/wingspan.exe" dist/wingspan.exe
 
-      # Both sides: the release exe must not say it is a test build, and the
-      # test build must, or the string looked for is not the one a test build
-      # carries and the first check would pass whatever it was given. A file
-      # that is missing, empty or unreadable fails the step: it never counts
-      # as "not a test build".
+      # Both sides: if the test build lacks the string, the check proves nothing.
       - name: Check wingspan.exe is not a test build
         run: |
           [[ -n "$TEST_BUILD_LINE" ]] || { echo "::error::TEST_BUILD_LINE is empty"; exit 1; }
@@ -187,10 +157,7 @@ jobs:
             exit 1
           fi
 
-      # The key the sign job signs with must be the one this exe trusts, or
-      # the release could not verify the next one. The key line must be a
-      # whole Ed25519 public key (56 base64 characters, as src/update.rs
-      # demands): an empty or short one would be found in any file.
+      # A whole 56-character key (as src/update.rs demands): an empty or short one matches any file.
       - name: Check wingspan.exe trusts keys/release.pub
         run: |
           key=$(sed -n 2p keys/release.pub)
@@ -207,8 +174,7 @@ jobs:
             *) echo "::error::could not read dist/wingspan.exe"; exit 1 ;;
           esac
 
-      # /DEPENDENTLOADFLAG:0x800 (.cargo/config.toml): the DLLs wingspan
-      # imports load from System32 only. LLVM is on the runner image.
+      # /DEPENDENTLOADFLAG:0x800 is set in .cargo/config.toml; llvm-readobj comes with the image.
       - name: Check wingspan.exe loads its DLLs from System32 only
         run: |
           llvm-readobj --version
@@ -234,8 +200,7 @@ jobs:
             echo "| Commit | \`$GITHUB_SHA\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The exe itself, not a zip (archive: false); the artifact takes the
-      # file's name, wingspan.exe.
+      # archive: false uploads the exe itself, not a zip; the artifact takes the file's name.
       - name: Upload wingspan.exe
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
