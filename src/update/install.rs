@@ -1,150 +1,39 @@
-//! Installing a verified update (PRD section 7: "keep the previous exe
-//! until the new one has started successfully, and roll back if it does
-//! not"), and the tidying at every start.
-//!
-//! The swap happens next to the running exe, `wingspan.exe` (P), with the
-//! names of [`SwapNames`]. The verified bytes are written to a new file
-//! opened exclusively (`wingspan.exe.update`: a file planted there makes
-//! it fail), flushed, and read back through the same handle. Windows lets
-//! a running exe be renamed but not written or deleted: P is renamed to
-//! `wingspan.old.exe`, the new file to P (neither rename replaces a file
-//! already there), and P is started with `--handover` [`UPDATED_ARG`]
-//! `<stem>`, the stem of two named events (see [`runs_event`],
-//! [`ready_event`]). Then two steps, waited for up to [`RUNS_WITHIN`] and
-//! [`READY_WITHIN`] while this copy watches the new process too:
-//!
-//! 1. **It runs.** The new version sets the first event as soon as it runs
-//!    (see [`say_runs`]), then waits for the single-instance mutex. This
-//!    copy's own work goes on meanwhile. If the new version ends first,
-//!    says nothing in time, or cannot be started, it is ended, P is renamed
-//!    to `wingspan.failed.exe`, `wingspan.old.exe` back to P, and this copy
-//!    runs on as before (`install` fails with [`Refusal::DidNotStart`]). If
-//!    a rename of that roll-back gives up (each is tried for
-//!    [`ROLL_BACK_FOR`]), `install` fails with [`Refusal::NotBack`]: this
-//!    copy then quits and starts `wingspan.old.exe` again (see
-//!    [`start_old`]), which puts itself back and tells the user.
-//! 2. **It is ready.** This copy quits as Quit does (rule 8: every window
-//!    home, see `update::installed`), lets go of the mutex, and once its
-//!    window is gone waits for the second event (see
-//!    [`wait_until_ready`]): the new version sets it once its full start is
-//!    done (the mutex taken, its work started, its tray icon added: see
-//!    [`say_ready`]). Then this copy ends, and the new version deletes
-//!    `wingspan.old.exe` once this process is gone. If the new version
-//!    ends first, or is not ready in time, it is ended, the files are put
-//!    back as in step 1, and the version before is started again with
-//!    [`FAILED_ARG`] (it tells the user, see `update::started`); then this
-//!    copy ends.
-//!
-//! A quit once the swap has begun (its first write in the exe's folder)
-//! waits until wingspan's window has handled what came of it (see
-//! [`close_swaps`], `update::puts_off_quit`); before that only memory holds
-//! the update, and a quit ends the process at once. The end of the session
-//! undoes a swap under way first (see [`stop_swap`]). Neither cuts the swap
-//! or its roll-back short.
-//!
-//! At every start that holds the mutex ([`tidy_at_start`]): a copy that
-//! runs as `wingspan.old.exe` puts itself back as `wingspan.exe` if that is
-//! missing (power was lost between the two renames), or if it was started
-//! because the new version failed (then that one goes); any other start
-//! deletes `wingspan.exe.update` and `wingspan.failed.exe`. Each start
-//! deletes `wingspan.old.exe` only once it is fully started itself (see
-//! [`delete_old`]): the version before stays until the one after it has
-//! started.
-//!
-//! The names and the arguments are pure and tested on any host; the rest
-//! is Windows glue.
-//!
-//! ## Wire contract: never change
-//!
-//! These strings pass between versions: a version that installs an update
-//! starts the next one and waits on it, and every released version stays
-//! in use somewhere, so 0.1.0 and every later version must find them as
-//! they are. Renaming one makes every update from an older version roll
-//! back, or be refused, for good. `the_wire_contract_never_changes` pins
-//! them as written here, and `the_release_side_signs_what_wingspan_expects`
-//! reads the release workflow and `task release:check`.
-//!
-//! - `--handover --updated <stem>`: how the new version is started
-//!   (`autostart::HANDOVER_ARG`, [`UPDATED_ARG`]).
-//! - `Local\wingspan-update-<pid>-<nonce>-runs` and `…-ready`, `<nonce>`
-//!   16 lower-case hex digits: the events it sets ([`event_stem`]).
-//! - `Local\wingspan-single-instance`: the mutex it waits for
-//!   ([`INSTANCE_MUTEX`]).
-//! - `--handover --update-failed <X.Y.Z> <how>`, `<how>` an exit code or
-//!   `ended`, `late`, `silent`, `not-started`, `unwatched`, `not-placed`:
-//!   the version before, started again ([`failed_args`]; today it starts
-//!   itself so, and it is kept as fixed as the rest).
-//! - `wingspan.exe` and `wingspan.exe.minisig` under
-//!   `https://github.com/isarns/wingspan/releases/download/vX.Y.Z/`: the
-//!   release's files (`update::EXE_NAME`, `update::SIG_NAME`).
-//! - `https://github.com/isarns/wingspan/releases/latest`, read from its
-//!   redirect to `…/releases/tag/vX.Y.Z` (`update::latest_from_answer`).
-//! - The signed trusted comment `wingspan vX.Y.Z wingspan.exe
-//!   x86_64-pc-windows-msvc` (`update::expected_comment`), which
-//!   `.github/workflows/release.yml` signs and `task release:check` checks.
+//! Installs a verified update (PRD section 7); names and args here are a wire contract: never change them.
 
 use std::ffi::OsStr;
 use std::time::Duration;
 
 use super::{Refusal, Version};
 
-/// What an update passes to the new version it starts, after `--handover`,
-/// with the stem of the names of the two events it sets (see
-/// [`event_stem`]): that copy says it runs before it can have the
-/// single-instance mutex (the copy that started it holds it until every
-/// window is home), then waits for it (see [`MUTEX_WITHIN`]), and says it
-/// is ready once its full start is done.
+/// Then the events' stem: the copy says it runs, waits for the mutex ([`MUTEX_WITHIN`]), then says ready.
 pub const UPDATED_ARG: &str = "--updated";
 
-/// What the copy that installed an update passes to the version before,
-/// after `--handover`, when it starts it again because the new version was
-/// not ready (see [`failed_args`]): that copy tells the user so.
+/// Restarts the version before after the new one was not ready; that copy tells the user.
 pub const FAILED_ARG: &str = "--update-failed";
 
-/// How every such event's name starts.
 const EVENT_PREFIX: &str = r"Local\wingspan-update-";
 
-/// The single-instance mutex (PRD section 6: one copy only), which the new
-/// version an update started waits for.
+/// One copy only (PRD section 6); the new version an update started waits for it.
 pub const INSTANCE_MUTEX: &str = r"Local\wingspan-single-instance";
 
-/// How long the copy that installs an update waits for the new version to
-/// say it runs (step 1).
 pub const RUNS_WITHIN: Duration = Duration::from_secs(30);
 
-/// How long it then waits, with its own work stopped, for the new version
-/// to say it is ready (step 2). Generous on purpose: a healthy version
-/// that is not ready in time is ended and rolled back, which is worse than
-/// this copy lingering a while with its work stopped, and a full start can
-/// be slow when Explorer is (after an Explorer restart it has been seen
-/// taking 30 to 40 s in this project).
+/// Generous: rolling back a healthy slow start is worse, and after an Explorer restart a start took 30 to 40 s.
 pub const READY_WITHIN: Duration = Duration::from_secs(60);
 
-/// How long the new version an update started, or the version before that
-/// is started again, waits for the copy that started it to let go of the
-/// single-instance mutex (once every window is home: its leaves may each
-/// wait for a desktop switch, which a starved Explorer can stretch to many
-/// seconds). If that copy ends instead, Windows lets go of the mutex for
-/// it.
+/// Rule 8's leaves may each wait on a desktop switch, which a starved Explorer stretches to many seconds.
 pub const MUTEX_WITHIN: Duration = Duration::from_secs(5 * 60);
 
-/// How long the new version waits for the copy that started it to end
-/// before it deletes `wingspan.old.exe`, the file that copy runs from.
+/// The new version waits this long for its starter to end before deleting `wingspan.old.exe`, its file.
 const OLD_ENDS_WITHIN: Duration = Duration::from_secs(60);
 
-/// How long a start keeps trying to delete `wingspan.old.exe` (a process
-/// that ended may still hold its file for a moment).
+/// A process that ended may still hold its file for a moment.
 const OLD_DELETE_FOR: Duration = Duration::from_secs(30);
 
-/// How long each rename that puts the version before back is tried (Windows
-/// may hold an exe a process just ran from: once measured at 13 s in the
-/// test VM). Giving up there leaves the wrong exe in place, so it tries far
-/// longer than the swap's other steps.
+/// Windows may hold an exe a process just ran from (13 s once in the VM); giving up leaves the wrong exe.
 const ROLL_BACK_FOR: Duration = Duration::from_secs(30);
 
-/// How long, when the session ends during a swap, the swap may take to be
-/// undone before wingspan lets the session end (Windows waits a few seconds
-/// for a program before it offers to end it).
+/// Windows waits only a few seconds for a program before it offers to end it.
 pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
 
 /// The files an update works with, next to the running exe `<stem>.exe`.
@@ -152,17 +41,14 @@ pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
 pub struct SwapNames {
     /// The verified exe while it is written: `<stem>.exe.update`.
     pub new: String,
-    /// The version before, until the new one has started:
-    /// `<stem>.old.exe`.
+    /// The version before, until the new one has started: `<stem>.old.exe`.
     pub old: String,
-    /// A new version that did not start, on its way out:
-    /// `<stem>.failed.exe`.
+    /// A new version that did not start, on its way out: `<stem>.failed.exe`.
     pub failed: String,
 }
 
 impl SwapNames {
-    /// The names for the running exe's file name `exe` (its `.exe`, in any
-    /// letter case, is not part of the stem).
+    /// Its `.exe`, in any letter case, is not part of the stem.
     pub fn of(exe: &str) -> SwapNames {
         let stem = without_suffix(exe, ".exe").unwrap_or(exe);
         SwapNames {
@@ -173,8 +59,7 @@ impl SwapNames {
     }
 }
 
-/// The name a copy running as `<stem>.old.exe` (`running`, a file name)
-/// belongs under, `<stem>.exe`; `None` for any other name.
+/// `<stem>.exe` for a copy running as `<stem>.old.exe`; `None` for any other name.
 pub fn restored_name(running: &str) -> Option<String> {
     let stem = without_suffix(running, ".old.exe")?;
     (!stem.is_empty()).then(|| format!("{stem}.exe"))
@@ -187,8 +72,7 @@ fn without_suffix<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
     end.eq_ignore_ascii_case(suffix).then_some(rest)
 }
 
-/// The stem of the names of the events the copy with process id `pid`
-/// waits on, with `nonce` making them names nobody can guess.
+/// `nonce` makes the names unguessable.
 pub fn event_stem(pid: u32, nonce: u64) -> String {
     format!("{EVENT_PREFIX}{pid}-{nonce:016x}")
 }
@@ -203,32 +87,26 @@ pub fn ready_event(stem: &str) -> String {
     format!("{stem}-ready")
 }
 
-/// The process id of the copy that made `stem` (see [`event_stem`]).
 pub fn stem_pid(stem: &str) -> Option<u32> {
     let (pid, _) = stem.strip_prefix(EVENT_PREFIX)?.split_once('-')?;
     pid.parse().ok()
 }
 
-/// The stem of the events to set, if an update started this copy: the
-/// argument after [`UPDATED_ARG`] in `args` (the command line without the
-/// exe), if it is such a stem.
+/// The stem after [`UPDATED_ARG`] in `args` (without the exe), if it is one.
 pub fn updated_from(args: &[impl AsRef<OsStr>]) -> Option<String> {
     let stem = after(args, UPDATED_ARG)?.to_str()?;
     (stem.starts_with(EVENT_PREFIX) && stem_pid(stem).is_some()).then(|| stem.to_owned())
 }
 
-/// The argument after `flag` in `args`.
 fn after<'a>(args: &'a [impl AsRef<OsStr>], flag: &str) -> Option<&'a OsStr> {
     let at = args.iter().position(|arg| arg.as_ref() == flag)?;
     args.get(at + 1).map(AsRef::as_ref)
 }
 
-/// How an update's new version failed, as the version before, started
-/// again, is told (see [`failed_args`]).
+/// How an update's new version failed, as the version before, started again, is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// Its process ended before it was ready, with this exit code if
-    /// Windows said one.
+    /// Ended before it was ready, with its exit code if Windows said one.
     Ended(Option<i32>),
     /// It did not say it is ready within [`READY_WITHIN`] (step 2).
     Late,
@@ -288,13 +166,11 @@ impl Failure {
     }
 }
 
-/// The arguments (after `--handover`) the version before is started with
-/// again when `version` failed so.
+/// The arguments after `--handover` that restart the version before.
 pub fn failed_args(version: &Version, failure: Failure) -> [String; 3] {
     [FAILED_ARG.to_owned(), version.to_string(), failure.word()]
 }
 
-/// What [`failed_args`] in `args` say, if they are there and readable.
 pub fn failed_from(args: &[impl AsRef<OsStr>]) -> Option<(Version, Failure)> {
     let at = args.iter().position(|arg| arg.as_ref() == FAILED_ARG)?;
     let version = Version::parse(args.get(at + 1)?.as_ref().to_str()?)?;
@@ -302,8 +178,7 @@ pub fn failed_from(args: &[impl AsRef<OsStr>]) -> Option<(Version, Failure)> {
     Some((version, failure))
 }
 
-/// An exit code as the user reads it: small ones in decimal, the large
-/// ones a crash gives (`0xC0000005`) in hex.
+/// Small codes in decimal, a crash's large ones (`0xC0000005`) in hex.
 pub fn exit_code_text(code: i32) -> String {
     if (0..=255).contains(&code) {
         format!("exit code {code}")
@@ -351,45 +226,33 @@ mod windows_glue {
     use crate::autostart::{self, retrying, retrying_for};
     use crate::log;
 
-    /// How long a new version that did not start may take to end once it
-    /// is told to.
+    /// How long a new version that did not start may take to end once told to.
     const END_WITHIN: Duration = Duration::from_secs(5);
 
-    /// Whether a swap may begin, has begun, or may never begin (see
-    /// [`SWAP`]).
+    /// [`SWAP`]'s states.
     const FREE: u8 = 0;
     const BEGUN: u8 = 1;
     const CLOSED: u8 = 2;
 
-    /// The swap: [`FREE`] (none under way; one may begin), [`BEGUN`] (from
-    /// the first write in the exe's folder until wingspan's window has
-    /// handled what came of it: see [`swap_handled`]), or [`CLOSED`]
-    /// (wingspan quits, or the session ends: none begins any more). Until
-    /// the swap begins, only memory holds the update, and a quit may end
-    /// the process at once (see [`close_swaps`]).
+    /// `BEGUN` from the first write in the exe's folder until the window handled the outcome; `CLOSED`: never.
     static SWAP: AtomicU8 = AtomicU8::new(FREE);
 
-    /// The swap's files are being changed or put back: from the moment it
-    /// begins until [`install`] returns (see [`stop_swap`]).
+    /// Files are being changed or put back, from the swap's start until [`install`] returns.
     static SWAPPING: AtomicBool = AtomicBool::new(false);
 
-    /// The session ends: a swap under way is undone at once (see
-    /// [`stop_swap`]).
+    /// The session ends: a swap under way is undone at once.
     static STOP: AtomicBool = AtomicBool::new(false);
 
-    /// This is the new version an update started, and it has said it runs
-    /// but not yet that it is ready (see [`say_runs`], [`say_ready`]).
+    /// The new version said it runs but not yet that it is ready.
     static UNREADY: AtomicBool = AtomicBool::new(false);
 
-    /// Marks the swap's files as being changed while it lives (see
-    /// [`SWAPPING`]).
+    /// Sets [`SWAPPING`] while it lives.
     struct Swapping;
 
     impl Swapping {
-        /// The swap begins, unless wingspan quits (see [`close_swaps`]).
+        /// Unless wingspan quits (see [`close_swaps`]).
         fn begin() -> Option<Swapping> {
-            // Set first, so that whoever finds the swap begun (see
-            // `stop_swap`) also finds its files being changed.
+            // Set first, so whoever finds the swap begun (see `stop_swap`) also finds its files being changed.
             SWAPPING.store(true, Ordering::SeqCst);
             if SWAP
                 .compare_exchange(FREE, BEGUN, Ordering::SeqCst, Ordering::SeqCst)
@@ -409,11 +272,7 @@ mod windows_glue {
         }
     }
 
-    /// wingspan quits: true if no swap has begun (and none ever will: the
-    /// process may end now, taking the worker with it, whatever it is
-    /// downloading or checking); false if one has begun, and the quit must
-    /// wait until wingspan's window has handled what came of it (see
-    /// [`swap_handled`]).
+    /// True if no swap began (none ever will; the process may end now); false if the quit must wait for it.
     pub fn close_swaps() -> bool {
         matches!(
             SWAP.compare_exchange(FREE, CLOSED, Ordering::SeqCst, Ordering::SeqCst),
@@ -421,30 +280,22 @@ mod windows_glue {
         )
     }
 
-    /// Whether a swap has begun and wingspan's window has not handled what
-    /// came of it yet (see [`SWAP`]): the exe this wingspan was started from
-    /// may be the new version then. From any thread.
+    /// The exe this wingspan started from may then be the new version; from any thread.
     pub fn swap_begun() -> bool {
         SWAP.load(Ordering::SeqCst) == BEGUN
     }
 
-    /// Whether this is the new version an update started and it has not
-    /// said it is ready yet (see [`say_runs`]). From any thread.
+    /// From any thread.
     pub fn unready() -> bool {
         UNREADY.load(Ordering::SeqCst)
     }
 
-    /// wingspan's window has handled what came of the swap (the new
-    /// version runs, or the version before is back, or is to be started
-    /// again): a quit need not wait for it any more.
+    /// A quit need not wait for the swap any more.
     pub fn swap_handled() {
         let _ = SWAP.compare_exchange(BEGUN, FREE, Ordering::SeqCst, Ordering::SeqCst);
     }
 
-    /// The session ends (`WM_ENDSESSION`): if a swap is under way, it is
-    /// told to stop (the new version is ended and the version before put
-    /// back in its place), and this waits up to `limit` for that. A swap
-    /// not yet begun never begins.
+    /// Tells a swap under way to undo itself and waits up to `limit`; a swap not yet begun never begins.
     pub fn stop_swap(limit: Duration) {
         STOP.store(true, Ordering::SeqCst);
         if close_swaps() || !SWAPPING.load(Ordering::SeqCst) {
@@ -463,8 +314,7 @@ mod windows_glue {
         }
     }
 
-    /// A Windows error as std's, so that [`retrying`] can tell a file in
-    /// use or denied from the rest.
+    /// So that [`retrying`] can tell a file in use or denied from the rest.
     fn io_error(e: &windows::core::Error) -> io::Error {
         let code = e.code().0 as u32;
         if code & 0xFFFF_0000 == 0x8007_0000 {
@@ -474,8 +324,7 @@ mod windows_glue {
         }
     }
 
-    /// Renames `from` to `to`, written through to the disk before it
-    /// returns. A file at `to` makes it fail, unless `replace`.
+    /// Written through to the disk before it returns; a file at `to` makes it fail unless `replace`.
     fn rename(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
         let flags = if replace {
             MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING
@@ -497,13 +346,10 @@ mod windows_glue {
     /// A handle this owns, closed when dropped.
     struct Owned(HANDLE);
 
-    // SAFETY: a kernel handle may be used and closed from any thread; this
-    // one is only moved from the update's worker thread to wingspan's.
+    // SAFETY: a kernel handle may be used and closed from any thread; it only moves worker to window thread.
     unsafe impl Send for Owned {}
 
-    /// What [`wait_for`] saw.
     enum Seen {
-        /// The event was set.
         Set,
         /// The process ended, with this exit code if Windows said one.
         Ended(Option<i32>),
@@ -522,9 +368,7 @@ mod windows_glue {
         }
     }
 
-    /// Waits up to `limit` for `event` to be set or for `child` to end, in
-    /// steps of a quarter second, so that the end of the session (see
-    /// [`stop_swap`]) is seen too.
+    /// In quarter-second steps, so the end of the session (see [`stop_swap`]) is seen too.
     fn wait_for(event: &Owned, child: &mut Child, limit: Duration) -> Seen {
         let handles = [event.0, HANDLE(child.as_raw_handle())];
         let give_up = Instant::now() + limit;
@@ -552,7 +396,6 @@ mod windows_glue {
         }
     }
 
-    /// Why `child`, which ended, ended: its exit code if Windows says one.
     fn ended_code(child: &mut Child) -> Option<i32> {
         child
             .try_wait()
@@ -561,8 +404,7 @@ mod windows_glue {
             .and_then(|status| status.code())
     }
 
-    /// A new version that says it runs (step 1), not yet that it is ready
-    /// (step 2): see [`wait_until_ready`].
+    /// A new version that says it runs (step 1), not yet that it is ready (step 2).
     pub struct HandOver {
         version: Version,
         child: Child,
@@ -573,21 +415,12 @@ mod windows_glue {
     }
 
     impl HandOver {
-        /// The version handed over to.
         pub fn version(&self) -> Version {
             self.version
         }
     }
 
-    /// Installs `verified_exe`, the exact bytes `verify` took for
-    /// `version`, in place of the running exe, and starts it (see the
-    /// module's text). Blocking (on the update's worker thread): it returns
-    /// once the new version says it runs (step 1; then this wingspan must
-    /// quit and hand the result to [`wait_until_ready`]), or once
-    /// everything is as it was before (the error says why), or, if the
-    /// version before could not be put back under its name,
-    /// [`Refusal::NotBack`]: then this wingspan must quit and start
-    /// `wingspan.old.exe` again (see [`start_old`]), which puts itself back.
+    /// Blocks the worker until the new version runs, all is back as before (error), or [`Refusal::NotBack`].
     pub fn install(verified_exe: &[u8], version: &Version) -> Result<HandOver, Refusal> {
         let exe = autostart::current_exe().map_err(Refusal::NotPlaced)?;
         let (Some(folder), Some(exe_name)) =
@@ -599,8 +432,7 @@ mod windows_glue {
             )));
         };
         if restored_name(exe_name).is_some() {
-            // This is the copy an earlier update kept (startup repair left
-            // it so: see `tidy_at_start`).
+            // This is the copy an earlier update kept (startup repair left it so: see `tidy_at_start`).
             return Err(Refusal::Unfinished);
         }
         let names = SwapNames::of(exe_name);
@@ -615,9 +447,7 @@ mod windows_glue {
         if old.exists() && retrying(|| fs::remove_file(&old)).is_err() {
             return Err(Refusal::Unfinished);
         }
-        // From its first write on, a quit waits for the swap (see
-        // `close_swaps`), and the end of the session undoes it (see
-        // `stop_swap`); once either has come, it never begins.
+        // From its first write a quit waits and the session's end undoes it; after either, no swap begins.
         let Some(_swapping) = Swapping::begin() else {
             return Err(Refusal::NotPlaced("wingspan quits".to_owned()));
         };
@@ -669,8 +499,6 @@ mod windows_glue {
         }
     }
 
-    /// A rename for the swap failed with `e`: the folder (or the exe)
-    /// cannot be written to, or something else (`what` was renamed).
     fn not_placed(e: &io::Error, what: &str) -> Refusal {
         if e.kind() == io::ErrorKind::PermissionDenied {
             Refusal::NotWritable
@@ -679,10 +507,7 @@ mod windows_glue {
         }
     }
 
-    /// Writes `bytes` to the new file `path` (it must not exist), flushes
-    /// it to the disk, and reads it back through the same handle, which
-    /// nothing else can open meanwhile; deletes it again if any of that
-    /// fails.
+    /// Read back through the same exclusive handle; deleted again if any step fails.
     fn write_checked(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
         let name = name_of(path);
         let mut file = match OpenOptions::new()
@@ -700,9 +525,7 @@ mod windows_glue {
         };
         let checked = (|| -> io::Result<bool> {
             file.write_all(bytes)?;
-            // Without it, power lost after the renames could leave an
-            // empty exe in place: the disk keeps its names safe, not its
-            // data.
+            // Without it, power lost after the renames could leave an empty exe: disks keep names safe, not data.
             file.sync_all()?;
             file.seek(SeekFrom::Start(0))?;
             let mut back = Vec::with_capacity(bytes.len());
@@ -719,9 +542,7 @@ mod windows_glue {
         Err(Refusal::NotPlaced(failed))
     }
 
-    /// A stem for the events' names that nobody can guess: this process's
-    /// id and a random number (std seeds its hash keys from the system's
-    /// random numbers, so a hasher that hashed nothing gives one).
+    /// std seeds its hash keys from system randomness, so an empty hasher's output is an unguessable number.
     fn fresh_stem() -> String {
         event_stem(
             std::process::id(),
@@ -729,8 +550,7 @@ mod windows_glue {
         )
     }
 
-    /// A new manual-reset event named `name`; an error if the name is
-    /// taken already.
+    /// Manual-reset; an error if the name is taken already.
     fn create_event(name: &str) -> Result<Owned, String> {
         // SAFETY: plain call; the name outlives it.
         let event = unsafe { CreateEventW(None, true, false, &HSTRING::from(name)) }
@@ -743,11 +563,7 @@ mod windows_glue {
         Ok(event)
     }
 
-    /// Starts the new version at `exe` and waits up to [`RUNS_WITHIN`] for
-    /// it to say it runs (step 1). Returns its process and the event it
-    /// sets once it is ready (step 2). The error says why it did not, and
-    /// how, for the version before (see [`Failure`]); the new process has
-    /// then ended.
+    /// Returns its process and the ready event; on error the new process has ended (see [`Failure`]).
     fn start_and_wait(exe: &Path, version: &Version) -> Result<(Child, Owned), (String, Failure)> {
         let not_started = |why: String| (why, Failure::NotStarted);
         let stem = fresh_stem();
@@ -784,7 +600,6 @@ mod windows_glue {
         Err(failed)
     }
 
-    /// Ends the new version's process and waits a moment for it to be gone.
     fn end(child: &mut Child) {
         let _ = child.kill();
         // SAFETY: the handle belongs to `child`, which outlives the call.
@@ -793,12 +608,7 @@ mod windows_glue {
         };
     }
 
-    /// Step 2, once this wingspan's work has stopped and its window is gone
-    /// (rule 8 done, the mutex let go of): waits up to [`READY_WITHIN`] for
-    /// the new version to say it is ready, watching its process. Ready:
-    /// this copy may end. Not: it is ended, the version before goes back in
-    /// its place (see [`roll_back`]) and is started again, told that the
-    /// update failed (see [`start_old`]); then this copy may end.
+    /// Step 2, after this wingspan's window is gone: not ready in time means roll back and restart the old one.
     pub fn wait_until_ready(mut hand_over: HandOver) {
         let (version, pid) = (hand_over.version, hand_over.child.id());
         log!(
@@ -831,10 +641,7 @@ mod windows_glue {
         start_old(&start, &version, failure);
     }
 
-    /// Gives up on the new version: ends it, and puts the version before
-    /// back (see [`roll_back`]). `Ok` with the exe's path once it is back
-    /// under its name; `Err` with the path of `wingspan.old.exe` if it is
-    /// not.
+    /// `Ok`: the exe's path, back under its name; `Err`: the path of `wingspan.old.exe`, where it still is.
     pub fn abandon(mut hand_over: HandOver) -> Result<PathBuf, PathBuf> {
         end(&mut hand_over.child);
         match roll_back(&hand_over.exe, &hand_over.old, &hand_over.failed) {
@@ -843,9 +650,7 @@ mod windows_glue {
         }
     }
 
-    /// Starts the version before again, from `exe` (its own name, or
-    /// `wingspan.old.exe`, which then puts itself back), after `version`
-    /// failed so: it tells the user (see `update::started`).
+    /// From its own name, or `wingspan.old.exe`, which then puts itself back; it tells the user.
     pub fn start_old(exe: &Path, version: &Version, failure: Failure) {
         let args = failed_args(version, failure);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -862,7 +667,6 @@ mod windows_glue {
         }
     }
 
-    /// Where [`roll_back`] left the version before.
     enum Restored {
         /// Under its name again.
         InPlace,
@@ -870,11 +674,7 @@ mod windows_glue {
         AsOld,
     }
 
-    /// Puts the version before back at `exe`: the new one, which did not
-    /// start, goes to `failed` (a rename works even while Windows still
-    /// holds the file of a process that is ending), `old` back to `exe`,
-    /// each tried for up to [`ROLL_BACK_FOR`]; then `failed` is deleted if
-    /// it can be (else the next start does).
+    /// The new exe goes to `failed` first: a rename works while Windows still holds an ending process's file.
     fn roll_back(exe: &Path, old: &Path, failed: &Path) -> Restored {
         let (exe_name, old_name) = (name_of(exe), name_of(old));
         if let Err(e) = retrying_for(ROLL_BACK_FOR, || rename(exe, failed, true)) {
@@ -902,10 +702,9 @@ mod windows_glue {
         restored
     }
 
-    /// Sets the event `name`, created by the copy that started this one.
+    /// Created by the copy that started this one.
     fn set_event(name: &str) -> windows::core::Result<()> {
-        // SAFETY: plain calls; the name outlives them, and the handle is
-        // closed once used.
+        // SAFETY: plain calls; the name outlives them, and the handle is closed once used.
         unsafe {
             OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)).and_then(|event| {
                 let set = SetEvent(event);
@@ -915,9 +714,7 @@ mod windows_glue {
         }
     }
 
-    /// The new version an update started says it runs (step 1): sets the
-    /// first of the events of `stem` (see [`install`]). Until it says it is
-    /// ready, it has not proven itself (see [`unready`]).
+    /// Until it says it is ready, it has not proven itself (see [`unready`]).
     pub fn say_runs(stem: &str) {
         UNREADY.store(true, Ordering::SeqCst);
         match set_event(&runs_event(stem)) {
@@ -928,8 +725,7 @@ mod windows_glue {
         }
     }
 
-    /// The new version an update started says it is ready (step 2), once
-    /// its full start is done: sets the second of the events of `stem`.
+    /// Once its full start is done (step 2).
     pub fn say_ready(stem: &str) {
         match set_event(&ready_event(stem)) {
             Ok(()) => log!("hand-over: this copy told the update that started it that it is ready"),
@@ -940,13 +736,7 @@ mod windows_glue {
         UNREADY.store(false, Ordering::SeqCst);
     }
 
-    /// At every start that holds the single-instance mutex: a copy that
-    /// runs as `<stem>.old.exe` puts itself back as `<stem>.exe` (see
-    /// `autostart::moved_to`) if that is missing, or if `failed` (the copy
-    /// that installed an update started it again: what is there is the new
-    /// version that did not get ready, which goes); any other start deletes
-    /// the new file and a version that did not start. Logs only what it
-    /// does. (`<stem>.old.exe` goes later: see [`delete_old`].)
+    /// A copy running as `<stem>.old.exe` puts itself back if `<stem>.exe` is missing or `failed`.
     pub fn tidy_at_start(failed: bool) {
         let Ok(exe) = autostart::current_exe() else {
             return;
@@ -997,8 +787,7 @@ mod windows_glue {
         }
     }
 
-    /// Deletes what an update of the exe named `exe_name` in `folder` left:
-    /// the new file, and a version that did not start.
+    /// Deletes the new file and a version that did not start.
     fn tidy(folder: &Path, exe_name: &str) {
         let names = SwapNames::of(exe_name);
         for leftover in [&names.new, &names.failed] {
@@ -1008,13 +797,7 @@ mod windows_glue {
         }
     }
 
-    /// Once this start is done (its work started, its tray icon added):
-    /// deletes `<stem>.old.exe` next to the exe, the version before the one
-    /// that runs, on a thread of its own. The new version an update started
-    /// first waits for the copy that started it, process `predecessor`, to
-    /// end (up to [`OLD_ENDS_WITHIN`]): that copy runs from the file, and
-    /// puts it back in place if this start does not get ready. Then the
-    /// file is tried for up to [`OLD_DELETE_FOR`].
+    /// Waits first for `predecessor` to end: it runs from that file and puts it back if this start fails.
     pub fn delete_old(predecessor: Option<u32>) {
         let Ok(exe) = autostart::current_exe() else {
             return;
@@ -1071,10 +854,7 @@ mod windows_glue {
         }
     }
 
-    /// What the swap counts on, checked against the Windows the tests run
-    /// on (CI's, the test VM's; research §5): a running exe can be renamed,
-    /// but not opened for writing, deleted, or replaced by a rename. If
-    /// Windows ever changes that, this fails before an update does.
+    /// The swap counts on this: a running exe can be renamed but not written, deleted, or replaced by a rename.
     #[cfg(test)]
     mod probe {
         use std::fs;
@@ -1276,10 +1056,7 @@ mod tests {
         assert_eq!(exit_code_text(3), "exit code 3");
     }
 
-    // ---------------------------------------------------- wire contract
-
-    /// The module's "Wire contract: never change", as literals: a test
-    /// that compared the constants with themselves would pass a rename.
+    /// Literals on purpose: comparing the constants with themselves would pass a rename.
     #[test]
     fn the_wire_contract_never_changes() {
         use crate::update::{
@@ -1371,11 +1148,7 @@ mod tests {
             .collect()
     }
 
-    /// The release workflow signs, and checks, the trusted comment that
-    /// `update::expected_comment` wants, and `task release:check` checks
-    /// the same: each spells it with the tag (`vX.Y.Z`) in a shell
-    /// variable, so with the variable put in, each must be exactly what
-    /// wingspan compares a signature's comment with.
+    /// The release workflow and `task release:check` spell the comment `update::expected_comment` wants.
     #[test]
     fn the_release_side_signs_what_wingspan_expects() {
         let read = |file: &str| {

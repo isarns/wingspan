@@ -1,19 +1,4 @@
-//! HTTPS for the updater (see `update`): one blocking `GET` at a time
-//! through WinHTTP, called only from the updater's worker thread, never
-//! from wingspan's window thread.
-//!
-//! WinHTTP itself follows no redirect: [`get_location`] reads the one that
-//! `/releases/latest` answers with, and [`download`] follows at most
-//! `update::MAX_REDIRECTS` by itself, each one checked against
-//! `update::redirect_allowed`. Connecting (with the name lookup) may take
-//! [`CONNECT_TIMEOUT`], a whole call [`TOTAL_TIMEOUT`]: that bound is hard,
-//! since the call runs on a thread of its own that its caller stops
-//! waiting for then (see [`within`]). Cookies are off,
-//! nothing is cached, and the only header wingspan adds is its user agent,
-//! `wingspan/<version>`: nothing about the user or the machine is sent.
-//! The system's and the user's proxy settings apply; so do Windows' own
-//! TLS settings (1.2 and 1.3 on Windows 11), and no certificate check is
-//! ever relaxed.
+//! HTTPS for the updater through WinHTTP, worker thread only; no cookies or cache, only a user agent sent.
 
 use std::ffi::c_void;
 use std::sync::mpsc;
@@ -36,31 +21,20 @@ use crate::update::{
     MAX_REDIRECTS, Refusal, Url, VERSION, network_error_text, redirect_allowed, redirect_host,
 };
 
-/// How long looking up the server's name, and then connecting to it, may
-/// each take.
+/// For the name lookup, then for the connect, each.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long one call ([`get_location`] or [`download`], redirects
-/// included) may take in all.
+/// One whole call ([`get_location`] or [`download`]), redirects included.
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The longest `Location` read, in UTF-16 units (GitHub's signed download
-/// addresses are under 1000).
+/// In UTF-16 units; GitHub's signed download addresses are under 1000.
 const LOCATION_MAX: usize = 8192;
 
-/// The redirect statuses.
 fn is_redirect(status: u32) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// What `call` returns, given its deadline, if it returns by then. It runs
-/// on a thread of its own: WinHTTP's timeouts bound each step of a call,
-/// not the whole of it (a server that sends a byte at a time can stretch a
-/// step), and WinHTTP lets no other thread stop a call it is in. A call
-/// still running at the deadline is left to end by itself (its own
-/// timeouts end it soon after: none is longer than what was left), and
-/// what it returns then is dropped. `None` at the deadline, or if there
-/// is no thread for it.
+/// On its own thread: WinHTTP's timeouts bound each step, not the call, and no other thread can stop it.
 fn within<T: Send + 'static>(call: impl FnOnce(Instant) -> T + Send + 'static) -> Option<T> {
     let deadline = Instant::now() + TOTAL_TIMEOUT;
     let (sent, received) = mpsc::channel();
@@ -75,10 +49,7 @@ fn within<T: Send + 'static>(call: impl FnOnce(Instant) -> T + Send + 'static) -
         .ok()
 }
 
-/// The `Location` of the redirect that `url` answers with (WinHTTP does
-/// not follow it); `None` if it answers 404, as GitHub does for a
-/// repository it does not show. Any other answer is an error. Blocking,
-/// for [`TOTAL_TIMEOUT`] at most.
+/// WinHTTP does not follow the redirect; `None` on 404 (GitHub's answer for a hidden repository).
 pub fn get_location(url: &str) -> Result<Option<String>, String> {
     let url = Url::parse(url).ok_or_else(|| format!("not an address wingspan fetches: {url:?}"))?;
     within(move |deadline| location_of(&url, deadline))
@@ -95,13 +66,7 @@ fn location_of(url: &Url, deadline: Instant) -> Result<Option<String>, String> {
     }
 }
 
-/// The body that `url` answers with, at most `max_bytes` long, following
-/// at most `update::MAX_REDIRECTS` redirects, each to an address that
-/// `update::redirect_allowed` lets a download that began at `url` go to.
-/// A body that is larger, or would be, is [`Refusal::TooLarge`] (as soon
-/// as its `Content-Length` says so, or once that many bytes have come);
-/// one that ends before its `Content-Length` is [`Refusal::Truncated`].
-/// Blocking, for [`TOTAL_TIMEOUT`] at most.
+/// Each redirect is checked against `update::redirect_allowed`; a body too large or cut short is refused.
 pub fn download(url: &str, max_bytes: usize) -> Result<Vec<u8>, Refusal> {
     let first = Url::parse(url)
         .ok_or_else(|| Refusal::Network(format!("not an address wingspan fetches: {url:?}")))?;
@@ -135,9 +100,7 @@ fn body_of(first: Url, max_bytes: usize, deadline: Instant) -> Result<Vec<u8>, R
     }
 }
 
-/// What failed when `what` failed with `e`: WinHTTP's own errors in words
-/// (Windows has no text for them outside winhttp.dll, and would say only
-/// the code), any other as Windows says it.
+/// WinHTTP's errors in words: Windows has no text for them outside winhttp.dll.
 fn failed(what: &str, e: &windows::core::Error) -> String {
     let code = e.code().0 as u32;
     let win32 = (code & 0xFFFF_0000 == 0x8007_0000).then_some(code & 0xFFFF);
@@ -168,8 +131,7 @@ impl Handle {
     }
 }
 
-/// What is left until `deadline`, in milliseconds (at least 1); an error
-/// once it has passed.
+/// Milliseconds left until `deadline` (at least 1); an error once it has passed.
 fn left_ms(deadline: Instant) -> Result<u32, String> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
@@ -178,9 +140,7 @@ fn left_ms(deadline: Instant) -> Result<u32, String> {
     Ok(u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1))
 }
 
-/// A request whose status and headers have arrived; its body is still to
-/// be read. The fields drop in order: the request, its connection, then
-/// the session.
+/// Status and headers arrived, body still to read; fields drop in order: request, connection, session.
 struct Response {
     request: Handle,
     _connection: Handle,
@@ -189,16 +149,14 @@ struct Response {
 }
 
 impl Response {
-    /// Sends `GET` for `url` and waits for the answer's status and headers,
-    /// until `deadline` (each step's timeout is at most what is left).
+    /// Each step's timeout is at most what is left until `deadline`.
     fn get(url: &Url, deadline: Instant) -> Result<Response, String> {
         let agent = HSTRING::from(format!("wingspan/{VERSION}"));
         let left = left_ms(deadline)?;
         let connect =
             i32::try_from(left.min(CONNECT_TIMEOUT.as_millis() as u32)).unwrap_or(i32::MAX);
         let send = i32::try_from(left).unwrap_or(i32::MAX);
-        // SAFETY: plain calls on handles made here, which outlive them;
-        // every buffer outlives the call it is passed to.
+        // SAFETY: plain calls on handles made here, which outlive them; every buffer outlives its call.
         unsafe {
             let session = Handle::made(
                 WinHttpOpen(
@@ -262,12 +220,10 @@ impl Response {
         }
     }
 
-    /// The `Location` header.
     fn location(&self) -> Result<String, String> {
         let mut buffer = vec![0u16; LOCATION_MAX];
         let mut bytes = (buffer.len() * 2) as u32;
-        // SAFETY: the buffer outlives the call, which writes at most
-        // `bytes` bytes into it.
+        // SAFETY: the buffer outlives the call, which writes at most `bytes` bytes into it.
         unsafe {
             WinHttpQueryHeaders(
                 self.request.0,
@@ -283,7 +239,6 @@ impl Response {
         String::from_utf16(&buffer[..units]).map_err(|_| "the Location is not text".to_owned())
     }
 
-    /// The body, at most `max` bytes, read until `deadline` at most.
     fn body(&self, max: usize, deadline: Instant) -> Result<Vec<u8>, Refusal> {
         let declared = query_u64(&self.request, WINHTTP_QUERY_CONTENT_LENGTH);
         if declared.is_some_and(|length| length > max as u64) {
@@ -294,8 +249,7 @@ impl Response {
         loop {
             set_receive_timeout(&self.request, deadline).map_err(Refusal::Network)?;
             let mut read = 0u32;
-            // SAFETY: `chunk` outlives the call, which writes at most its
-            // length into it.
+            // SAFETY: `chunk` outlives the call, which writes at most its length into it.
             let done = unsafe {
                 WinHttpReadData(
                     self.request.0,

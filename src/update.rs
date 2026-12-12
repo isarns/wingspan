@@ -1,35 +1,4 @@
-//! Updates (PRD section 7). wingspan looks for a newer release at start
-//! and about once a day while `check_for_updates` is on, and whenever the
-//! user picks `Check for updates now`. A newer stable version is offered
-//! with one tray notification and the menu item `Update to vX.Y.Z…`;
-//! nothing is downloaded until the user picks that item. Then the exe and
-//! its minisign signature are downloaded into memory and verified: the
-//! signature must be made with a key built into wingspan, and its signed
-//! trusted comment must say `wingspan vX.Y.Z wingspan.exe
-//! x86_64-pc-windows-msvc` for exactly the version offered, which must be
-//! newer than the running one. Only then is the exe swapped and the new
-//! version started, with the previous exe kept until the new one has
-//! started (it says so twice: once it runs, and once its full start is
-//! done), and put back and started again if it does not (see `install`).
-//!
-//! Where it looks (it never sends anything about the user or the machine):
-//! `https://github.com/isarns/wingspan/releases/latest`, whose redirect is
-//! not followed but read (it names the latest stable release's tag), then
-//! `…/releases/download/vX.Y.Z/wingspan.exe` and `wingspan.exe.minisig`,
-//! following at most [`MAX_REDIRECTS`] redirects, to GitHub only (see
-//! [`redirect_allowed`]).
-//!
-//! The pure part (versions, the release address, URLs and the redirect
-//! policy, the signature check, the swap's file names) has no Windows
-//! imports and is tested on any host. The worker thread, the timer and the
-//! tray's side are Windows glue (see `glue`), and so are the swap and the
-//! hand-over (see `install`); the HTTPS client is `http`.
-//!
-//! A test build (the cargo feature `update-test-key`, never a release)
-//! trusts only the key given in `WINGSPAN_TEST_PUBKEY` at build time, may
-//! be pointed at another source with `WINGSPAN_UPDATE_URL` (see
-//! [`override_base`]), checks 2 s after it is ready instead of 30 s, and
-//! says it is a test build. Nothing can switch the verification off.
+//! Updates (PRD section 7): download into memory, verify the minisign signature, then swap (see `install`).
 
 use std::fmt;
 
@@ -50,23 +19,19 @@ pub use self::install::{
 #[cfg(windows)]
 pub use glue::*;
 
-/// The version wingspan reports: Cargo.toml's, or a test build's
-/// `WINGSPAN_TEST_VERSION` (see build.rs).
+/// Cargo.toml's version, or a test build's `WINGSPAN_TEST_VERSION` (see build.rs).
 pub const VERSION: &str = env!("WINGSPAN_VERSION");
 
-/// This is a test build (the cargo feature `update-test-key`).
 pub const TEST_BUILD: bool = cfg!(feature = "update-test-key");
 
 /// A test build's first log line. CI fails a build whose exe contains it.
 pub const TEST_BUILD_LINE: &str = "TEST BUILD: trusts a test key";
 
-/// Where releases come from: this project's GitHub repository.
 pub const RELEASES: &str = "https://github.com/isarns/wingspan";
 
-/// The released exe's file name, as published and as signed.
+/// As published and as signed.
 pub const EXE_NAME: &str = "wingspan.exe";
 
-/// Its signature's file name.
 pub const SIG_NAME: &str = "wingspan.exe.minisig";
 
 /// The target a release is built for, as signed.
@@ -75,16 +40,11 @@ pub const TARGET: &str = "x86_64-pc-windows-msvc";
 /// The largest exe wingspan downloads (20 MiB; today's is about 1 MiB).
 pub const MAX_EXE_BYTES: usize = 20 * 1024 * 1024;
 
-/// The largest signature file wingspan downloads.
 pub const MAX_SIG_BYTES: usize = 4 * 1024;
 
-/// How many redirects a download may follow.
 pub const MAX_REDIRECTS: usize = 2;
 
-// ------------------------------------------------------------- versions
-
-/// Whether a version is a pre-release. Declared in this order so that a
-/// pre-release sorts before its release.
+/// Declared in this order so a pre-release sorts before its release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pre {
     /// `-rc.N`.
@@ -93,10 +53,7 @@ enum Pre {
     Final,
 }
 
-/// A release version: `X.Y.Z` or `X.Y.Z-rc.N` (each number `0` or without
-/// a leading zero, fitting in 32 bits). Ordered as the numbers, then the
-/// pre-release before its release (`1.0.0-rc.2 < 1.0.0`). Shown without
-/// the `v`.
+/// `X.Y.Z` or `X.Y.Z-rc.N`, shown without the `v`; the derived order puts `1.0.0-rc.2` before `1.0.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     major: u32,
@@ -153,38 +110,27 @@ impl fmt::Display for Version {
     }
 }
 
-/// The running version, if it can be read (it always can: build.rs
-/// checks it).
+/// Always readable: build.rs checks it.
 pub fn running() -> Option<Version> {
     Version::parse(VERSION)
 }
 
-// ------------------------------------------------------- what to offer
-
-/// The address that answers with the latest stable release (a redirect).
+/// Answers with a redirect to the latest stable release.
 pub fn latest_url(base: &str) -> String {
     format!("{base}/releases/latest")
 }
 
-/// The address of `file` of the release `version`.
 pub fn download_url(base: &str, version: &Version, file: &str) -> String {
     format!("{base}/releases/download/v{version}/{file}")
 }
 
-/// The version a `/releases/latest` redirect names: a `Location` that ends
-/// in `/releases/tag/vX.Y.Z` (or `-rc.N`), with nothing after it. Anything
-/// else, including `…/releases` (no release yet), is `None`.
+/// Only a `Location` ending in `/releases/tag/vX.Y.Z` (or `-rc.N`); `…/releases` (no release yet) is `None`.
 pub fn version_from_location(location: &str) -> Option<Version> {
     let (_, tag) = location.split_once("/releases/tag/")?;
     bare(tag.strip_prefix('v')?)
 }
 
-/// What `/releases/latest` at the release address `base` answered:
-/// `location` is its redirect's `Location`, `None` for 404. `Ok(None)`
-/// when there is no release to see (a redirect to `{base}/releases`, or
-/// 404, as for a private repository); `Ok(Some(_))` for a redirect to
-/// `{base}/releases/tag/vX.Y.Z`; an error for any other address (another
-/// repository or host, a tag that is not a version).
+/// `Ok(None)` for no visible release (a redirect to `/releases`, or 404); an error for any other address.
 pub fn latest_from_answer(base: &str, location: Option<&str>) -> Result<Option<Version>, String> {
     let Some(location) = location else {
         return Ok(None);
@@ -201,22 +147,12 @@ pub fn latest_from_answer(base: &str, location: Option<&str>) -> Result<Option<V
     }
 }
 
-/// What to offer: the latest release, if it is a stable version newer
-/// than the running one. A pre-release is never offered.
+/// A pre-release is never offered.
 pub fn offer(latest: Option<Version>, running: &Version) -> Option<Version> {
     latest.filter(|v| !v.is_prerelease() && v > running)
 }
 
-/// Why start at login may not put a copy of this wingspan in place, nor
-/// hand over to the installed copy, now (`None`: it may). The exe this
-/// wingspan was started from holds a version that has not proven itself
-/// while an update's swap is under way (`swap_begun`: from its first write
-/// until wingspan's window has handled what came of it) or wingspan quits
-/// for the version an update started (`quits_for_update`); and the new
-/// version an update started has not proven itself until it says it is
-/// ready (`unready`). Start at login never takes such a version: if it
-/// then failed and was rolled back, the installed copy and the `Run` value
-/// would point at it.
+/// Start at login must never take an unproven version: rolled back, the `Run` value would point at it.
 pub fn start_at_login_waits(
     swap_begun: bool,
     quits_for_update: bool,
@@ -233,8 +169,6 @@ pub fn start_at_login_waits(
     }
 }
 
-// ---------------------------------------------------- the signature check
-
 /// The trusted comment a release of version `v` is signed with.
 pub fn expected_comment(v: &Version) -> String {
     format!("wingspan v{v} {EXE_NAME} {TARGET}")
@@ -248,50 +182,38 @@ fn comment_version(comment: &str) -> Option<Version> {
     bare(version)
 }
 
-/// Why a download is not taken. Nothing is ever installed after one.
+/// Why a download is not taken; nothing is ever installed after one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The version is not newer than the running one, or the signature is
-    /// for such a version (an older release served as a newer one).
+    /// Not newer than the running one, or signed for such a version (an older release served as newer).
     NotNewer,
-    /// The version is a pre-release.
     Prerelease,
     /// The signature cannot be read, or does not match the file.
     BadSignature,
     /// The signature is made with a key wingspan does not trust.
     UntrustedKey,
-    /// The signature is not of the kind wingspan accepts (a legacy one,
-    /// not prehashed, or another algorithm).
+    /// Not a kind wingspan accepts (legacy, not prehashed, or another algorithm).
     UnsupportedSignature,
     /// The signature is for another file, target or version.
     WrongComment,
-    /// The download is larger than the cap it is downloaded with (in
-    /// bytes: [`MAX_EXE_BYTES`] or [`MAX_SIG_BYTES`]).
+    /// Over the cap it is downloaded with, in bytes ([`MAX_EXE_BYTES`] or [`MAX_SIG_BYTES`]).
     TooLarge(usize),
     /// The download ended before all of it arrived.
     Truncated,
-    /// The download was redirected to an address wingspan does not fetch
-    /// from; its host (see [`redirect_host`]).
+    /// Redirected somewhere wingspan does not fetch from; its host (see [`redirect_host`]).
     Redirect(String),
-    /// The download was redirected more than [`MAX_REDIRECTS`] times.
     TooManyRedirects,
     /// The download did not work: no connection, a timeout, an HTTP error.
     Network(String),
     /// The folder the exe runs from cannot be written to (see `install`).
     NotWritable,
-    /// An earlier update is not finished: its copy of the version before
-    /// (`wingspan.old.exe`) is still there and cannot be deleted, or this
-    /// is that copy.
+    /// An earlier update's `wingspan.old.exe` is still there and cannot be deleted, or this is it.
     Unfinished,
-    /// The verified exe could not be written next to the running one, or
-    /// renamed into its place; why.
+    /// The verified exe could not be written next to the running one or renamed into place; why.
     NotPlaced(String),
-    /// The new version did not start, or did not say it runs in time
-    /// (see `install`); why. The version before it is back in its place.
+    /// The new version did not start or say it runs in time; the version before is back in place.
     DidNotStart(String),
-    /// The new version failed so, and the version before it could not be
-    /// put back under its name: it is still `wingspan.old.exe`, and must
-    /// be started again to put itself back (see `install::start_old`).
+    /// As `Failure`, but the version before is still `wingspan.old.exe` and must restart to put itself back.
     NotBack(Failure),
 }
 
@@ -358,8 +280,7 @@ impl Refusal {
         }
     }
 
-    /// What the user can do about it, as one sentence, where wingspan
-    /// knows something better than trying again later.
+    /// What the user can do, where wingspan knows better than trying again later.
     pub fn next_step(&self) -> Option<String> {
         match self {
             Refusal::NotWritable => Some(format!("Get the new version from {RELEASES}/releases.")),
@@ -369,12 +290,6 @@ impl Refusal {
     }
 }
 
-/// What the user is told when the download of `version` was refused
-/// (nothing was installed): `Could not download vX.Y.Z: <why>.` when the
-/// download did not work (the network, or it was cut off), `wingspan
-/// vX.Y.Z was refused. <the refusal's sentence>` for anything wingspan
-/// refused (the signature, the version, the size, a redirect); then `You
-/// still have v<running>.`
 pub fn refused_text(refusal: &Refusal, version: &Version, running: &str) -> String {
     let failed = match refusal {
         Refusal::Network(why) => Some(why.as_str()),
@@ -390,10 +305,6 @@ pub fn refused_text(refusal: &Refusal, version: &Version, running: &str) -> Stri
     }
 }
 
-/// What the user is told when an update that was verified could not be
-/// installed: `Update failed: <the refusal's sentence>. Still running
-/// v<running>.`, then what to do about it, if wingspan knows (see
-/// [`Refusal::next_step`]).
 pub fn failed_text(refusal: &Refusal, running: &str) -> String {
     let sentence = refusal.sentence();
     let sentence = sentence.strip_suffix('.').unwrap_or(&sentence);
@@ -423,9 +334,7 @@ pub fn size_text(bytes: usize) -> String {
     }
 }
 
-/// What the user is told about a redirect wingspan does not follow: the
-/// host of the address it names, or that it cannot be read (the address
-/// itself is the server's, of any length, and is not shown).
+/// The host only: the address itself is the server's, of any length, and is not shown.
 pub fn redirect_host(location: &str) -> String {
     match Url::parse(location) {
         Some(url) => url.host,
@@ -433,19 +342,7 @@ pub fn redirect_host(location: &str) -> String {
     }
 }
 
-/// Checks a downloaded exe before anything is done with it: `exe` is the
-/// exact bytes that would be installed, `minisig` the text of its minisign
-/// signature, `wanted` the version that was offered (and asked for),
-/// `running` this wingspan's, `keys` the trusted public keys (base64, see
-/// [`TRUSTED_KEYS`]).
-///
-/// It takes: `wanted` is a stable version newer than `running`; the
-/// signature is a prehashed Ed25519 one (`allow_legacy = false`) made with
-/// one of `keys` and matches `exe`; and its trusted comment, authentic only
-/// once that holds, is exactly [`expected_comment`] of `wanted`. A
-/// signature for an older or the same version is a downgrade
-/// ([`Refusal::NotNewer`]); one for anything else is
-/// [`Refusal::WrongComment`].
+/// The trusted comment is authentic only once the signature holds; an older or the same version is a downgrade.
 pub fn verify(
     exe: &[u8],
     minisig: &str,
@@ -471,8 +368,7 @@ pub fn verify(
             Ok(()) => return comment_matches(signature.trusted_comment(), wanted, running),
             // Made with another key: the next one may be it.
             Err(SignatureError::UnexpectedKeyId) => {}
-            // Not of this key's kind, or a legacy (not prehashed)
-            // signature, which is refused: the next key may be of its kind.
+            // Not this key's kind, or a refused legacy signature: the next key may be of its kind.
             Err(SignatureError::UnexpectedAlgorithm | SignatureError::UnsupportedAlgorithm) => {
                 other_kind = true;
             }
@@ -498,8 +394,7 @@ fn comment_matches(comment: &str, wanted: &Version, running: &Version) -> Result
     }
 }
 
-/// The words for a WinHTTP error code (12000 and up) that a check or a
-/// download meets on an ordinary bad day; `None` for any other code.
+/// Words for the WinHTTP errors (12000 and up) of an ordinary bad day; `None` for any other code.
 pub fn network_error_text(code: u32) -> Option<&'static str> {
     Some(match code {
         12002 => "the server did not answer in time",
@@ -511,8 +406,6 @@ pub fn network_error_text(code: u32) -> Option<&'static str> {
         _ => return None,
     })
 }
-
-// ------------------------------------------------------- addresses
 
 /// An `http` or `https` address, as the HTTPS client uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,9 +420,7 @@ pub struct Url {
 }
 
 impl Url {
-    /// `http://` or `https://` (in lower case), a host (no user name or
-    /// password, no IPv6 literal), an optional port (1 to 65535), then the
-    /// path and query (no fragment, no white space or control characters).
+    /// Lower-case scheme, no credentials or IPv6 literal, port 1 to 65535, no fragment, white space or controls.
     pub fn parse(text: &str) -> Option<Url> {
         let (secure, rest) = match text.strip_prefix("https://") {
             Some(rest) => (true, rest),
@@ -562,13 +453,7 @@ impl Url {
     }
 }
 
-/// Whether a download that began at `first` may follow a redirect to
-/// `next`. From GitHub (`https://github.com`): `https` on port 443 to
-/// `github.com` or a host ending in `.githubusercontent.com` (release
-/// downloads are sent on to `release-assets.githubusercontent.com` today;
-/// the signature, not this list, is what keeps a download honest). From
-/// any other source (only a test build can have one, see
-/// [`override_base`]): the same scheme, host and port only.
+/// From GitHub: `https`:443 to github.com or `*.githubusercontent.com`; any other source: same origin only.
 pub fn redirect_allowed(first: &Url, next: &Url) -> bool {
     if first.secure && first.host == "github.com" && first.port == 443 {
         next.secure
@@ -579,20 +464,14 @@ pub fn redirect_allowed(first: &Url, next: &Url) -> bool {
     }
 }
 
-/// The update source a test build was given (`WINGSPAN_UPDATE_URL`, used
-/// in place of [`RELEASES`]): an `https` address, or plain `http` to
-/// `127.0.0.1` only; without a query or fragment; returned without a `/`
-/// at its end. `None` for anything else.
+/// A test build's `WINGSPAN_UPDATE_URL`: `https`, or `http` to `127.0.0.1` only; no query or fragment.
 pub fn override_base(text: &str) -> Option<String> {
     let url = Url::parse(text)?;
     let allowed = url.secure || url.host == "127.0.0.1";
     (allowed && !url.path.contains('?')).then(|| text.trim_end_matches('/').to_owned())
 }
 
-// ------------------------------------------------------- trusted keys
-
-/// The second line of a minisign public key file, the key itself in
-/// base64, without its line end; empty if there is none.
+/// The key in base64 from a minisign public key file's second line; empty if there is none.
 pub const fn key_line(file: &str) -> &str {
     let bytes = file.as_bytes();
     let mut start = 0;
@@ -615,18 +494,15 @@ pub const fn key_line(file: &str) -> &str {
     }
 }
 
-/// `keys/release.pub`, the project's release public key as minisign wrote
-/// it. The secret key lives only in the release workflow's protected
-/// environment.
+/// The secret key lives only in the release workflow's protected environment.
 #[cfg(any(test, not(feature = "update-test-key")))]
 const RELEASE_PUB: &str = include_str!("../keys/release.pub");
 
-/// The release key, from `keys/release.pub` (the one place it is written).
+/// From `keys/release.pub`, the one place it is written.
 #[cfg(any(test, not(feature = "update-test-key")))]
 const RELEASE_KEY: &str = key_line(RELEASE_PUB);
 
-// The build fails if keys/release.pub holds no Ed25519 key (56 base64
-// characters) on its second line.
+// The build fails unless keys/release.pub's second line is an Ed25519 key (56 base64 characters).
 #[cfg(any(test, not(feature = "update-test-key")))]
 const _: () = assert!(
     RELEASE_KEY.len() == 56,
@@ -637,29 +513,14 @@ const _: () = assert!(
 #[cfg(not(feature = "update-test-key"))]
 pub const TRUSTED_KEYS: &[&str] = &[RELEASE_KEY];
 
-/// A test build trusts only the key in `WINGSPAN_TEST_PUBKEY` at build
-/// time (none if it was not set: then nothing verifies), never the
-/// release key.
+/// Only `WINGSPAN_TEST_PUBKEY` from build time (unset: nothing verifies), never the release key.
 #[cfg(feature = "update-test-key")]
 pub const TRUSTED_KEYS: &[&str] = &[match option_env!("WINGSPAN_TEST_PUBKEY") {
     Some(key) => key,
     None => "",
 }];
 
-// ------------------------------------------------------- Windows glue
-
-/// The Windows side: the checks' timer and worker thread on wingspan's
-/// window, and what the tray shows (`Update to vX.Y.Z…`) and runs
-/// (`Check for updates now`, the update itself).
-///
-/// The work that waits on the network or the disk runs on one worker
-/// thread, a job at a time: a check, or an update (the download, the
-/// signature check, then the swap and the hand-over, see `install`). Its
-/// news comes back to wingspan's window as [`WM_UPDATE`], and everything
-/// else (the state, the notifications, the quit once the new version
-/// runs) happens on the window's thread. Nothing here can touch the core
-/// behaviour: a check or an update that fails is logged (and, when the
-/// user asked, said in a notification), and wingspan carries on.
+/// Network and disk work runs on one worker thread, a job at a time; its news comes back as [`WM_UPDATE`].
 #[cfg(windows)]
 mod glue {
     use std::cell::RefCell;
@@ -683,18 +544,13 @@ mod glue {
     };
     use crate::{http, log, settings, tray};
 
-    /// The worker's news, posted to wingspan's window without parameters
-    /// (the news itself waits in [`NEWS`]; see [`on_news`]). wingspan's
-    /// window has `WM_APP + 1..3` and `+ 5`; the overlay's `+ 4`.
+    /// Posted bare (news waits in [`NEWS`]); our window has `WM_APP + 1..3` and `+ 5`, the overlay `+ 4`.
     pub const WM_UPDATE: u32 = WM_APP + 6;
 
-    /// The id of the checks' timer on wingspan's window (`watch` has 1, 3
-    /// and 5, the settings reload 2, the tray 4).
+    /// Timer ids share wingspan's window: `watch` has 1, 3 and 5, the settings reload 2, the tray 4.
     pub const UPDATE_TIMER: usize = 6;
 
-    /// How long after wingspan is ready the first automatic check waits,
-    /// so the start (and a sign-in) is not slowed by it. A test build waits
-    /// 2 s.
+    /// So the start (and a sign-in) is not slowed by it.
     pub const FIRST_CHECK_AFTER: Duration = if TEST_BUILD {
         Duration::from_secs(2)
     } else {
@@ -704,7 +560,6 @@ mod glue {
     /// How often wingspan checks after that ("about once a day").
     pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-    /// What the worker does.
     enum Job {
         /// Ask which release is the latest; `asked`: the user asked.
         Check { asked: bool },
@@ -712,7 +567,6 @@ mod glue {
         Update(Version),
     }
 
-    /// What the worker found.
     enum News {
         Checked {
             asked: bool,
@@ -720,10 +574,7 @@ mod glue {
         },
         /// The download was refused; nothing was installed.
         Refused { version: Version, refusal: Refusal },
-        /// The verified download was installed and the new version says it
-        /// runs (`Ok`: its readiness is still to come), or it was not, and
-        /// the version before it is in its place, running as before
-        /// (`Err`).
+        /// `Ok`: the new version runs (readiness to come); `Err`: the version before is back, running as before.
         Installed {
             version: Version,
             result: Result<HandOver, Refusal>,
@@ -733,36 +584,28 @@ mod glue {
     /// The worker's news not yet handled on wingspan's window.
     static NEWS: Mutex<VecDeque<News>> = Mutex::new(VecDeque::new());
 
-    /// wingspan quits for the version an update started, or to start the
-    /// version before again (see [`hands_over_at_quit`]). Set on wingspan's
-    /// window; read from any thread (see [`holds_start_at_login`]).
+    /// Set on wingspan's window, read from any thread (see [`holds_start_at_login`]).
     static HAND_OVER_AT_QUIT: AtomicBool = AtomicBool::new(false);
 
     #[derive(Default)]
     struct State {
-        /// wingspan's window.
         window: HWND,
         /// The worker's jobs (none if it could not be started).
         jobs: Option<Sender<Job>>,
-        /// The version `Update to vX.Y.Z…` offers.
         offered: Option<Version>,
-        /// The last version an automatic check notified about: each one is
-        /// notified once.
+        /// The last version an automatic check notified about: each is notified once.
         notified: Option<Version>,
-        /// An update is under way (from the click until it is refused, has
-        /// failed, or wingspan quits for the new version).
+        /// From the click until it is refused, has failed, or wingspan quits for the new version.
         updating: bool,
         /// A quit came while a swap was under way (see [`puts_off_quit`]).
         quit_put_off: bool,
     }
 
-    /// What wingspan does once its window is gone after quitting for an
-    /// update (see [`finish_hand_over`]).
+    /// What wingspan does once its window is gone after quitting for an update.
     enum AfterQuit {
         /// Wait for the new version to be ready (step 2).
         Wait(HandOver),
-        /// Start the version before, still `wingspan.old.exe`, again: it
-        /// puts itself back (see `install::start_old`).
+        /// Start the version before (still `wingspan.old.exe`) again: it puts itself back.
         Restart {
             old: std::path::PathBuf,
             version: Version,
@@ -772,15 +615,10 @@ mod glue {
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State::default());
-        /// What is left to do once wingspan's window is gone (see
-        /// [`finish_hand_over`]).
         static AFTER_QUIT: RefCell<Option<AfterQuit>> = const { RefCell::new(None) };
     }
 
-    /// Starts the worker and the timer of the first automatic check, for
-    /// `window`, wingspan's window on this thread, whose procedure passes
-    /// [`WM_UPDATE`] to [`on_news`] and `WM_TIMER` for [`UPDATE_TIMER`] to
-    /// [`on_timer`]. Call once wingspan is ready.
+    /// Call once wingspan is ready; `window` passes [`WM_UPDATE`] to [`on_news`] and `WM_TIMER` to [`on_timer`].
     pub fn start(window: HWND) {
         STATE.with_borrow_mut(|s| s.window = window);
         let base = source();
@@ -794,8 +632,7 @@ mod glue {
                     NEWS.lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push_back(news);
-                    // SAFETY: posting to wingspan's window; no pointers.
-                    // Fails harmlessly once the window is gone.
+                    // SAFETY: posting to wingspan's window; no pointers; fails harmlessly once it is gone.
                     let _ = unsafe {
                         PostMessageW(HWND(target as *mut _), WM_UPDATE, WPARAM(0), LPARAM(0))
                     };
@@ -809,8 +646,7 @@ mod glue {
             }
         }
         let first = FIRST_CHECK_AFTER.as_millis() as u32;
-        // SAFETY: a window of this thread; no callback, so `WM_TIMER`
-        // arrives through its message loop.
+        // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
         if unsafe { SetTimer(window, UPDATE_TIMER, first, None) } == 0 {
             log!(
                 "update: no timer: {}; wingspan checks only when asked",
@@ -819,10 +655,7 @@ mod glue {
         }
     }
 
-    /// Where releases come from: [`RELEASES`], or in a test build the
-    /// source `WINGSPAN_UPDATE_URL` names (see `override_base`). Only a
-    /// source given that way is logged: a release build adds no line to
-    /// the start's log.
+    /// Only a test build's source is logged: a release build adds no line to the start's log.
     fn source() -> String {
         #[cfg(feature = "update-test-key")]
         if let Some(text) = std::env::var_os("WINGSPAN_UPDATE_URL") {
@@ -839,7 +672,6 @@ mod glue {
         RELEASES.to_owned()
     }
 
-    /// Does `job` (on the worker thread) against the source `base`.
     fn work(base: &str, job: Job) -> News {
         match job {
             Job::Check { asked } => News::Checked {
@@ -860,10 +692,7 @@ mod glue {
         }
     }
 
-    /// Downloads the signature, then the exe, of `version` into memory and
-    /// verifies them (see `verify`); returns the exe's bytes, exactly those
-    /// verified. The version is checked first as well, so a version that
-    /// would be refused is never downloaded.
+    /// The version is checked first, so one that would be refused is never downloaded.
     fn fetch(base: &str, version: &Version) -> Result<Vec<u8>, Refusal> {
         // Never: build.rs checks the version.
         let running = running().ok_or(Refusal::NotNewer)?;
@@ -880,13 +709,12 @@ mod glue {
         Ok(exe)
     }
 
-    /// Hands `job` to the worker; false if there is none.
+    /// False if there is no worker.
     fn send(job: Job) -> bool {
         STATE.with_borrow(|s| s.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok()))
     }
 
-    /// `WM_TIMER` for [`UPDATE_TIMER`]: from now on the timer runs every
-    /// [`CHECK_EVERY`]; checks now if `check_for_updates` is on.
+    /// From now on the timer runs every [`CHECK_EVERY`].
     pub fn on_timer() {
         let window = STATE.with_borrow(|s| s.window);
         let every = CHECK_EVERY.as_millis() as u32;
@@ -904,8 +732,7 @@ mod glue {
         }
     }
 
-    /// `Check for updates now`: checks whatever the setting says, and says
-    /// what it found in a notification.
+    /// Checks whatever the setting says, and always says what it found.
     pub fn check_now() {
         if send(Job::Check { asked: true }) {
             log!("update: checking (asked)");
@@ -915,19 +742,15 @@ mod glue {
         }
     }
 
-    /// The version `Update to vX.Y.Z…` offers, if any.
     pub fn offered() -> Option<Version> {
         STATE.with_borrow(|s| s.offered)
     }
 
-    /// Whether an update is under way (see [`update_now`]): the menu then
-    /// greys `Update to vX.Y.Z…` out.
+    /// The menu greys `Update to vX.Y.Z…` out meanwhile.
     pub fn updating() -> bool {
         STATE.with_borrow(|s| s.updating)
     }
 
-    /// `Update to vX.Y.Z…`: downloads, verifies and installs the offered
-    /// version (`Updating to vX.Y.Z…`).
     pub fn update_now() {
         let (offered, updating) = STATE.with_borrow(|s| (s.offered, s.updating));
         let Some(version) = offered else {
@@ -947,32 +770,17 @@ mod glue {
         }
     }
 
-    /// Whether wingspan quits for the new version an update started (see
-    /// [`on_news`]): then the single-instance mutex is let go of as soon as
-    /// every window is home (rule 8), before anything that may be slow, so
-    /// the new version can take it.
+    /// Then the single-instance mutex goes once every window is home (rule 8), before anything slow.
     pub fn hands_over_at_quit() -> bool {
         HAND_OVER_AT_QUIT.load(Ordering::SeqCst)
     }
 
-    /// Why start at login may not put a copy of this wingspan in place, nor
-    /// hand over to the installed copy, now (see `start_at_login_waits`):
-    /// a swap is under way, wingspan quits for an update, or this is the
-    /// new version an update started and it is not ready yet. From any
-    /// thread.
+    /// From any thread; see `start_at_login_waits`.
     pub fn holds_start_at_login() -> Option<&'static str> {
         start_at_login_waits(swap_begun(), hands_over_at_quit(), unready())
     }
 
-    /// A quit (`WM_CLOSE`: the tray's `Quit`, or any other) once a swap has
-    /// begun waits for it: quitting then would end the worker wherever it
-    /// is, between two renames, say, or after it started the new version
-    /// but before anything watches it. Before that (the download, the
-    /// signature check: only memory holds the update) it goes ahead at
-    /// once, and no swap begins any more (see `install::close_swaps`).
-    /// Returns true if the quit is put off (said once, in the log and a
-    /// notification); it comes once the swap's news is handled (see
-    /// [`installed`]: a hand-over quits anyway).
+    /// Once a swap has begun a quit waits for it: ending the worker between two renames would strand the exe.
     pub fn puts_off_quit() -> bool {
         if close_swaps() {
             return false;
@@ -987,9 +795,7 @@ mod glue {
         true
     }
 
-    /// What came of the swap is handled: no quit waits for it any more
-    /// (see `install::swap_handled`). If one did and wingspan does not quit
-    /// for the update itself (`quits`), it quits now.
+    /// If a quit waited and wingspan does not quit for the update itself (`quits`), it quits now.
     fn swap_done(quits: bool) {
         swap_handled();
         let put_off = STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_put_off));
@@ -999,7 +805,6 @@ mod glue {
         }
     }
 
-    /// Posts `WM_CLOSE` to wingspan's window; false (logged) if it fails.
     fn post_close() -> bool {
         let window = STATE.with_borrow(|s| s.window);
         // SAFETY: posting to wingspan's own window.
@@ -1012,10 +817,7 @@ mod glue {
         }
     }
 
-    /// The session ends (`WM_ENDSESSION`): a swap under way is undone first
-    /// (see `install::stop_swap`), and so is a hand-over whose new version
-    /// is not ready yet (it cannot be waited for now): the version before
-    /// goes back in its place, for the next sign-in.
+    /// Undoes a swap or an unready hand-over (it cannot be waited for now), for the next sign-in.
     pub fn session_ends() {
         stop_swap(UNDO_AT_SESSION_END_WITHIN);
         if let Some(AfterQuit::Wait(hand_over)) = AFTER_QUIT.take() {
@@ -1027,24 +829,14 @@ mod glue {
         }
     }
 
-    /// Once wingspan's start is done (its work started, its tray icon
-    /// added): the new version an update started (`updated`, the stem of
-    /// its events) says it is ready and tells the user (`wingspan was
-    /// updated to vX.Y.Z`); the version before, started again because the
-    /// new one was not ready (`failed`), tells the user that (`Update
-    /// failed: …`), offers that version again, and no automatic check
-    /// announces it once more; and the copy of the version before this one
-    /// (`wingspan.old.exe`) is deleted, once the copy that started this one
-    /// has ended (see `install::delete_old`).
+    /// The new version says it is ready, a restarted old one that the update failed; then the old exe goes.
     pub fn started(updated: Option<&str>, failed: Option<(Version, Failure)>) {
         if let Some(stem) = updated {
             say_ready(stem);
             tray::notify(&format!("wingspan was updated to v{VERSION}"));
         }
         if let Some((version, failure)) = failed {
-            // Offered again, as after an update that failed in the copy that
-            // runs on (the menu's item can try again at once), but an
-            // automatic check does not announce it once more.
+            // Offered again as after a failed update, but an automatic check does not announce it once more.
             let again = running().and_then(|running| offer(Some(version), &running));
             STATE.with_borrow_mut(|s| {
                 s.notified = Some(version);
@@ -1059,8 +851,7 @@ mod glue {
                 refusal.sentence()
             );
             let mut told = failed_text(&refusal, VERSION);
-            // Its startup repair could not put it back (see
-            // `install::tidy_at_start`): the user is not told all is well.
+            // Its startup repair could not put it back (`install::tidy_at_start`): do not say all is well.
             let running = crate::autostart::current_exe().ok().and_then(|exe| {
                 exe.file_name()
                     .and_then(|name| name.to_str())
@@ -1077,12 +868,7 @@ mod glue {
         delete_old(updated.and_then(stem_pid));
     }
 
-    /// After the message loop of a wingspan that quit for an update: waits
-    /// for the new version to say it is ready, and puts the version before
-    /// back and starts it again if it does not (see
-    /// `install::wait_until_ready`); or, if the update failed and the
-    /// version before is not back under its name, starts it again (see
-    /// `install::start_old`). Does nothing otherwise.
+    /// After the message loop: waits for the new version's readiness, or restarts the version before.
     pub fn finish_hand_over() {
         match AFTER_QUIT.take() {
             Some(AfterQuit::Wait(hand_over)) => wait_until_ready(hand_over),
@@ -1095,7 +881,6 @@ mod glue {
         }
     }
 
-    /// [`WM_UPDATE`]: handles the worker's news.
     pub fn on_news() {
         loop {
             let news = NEWS
@@ -1111,13 +896,10 @@ mod glue {
         }
     }
 
-    /// A check found `latest` (`None`: no release to see). An automatic
-    /// check notifies only of a newer version, once per version; one the
-    /// user asked for always says what it found.
+    /// An automatic check notifies only of a newer version, once each; an asked one always says what it found.
     fn checked(asked: bool, latest: Result<Option<Version>, String>) {
         let Some(running) = running() else {
-            // Never in a release (build.rs checks the version); a test
-            // build's own version may slip through its laxer check.
+            // Never in a release (build.rs checks the version); a test build's version may slip its laxer check.
             log!(
                 "update: cannot compare: this wingspan's version {VERSION:?} is not X.Y.Z or X.Y.Z-rc.N"
             );
@@ -1159,7 +941,6 @@ mod glue {
         }
     }
 
-    /// The download of `version` was refused: nothing was installed.
     fn refused(version: Version, refusal: &Refusal) {
         STATE.with_borrow_mut(|s| s.updating = false);
         log!(
@@ -1170,29 +951,19 @@ mod glue {
         tray::notify(&refused_text(refusal, &version, VERSION));
     }
 
-    /// The verified `version` was installed and runs: wingspan quits for
-    /// it as Quit does (rule 8: every tracked window goes home first, see
-    /// `watch::shutdown`), lets go of the single-instance mutex (see
-    /// [`hands_over_at_quit`]), and once its window is gone waits for the
-    /// new version to be ready (see [`finish_hand_over`]). Or it could not
-    /// be installed: the version before it is in its place, this wingspan
-    /// runs on, and the user is told; or, if the version before could not
-    /// be put back under its name, wingspan quits the same way and starts
-    /// it again, and it tells the user.
+    /// On success quits as Quit does (rule 8) and waits for the new version; else runs on and tells the user.
     fn installed(version: Version, result: Result<HandOver, Refusal>) {
         match result {
             Ok(hand_over) => {
                 log!(
                     "update: v{version} runs; wingspan quits for it, every tracked window going home first (rule 8)"
                 );
-                // Before the swap counts as handled: start at login finds
-                // this wingspan busy throughout (see `holds_start_at_login`).
+                // Before the swap counts as handled: start at login finds wingspan busy throughout.
                 HAND_OVER_AT_QUIT.store(true, Ordering::SeqCst);
                 swap_done(true);
                 AFTER_QUIT.set(Some(AfterQuit::Wait(hand_over)));
                 if !post_close() {
-                    // No quit to wait behind: the new version is given up
-                    // on at once, as when it does not start.
+                    // No quit to wait behind: the new version is given up on at once, as when it does not start.
                     HAND_OVER_AT_QUIT.store(false, Ordering::SeqCst);
                     if let Some(AfterQuit::Wait(hand_over)) = AFTER_QUIT.take() {
                         let failure =
@@ -1212,8 +983,7 @@ mod glue {
                     "update: v{version} not installed (not-back): {}",
                     Refusal::NotBack(failure).sentence()
                 );
-                // The restart is set up before the swap counts as handled
-                // (see the branch above).
+                // The restart is set up before the swap counts as handled (see the branch above).
                 match old_copy() {
                     Some(old) => restart_after_quit(old, version, failure),
                     None => {
@@ -1235,18 +1005,14 @@ mod glue {
         }
     }
 
-    /// The path of `wingspan.old.exe` next to the exe this wingspan was
-    /// started from (it runs from that file now).
+    /// Next to the exe this wingspan was started from (it runs from that file now).
     fn old_copy() -> Option<std::path::PathBuf> {
         let exe = crate::autostart::current_exe().ok()?;
         let name = exe.file_name()?.to_str()?;
         Some(exe.with_file_name(SwapNames::of(name).old))
     }
 
-    /// The version before could not be put back under its name (it is
-    /// `old`): wingspan quits as for a hand-over (rule 8, the mutex let go
-    /// of), and once its window is gone starts `old` again, which puts
-    /// itself back and tells the user (see `install::start_old`).
+    /// Quits as for a hand-over, then starts `old`, which puts itself back and tells the user.
     fn restart_after_quit(old: std::path::PathBuf, version: Version, failure: Failure) {
         log!(
             "update: wingspan quits, every tracked window going home first (rule 8), then starts {} again",
@@ -1417,8 +1183,7 @@ mod tests {
             Ok(None)
         );
         assert_eq!(answer(None), Ok(None));
-        // Anything else is an error: another repository, another host, a
-        // tag that is not a version.
+        // Anything else is an error: another repository or host, a tag that is not a version.
         for bad in [
             "https://github.com/someone/wingspan/releases/tag/v0.2.0",
             "https://github.com/isarns/wingspan-fork/releases/tag/v0.2.0",
@@ -1551,8 +1316,7 @@ mod tests {
     #[test]
     fn rejects_wrong_comment() {
         assert_eq!(verify_v9(SIG_WRONG_FILE), Err(Refusal::WrongComment));
-        // Signed for v0.9.0 but offered as v9.9.9 while 0.1.0 runs: a
-        // newer version than the running one, but not the one offered.
+        // Signed for v0.9.0, offered as v9.9.9 while 0.1.0 runs: newer, but not the version offered.
         assert_eq!(
             verify(
                 PAYLOAD.as_bytes(),
