@@ -78,7 +78,7 @@ pub fn decide(facts: Facts) -> Action {
     }
 }
 
-/// Fullscreen keeps or sets it: a captionless window covering the monitor must not look maximized later.
+/// Kept or set while fullscreen: a captionless background maximize must not later pass as by hand.
 pub fn was_maximized_after(
     before: bool,
     maximized: bool,

@@ -184,7 +184,6 @@ pub fn test_windows() -> Vec<HWND> {
 
 /// Who runs a test window's message pump.
 enum Owner {
-    /// A thread of the driver.
     Thread(JoinHandle<()>),
     /// A copy of the driver started with `--window`.
     Process(Child),

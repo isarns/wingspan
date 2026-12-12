@@ -1,4 +1,4 @@
-//! The Mac-style overlay (PRD section 5): a live DWM thumbnail on its own thread; the engine never waits for it.
+//! The overlay (PRD section 5): a DWM thumbnail the shell never cloaks; the engine never waits.
 
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -47,7 +47,7 @@ pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 /// PRD section 5: the overlay is gone within about a second, by the engine's watchdog or the thread's guard.
 pub const WATCHDOG: Duration = Duration::from_millis(1000);
 
-/// `wParam` says what (see [`news`]), `lParam` the animation's number; `WM_APP + 1..3` and `+ 4` are taken.
+/// `wParam` says what (see [`news`]), `lParam` the animation's number; `WM_APP + 1..4`, `+ 6` used.
 pub const WM_ANIM: u32 = WM_APP + 5;
 
 /// Posted to the overlay: commands are waiting in the channel.

@@ -1,4 +1,4 @@
-//! End-to-end driver for the real wingspan.exe (see `USAGE`); scenarios wait on outcomes, never on fixed sleeps.
+//! E2e driver (`USAGE`): scenarios wait on outcomes, check with `ensure!` and end with `finish`.
 
 /// Fails the scenario with a formatted reason unless `cond` holds.
 #[cfg(windows)]
@@ -427,7 +427,6 @@ mod driver {
         list: bool,
         repeat: Option<u32>,
         poll: Option<Duration>,
-        /// `--animation`.
         animation: Option<Animation>,
         /// `--fresh-explorer`: restart Explorer before the first scenario and after any that showed the overlay.
         fresh_explorer: bool,
@@ -439,7 +438,6 @@ mod driver {
         submenu: Option<String>,
         /// `--attach`: what to do with the wingspan that runs already.
         attach: Option<Attach>,
-        /// `--fixtures`.
         fixtures: Option<PathBuf>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,

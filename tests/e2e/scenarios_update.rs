@@ -155,7 +155,6 @@ impl AppFolder {
         PathBuf::from(path)
     }
 
-    /// The exe that runs.
     fn exe(&self) -> PathBuf {
         self.file("wingspan.exe")
     }
