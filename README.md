@@ -1,18 +1,18 @@
 # wingspan
 
-Maximize a window on Windows 11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore or close it and it comes back, and the extra desktop goes away.
+Maximize a window on Windows 11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore it and it comes back; close it and you come back. Either way the extra desktop goes away.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/demo-still.png">
-  <img src="docs/media/demo.webp" width="960" alt="Notepad is maximized and moves to a desktop of its own, which Windows names Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.">
+  <img src="docs/media/demo.webp" width="960" alt="Notepad is maximized and moves to a desktop of its own, named Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.">
 </picture>
 
 ## What it does
 
 - A window you maximize by hand (the button, a double-click on the title bar, `Win+↑`, or a drag to the top of the screen) moves to a new desktop of its own, and you go with it.
-- Restore it, close it, or hide it to the tray, and it goes back to the desktop it came from. Its desktop is removed.
+- Restore it and it goes back to the desktop it came from. Close it, or hide it to the tray, and you go back there. Its desktop is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
-- Settings live in the tray menu and in one small text file. Changes apply at once.
+- Settings live in the tray menu and in one small text file. Menu changes apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
 ## Install
@@ -42,7 +42,7 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 - **Close, or hide to the tray:** its desktop is removed. If you were looking at it, you go back to where the window came from.
 - **Minimize, or fullscreen:** nothing happens. The window keeps its desktop.
 - **Several windows:** each gets its own desktop. Restore them in any order.
-- **You change things by hand:** if you delete a window's desktop, or move the window off it, wingspan lets go of that window. If you delete the desktop a window came from, the window goes to the desktop on the left instead.
+- **You change things by hand:** if you delete a window's desktop, or move the window off it, wingspan lets go of that window. If you delete the desktop a window came from, the window goes to the desktop left of its own desktop instead.
 
 ![Task View with Desktop 1, the desktop wingspan made for Notepad, and New desktop.](docs/media/task-view.webp)
 
@@ -78,8 +78,8 @@ Click the wingspan icon, with either button, to open the menu.
 ### Animation
 
 - **Off** (the default): the switch is instant.
-- **Mac-style:** the window grows into its new desktop. On restore, Windows shrinks the window itself, and wingspan goes back behind a still picture of it so nothing flashes. The grow is skipped (the switch is instant) for Chromium-based browsers such as Edge and Chrome and for Electron apps, whose picture goes stale during the move, and whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
-- **Windows slide:** Windows' own desktop slide. wingspan presses `Win+Ctrl+→` or `Win+Ctrl+←` for you. It slides only when the window's desktop is right next to the one on screen at that moment; otherwise, or if the slide has not arrived within about a second, the switch is instant. The slide needs **Animation effects** turned on under Settings → Accessibility → Visual effects.
+- **Mac-style:** the window grows into its new desktop. On restore, Windows shrinks the window itself, and wingspan goes back behind a still picture of it so nothing flashes. The grow is skipped (the switch is instant) for Chromium-based browsers such as Edge and Chrome and for Electron apps, whose picture goes stale during the move. It is also skipped whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
+- **Windows slide:** Windows' own desktop slide. wingspan presses `Win+Ctrl+→` or `Win+Ctrl+←` for you. It slides only when the window's desktop is right next to the one on screen at that moment; otherwise, or if the slide has not arrived within about a second, the switch is instant. The slide needs **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, wingspan still presses the keys but there is no slide to see, so pick **Off** instead.
 
 ## Settings file
 
@@ -116,7 +116,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **Hide the taskbar:** Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**.
 - **Desktop keys:** Windows switches desktops with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
 - **Touchpad:** on a PC with a precision touchpad, Settings → Bluetooth & devices → Touchpad sets the swipe gestures, which can switch desktops.
-- **Windows slide** needs **Animation effects** turned on under Settings → Accessibility → Visual effects.
+- **Windows slide** needs **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, pick **Off** instead.
 
 ## Updates and privacy
 
@@ -125,7 +125,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **What it sends:** an ordinary HTTPS request with the user agent `wingspan/<version>`. No cookies, and nothing about you or your PC. GitHub sees the request as it sees any web request. Windows' proxy settings apply.
 - **When a newer version is out:** one notification, `wingspan vX.Y.Z is available`, and the menu item **Update to vX.Y.Z…**. Nothing is downloaded yet.
 - **When you click it:** wingspan downloads that release's `wingspan.exe.minisig` and `wingspan.exe` into memory, from GitHub (which hands downloads on to `*.githubusercontent.com`; no other host is followed). It checks that the [minisign](https://jedisct1.github.io/minisign/) signature was made with the project's key, which is built into wingspan from [`keys/release.pub`](keys/release.pub), and that the signed comment names exactly that version and file. A download that fails any check is refused: nothing is installed, and a notification says why.
-- **Installing:** every window goes back to its desktop first, as with **Quit**. wingspan swaps the exe in its folder, keeps the old one as `wingspan.old.exe`, and starts the new one. If the new version does not start, or ends before it is ready, the old one is put back and started again, and a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`).
+- **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, sends every window back as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`).
 - **Turn it off:** untick **Check for updates automatically**, or set `check_for_updates = false`.
 - If GitHub shows no release (none published yet, or the repository is not public), **Check for updates now** says `No wingspan releases found.`
 
@@ -143,7 +143,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 - All monitors switch desktops together. That is how Windows' virtual desktops work.
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
-- The exe is not code-signed for Windows, so SmartScreen warns on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
+- The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator are skipped.
 - Restarting wingspan after a crash sends the windows that had their own desktop to a neighbouring desktop. They stay maximized.
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.
@@ -153,9 +153,9 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 - **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did and why.
 - **The tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach Windows' virtual desktops when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
-- **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check for updates now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan stays idle and does no harm.
+- **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check for updates now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan undoes it and the window stays where it is, still maximized.
 - **Desktops left over after a crash:** start wingspan again; it removes them.
-- **A window does not get its own desktop:** see [what does not give a window its own desktop](#how-it-behaves). The log says why a window was skipped.
+- **A window does not get its own desktop:** see [what does not give a window its own desktop](#how-it-behaves). The log names a window that maximized itself while opening (`opened maximized`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). The other cases leave no line.
 
 ## Building from source
 
