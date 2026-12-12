@@ -1,0 +1,142 @@
+name: Pages
+
+# The project page in site/, published with GitHub Pages.
+#
+# check   Every pull request, and every push to main that changes the page or
+#         this workflow: the HTML, CSS and SVG are valid, every link within
+#         the page leads to a file that is there, and the page stays light.
+#         It then uploads site/ as the Pages artifact, so the deploy job
+#         publishes exactly what was checked.
+# deploy  Pushes to main only, and only while the repository is public. The
+#         page goes live with the public repository: while it is private the
+#         job is skipped, not failed, and it turns on unchanged once the
+#         repository is public.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  pull_request:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: any failing command, even mid-pipe, fails the step
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # actions/checkout reads the repository
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-check
+      cancel-in-progress: true
+    env:
+      # The Nu Html Checker (the W3C's HTML validator) from its npm package,
+      # pinned by version and SHA-512 (the registry's integrity value). It
+      # needs Java 17 or later, which the runner has.
+      VNU_VERSION: 26.11.28
+      VNU_SHA512: 638e56f42d7f1d799f3c8c41121d9f63e1f9b093149b0ac5e6a17107603315358ef0d8f598ecb89414fccdc0765a9794bc9a254285c67b1b208bffe7f9b7a73c
+      # The lychee link checker, pinned by version and SHA-256 (GitHub's
+      # digest of the release asset).
+      LYCHEE_VERSION: 0.24.2
+      LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Nu Html Checker
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSL -o vnu-jar.tgz \
+            "https://registry.npmjs.org/vnu-jar/-/vnu-jar-$VNU_VERSION.tgz"
+          echo "$VNU_SHA512  vnu-jar.tgz" | sha512sum --check --strict
+          tar -xzf vnu-jar.tgz --strip-components=3 package/build/dist/vnu.jar
+          java -jar vnu.jar --version
+
+      # --Werror: a warning fails the step as an error does.
+      - name: Check the HTML, CSS and SVG
+        run: |
+          mapfile -t files < <(find site -type f \( -name '*.html' -o -name '*.css' -o -name '*.svg' \) | sort)
+          (( ${#files[@]} > 0 )) || { echo "::error::no HTML, CSS or SVG files in site/"; exit 1; }
+          printf '%s\n' "${files[@]}"
+          java -jar "$RUNNER_TEMP/vnu.jar" --Werror --also-check-css --also-check-svg "${files[@]}"
+
+      - name: Install lychee
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSL -o lychee.tar.gz \
+            "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/lychee-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$LYCHEE_SHA256  lychee.tar.gz" | sha256sum --check --strict
+          tar -xzf lychee.tar.gz --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+          ./lychee --version
+
+      # --offline: links to other sites are listed as excluded, not followed
+      # (GitHub's pages for this repository do not answer while it is
+      # private). Every link to a file of the page, and every #fragment, must
+      # resolve.
+      - name: Check the links within the page
+        run: |
+          mapfile -t pages < <(find site -type f -name '*.html' | sort)
+          (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in site/"; exit 1; }
+          "$RUNNER_TEMP/lychee" --offline --include-fragments --no-progress "${pages[@]}"
+
+      # site/ holds only the page and what it loads, so its total is the most
+      # a reader downloads (with reduced motion they get the still picture
+      # instead of the recording, never both).
+      - name: Check the page weight
+        run: |
+          file_limit=5000000
+          page_limit=8000000
+          total=0
+          status=0
+          while IFS= read -r -d '' f; do
+            size=$(( $(wc -c < "$f") ))
+            total=$((total + size))
+            printf '%9d  %s\n' "$size" "$f"
+            if (( size >= file_limit )); then
+              echo "::error file=$f::$f is $size bytes; each file must be under $file_limit"
+              status=1
+            fi
+          done < <(find site -type f -print0 | sort -z)
+          printf '%9d  total\n' "$total"
+          if (( total >= page_limit )); then
+            echo "::error::site/ is $total bytes; the page and everything it loads must be under $page_limit"
+            status=1
+          fi
+          exit "$status"
+
+      - name: Upload site/ as the Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
+
+  deploy:
+    name: Deploy
+    needs: check
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write # configure-pages reads the Pages settings; deploy-pages publishes the artifact
+      id-token: write # deploy-pages proves to Pages, with an OIDC token, that this run is from main
+    # One deployment at a time, and never one cancelled halfway.
+    concurrency:
+      group: ${{ github.workflow }}-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Check Pages is set to deploy from GitHub Actions
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Deploy the page
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
