@@ -126,7 +126,8 @@ tasks:
       [ "$seen" = "false $pre $files" ] \
         || fail "want: draft false, pre-release $pre, files $files; found: $seen"
       tmp=${TMPDIR:-/tmp}
-      dir=$(mktemp -d "${tmp%/}/wingspan-release.XXXXXX")
+      dir=$(mktemp -d "${tmp%/}/wingspan-release.XXXXXX") \
+        || fail "could not make a temporary folder in $tmp"
       trap 'rm -rf "$dir"' EXIT
       gh release download "$tag" --repo "$repo" --dir "$dir" \
         --pattern wingspan.exe --pattern wingspan.exe.minisig --pattern wingspan.exe.sha256 \
