@@ -1,7 +1,4 @@
-//! The scenarios for wingspan's life cycle: what it does when it starts
-//! (rule 7) and when it quits (rule 8), after it was killed, when the
-//! session ends, when a window runs as administrator (left alone), and when
-//! Explorer restarts or is not there when it starts.
+//! Life-cycle scenarios: start (rule 7), quit and crash (rule 8), session end, elevated windows, Explorer away.
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -23,16 +20,13 @@ use crate::windows::*;
 /// How soon after `WM_CLOSE` wingspan must be gone, rule 8 included.
 pub const QUIT_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long Explorer may take to come back once the driver starts it: its
-/// taskbar shown and the desktop API answering.
+/// For Explorer to come back once started: taskbar shown and the desktop API answering.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long after Explorer is back wingspan may take to notice (it looks
-/// every 10 s while it waits for Explorer) and catch up.
+/// wingspan looks every 10 s while it waits for Explorer, then catches up.
 const CATCH_UP: Duration = Duration::from_secs(30);
 
-/// How the log writes the desktop API errors that mean Explorer is away or
-/// just starting (wingspan's `StepError::shell_away`).
+/// The log's desktop API errors meaning Explorer is away or starting (wingspan's `StepError::shell_away`).
 const SHELL_AWAY: [&str; 5] = [
     "ClassNotRegistered",
     "RpcServerNotAvailable",
@@ -64,8 +58,7 @@ fn new_named_desktop(name: &str) -> Result<GUID, String> {
     Ok(desktop)
 }
 
-/// The desktops are those at the start, none is marked, home is on screen,
-/// and each window is on home and still maximized.
+/// Desktops as at the start, none marked, home on screen, each window on home and still maximized.
 pub fn all_home_maximized(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), String> {
     at_start(s)?;
     for (name, w) in windows {
@@ -88,18 +81,13 @@ pub fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
     Ok(leaves[0].clone())
 }
 
-// ---------------------------------------------------------------- Explorer
-
-/// Explorer stopped on purpose (`taskkill /f /im explorer.exe`) for as long
-/// as this lives: [`ShellDown::start`] starts it again; if the scenario ends
-/// first (it failed), dropping this starts it.
+/// Explorer stopped on purpose while this lives; dropped (the scenario failed), it starts Explorer again.
 struct ShellDown {
     up: bool,
 }
 
 impl ShellDown {
-    /// Stops Explorer and waits until its taskbar and the desktop API are
-    /// gone. Tells the watchdog the restart is on purpose.
+    /// Waits until the taskbar and the desktop API are gone; tells the watchdog the restart is on purpose.
     fn kill() -> Result<ShellDown, String> {
         expect_shell_restart();
         let down = ShellDown { up: false };
@@ -147,7 +135,6 @@ pub struct ShellBack {
 }
 
 impl std::fmt::Display for ShellBack {
-    /// `Explorer back in N ms, settled M ms after that`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -158,11 +145,7 @@ impl std::fmt::Display for ShellBack {
     }
 }
 
-/// Starts Explorer as the shell, unless one runs already (Windows may
-/// restart it by itself; started again, it would open a folder window),
-/// waits until it is all back (see [`shell_back`]) and then until it has
-/// settled (see [`shell_settled`]); returns when it was back and both
-/// durations, for the caller to report.
+/// Unless one runs already (Windows may restart it, and a second start would open a folder window).
 fn start_shell() -> Result<ShellBack, String> {
     let started = Instant::now();
     if shell_pid().is_none() {
@@ -184,13 +167,7 @@ fn start_shell() -> Result<ShellBack, String> {
     })
 }
 
-/// Waits until Explorer has settled after a start: its taskbar answers
-/// `WM_NULL` within 100 ms and the desktop API answers within 100 ms, 30
-/// times in a row (100 ms apart), within 120 s. Returns how long that took.
-/// Measured in a busy guest: Explorer answers desktop calls slowly for a
-/// while after its taskbar is back, and announces `TaskbarCreated` 28 to
-/// 31 s after it starts; a scenario that went on at once ran into its own
-/// limits, not into wingspan.
+/// A busy guest's Explorer answers desktop calls slowly long after its taskbar is back: 30 quick answers in a row.
 fn shell_settled() -> Result<Duration, String> {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
@@ -226,12 +203,7 @@ fn shell_settled() -> Result<Duration, String> {
     Err("Explorer did not settle within 120 s".into())
 }
 
-/// Explorer is all back: its taskbar shows, the desktop API answers, and it
-/// knows every test window again. Measured in the test VM: for about
-/// 200 ms after the API first answers again, moving a window fails with
-/// `WindowNotFound` and removing a desktop with `RPC_E_DISCONNECTED`.
-/// Asking whether a window is pinned looks the window up in the same
-/// place as the move (`winvd`'s view of the window), and changes nothing.
+/// For ~200 ms after the API answers, moves fail `WindowNotFound` (VM): wait until it knows every test window.
 fn shell_back() -> Result<(), String> {
     ensure!(shell_pid().is_some(), "no taskbar");
     winvd::get_desktop_count().map_err(|e| format!("desktop API: {e:?}"))?;
@@ -247,15 +219,7 @@ pub fn restart_shell() -> Result<ShellBack, String> {
     ShellDown::kill()?.start()
 }
 
-// ------------------------------------------------------------- rule 7
-
-/// Rule 7: two desktops carrying the wingspan marker are left over, with a
-/// gap between them (home, leftover, a plain desktop, leftover); a test
-/// window is on the last one and the user is on the first. wingspan
-/// starts: it removes both before it is ready, each with the desktop left
-/// of it taking what is on it. The user ends on home, the window on the
-/// plain desktop, where it shows. The log has a line per removal, between
-/// `started` and `ready:`.
+/// Rule 7: two marked leftovers with a gap between; each goes, the desktop left of it taking its windows.
 pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     ensure!(
@@ -327,10 +291,7 @@ pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 7's second half: a window that is maximized before wingspan
-/// starts is recorded as it is, not acted on. Minimized and brought back
-/// (maximized again, in front) it is still left alone; restored and then
-/// maximized by hand, it enters as usual.
+/// Rule 7's second half: recorded, not acted on, even when un-minimized; a later maximize by hand enters.
 pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e existing maximized");
@@ -359,15 +320,6 @@ pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-// ------------------------------------------------------------- rule 8
-
-/// Rule 8, quit: two windows maximized from the same home each have their
-/// own desktop, and the user is looking at the second one's. wingspan is
-/// asked to quit: it is gone within [`QUIT_WITHIN`], both windows are on
-/// home and still maximized, no desktop carries the marker, and the user
-/// is on home with the second window focused. The log has a quit leave
-/// line for each (only the second one's own desktop was on screen), then
-/// `quit`.
 pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -417,10 +369,6 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 8, quit while the user is on a desktop that is no window's own
-/// desktop (a third one, working in another window there): the tracked
-/// window goes home quietly, its own desktop goes, and the user stays
-/// where they are, with their focus.
 pub fn quit_elsewhere_stays_put(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -475,11 +423,6 @@ pub fn quit_elsewhere_stays_put(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 8, crash: wingspan is killed (`taskkill /f`) while a window is on
-/// its own desktop and the user is there. Nothing is cleaned up. Started
-/// again, wingspan removes the marked desktop (rule 7): the window lands
-/// on home, still maximized, the user with it; and wingspan works as usual
-/// afterwards.
 pub fn kill_then_restart_cleans(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let app = App::start(&ctx.app);
@@ -517,11 +460,7 @@ pub fn kill_then_restart_cleans(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `WM_ENDSESSION` (the session ends: shutdown or sign-out) makes wingspan
-/// exit at once without cleaning up, unlike a quit: the window stays on its
-/// own desktop, still marked. (Windows sends these messages to wingspan's
-/// hidden top-level window at a real sign-out; the driver sends them
-/// itself.) The next start cleans up (rule 7).
+/// Windows sends these to the hidden top-level window at a real sign-out; the driver sends them itself.
 pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     /// `lParam` of both messages: the user is signing out.
     const ENDSESSION_LOGOFF: isize = 0x8000_0000;
@@ -572,24 +511,12 @@ pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-// ----------------------------------------------------- administrator
-
-/// The batch file the scheduled task `ws-elevated` runs, elevated, in the
-/// desktop session (the test VM's harness provides the task).
+/// Run elevated in the desktop session by the VM harness's scheduled task `ws-elevated`.
 const ELEVATED_CMD: &str = r"C:\ws\elevated.cmd";
 const ELEVATED_TASK: &str = "ws-elevated";
 const ELEVATED_TITLE: &str = "Elevated";
 
-/// A window of a program running as administrator (a helper started
-/// elevated through the scheduled task) maximizes itself while it is in
-/// front, 3 s after it took the foreground: a maximize by hand as far as
-/// wingspan can tell. Windows would let wingspan, not elevated, move it;
-/// wingspan leaves it alone on purpose, as if its app were excluded. The
-/// log says so in one `skip … reason=elevated` line and has no enter line
-/// for it (nor any `enter failed`); the desktops are as before, none is
-/// marked, and the window is still maximized on home, the user there too.
-/// The helper closes itself after 10 s (the driver can neither click nor
-/// close it).
+/// Windows would let wingspan move it; wingspan leaves it alone on purpose, as if excluded.
 pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -623,8 +550,7 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     })
     .map_err(|e| format!("set-up: {e}"))?;
     let w = TestWindow::adopt(hwnd, ELEVATED_TITLE, &test_app_name());
-    // SAFETY: a message the window ignores; Windows refuses it from a
-    // program that is not elevated (and reports that).
+    // SAFETY: a message the window ignores; Windows refuses it from a non-elevated program (and says so).
     let posted = unsafe { PostMessageW(hwnd, WM_APP + 2, WPARAM(0), LPARAM(0)) };
     ensure!(
         posted.is_err(),
@@ -689,14 +615,6 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-// ---------------------------------------------------------- Explorer
-
-/// Explorer is restarted (`taskkill /f /im explorer.exe`, then started
-/// again) while two windows from the same home have their own desktops and
-/// the user looks at the second's. Once the shell and the desktop API are
-/// back, the desktops are as before and wingspan has let go of neither.
-/// Restored, both go home, no desktop carries the marker and the user ends
-/// on home; a new maximize then enters as usual.
 pub fn explorer_restart_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -775,13 +693,6 @@ pub fn explorer_restart_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// While Explorer is away, a tracked window is closed and another one,
-/// whose own desktop the user looks at, is restored. wingspan cannot reach
-/// the desktop API then: it logs that each leave is postponed and keeps
-/// both tracked. Once Explorer is back, both leaves happen (within
-/// wingspan's next look): the restored window is on home, the closed one's
-/// own desktop is gone, no desktop carries the marker, and the user is on
-/// home.
 pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -821,9 +732,7 @@ pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
     .map_err(|e| format!("after Explorer is back: {e}"))?;
     let took = caught_up.elapsed();
     holds(OBSERVE, || at_start(&s)).map_err(|e| format!("after catching up: {e}"))?;
-    // A catch-up in Explorer's starting moment may log a step that failed
-    // for another reason (`move window: WindowNotFound`) while the removal
-    // still brings the window home: the outcome above is what counts.
+    // A catch-up in Explorer's starting moment may log another failure (`WindowNotFound`); the outcome counts.
     for id in [&id_a, &id_b] {
         let done: Vec<String> = logged("leave", id)
             .into_iter()
@@ -851,12 +760,6 @@ pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Explorer is not running when wingspan starts: it says it is idle and
-/// does nothing; its tray icon cannot be added, and its tooltip says the
-/// virtual desktops are unavailable. Explorer is started: the icon is added
-/// when the taskbar is back, and within 30 s wingspan says it is ready
-/// (one `idle:` line, then one `ready:` line) and the tooltip is plain
-/// `wingspan`; a maximize then enters as usual.
 pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let shell = ShellDown::kill()?;
@@ -919,10 +822,6 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Explorer is not running when wingspan starts, so it is idle; asked to
-/// quit then, it is gone within [`QUIT_WITHIN`] and its log says only that
-/// it started, was idle (its tray icon could not be added, the tooltip says
-/// why), that its window is gone, and quit (no leave, so no `rule 8 done`).
 pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let shell = ShellDown::kill()?;

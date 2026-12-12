@@ -1,8 +1,4 @@
-//! A stand-in for a new wingspan that cannot start, slowly, for the update
-//! test `quit_during_update_waits_for_it`: started as an update starts the
-//! new version (with `--handover`), it waits 5 s and ends with exit code 5,
-//! never saying it runs. Meanwhile the swap is under way, and a quit must
-//! wait for it. The fixtures script signs it as if it were wingspan v9.9.9.
+//! A new wingspan that cannot start, slowly (for `quit_during_update_waits_for_it`): exits 5 after 5 s, silent.
 
 // No console window when wingspan starts it.
 #![windows_subsystem = "windows"]

@@ -18,8 +18,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-// ------------------------------------------------------------------ input
-
 /// Sends `inputs` as one batch; panics if Windows took fewer.
 pub fn send(inputs: &[INPUT], what: &str) {
     if !try_send(inputs) {
@@ -48,8 +46,7 @@ pub fn mouse(flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// The pointer moved to `point` (screen pixels), with `flags` (buttons)
-/// happening there.
+/// The pointer moved to `point` (screen pixels), with `flags` (buttons) happening there.
 fn mouse_at(point: POINT, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     // SAFETY: plain queries.
     let (left, top, width, height) = unsafe {
@@ -77,8 +74,7 @@ fn mouse_at(point: POINT, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// The pointer moves to `point`, as a user's mouse moves it (what makes a
-/// tooltip show).
+/// As a user's mouse moves it (what makes a tooltip show).
 pub fn move_to(point: POINT) {
     send(&[mouse_at(point, MOUSE_EVENT_FLAGS(0))], "move");
 }
@@ -104,8 +100,7 @@ pub fn double_click_at(point: POINT) {
     click_at(point);
 }
 
-/// Presses the left button at `from`, moves to `to` in small steps,
-/// waits there, and lets go. The button is let go even if a move fails.
+/// The button is let go even if a move fails.
 pub fn drag(from: POINT, to: POINT) {
     drag_holding(from, to, || {
         // Long enough at the edge for Snap to show where the window will go.
@@ -115,9 +110,7 @@ pub fn drag(from: POINT, to: POINT) {
     .unwrap_or_else(|e| panic!("drag: {e}"));
 }
 
-/// Presses the left button at `from`, moves to `to` in small steps, runs
-/// `held` with the button still down, and lets go. The button is let go
-/// even if a move or `held` fails.
+/// Runs `held` with the button still down; the button is let go even if a move or `held` fails.
 pub fn drag_holding(
     from: POINT,
     to: POINT,
@@ -149,7 +142,6 @@ pub fn drag_holding(
     outcome
 }
 
-/// A key going down (`up` false) or up.
 pub fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if [
@@ -181,16 +173,14 @@ pub fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-/// Presses `keys` in order and lets go of them in reverse, as one batch,
-/// so nothing can stay held down in between.
+/// One batch, released in reverse, so nothing can stay held down in between.
 pub fn chord(keys: &[VIRTUAL_KEY]) {
     let mut inputs: Vec<INPUT> = keys.iter().map(|&k| key(k, false)).collect();
     inputs.extend(keys.iter().rev().map(|&k| key(k, true)));
     send(&inputs, "keys");
 }
 
-/// Lets go of every modifier key and mouse button that is held down and
-/// names them: a scenario must never leave one held.
+/// Names what it let go of: a scenario must never leave a key or button held.
 pub fn release_held_input() -> Vec<&'static str> {
     const WATCHED: [(VIRTUAL_KEY, &str); 7] = [
         (VK_LWIN, "Win"),
@@ -217,8 +207,7 @@ pub fn release_held_input() -> Vec<&'static str> {
     held
 }
 
-/// A user moving the mouse all the time: small moves around `around`,
-/// every few milliseconds, on a thread of its own, until dropped.
+/// Small moves around `around` every few milliseconds, on its own thread, until dropped.
 pub struct MovingMouse {
     stop: Arc<AtomicBool>,
     mover: Option<JoinHandle<()>>,

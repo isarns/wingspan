@@ -21,12 +21,9 @@ use crate::driver::*;
 use crate::input::*;
 use crate::windows::*;
 
-/// How long a freshly started wingspan may take to log `ready:`, and the
-/// driver to create a test window. The x64 exes run emulated on the ARM64
-/// VM; a new exe's first start, and its first window, are slow.
+/// The x64 exes run emulated on the ARM64 VM: a new exe's first start, and its first window, are slow.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long after an enter the own desktop may take to reach its place
-/// (the late reorder runs a second after the enter).
+/// The late reorder runs a second after the enter.
 pub const REORDER_WAIT: Duration = Duration::from_secs(3);
 /// How long anything else may take before the driver gives up on it.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,50 +31,35 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub const OBSERVE: Duration = Duration::from_secs(2);
 /// How long a window wingspan just focused must keep the focus.
 pub const FOCUS_HOLD: Duration = Duration::from_millis(300);
-/// How long wingspan's log must go without a new line before the driver
-/// takes wingspan to have caught up with what it was given (see
-/// [`log_goes_quiet`]).
+/// No new log line for this long means wingspan has caught up (see [`log_goes_quiet`]).
 pub const LOG_QUIET: Duration = Duration::from_millis(1500);
 /// How long the driver waits for that quiet before it gives up on it.
 pub const LOG_QUIET_TIMEOUT: Duration = Duration::from_secs(15);
 
-// --------------------------------------------------------------- helpers
-
 /// How often the driver looks again while it waits (`--poll-ms`), in ms.
 static POLL_MS: AtomicU64 = AtomicU64::new(10);
 
-/// Sets how often the driver looks again while it waits.
 pub fn set_poll_interval(interval: Duration) {
     POLL_MS.store(interval.as_millis().max(1) as u64, Ordering::Relaxed);
 }
 
-/// The pause between two looks while the driver waits for something.
 pub fn poll_interval() -> Duration {
     Duration::from_millis(POLL_MS.load(Ordering::Relaxed))
 }
 
-/// `--patience`: how many times longer the driver waits for something to
-/// happen than its timeouts say (1: as they say).
+/// `--patience`: how many times longer the driver waits for an outcome than its timeouts say.
 static PATIENCE: AtomicU32 = AtomicU32::new(1);
 
-/// Sets `--patience` (at least 1).
 pub fn set_patience(factor: u32) {
     PATIENCE.store(factor.max(1), Ordering::Relaxed);
 }
 
-/// How long the driver waits for something to happen whose timeout is
-/// `timeout`: `timeout` times `--patience`. Every wait for an outcome (an
-/// end state, a window appearing, a ready line) goes through here; how
-/// long something must keep holding ([`holds`]) and the clock windows of
-/// the timing set-ups do not: they are what is being checked.
+/// Every wait for an outcome goes through here; hold periods and timing windows do not: they are what is checked.
 pub fn patient(timeout: Duration) -> Duration {
     timeout.saturating_mul(PATIENCE.load(Ordering::Relaxed))
 }
 
-/// Polls `cond` until it holds (true) or `timeout` (made [`patient`])
-/// passes (false). The last look starts after the deadline, so a driver
-/// thread that was not run for a while in the middle of a look never
-/// fails a condition that held by then.
+/// The last look starts after the deadline, so a driver stalled mid-look never fails a condition that held.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + patient(timeout);
     loop {
@@ -92,9 +74,7 @@ pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Polls `check` until it passes or `timeout` (made [`patient`]) passes;
-/// then the error is its last complaint. As in [`wait_until`], the last
-/// look starts after the deadline.
+/// The error is `check`'s last complaint; as in [`wait_until`], the last look starts after the deadline.
 pub fn wait_for<T>(
     timeout: Duration,
     mut check: impl FnMut() -> Result<T, String>,
@@ -132,8 +112,7 @@ pub fn settles(mut check: impl FnMut() -> Result<(), String>) -> Result<(), Stri
     holds(OBSERVE, check)
 }
 
-/// The log of the wingspan the current scenario started (see
-/// [`app_log`]) as it is now; empty if it started none.
+/// The log of the wingspan the current scenario started; empty if it started none.
 pub fn log_text() -> String {
     app_log()
         .and_then(|path| fs::read_to_string(path).ok())
@@ -151,9 +130,7 @@ pub fn log_lines() -> Vec<String> {
         .collect()
 }
 
-/// Waits until wingspan's log has had no new line for [`LOG_QUIET`];
-/// returns how long that took. An error if it still gets new lines after
-/// [`LOG_QUIET_TIMEOUT`].
+/// Returns how long the quiet took to come; an error if lines keep coming past [`LOG_QUIET_TIMEOUT`].
 pub fn log_goes_quiet() -> Result<Duration, String> {
     let started = Instant::now();
     let mut lines = log_lines().len();
@@ -177,8 +154,7 @@ pub fn log_goes_quiet() -> Result<Duration, String> {
     }
 }
 
-/// When (ms after wingspan started, as its log says) it logged the first
-/// line starting with `verb` about the window logged as `id`.
+/// Ms after wingspan started of its first `verb` line about the window logged as `id`.
 pub fn logged_at(verb: &str, id: &str) -> Option<u64> {
     log_text().lines().find_map(|line| {
         let (ms, msg) = line.trim_start().split_once(' ')?;
@@ -199,16 +175,13 @@ pub fn log_tail(n: usize) -> Vec<String> {
         .collect()
 }
 
-/// What wingspan should call the app of the test windows this exe hosts:
-/// it has no version resource, so its file name without the extension.
+/// This exe has no version resource, so wingspan names its windows' app by the file stem.
 pub fn test_app_name() -> String {
     std::env::current_exe()
         .ok()
         .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| panic!("the driver's own exe name"))
 }
-
-// ---------------------------------------------------------------- desktops
 
 /// All desktops, left to right.
 pub fn desktops() -> Vec<GUID> {
@@ -260,19 +233,15 @@ pub fn go_to(desktop: GUID) {
 
 /// What `reset` had to clean up that only a misbehaving wingspan leaves.
 pub struct Leftovers {
-    /// A wingspan was running.
     pub wingspan: bool,
     /// Desktops carrying the wingspan marker.
     pub marked: usize,
-    /// The Start menu was open.
     pub start_menu: bool,
     /// The user's `Run` registry value `wingspan` (real per-user state).
     pub run_value: Option<String>,
 }
 
-/// Back to a known state: no Start menu, no wingspan running, no `Run`
-/// value `wingspan`, no test windows, only the first desktop, and that
-/// desktop on screen.
+/// No Start menu, wingspan, `Run` value or test windows; only the first desktop, on screen.
 pub fn reset() -> Leftovers {
     let start_menu = start_menu_open();
     if start_menu {
@@ -281,9 +250,7 @@ pub fn reset() -> Leftovers {
             panic!("reset: the Start menu does not close");
         }
     }
-    // A copy a hand-over started that no scenario followed may still wait
-    // for its turn, with no window yet (only a wingspan: the id may be
-    // another program's by now).
+    // A hand-over's copy no scenario followed may still wait for its turn with no window (only if a wingspan).
     let mut stray = false;
     for pid in handed_over_pids() {
         if process_alive(pid) && exe_name(pid).eq_ignore_ascii_case("wingspan.exe") {
@@ -339,9 +306,7 @@ pub fn reset() -> Leftovers {
     }
 }
 
-/// Every window that became the foreground window while it ran, in
-/// order: an `EVENT_SYSTEM_FOREGROUND` hook on a thread of its own, so
-/// even a moment in the foreground is seen. One at a time.
+/// Every foreground change, via an `EVENT_SYSTEM_FOREGROUND` hook on its own thread; one at a time.
 pub struct ForegroundLog {
     thread: u32,
     pump: Option<JoinHandle<()>>,
@@ -372,8 +337,7 @@ impl ForegroundLog {
             .clear();
         let (sent, received) = mpsc::channel();
         let pump = thread::spawn(move || {
-            // SAFETY: `on_foreground` matches WINEVENTPROC; this thread
-            // pumps messages until it is told to quit.
+            // SAFETY: `on_foreground` matches WINEVENTPROC; this thread pumps messages until told to quit.
             let hook = unsafe {
                 SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
@@ -401,7 +365,6 @@ impl ForegroundLog {
         }
     }
 
-    /// How many foreground changes it has seen so far.
     pub fn count(&self) -> usize {
         FOREGROUNDS
             .lock()
@@ -409,7 +372,6 @@ impl ForegroundLog {
             .len()
     }
 
-    /// Stops recording and returns what it saw.
     pub fn stop(mut self) -> Vec<HWND> {
         self.end();
         std::mem::take(&mut *FOREGROUNDS.lock().unwrap_or_else(PoisonError::into_inner))
@@ -433,16 +395,12 @@ impl Drop for ForegroundLog {
     }
 }
 
-// ----------------------------------------------------- scenario checks
-
 /// How the log names a window: `hwnd=0x…`.
 pub fn log_id(w: &TestWindow) -> String {
     format!("hwnd={:#x}", w.hwnd().0 as usize)
 }
 
-/// The log lines starting with `verb` (`enter`, `leave`, `forget`)
-/// about the window logged as `id` (`enter failed …` lines count as
-/// `enter`).
+/// Lines starting with `verb` about the window logged as `id` (`enter failed …` counts as `enter`).
 pub fn logged(verb: &str, id: &str) -> Vec<String> {
     log_lines()
         .into_iter()
@@ -450,12 +408,7 @@ pub fn logged(verb: &str, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The focus requests an enter or leave line reports (`focus=asked
-/// requests_ms=0,21`: ms after the switch), or `None` if it reports none
-/// (the window was in front without asking). Anything else is an error:
-/// not a finished enter or leave line, `focus=` and `requests_ms=` not
-/// together, a value that does not parse, or `focus=asked` with no
-/// request.
+/// `None` if the window was in front without asking; an error for anything that is not a valid focus note.
 pub fn focus_requests(line: &str) -> Result<Option<Vec<u64>>, String> {
     ensure!(
         (line.starts_with("enter ") && !line.starts_with("enter failed"))
@@ -484,9 +437,7 @@ pub fn focus_requests(line: &str) -> Result<Option<Vec<u64>>, String> {
     Ok(Some(requests))
 }
 
-/// Fails unless every focus request `line` reports came within wingspan's
-/// budget after the switch, and there were not too many; or if the line's
-/// focus note does not parse (see [`focus_requests`]).
+/// Every request within wingspan's budget after the switch, and not too many.
 pub fn requests_within_budget(line: &str) -> Result<(), String> {
     let requests = focus_requests(line)?.unwrap_or_default();
     let budget = FOCUS_BUDGET.as_millis() as u64;
@@ -497,8 +448,7 @@ pub fn requests_within_budget(line: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Where a scenario begins: the desktop on screen (home for the windows
-/// it opens) and every desktop, in order.
+/// The desktop on screen (home for the windows the scenario opens) and every desktop, in order.
 pub struct Start {
     pub home: GUID,
     pub desktops: Vec<GUID>,
@@ -513,18 +463,10 @@ impl Start {
     }
 }
 
-/// How many times a scenario tries a set-up that rests on the guest's
-/// timing (see [`set_up_tries`]).
+/// Tries for a set-up that rests on the guest's timing (see [`set_up_tries`]).
 pub const SET_UP_TRIES: u32 = 3;
 
-/// Runs a set-up that rests on the guest's timing up to [`SET_UP_TRIES`]
-/// times. `attempt` returns `Ok(Ok(made))` when the set-up came out as the
-/// scenario needs; `Ok(Err(why))` when the guest was too slow for it (it
-/// closes what it made first); `Err` when the scenario itself failed (then
-/// nothing is tried again). After a miss, the desktops must be back as at
-/// the start `s` before the next try; each miss is noted. A set-up miss
-/// says nothing about wingspan; what is checked after the set-up stays as
-/// strict as ever.
+/// `Ok(Err(why))`: the guest was too slow for the set-up (retried; says nothing of wingspan); `Err` fails.
 pub fn set_up_tries<T>(
     s: &Start,
     attempt: impl FnMut() -> Result<Result<T, String>, String>,
@@ -532,8 +474,7 @@ pub fn set_up_tries<T>(
     set_up_tries_n(s, SET_UP_TRIES, attempt)
 }
 
-/// [`set_up_tries`], with up to `tries` tries: for a set-up the test VM
-/// misses more often than not.
+/// [`set_up_tries`] with `tries` tries, for a set-up the VM misses more often than not.
 pub fn set_up_tries_n<T>(
     s: &Start,
     tries: u32,
@@ -557,9 +498,7 @@ pub fn set_up_tries_n<T>(
     ))
 }
 
-/// Where wingspan puts a new own desktop, given the desktops just before
-/// the enter: right of `home` (Windows makes it at the end of the row; the
-/// late reorder moves it a second later).
+/// Right of `home`: Windows makes it at the row's end and the late reorder moves it a second later.
 pub fn own_desktop_place(before: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
     let mut want = before.to_vec();
     match want.iter().position(|&d| d == home) {
@@ -569,12 +508,7 @@ pub fn own_desktop_place(before: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
     want
 }
 
-/// Waits for `w` to have its own desktop: one new desktop, named after the
-/// app, on screen, holding `w` maximized and focused. Then waits (up to
-/// [`REORDER_WAIT`]) for that desktop to reach its place right of home
-/// (see [`own_desktop_place`]) with the window and the user still on it,
-/// and checks the focus stays on `w`. `before` lists the desktops just
-/// before the maximize.
+/// A new desktop named after the app, on screen, holding `w` maximized and focused, then right of home.
 pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, String> {
     let name = own_desktop_name(w.app());
     let own = wait_for(TIMEOUT, || {
@@ -627,8 +561,7 @@ pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, Stri
     Ok(own)
 }
 
-/// The focus stays on `w` for a moment: nothing (the shell after a
-/// switch, or wingspan itself) takes it away right after.
+/// Nothing (the shell after a switch, or wingspan) takes the focus away right after.
 fn keeps_focus(w: &TestWindow) -> Result<(), String> {
     holds(FOCUS_HOLD, || {
         ensure!(
@@ -640,8 +573,7 @@ fn keeps_focus(w: &TestWindow) -> Result<(), String> {
     })
 }
 
-/// Waits for `w` to be back: restored, on `home`, home on screen, `w`
-/// focused, the desktops exactly `want`, and `w` at `rect` if given.
+/// Restored on `home`, home on screen, `w` focused, the desktops exactly `want`, and `w` at `rect` if given.
 pub fn back_home(
     w: &TestWindow,
     home: GUID,
@@ -676,8 +608,7 @@ pub fn back_home(
     .and_then(|()| keeps_focus(w))
 }
 
-/// The end of every scenario that ran wingspan: the desktops are those
-/// it started with, none carries the wingspan marker, home is on screen.
+/// The desktops as at the start, none marked, home on screen.
 pub fn finish(s: &Start) -> Result<(), String> {
     wait_for(TIMEOUT, || at_start(s)).map_err(|e| format!("at the end: {e}"))
 }

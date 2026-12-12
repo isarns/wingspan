@@ -1,9 +1,4 @@
-//! A stand-in for a new wingspan that crashes in its own start, for the
-//! update test `crash_after_start_rolls_back`: started as an update starts
-//! the new version (`--handover --updated <stem>`), it says it runs as
-//! wingspan does (it sets the event `<stem>-runs`, see `update::runs_event`),
-//! then ends with exit code 4 half a second later, before it says it is
-//! ready. The fixtures script signs it as if it were wingspan v9.9.9.
+//! A new wingspan crashing in its start (for `crash_after_start_rolls_back`): says it runs, exits 4 0.5 s later.
 
 // No console window when wingspan starts it.
 #![windows_subsystem = "windows"]
@@ -21,7 +16,7 @@ fn main() {
     }
 }
 
-/// Sets the named event `name` (made by the wingspan that started this).
+/// Sets the named event made by the wingspan that started this.
 #[cfg(windows)]
 fn say_it_runs(name: &str) {
     use std::ffi::c_void;
@@ -34,8 +29,7 @@ fn say_it_runs(name: &str) {
     }
     const EVENT_MODIFY_STATE: u32 = 2;
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    // SAFETY: plain calls; the name outlives them, and the handle is closed
-    // once used.
+    // SAFETY: plain calls; the name outlives them, and the handle is closed once used.
     unsafe {
         let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
         if !event.is_null() {

@@ -1,5 +1,4 @@
-//! The scenarios for rules 4 to 6, for a window that opens maximized, and
-//! for the settings file: pause, exclusions, the animation, reloads.
+//! Scenarios for rules 4 to 6, windows that open maximized, and the settings file.
 
 use std::fs;
 use std::thread;
@@ -20,9 +19,7 @@ use crate::windows::*;
 /// The file name the exclusion scenarios give a copy of the driver.
 const EXCLUDED_EXE: &str = "Excluded App.EXE";
 
-/// Checks, for [`OBSERVE`], that wingspan leaves `w` alone: the desktops
-/// as at the start, `w` on home, and no enter line for `w` beyond the
-/// `enters_before` it had before the maximize.
+/// For [`OBSERVE`]: desktops as at the start, `w` on home, no enter line beyond the `enters_before` it had.
 pub fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
     left_alone_for(OBSERVE, s, w, enters_before)
 }
@@ -48,10 +45,7 @@ fn left_alone_for(
     })
 }
 
-/// `w` (on home) restored if it is maximized, then maximized in the
-/// foreground: it gets its own desktop, and restored it goes home. Shows
-/// that wingspan does look after `w`, so a "left alone" before it was not
-/// for some other reason.
+/// Proves wingspan looks after `w`, so an earlier "left alone" had no other cause.
 pub fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
     if w.is_maximized() {
         restore_by_api(w);
@@ -71,9 +65,7 @@ pub fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
     back_home(w, s.home, &s.desktops, None).map_err(|e| format!("restored later: {e}"))
 }
 
-/// `w` is still tracked on `own`: the desktops are those at the start
-/// plus `own` right of home, `w` and the user are on `own`, and wingspan
-/// has not let go of `w`.
+/// Desktops as at the start plus `own` right of home, `w` and the user on `own`, `w` not let go.
 fn still_tracked(s: &Start, w: &TestWindow, own: GUID) -> Result<(), String> {
     let want = inserted_after(&s.desktops, s.home, own);
     let now = desktops();
@@ -117,11 +109,6 @@ fn forgotten(w: &TestWindow) -> Result<String, String> {
     })
 }
 
-// ------------------------------------------------------------- rules 4-6
-
-/// Rule 4: a tracked window is minimized: wingspan does nothing while it
-/// stays minimized; back from minimized, it is still on its own desktop
-/// with the user there; restored, it goes home as usual.
 pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -146,11 +133,6 @@ pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 5: a tracked window goes fullscreen as a browser does (F11:
-/// restored, no caption, exactly the monitor, so no longer maximized) and
-/// back (maximized again): it never leaves its own desktop, and no
-/// animation shows (no `anim:` line after the enter's); restored
-/// afterwards, it goes home.
 pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -186,17 +168,7 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A tracked window is restored by its program and maximized again about
-/// 30 ms later (two `ShowWindow` calls on its own thread, see
-/// [`TestWindow::restore_and_maximize`]), within [`RESTORE_SETTLE`]:
-/// wingspan does not act on that restore. No leave line, the desktops
-/// unchanged and the window on its own desktop for [`OBSERVE`], and no
-/// animation shows (no `anim:` line after the enter's); restored for good
-/// afterwards, it goes home.
-///
-/// The set-up needs the window restored for less than [`RESTORE_SETTLE`],
-/// which a stalling guest can stretch: then it is tried again with a new
-/// window (see [`set_up_tries`]).
+/// A stalling guest can stretch the 30 ms restore past [`RESTORE_SETTLE`]: then a new window tries again.
 pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -232,8 +204,7 @@ pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
-/// No `anim:` line was logged since `before` were (with `animation = mac`
-/// any animation logs one).
+/// No `anim:` line since `before` (with `animation = mac` any animation logs one).
 fn no_new_animation(before: &[String]) -> Result<(), String> {
     let now = anim_lines();
     let new = &now[before.len().min(now.len())..];
@@ -241,10 +212,7 @@ fn no_new_animation(before: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// A window that is not tracked goes fullscreen, and Windows reports it
-/// maximized as well (a popup maximized over the whole monitor): it is left
-/// alone, as fullscreen is out of scope (PRD section 3). Back to normal
-/// and then maximized by hand, it enters as usual.
+/// Windows reports a monitor-sized popup maximized too; fullscreen is out of scope (PRD section 3).
 pub fn fullscreen_alone_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -279,10 +247,6 @@ pub fn fullscreen_alone_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 6: the user deletes the own desktop while looking at it, with
-/// another desktop as the fallback (Windows takes the user and the window
-/// there): wingspan forgets the window. Its restore then moves nothing:
-/// no desktop switch, no desktop removed, and the log says `forget`.
 pub fn own_deleted_forgets(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let home = current();
@@ -336,13 +300,7 @@ pub fn own_deleted_forgets(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 6: the window is moved off its own desktop by hand (the driver
-/// moves it home through the desktop API while the user looks at the own
-/// desktop): wingspan notices at once (Windows cloaks the window) and
-/// forgets it, before anything else happens to it. Its restore then moves
-/// nothing: the user stays on the abandoned own desktop, which keeps its
-/// marker (rule 7 removes such a desktop at the next start; here the
-/// driver removes it).
+/// Rule 6: Windows cloaks the moved window, so wingspan forgets it at once; the abandoned desktop stays marked.
 pub fn moved_off_own_forgets(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -393,11 +351,6 @@ pub fn moved_off_own_forgets(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 6: home is deleted while its window is on its own desktop (three
-/// desktops, home in the middle; the driver removes home, with the first
-/// desktop as the fallback). On restore the window goes to the desktop
-/// left of its own desktop (the first), the user with it, and the own
-/// desktop is removed.
 pub fn home_deleted_leave_goes_left(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let first = current();
@@ -449,10 +402,6 @@ pub fn home_deleted_leave_goes_left(ctx: &Ctx) -> Result<(), String> {
     })
 }
 
-// ------------------------------------------------------ opened maximized
-
-/// A window that opens already maximized (the app remembered its state)
-/// is left alone; restored and then maximized by hand, it enters as usual.
 pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -476,22 +425,10 @@ pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// How long before the end of wingspan's grace a window that is to
-/// maximize within it must have done so, as the driver sees it: the driver
-/// finds a new window a little after wingspan does.
+/// The driver finds a new window after wingspan does, so it must maximize this much before the grace ends.
 pub const GRACE_MARGIN: Duration = Duration::from_millis(200);
 
-/// A `--maximize-after-ms` helper's window had the foreground but was not
-/// maximized [`TIMEOUT`] later. Seen twice in M3's runs (once in each
-/// scenario that uses such a helper), never in 10 rounds of either. The
-/// helper's code gives no cause: it maximizes 100 ms, or 2.5 s, after it
-/// first has the foreground. A guest that stalls for seconds would do it
-/// (the driver's wait wakes up past its end and looks once more, before
-/// the helper has run its overdue step). So it is a set-up miss, worth a
-/// new window: returns why, with what the helper said.
-/// Unless wingspan logged an enter for the window: it enters only a
-/// maximized window, so the window was maximized and is no longer, which
-/// is never retried away (an error).
+/// A helper not maximized in time is a set-up miss (a stalled guest), unless wingspan entered it (an error).
 fn not_maximized(w: &TestWindow) -> Result<String, String> {
     let (held, visible, said) = (foreground_text(), w.is_visible(), w.maximized_after());
     let enters = logged("enter", &log_id(w));
@@ -509,20 +446,7 @@ fn not_maximized(w: &TestWindow) -> Result<String, String> {
     ))
 }
 
-/// A window shows itself and maximizes itself a moment later while it is
-/// the foreground window (an app the user just started, putting back the
-/// state it remembered: it takes the foreground as it shows and maximizes
-/// 100 ms after it has it). That is within wingspan's grace after it first
-/// saw the window, so it is left alone. Maximized by hand later, it enters
-/// as usual.
-///
-/// How long after it began to show the window maximized is what the
-/// helper itself measured (see [`TestWindow::maximized_after`]); a guest
-/// that stalls past the grace misses the set-up, which is then tried again
-/// with a new window (see [`set_up_tries`]), and so does a helper that does
-/// not maximize itself in time (see [`not_maximized`]). A window that
-/// maximized within the grace but is not in the foreground is tried again
-/// only if wingspan did not enter it.
+/// The helper measures its own maximize time; a guest stalling past the grace misses the set-up and retries.
 pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -554,9 +478,7 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
             )
         } else if foreground() != w.hwnd() {
             let held = foreground_text();
-            // Within the grace, an enter is wingspan's failure, not the
-            // guest's: its switch would have taken the foreground. Its
-            // line comes just after the switch, so it is waited for.
+            // Within the grace an enter is wingspan's failure: its switch would have taken the foreground.
             let id = log_id(&w);
             if wait_until(OBSERVE, || !logged("enter", &id).is_empty()) {
                 return Err(format!(
@@ -581,10 +503,6 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
     finish(&s)
 }
 
-/// The same window maximizing itself 2.5 s after it first has the
-/// foreground, well after wingspan's grace: that counts as a maximize by
-/// hand, and it enters. A helper that does not maximize itself in time is
-/// a set-up miss, tried again with a new window (see [`not_maximized`]).
 pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -621,8 +539,7 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// When (ms after wingspan started, as its log says) it logged the first
-/// line starting with `start`.
+/// Ms after wingspan started of its first line starting with `start`.
 fn logged_ms(start: &str) -> Option<u64> {
     log_text().lines().find_map(|line| {
         let (ms, msg) = line.trim_start().split_once(' ')?;
@@ -630,9 +547,7 @@ fn logged_ms(start: &str) -> Option<u64> {
     })
 }
 
-/// A window that is open before wingspan starts is maximized by hand right
-/// after wingspan is ready, well within a second of wingspan first seeing
-/// it: it was not opening then, so it gets its own desktop at once.
+/// Existing windows count as opened long ago, so a maximize right after `ready:` enters at once.
 pub fn existing_window_can_be_entered_at_once(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e existing");
@@ -664,10 +579,6 @@ pub fn existing_window_can_be_entered_at_once(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-// -------------------------------------------------------------- settings
-
-/// Paused (`enabled = false`): a maximize by hand is left alone. Unpaused
-/// by editing the file while wingspan runs, the next maximize enters.
 pub fn paused_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("enabled = false\n"));
     let s = Start::now();
@@ -690,9 +601,6 @@ pub fn paused_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Pausing does not let go of a window already tracked: paused while a
-/// window is on its own desktop, the window still goes home on restore
-/// (rule 2), and a maximize after that is left alone.
 pub fn paused_still_leaves(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -711,10 +619,7 @@ pub fn paused_still_leaves(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A program on the exclusion list, named there in another letter case
-/// and among other names with spaces around the commas, is left alone when
-/// its window is maximized by hand, while another program's window still
-/// enters.
+/// Listed in another letter case, among other names with spaces around the commas.
 pub fn excluded_app_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(EXCLUDED_EXE);
     let _app = App::start_with(
@@ -753,10 +658,6 @@ pub fn excluded_app_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The exclusion list is edited while wingspan runs: a program's window
-/// enters; once the file lists the program, its next maximize is left
-/// alone; once the file no longer lists it, the maximize after that enters
-/// again. No restart.
 pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(EXCLUDED_EXE);
     let app = App::start(&ctx.app);
@@ -792,12 +693,10 @@ pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// How long the excluded window stays maximized in each round of
-/// [`settings_torn_write_is_survived`].
+/// How long the excluded window stays maximized each round.
 const ROUND: Duration = Duration::from_millis(300);
 
-/// Until `until`, rounds of: `x` maximized in the foreground, left alone
-/// for [`ROUND`], restored. Then waits for `until`. Returns the rounds.
+/// Rounds of `x` maximized in front, left alone for [`ROUND`], restored, until `until`; returns the rounds.
 fn left_alone_until(s: &Start, x: &TestWindow, until: Instant) -> Result<usize, String> {
     let mut rounds = 0;
     while Instant::now() + ROUND < until {
@@ -823,15 +722,7 @@ fn left_alone_until(s: &Start, x: &TestWindow, until: Instant) -> Result<usize, 
     Ok(rounds)
 }
 
-/// An editor saves the settings file in steps, and wingspan looks at it in
-/// between: the driver empties the file, a second later writes half of the
-/// new content (`enabled = true` and the start of the `exclude` line, which
-/// on its own lists no program), and a second after that all of it.
-/// wingspan reads the file only once it has stopped changing: the log has
-/// no look at it (no reload, no skipped one) before the last write and
-/// exactly one reload after it, which takes the whole content. A program
-/// excluded before and after, maximized and restored by hand over and over
-/// all along, is left alone the whole time.
+/// An editor's stepwise save (empty, half, whole): wingspan reads only once it stops changing, one reload.
 pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
     const WHOLE: &str = "enabled = true\nexclude = excluded app.exe\n";
     const HALF: &str = "enabled = true\nexcl";
@@ -921,13 +812,7 @@ fn switches_to(to: GUID) -> Vec<String> {
         .collect()
 }
 
-/// The `animation` setting chooses how wingspan switches, and a change
-/// applies without a restart: with the driver's settings (`off` unless
-/// `--animation` says otherwise) the enter and the leave switch instantly
-/// without trying the slide; with `animation = slide` both slide; with
-/// `animation = mac` both are instant again (under the Mac-style
-/// animation's overlay). Home is the only desktop, so the own desktop is made
-/// right next to it, where the slide reaches it.
+/// Home is the only desktop, so the own desktop is right next to it, where the slide reaches.
 pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();

@@ -14,10 +14,6 @@ use crate::driver::*;
 use crate::input::*;
 use crate::windows::*;
 
-// ------------------------------------------------------------- scenarios
-
-/// wingspan starts, says it is ready, and quits within a second of being
-/// asked, leaving no process behind.
 pub fn starts_and_quits(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let app = App::start(&ctx.app);
@@ -53,8 +49,6 @@ pub fn starts_and_quits(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A second wingspan exits 0 at once and leaves the first one (and its
-/// log) alone.
 pub fn second_copy_exits(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let mut app = App::start(&ctx.app);
@@ -133,9 +127,6 @@ pub fn marker_round_trip(_: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-/// The driver's own helpers do what scenarios rely on: a test window
-/// takes the foreground when opened, follows maximize/restore/minimize/
-/// hide, and `reset` clears windows and desktops.
 pub fn driver_controls_windows(_: &Ctx) -> Result<(), String> {
     let home = current();
     let a = TestWindow::open("e2e A");
@@ -200,9 +191,7 @@ pub fn restore_by_api(w: &TestWindow) {
     w.show(SW_RESTORE);
 }
 
-/// Maximizes a fresh window with `maximize`, expects its own desktop,
-/// restores it with `restore`, and expects it back home (at its old
-/// rectangle if `same_rect`).
+/// Maximize with `maximize`, expect the own desktop; restore with `restore`, expect home (old rect if `same_rect`).
 fn round_trip(
     ctx: &Ctx,
     title: &str,
@@ -232,7 +221,6 @@ fn round_trip(
     finish(&s)
 }
 
-/// A program maximizes its focused window: it gets its own desktop.
 pub fn maximize_by_api_enters(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -334,9 +322,6 @@ pub fn hide_returns_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Home in the middle of three desktops: the own desktop goes right after
-/// it (the late reorder moves it there a second after the enter), and the
-/// others keep their order throughout.
 pub fn own_desktop_is_right_of_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let first = current();
@@ -374,8 +359,6 @@ pub fn own_desktop_is_right_of_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window that maximizes itself while another program has the
-/// foreground is left alone.
 pub fn background_maximize_is_ignored(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -407,8 +390,6 @@ pub fn background_maximize_is_ignored(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Maximizing a tracked window again, or minimizing and un-minimizing
-/// it, makes no second desktop.
 pub fn already_tracked_is_not_entered_twice(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -451,16 +432,7 @@ pub fn already_tracked_is_not_entered_twice(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Maximize and restore back to back, ten times; then, for a run of
-/// delays, a restore while wingspan is still giving the window its own
-/// desktop (the own desktop has appeared). Every time it ends at home
-/// with no extra desktop, and the log shows the enter was under way.
-///
-/// wingspan is still working through the ten toggles when the driver is
-/// done with them: its last enter can start after the window already
-/// looks settled, and the leave right after it removes that desktop
-/// again. So the check after the ten starts once wingspan's log has gone
-/// quiet ([`LOG_QUIET`]).
+/// wingspan lags the ten toggles (its last enter may follow a settled-looking window): check once the log is quiet.
 pub fn quick_toggle_settles_home(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -508,8 +480,6 @@ pub fn quick_toggle_settles_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The window closes at various moments while wingspan gives it its own
-/// desktop: nothing is left over and the user ends on home.
 pub fn close_during_enter_leaves_nothing(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
@@ -531,9 +501,6 @@ pub fn close_during_enter_leaves_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The new desktop disappears at various moments while wingspan sets it
-/// up: the window ends on home, nothing is left over, and the window's
-/// later restore changes nothing.
 pub fn own_desktop_removed_during_enter(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
@@ -577,9 +544,7 @@ pub fn own_desktop_removed_during_enter(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Someone else removes the own desktop after the enter has finished
-/// (Windows takes the window and the user home): wingspan forgets the
-/// window (rule 6) instead of leaving, so its restore moves nothing.
+/// The own desktop removed after the enter: wingspan forgets the window (rule 6), so its restore moves nothing.
 pub fn forget_when_own_desktop_removed(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -616,9 +581,7 @@ pub fn forget_when_own_desktop_removed(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Waits for `w` to be restored on `home`, with the desktops exactly
-/// `want`, while the user is left alone: `on_screen` stays on screen
-/// and `focused` keeps the focus, then and for a while after.
+/// `w` restored on `home`, desktops exactly `want`, while `on_screen` stays shown and `focused` keeps the focus.
 pub fn sent_home_quietly(
     w: &TestWindow,
     home: GUID,
@@ -652,17 +615,13 @@ pub fn sent_home_quietly(
     })
 }
 
-/// Two windows with their own desktops at once, restored in either
-/// order: both end on home with no extra desktop. A window restored
-/// while the user looks at the other one's desktop goes home quietly.
 pub fn two_windows_either_order(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let home = s.home;
     let a = TestWindow::open("e2e A");
 
-    // A then B maximized; A restored first. B's own desktop goes right
-    // of home, so it pushes A's one place right.
+    // A then B maximized; A restored first: B's own desktop went right of home, pushing A's one place right.
     maximize_by_api(&a);
     entered(&a, home, &s.desktops).map_err(|e| format!("A: {e}"))?;
     go_to(home);
@@ -705,9 +664,6 @@ pub fn two_windows_either_order(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A tracked window restores itself while the user works in another
-/// window on a third desktop: it goes home and its own desktop goes
-/// away, but the user stays where they are, with their focus.
 pub fn background_restore_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -746,22 +702,10 @@ pub fn background_restore_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// How long after wingspan's switch the user clicks in
-/// `late_click_is_never_overridden`: later than wingspan may still ask
-/// for the focus, sooner than a person usually reacts.
+/// Later than wingspan may still ask for the focus, sooner than a person usually reacts.
 const LATE_CLICK: Duration = Duration::from_millis(150);
 
-/// A tracked window restores itself while the user looks at its own
-/// desktop, with W (another program's window, pinned to all desktops) in
-/// front. wingspan takes the user home and may ask for the window's focus
-/// right after the switch; 150 ms after the switch the user clicks in W.
-/// W keeps the focus from then on, and every focus request wingspan
-/// logged came within its budget after the switch.
-///
-/// With the instant switch (no settings file: `animation = off`): with
-/// Windows' slide, Windows reports home on screen when the slide starts,
-/// and a click 150 ms later falls while the slide still plays and never
-/// reaches W (measured), whatever wingspan does.
+/// Instant switch only: with the slide, a click 150 ms after the switch falls mid-slide and never reaches W.
 pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -857,8 +801,6 @@ pub fn inserted_after(list: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
     out
 }
 
-/// One maximize and restore leave exactly one `enter` and one `leave`
-/// line for the window in the log, and no failure.
 pub fn log_tells_the_story(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
@@ -906,15 +848,7 @@ pub fn log_tells_the_story(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-/// The driver's Start-menu check works: a lone press of Win opens the
-/// Start menu, the driver recognises it, and Esc closes it again, for
-/// good.
-///
-/// "For good" is held for [`OBSERVE`] before the test window closes:
-/// closing it while the Start menu still finishes closing makes Windows
-/// hand the activation back to the Start menu, which shows again (measured
-/// in the test VM, with this driver and M1's alike: the cleanup then found
-/// the menu open in 5 of 6 runs; with the window kept 2.5 s, in none).
+/// Closing the window while the Start menu still closes reopens it (VM): hold "closed" for [`OBSERVE`] first.
 pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e start");
     let seen = ForegroundLog::start();
@@ -946,8 +880,7 @@ pub fn driver_sees_start_menu(_: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-/// How long the user keeps Win down after Win+Up in the scenarios that
-/// hold it.
+/// How long the user keeps Win down after Win+Up, where a scenario holds it.
 pub const WIN_HOLD: Duration = Duration::from_millis(500);
 
 /// Fails if any of `foregrounds` is the Start menu.
@@ -961,9 +894,6 @@ pub fn start_menu_stayed_shut(foregrounds: &[HWND]) -> Result<(), String> {
     Ok(())
 }
 
-/// Win+Up the way people often press it: Win stays down for half a second
-/// after Up is let go, while wingspan enters. The window gets its own
-/// desktop and keeps the focus, and letting go of Win opens no Start menu.
 pub fn win_held_while_entering(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -988,8 +918,6 @@ pub fn win_held_while_entering(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The user keeps moving the mouse while a double-click on the title bar
-/// gives the window its own desktop: it still ends there with the focus.
 pub fn mouse_moving_while_entering(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -1011,9 +939,6 @@ pub fn mouse_moving_while_entering(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The user drags the title bar of the window on its own desktop down
-/// from the top edge, which restores it, and keeps the button down while
-/// wingspan sends it home: it ends restored on home with nothing left over.
 pub fn restore_by_title_drag(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
