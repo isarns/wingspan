@@ -165,7 +165,7 @@ Rejected, with reasons: an AutoHotkey script (needs AutoHotkey or two files, ant
 
 - A `Taskfile.yml` (go-task, schema `version: '3'`) is a **local convenience**: every developer action is a task. It does not have to run the same things as CI.
 - Follow Task's current best practices and use its newest stable features. Read taskfile.dev and the latest release notes before changing it. At minimum: a `desc` on every public task, `task` with no arguments lists them, `sources` and `generates` so repeat runs skip finished work, `preconditions` with helpful messages for missing tools, `platforms` on OS-specific tasks, and `requires` or `internal` helpers wherever a task needs them.
-- Tasks today: `fmt`, `fmt:check`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `verify` (every local check before pushing) and `hooks`. `site` arrives in M6.
+- Tasks today: `fmt`, `fmt:check`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `release:check` (check a published release the way wingspan checks an update), `verify` (every local check before pushing), `hooks` and `site` (serve `site/` for a local preview).
 
 **GitHub Actions**
 
