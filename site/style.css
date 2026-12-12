@@ -208,7 +208,6 @@ p {
 }
 
 p,
-li,
 figcaption {
   text-wrap: pretty;
 }
