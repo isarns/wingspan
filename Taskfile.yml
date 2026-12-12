@@ -88,6 +88,58 @@ tasks:
       - actionlint
       - zizmor --pedantic .
 
+  release:check:
+    desc: 'Check a published release the way wingspan checks an update, one PASS or FAIL line: task release:check -- vX.Y.Z'
+    summary: |
+      Check the GitHub release vX.Y.Z (or vX.Y.Z-rc.N), made by
+      .github/workflows/release.yml, the way wingspan checks an update.
+      Prints one PASS or FAIL line.
+
+      It passes when the release is published, is a pre-release exactly when
+      its tag has an -rc part, and holds wingspan.exe, wingspan.exe.minisig and
+      wingspan.exe.sha256 and nothing else; and, downloaded with gh into a new
+      temporary folder (removed afterwards): wingspan.exe.sha256 is the SHA-256
+      of wingspan.exe, and the signature verifies against keys/release.pub,
+      prehashed (wingspan refuses legacy signatures), with the trusted comment
+      "wingspan vX.Y.Z wingspan.exe x86_64-pc-windows-msvc".
+    silent: true
+    preconditions:
+      - sh: command -v gh
+        msg: 'Missing gh (downloads the release; log in with gh auth login while the repository is private): brew install gh'
+      - sh: command -v minisign
+        msg: 'Missing minisign (checks the signature): brew install minisign'
+      - sh: command -v shasum
+        msg: 'Missing shasum (checks the SHA-256; it comes with macOS and Perl)'
+      - sh: printf '%s\n' {{q .CLI_ARGS}} | grep -E -q -x 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?'
+        msg: 'Name the release: task release:check -- vX.Y.Z (or vX.Y.Z-rc.N)'
+    cmd: |
+      tag={{q .CLI_ARGS}}
+      repo=isarns/wingspan
+      pub={{q .ROOT_DIR}}/keys/release.pub
+      files='wingspan.exe wingspan.exe.minisig wingspan.exe.sha256'
+      want="wingspan $tag wingspan.exe x86_64-pc-windows-msvc"
+      fail() { echo "FAIL $tag: $*"; exit 1; }
+      case $tag in *-*) pre=true ;; *) pre=false ;; esac
+      seen=$(gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease,assets \
+        --jq '"\(.isDraft) \(.isPrerelease) \([.assets[].name] | sort | join(" "))"') \
+        || fail "no release $tag in $repo (gh says why above)"
+      [ "$seen" = "false $pre $files" ] \
+        || fail "want: draft false, pre-release $pre, files $files; found: $seen"
+      tmp=${TMPDIR:-/tmp}
+      dir=$(mktemp -d "${tmp%/}/wingspan-release.XXXXXX")
+      trap 'rm -rf "$dir"' EXIT
+      gh release download "$tag" --repo "$repo" --dir "$dir" \
+        --pattern wingspan.exe --pattern wingspan.exe.minisig --pattern wingspan.exe.sha256 \
+        || fail "could not download its files (gh says why above)"
+      sum=$(cd "$dir" && shasum -a 256 wingspan.exe)
+      [ "$(cat "$dir/wingspan.exe.sha256")" = "$sum" ] \
+        || fail "wingspan.exe.sha256 is not the SHA-256 of wingspan.exe"
+      comment=$(minisign -V -H -Q -p "$pub" -m "$dir/wingspan.exe" -x "$dir/wingspan.exe.minisig") \
+        || fail "the signature does not verify against keys/release.pub"
+      [ "$comment" = "$want" ] || fail "the trusted comment is '$comment', not '$want'"
+      key=$(sed -n '1s/^untrusted comment: minisign public key //p' "$pub")
+      echo "PASS $tag: SHA-256 matches; signed with keys/release.pub (key $key); trusted comment '$comment'"
+
   verify:
     desc: 'Run every local check before pushing, in order: fmt:check, lint, test, check, build (lint the workflows with lint:actions)'
     cmds:
