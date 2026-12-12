@@ -3,7 +3,8 @@ name: Release
 # A pushed tag vX.Y.Z (or vX.Y.Z-rc.N) becomes a GitHub release holding
 # wingspan.exe, its minisign signature and its SHA-256 (PRD section 7).
 #
-# build    Windows, no secrets, no caches: tests, the release exe, its checks.
+# build    Windows, no secrets, no caches: the tagged commit is on main, the
+#          tests, the release exe, its checks.
 # sign     The only job with the signing key (environment `release`, which
 #          GitHub gives to v* tags only). It runs minisign, pinned by hash,
 #          and no crate build scripts.
@@ -48,10 +49,24 @@ jobs:
       # other toolchain fails instead of installing it on the side.
       RUSTUP_AUTO_INSTALL: '0'
     steps:
+      # The whole history, so the next step can see main.
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      # Only a commit that is on main is released: a tag on an unmerged
+      # branch stops here, before anything is built or signed.
+      - name: Check the tagged commit is on main
+        run: |
+          status=0
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || status=$?
+          case $status in
+            0) echo "$GITHUB_SHA ($GITHUB_REF_NAME) is on main" ;;
+            1) echo "::error::$GITHUB_SHA ($GITHUB_REF_NAME) is not on main; only commits on main are released"; exit 1 ;;
+            *) echo "::error::could not compare $GITHUB_SHA with origin/main"; exit 1 ;;
+          esac
 
       - name: Install the Rust toolchain from rust-toolchain.toml
         run: |
