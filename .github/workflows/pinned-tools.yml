@@ -1,0 +1,103 @@
+name: Pinned tools
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions: {}
+
+jobs:
+  # Dependabot cannot see hand-pinned tools; a release past its 7-day cooldown fails the weekly run.
+  pins:
+    name: Pinned tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # actions/checkout reads the repository; gh only reads public releases
+    # Pull request runs cancel older runs of the same pull request; other runs always finish.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-pins
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the pinned tools with their releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cooldown=7
+          wf=.github/workflows
+          minisign=$(sed -n 's|^ *MINISIGN_URL: *https://github.com/jedisct1/minisign/releases/download/\([^/]*\)/.*|\1|p' "$wf/release.yml")
+          vnu=$(sed -n 's/^ *VNU_VERSION: *//p' "$wf/pages.yml")
+          lychee=$(sed -n 's/^ *LYCHEE_VERSION: *//p' "$wf/pages.yml")
+          cargo_deny=$(sed -n 's/^ *CARGO_DENY_VERSION: *//p' "$wf/dependencies.yml")
+          for pin in minisign vnu lychee cargo_deny; do
+            if [[ ! "${!pin}" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+              echo "::error::could not read the pinned $pin version (got '${!pin}')"
+              exit 1
+            fi
+            echo "$pin: pinned ${!pin}"
+          done
+
+          age='def age: (now - (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)) / 86400 | floor;'
+          newer="$RUNNER_TEMP/newer.tsv"
+          : > "$newer"
+          github() { # tool, pinned version, repository, tag prefix
+            local since
+            since=$(gh api "repos/$3/releases/tags/$4$2" --jq .published_at) \
+              || { echo "::error::$3 has no release $4$2 (the pinned $1)"; return 1; }
+            gh api "repos/$3/releases?per_page=100" | jq -r --arg tool "$1" --arg pin "$2" \
+              --arg prefix "$4" --arg since "$since" "$age"'
+                .[] | select((.draft or .prerelease) | not)
+                | select((.tag_name | startswith($prefix)) and .published_at > $since)
+                | [$tool, $pin, .tag_name, .published_at, (.published_at | age)] | @tsv' >> "$newer"
+          }
+          github minisign "$minisign" jedisct1/minisign ''
+          github lychee "$lychee" lycheeverse/lychee lychee-v
+          github cargo-deny "$cargo_deny" EmbarkStudios/cargo-deny ''
+          curl --proto '=https' --tlsv1.2 -fsSL https://registry.npmjs.org/vnu-jar \
+            | jq -r --arg pin "$vnu" "$age"'
+                .time as $t | ($t[$pin] // error("vnu-jar \($pin) is not on npm")) as $since
+                | .versions | keys[] | select(test("^[0-9]+(\\.[0-9]+)*$")) | select($t[.] > $since)
+                | ["vnu-jar", $pin, ., $t[.], ($t[.] | age)] | @tsv' >> "$newer"
+
+          due=()
+          {
+            echo '## Pinned tools'
+            echo
+            echo "Releases newer than a pin (cooldown: $cooldown days)."
+            echo
+            echo '| Tool | Pinned | Newer release | Published | Age (days) | State |'
+            echo '|---|---|---|---|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r tool pin release published days; do
+            if (( days >= cooldown )); then
+              state=due
+              due+=("$tool $pin: $release (published $published) is past the $cooldown-day cooldown")
+            else
+              state="cooldown, $((cooldown - days)) more days"
+            fi
+            echo "$tool $pin: $release, published $published, $days days ago: $state"
+            echo "| $tool | $pin | $release | $published | $days | $state |" >> "$GITHUB_STEP_SUMMARY"
+          done < "$newer"
+
+          if (( ${#due[@]} == 0 )); then
+            echo "Every pin is current, or its newer releases are still in the cooldown."
+          elif [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            for d in "${due[@]}"; do
+              echo "::error::$d: bump the pin by hand"
+            done
+            exit 1
+          else
+            echo "Due (only the weekly run fails on these):"
+            printf '  %s\n' "${due[@]}"
+          fi
