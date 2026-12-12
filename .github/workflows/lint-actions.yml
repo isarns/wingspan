@@ -78,9 +78,11 @@ jobs:
           tag=$(gh release view --repo zizmorcore/zizmor --json tagName --jq .tagName)
           gh release download "$tag" --repo zizmorcore/zizmor \
             --pattern 'zizmor-x86_64-unknown-linux-gnu.tar.gz'
+          sha256sum zizmor-x86_64-unknown-linux-gnu.tar.gz
           gh attestation verify zizmor-x86_64-unknown-linux-gnu.tar.gz --repo zizmorcore/zizmor \
             --signer-workflow zizmorcore/zizmor/.github/workflows/release-binaries.yml \
             --source-ref "refs/tags/$tag"
+          echo "Attestation verified: signed by zizmorcore/zizmor/.github/workflows/release-binaries.yml for refs/tags/$tag"
           tar -xzf zizmor-x86_64-unknown-linux-gnu.tar.gz zizmor
           ./zizmor --version
           echo "$dir" >> "$GITHUB_PATH"
@@ -148,9 +150,11 @@ jobs:
           tag=$(gh release view --repo zizmorcore/zizmor --json tagName --jq .tagName)
           gh release download "$tag" --repo zizmorcore/zizmor \
             --pattern 'zizmor-x86_64-unknown-linux-gnu.tar.gz'
+          sha256sum zizmor-x86_64-unknown-linux-gnu.tar.gz
           gh attestation verify zizmor-x86_64-unknown-linux-gnu.tar.gz --repo zizmorcore/zizmor \
             --signer-workflow zizmorcore/zizmor/.github/workflows/release-binaries.yml \
             --source-ref "refs/tags/$tag"
+          echo "Attestation verified: signed by zizmorcore/zizmor/.github/workflows/release-binaries.yml for refs/tags/$tag"
           tar -xzf zizmor-x86_64-unknown-linux-gnu.tar.gz zizmor
           ./zizmor --version
           echo "$dir" >> "$GITHUB_PATH"
