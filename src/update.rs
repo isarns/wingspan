@@ -357,11 +357,43 @@ impl Refusal {
             ),
         }
     }
+
+    /// What the user can do about it, as one sentence, where wingspan
+    /// knows something better than trying again later.
+    pub fn next_step(&self) -> Option<String> {
+        match self {
+            Refusal::NotWritable => Some(format!("Get the new version from {RELEASES}/releases.")),
+            Refusal::Unfinished => Some("Restart wingspan and try again.".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+/// What the user is told when the download of `version` was refused
+/// (nothing was installed): `Could not download vX.Y.Z: <why>.` when the
+/// download did not work (the network, or it was cut off), `wingspan
+/// vX.Y.Z was refused. <the refusal's sentence>` for anything wingspan
+/// refused (the signature, the version, the size, a redirect); then `You
+/// still have v<running>.`
+pub fn refused_text(refusal: &Refusal, version: &Version, running: &str) -> String {
+    let failed = match refusal {
+        Refusal::Network(why) => Some(why.as_str()),
+        Refusal::Truncated => Some("it was cut off"),
+        _ => None,
+    };
+    match failed {
+        Some(why) => format!("Could not download v{version}: {why}. You still have v{running}."),
+        None => format!(
+            "wingspan v{version} was refused. {} You still have v{running}.",
+            refusal.sentence()
+        ),
+    }
 }
 
 /// What the user is told when an update that was verified could not be
 /// installed: `Update failed: <the refusal's sentence>. Still running
-/// v<running>.`
+/// v<running>.`, then what to do about it, if wingspan knows (see
+/// [`Refusal::next_step`]).
 pub fn failed_text(refusal: &Refusal, running: &str) -> String {
     let sentence = refusal.sentence();
     let sentence = sentence.strip_suffix('.').unwrap_or(&sentence);
@@ -370,7 +402,12 @@ pub fn failed_text(refusal: &Refusal, running: &str) -> String {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
     };
-    format!("Update failed: {clause}. Still running v{running}.")
+    let mut text = format!("Update failed: {clause}. Still running v{running}.");
+    if let Some(step) = refusal.next_step() {
+        text.push(' ');
+        text.push_str(&step);
+    }
+    text
 }
 
 /// A cap in bytes as the user reads it: `20 MiB`, `4 KiB`, `100 bytes`.
@@ -641,8 +678,8 @@ mod glue {
         EXE_NAME, Failure, HandOver, MAX_EXE_BYTES, MAX_SIG_BYTES, RELEASES, Refusal, SIG_NAME,
         SwapNames, TEST_BUILD, TRUSTED_KEYS, UNDO_AT_SESSION_END_WITHIN, VERSION, Version,
         close_swaps, download_url, failed_text, install, latest_from_answer, latest_url, offer,
-        restored_name, running, start_at_login_waits, stem_pid, stop_swap, swap_begun,
-        swap_handled, unready, verify,
+        refused_text, restored_name, running, start_at_login_waits, stem_pid, stop_swap,
+        swap_begun, swap_handled, unready, verify,
     };
     use crate::{http, log, settings, tray};
 
@@ -883,6 +920,12 @@ mod glue {
         STATE.with_borrow(|s| s.offered)
     }
 
+    /// Whether an update is under way (see [`update_now`]): the menu then
+    /// greys `Update to vX.Y.Z…` out.
+    pub fn updating() -> bool {
+        STATE.with_borrow(|s| s.updating)
+    }
+
     /// `Update to vX.Y.Z…`: downloads, verifies and installs the offered
     /// version (`Updating to vX.Y.Z…`).
     pub fn update_now() {
@@ -937,7 +980,9 @@ mod glue {
         let first = STATE.with_borrow_mut(|s| !std::mem::replace(&mut s.quit_put_off, true));
         if first {
             log!("quit: put off until the update under way is done");
-            tray::notify("wingspan quits once the update under way is done.");
+            tray::notify(
+                "Quitting waits for the update under way. If the update works, the new version keeps running.",
+            );
         }
         true
     }
@@ -987,8 +1032,8 @@ mod glue {
     /// its events) says it is ready and tells the user (`wingspan was
     /// updated to vX.Y.Z`); the version before, started again because the
     /// new one was not ready (`failed`), tells the user that (`Update
-    /// failed: …`, and no automatic check announces that version again);
-    /// and the copy of the version before this one
+    /// failed: …`), offers that version again, and no automatic check
+    /// announces it once more; and the copy of the version before this one
     /// (`wingspan.old.exe`) is deleted, once the copy that started this one
     /// has ended (see `install::delete_old`).
     pub fn started(updated: Option<&str>, failed: Option<(Version, Failure)>) {
@@ -997,9 +1042,16 @@ mod glue {
             tray::notify(&format!("wingspan was updated to v{VERSION}"));
         }
         if let Some((version, failure)) = failed {
-            // Still offered (the menu's item can try again), but an
+            // Offered again, as after an update that failed in the copy that
+            // runs on (the menu's item can try again at once), but an
             // automatic check does not announce it once more.
-            STATE.with_borrow_mut(|s| s.notified = Some(version));
+            let again = running().and_then(|running| offer(Some(version), &running));
+            STATE.with_borrow_mut(|s| {
+                s.notified = Some(version);
+                if again.is_some() {
+                    s.offered = again;
+                }
+            });
             let refusal = failure.refusal();
             log!(
                 "update: v{version} failed ({}): {}; this copy, v{VERSION}, runs again",
@@ -1066,7 +1118,9 @@ mod glue {
         let Some(running) = running() else {
             // Never in a release (build.rs checks the version); a test
             // build's own version may slip through its laxer check.
-            log!("update: cannot compare: this wingspan's version {VERSION:?} is not X.Y.Z");
+            log!(
+                "update: cannot compare: this wingspan's version {VERSION:?} is not X.Y.Z or X.Y.Z-rc.N"
+            );
             return;
         };
         match latest {
@@ -1113,10 +1167,7 @@ mod glue {
             refusal.code(),
             refusal.sentence()
         );
-        tray::notify(&format!(
-            "wingspan v{version} was refused. {} You still have v{VERSION}.",
-            refusal.sentence()
-        ));
+        tray::notify(&refused_text(refusal, &version, VERSION));
     }
 
     /// The verified `version` was installed and runs: wingspan quits for
@@ -1679,8 +1730,57 @@ mod tests {
         );
         assert_eq!(
             failed_text(&Refusal::NotWritable, "1.2.3"),
-            "Update failed: the folder wingspan runs from cannot be written to. Still running v1.2.3."
+            "Update failed: the folder wingspan runs from cannot be written to. Still running v1.2.3. Get the new version from https://github.com/isarns/wingspan/releases."
         );
+        assert_eq!(
+            failed_text(&Refusal::Unfinished, "1.2.3"),
+            "Update failed: an earlier update is not finished (its copy of the version before is still there). Still running v1.2.3. Restart wingspan and try again."
+        );
+        // Nothing better than trying again: no next step.
+        assert_eq!(
+            failed_text(&Refusal::NotPlaced("a rename failed".to_owned()), "1.2.3"),
+            "Update failed: the new version could not be put in place (a rename failed). Still running v1.2.3."
+        );
+    }
+
+    #[test]
+    fn a_refused_download_says_whether_it_came_at_all() {
+        let (nine, running) = (v("9.9.9"), "0.1.0-rc.1");
+        assert_eq!(
+            refused_text(
+                &Refusal::Network("could not connect to the server".to_owned()),
+                &nine,
+                running
+            ),
+            "Could not download v9.9.9: could not connect to the server. You still have v0.1.0-rc.1."
+        );
+        assert_eq!(
+            refused_text(&Refusal::Truncated, &nine, running),
+            "Could not download v9.9.9: it was cut off. You still have v0.1.0-rc.1."
+        );
+        assert_eq!(
+            refused_text(&Refusal::BadSignature, &nine, running),
+            "wingspan v9.9.9 was refused. Its signature does not match the download. You still have v0.1.0-rc.1."
+        );
+        assert_eq!(
+            refused_text(&Refusal::NotNewer, &nine, running),
+            "wingspan v9.9.9 was refused. It is not newer than the version you have. You still have v0.1.0-rc.1."
+        );
+        for refusal in [
+            Refusal::Prerelease,
+            Refusal::UntrustedKey,
+            Refusal::UnsupportedSignature,
+            Refusal::WrongComment,
+            Refusal::TooLarge(MAX_EXE_BYTES),
+            Refusal::Redirect("example.com".to_owned()),
+            Refusal::TooManyRedirects,
+        ] {
+            let told = refused_text(&refusal, &nine, running);
+            assert!(
+                told.starts_with("wingspan v9.9.9 was refused. "),
+                "{refusal:?}: {told:?}"
+            );
+        }
     }
 
     #[test]
