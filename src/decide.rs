@@ -1,72 +1,40 @@
-//! The core decision: what to do with one top-level window, given what is
-//! known about it right now. Pure, no Windows imports (PRD section 8).
+//! The core decision for one top-level window; pure, no Windows imports (PRD section 8).
 
 use std::time::{Duration, Instant};
 
 /// Everything [`decide`] needs to know about one top-level window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
-    /// wingspan is enabled (`enabled` in the settings; not paused).
     pub enabled: bool,
-    /// The window's program is on the exclusion list, or runs above
-    /// wingspan (see [`above`]).
+    /// On the exclusion list, or its program runs above wingspan (see [`above`]).
     pub excluded: bool,
     /// The window has its own desktop: tracked from rule 1 until rule 2, 3 or 6.
     pub tracked: bool,
     /// The window was destroyed or hidden.
     pub gone: bool,
-    /// The window is tracked, but its own desktop no longer exists or the
-    /// window is no longer on it. When `gone` is true, set `displaced` only
-    /// if the own desktop itself no longer exists.
+    /// Tracked, but its own desktop is gone or it is off it; when `gone`, only if the desktop is gone.
     pub displaced: bool,
-    /// The window was maximized the last time it was neither minimized nor
-    /// fullscreen, or Windows reported it maximized while it was fullscreen
-    /// (see [`was_maximized_after`]). Un-minimizing an untracked maximized
-    /// window, or an untracked maximized window leaving fullscreen, must
-    /// not look like a maximize done by hand. On first sight of a window
-    /// the caller sets this to `maximized` (for a minimized window: whether
-    /// it will come back maximized), and while the window is still
-    /// [`opening`] it records a maximize here without asking [`decide`],
-    /// so a window that opens maximized never counts as maximized by hand.
+    /// Last known maximized state (see [`was_maximized_after`]), so a re-shown window is no maximize by hand.
     pub was_maximized: bool,
-    /// The window is maximized now.
     pub maximized: bool,
-    /// The window is minimized now.
     pub minimized: bool,
-    /// The window covers its whole monitor (see [`is_fullscreen`]).
+    /// Covers its whole monitor with no title bar (see [`is_fullscreen`]).
     pub fullscreen: bool,
-    /// The window is the foreground window.
     pub foreground: bool,
 }
 
-/// What to do with the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Rule 1 (Maximize): give the window its own desktop, go there, start tracking.
     Enter,
-    /// Rules 2 (Restore) and 3 (Close): go home, remove its own desktop, stop tracking.
-    /// For a closed window (rule 3) there is no window to move, and wingspan
-    /// goes home only if the user was looking at its own desktop.
+    /// Rules 2 and 3: go home (after a close, only if on its desktop), remove its desktop, stop tracking.
     Leave,
     /// Rule 6 (Reality disagrees): its own desktop is gone or it was moved off it; just stop tracking.
     Forget,
-    /// Do nothing.
     Nothing,
 }
 
-/// Decides what to do with one window. The first matching case wins:
-///
-/// 1. Not tracked: [`Action::Enter`] only for a maximize by hand (rule 1 with
-///    the notes "By hand only", "Foreground only" and "Paused"), never for
-///    a window that is fullscreen; otherwise [`Action::Nothing`].
-/// 2. Displaced: [`Action::Forget`] (rule 6).
-/// 3. Gone: [`Action::Leave`] (rule 3).
-/// 4. Minimized or fullscreen: [`Action::Nothing`] (rules 4 and 5).
-/// 5. Not maximized: [`Action::Leave`] (rule 2).
-/// 6. Still maximized: [`Action::Nothing`].
-///
-/// Pausing wingspan or excluding an app only stops rule 1. Windows already
-/// tracked still follow rules 2 to 6.
+/// First match wins; pausing or excluding stops only rule 1, tracked windows still follow rules 2 to 6.
 pub fn decide(facts: Facts) -> Action {
     let Facts {
         enabled,
@@ -82,8 +50,7 @@ pub fn decide(facts: Facts) -> Action {
     } = facts;
 
     if !tracked {
-        // A window going fullscreen is out of scope (PRD section 3), even
-        // when Windows also reports it maximized.
+        // Fullscreen is out of scope (PRD section 3), even when Windows also reports it maximized.
         let by_hand = enabled
             && !excluded
             && !gone
@@ -111,11 +78,7 @@ pub fn decide(facts: Facts) -> Action {
     }
 }
 
-/// [`Facts::was_maximized`] to remember after looking at a window: kept
-/// while it is minimized; while it is fullscreen, kept, or set if Windows
-/// reports it maximized (a captionless window maximized in the background
-/// can cover the whole monitor, and must not look maximized by hand once
-/// it stops counting as fullscreen); otherwise whether it is maximized.
+/// Fullscreen keeps or sets it: a captionless window covering the monitor must not look maximized later.
 pub fn was_maximized_after(
     before: bool,
     maximized: bool,
@@ -140,87 +103,42 @@ pub struct Bounds {
     pub bottom: i32,
 }
 
-/// [`Facts::fullscreen`]: the window's rectangle is exactly its monitor's
-/// full rectangle (not the work area), and it has no title bar
-/// (`WS_CAPTION`). The title bar is the test that tells fullscreen from a
-/// window that merely fills a monitor: a restored window sized to a
-/// monitor without a taskbar, or a maximized one there (its frame reaches
-/// past every edge), keeps its title bar; a browser after F11, a video
-/// player or a borderless game drops it.
+/// Full monitor rect and no `WS_CAPTION`: a window just filling a taskbar-less monitor keeps its caption.
 pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool {
     window == monitor && !has_caption
 }
 
-/// How long after wingspan first sees a window a maximize of it is only
-/// recorded (see [`opening`]).
+/// A maximize this soon after first sight is the app restoring its state ("By hand only"): recorded only.
 pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 
-/// Whether a window wingspan first saw `since_first_seen` ago is still
-/// opening: an app that shows its window and then puts back the maximized
-/// state it remembered does so within [`OPEN_GRACE`]. Such a maximize is
-/// the note "By hand only": recorded, never acted on.
-///
-/// Both ends are the times the events happened (see [`ticks_ago`]), not
-/// when wingspan got to them: while it is busy (an animation runs) the
-/// events of other windows wait, and an app's own maximize must not pass
-/// for one by hand because it was handled after the grace ran out.
+/// Measured between event times (see [`ticks_ago`]), not handling times: events wait while an animation runs.
 pub fn opening(since_first_seen: Duration) -> bool {
     since_first_seen < OPEN_GRACE
 }
 
-/// How long after its first sight a window's event that happened at
-/// `happened` came, if the window was still opening then (see
-/// [`opening`]); `None` if its opening was over. `first_seen` is when the
-/// event happened at which wingspan first saw it. Judged by the events'
-/// own times, whenever their turn comes; an event stamped a little before
-/// the first sight (the tick count's steps) counts as at it.
+/// Time since first sight if still opening at `happened`; an event stamped a tick early counts as at it.
 pub fn opening_at(first_seen: Instant, happened: Instant) -> Option<Duration> {
     let since = happened.saturating_duration_since(first_seen);
     opening(since).then_some(since)
 }
 
-/// How long ago an event happened that Windows stamped `then` (a window
-/// event's `dwmsEventTime`), the tick count being `now` now: both on the
-/// `GetTickCount` clock, in ms, which wraps every 49.7 days (the
-/// difference is taken across the wrap). The clock's steps are about
-/// 16 ms.
+/// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
 pub fn ticks_ago(now: u32, then: u32) -> Duration {
     Duration::from_millis(u64::from(now.wrapping_sub(then)))
 }
 
-/// The most times wingspan asks Windows to give a window the foreground
-/// after a desktop switch (see [`may_request_focus`]).
+/// At most this many foreground requests after a desktop switch (see [`may_request_focus`]).
 pub const FOCUS_REQUESTS: u32 = 3;
 
-/// How long after a desktop switch wingspan may still ask for the
-/// foreground (see [`may_request_focus`]).
+/// Foreground requests stop this long after a desktop switch.
 pub const FOCUS_BUDGET: Duration = Duration::from_millis(60);
 
-/// Whether wingspan may ask (again) for the foreground for the window it
-/// just switched to, having asked `asked` times so far, `since_switch`
-/// after the switch: at most [`FOCUS_REQUESTS`] times, all within
-/// [`FOCUS_BUDGET`] of the switch, and never later. A person reacting to
-/// the switch takes longer than that, so whatever they click afterwards
-/// keeps the focus; and no input has to be told apart from theirs.
+/// Only within a span too short for a person to react, so whatever they click next keeps the focus.
 pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
-/// The late reorder: the moves that put each given window's own desktop
-/// right of its home, as moving it there during the enter would have.
-///
-/// `order` is every desktop, left to right; `pairs` holds the `(home, own
-/// desktop)` of each window to place (the late reorder hands in the
-/// windows entered since its last pass) in the order the windows were
-/// entered. No other desktop is moved, an own desktop an earlier pass
-/// placed included. A pair whose home or own desktop no longer exists is
-/// left alone. Several own desktops of one home end newest first: home,
-/// the newest window's desktop, ..., the oldest's.
-///
-/// Returns `(own desktop, index)` moves to make one after the other, each
-/// to a 0-based place in the order as it stands after the moves before it
-/// (what `move_desktop` takes). Only the own desktops in `pairs` move, and
-/// only those not already in place: other desktops keep their order.
+/// Moves (applied in turn, as `move_desktop` takes them) putting each own desktop right of its home.
 pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<(T, u32)> {
     let mut live: Vec<(T, T)> = Vec::new();
     for &(home, own) in pairs {
@@ -231,10 +149,7 @@ pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<
     }
     let is_own = |d: T| live.iter().any(|&(_, own)| own == d);
 
-    // Where everything belongs: the other desktops as they are, then each
-    // own desktop put right of its home, in the order the windows entered
-    // (so the newest ends nearest home). A home that is itself an own
-    // desktop was entered earlier, so it is already in place.
+    // Other desktops as they are, then each own desktop right of its home in entry order (newest nearest).
     let mut want: Vec<T> = order.iter().copied().filter(|&d| !is_own(d)).collect();
     for &(home, own) in &live {
         let at = want
@@ -244,8 +159,6 @@ pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<
         want.insert(at, own);
     }
 
-    // Left to right, each own desktop goes right after what comes before
-    // it in `want` (already in place), unless it is there.
     let mut now = order.to_vec();
     let mut moves = Vec::new();
     for (i, &desktop) in want.iter().enumerate() {
@@ -273,31 +186,18 @@ pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<
     moves
 }
 
-/// Ends the name of every desktop wingspan makes, so a later start can find
-/// and remove leftovers (rule 7). Invisible in Task View: word joiner,
-/// zero-width space, word joiner.
+/// Ends every desktop name wingspan gives, so a later start finds leftovers (rule 7); invisible in Task View.
 pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
 
-/// The name for a window's own desktop: the app's name, then [`MARKER`].
 pub fn own_desktop_name(app: &str) -> String {
     format!("{app}{MARKER}")
 }
 
-/// Whether a desktop name is one wingspan gave (see [`own_desktop_name`]).
 pub fn is_own_desktop_name(name: &str) -> bool {
     name.ends_with(MARKER)
 }
 
-/// Rule 7, one step: given every desktop, left to right, each with whether
-/// it carries the wingspan marker, the next leftover to remove and the
-/// desktop that takes whatever is on it: the first marked desktop, with
-/// its left neighbour (its right one if it is the first desktop). `None`
-/// when no desktop is marked, or only one desktop is left (Windows always
-/// keeps one).
-///
-/// Removing the first marked desktop each time means its left neighbour is
-/// never marked, so what was on a leftover ends on the nearest unmarked
-/// desktop to its left, or, if there is none, to its right.
+/// Rule 7, one step: the first marked desktop and the neighbour that takes its windows (left, else right).
 pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
     if desktops.len() < 2 {
         return None;
@@ -307,21 +207,13 @@ pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
     Some((desktops[at].0, desktops[fallback].0))
 }
 
-/// Whether an error code the desktop API returned means that Explorer,
-/// which serves it, is starting: measured in the test VM in the moment
-/// after Explorer is started again, `E_NOTIMPL` (0x80004001) while it sets
-/// up, then for about 200 ms `RPC_E_DISCONNECTED` (0x80010108) from
-/// removing a desktop, before every call works again. Such a failure says
-/// nothing about the window or the desktop: the same step works a moment
-/// later.
+/// Measured in the VM: `E_NOTIMPL` while Explorer restarts, then ~200 ms of `RPC_E_DISCONNECTED`.
 pub fn shell_starting(code: i32) -> bool {
     const E_NOTIMPL: u32 = 0x8000_4001;
     const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
     matches!(code as u32, E_NOTIMPL | RPC_E_DISCONNECTED)
 }
 
-/// What to call a window's app: its exe's description (as Task Manager
-/// shows it), else the exe's file name without extension, else `"Window"`.
 pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
     if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
         return description.to_owned();
@@ -337,16 +229,13 @@ pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
     }
 }
 
-/// The integrity level (the last part of a process's mandatory label) a
-/// program started normally runs at; one run as administrator runs at
-/// High, `0x3000`.
+/// Integrity level of a normally started program; run as administrator it is High (`0x3000`).
 pub const MEDIUM: u32 = 0x2000;
 
 /// Why a window's program runs above wingspan (see [`above`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Above {
-    /// At a higher integrity level than wingspan: run as administrator
-    /// while wingspan is not.
+    /// Higher integrity level than wingspan: run as administrator while wingspan is not.
     Elevated,
     /// Windows does not let wingspan look at the program's level at all.
     Denied,
@@ -362,12 +251,7 @@ impl Above {
     }
 }
 
-/// Whether a window's program runs above wingspan, given wingspan's own
-/// integrity level (`None` if it cannot read it: taken as [`MEDIUM`]) and
-/// the program's (`None` if Windows does not let wingspan look). Such a
-/// window is left alone, as if its app were excluded (PRD section 13: a
-/// window running as administrator is left alone). While wingspan runs
-/// elevated, windows at its own level are windows like any other.
+/// Such windows are left alone as if excluded (PRD section 13); an unreadable own level counts as [`MEDIUM`].
 pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
     match other {
         None => Some(Above::Denied),
@@ -384,11 +268,8 @@ mod tests {
     fn opening_is_judged_by_when_the_events_happened() {
         let ms = Duration::from_millis;
         let seen = Instant::now();
-        // Maximized 300 ms after it was first seen: opening, however late
-        // its turn came (the turn is not an input at all).
         assert_eq!(opening_at(seen, seen + ms(300)), Some(ms(300)));
         assert_eq!(opening_at(seen, seen + ms(999)), Some(ms(999)));
-        // A second or more after: a maximize by hand.
         assert_eq!(opening_at(seen, seen + ms(1000)), None);
         assert_eq!(opening_at(seen, seen + ms(1300)), None);
         // Stamped a tick before the first sight: at it.
@@ -405,7 +286,6 @@ mod tests {
         assert_eq!(ticks_ago(0, u32::MAX), ms(1));
     }
 
-    /// A maximize the user just performed on an ordinary window.
     const MAXIMIZE: Facts = Facts {
         enabled: true,
         excluded: false,
@@ -418,7 +298,6 @@ mod tests {
         fullscreen: false,
         foreground: true,
     };
-    /// A tracked window sitting maximized on its own desktop.
     const TRACKED: Facts = Facts {
         tracked: true,
         was_maximized: true,
@@ -590,14 +469,9 @@ mod tests {
 
     #[test]
     fn was_maximized_is_kept_or_set_while_fullscreen() {
-        // A maximized window that goes fullscreen without staying maximized
-        // (a browser after F11) is still the maximized window it was.
+        // Goes fullscreen without staying maximized (a browser after F11): still the maximized window it was.
         assert!(was_maximized_after(true, false, false, true));
         assert!(!was_maximized_after(false, false, false, true));
-        // A captionless window maximized in the background can cover the
-        // whole monitor: it is recorded as maximized all the same, so it
-        // does not look maximized by hand once it stops counting as
-        // fullscreen (say, the taskbar shows again).
         assert!(was_maximized_after(false, true, false, true));
         assert!(was_maximized_after(true, true, false, true));
     }
@@ -625,11 +499,9 @@ mod tests {
 
     #[test]
     fn a_window_with_a_title_bar_is_never_fullscreen() {
-        // A restored window the user sized to fill a monitor that has no
-        // taskbar: just a big window.
+        // A restored window filling a taskbar-less monitor: just a big window.
         assert!(!is_fullscreen(MONITOR, MONITOR, true));
-        // A maximized one there: with the taskbar hidden, the frame
-        // reaches past every edge.
+        // A maximized one there: the frame reaches past every edge.
         let frame = Bounds {
             left: -8,
             top: -8,
@@ -641,8 +513,7 @@ mod tests {
 
     #[test]
     fn more_than_the_monitor_is_not_fullscreen() {
-        // A captionless maximized window with a sizing frame, taskbar
-        // hidden: the frame reaches past the edges. That is maximized.
+        // Captionless and maximized with a sizing frame, taskbar hidden: past the edges, so maximized.
         let frame = Bounds {
             left: -8,
             top: -8,
@@ -738,8 +609,7 @@ mod tests {
         let order = ["h", "b", "a", "c"];
         let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
         assert_eq!(reorder_moves(&order, &pairs), [("c", 1)]);
-        // An earlier pass placed p (not handed in again); then B and C
-        // entered before the next pass: newest first, then p.
+        // p was placed by an earlier pass; B and C entered since: newest first, then p.
         let order = ["h", "p", "x", "b", "c"];
         let moves = reorder_moves(&order, &[("h", "b"), ("h", "c")]);
         assert_eq!(moved(&order, &moves), ["h", "c", "b", "p", "x"]);
@@ -751,14 +621,12 @@ mod tests {
         let order = ["h", "x", "a"];
         let first = moved(&order, &reorder_moves(&order, &[("h", "a")]));
         assert_eq!(first, ["h", "a", "x"]);
-        // 2. Later the user moves A's desktop away: to the end of the row
-        //    (the same order as putting x between h and it), or left of h.
+        // 2. The user moves A's desktop away: to the end of the row, or left of h.
         for (by_user, placed) in [
             (["h", "x", "a"], ["h", "b", "x", "a"]),
             (["a", "h", "x"], ["a", "h", "b", "x"]),
         ] {
-            // 3. B is maximized from h; Windows makes its desktop at the
-            //    end, and B's pass is handed B only.
+            // 3. B is maximized from h; Windows puts its desktop at the end, and B's pass is handed B only.
             let mut order = by_user.to_vec();
             order.push("b");
             let moves = reorder_moves(&order, &[("h", "b")]);
@@ -809,10 +677,7 @@ mod tests {
 
     #[test]
     fn every_order_ends_in_place_and_stays_there() {
-        // Every order of home, another desktop and three own desktops of
-        // home (entered a, b, c): afterwards home is followed by c, b, a,
-        // the other desktop keeps its side of home, and a second look
-        // finds nothing to move.
+        // Any order of h, x and own desktops a, b, c: ends h, c, b, a; a second pass moves nothing.
         let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
         let mut orders = vec![vec![]];
         for d in ["h", "x", "a", "b", "c"] {
@@ -860,8 +725,7 @@ mod tests {
         }
     }
 
-    /// Rule 7 run to the end on `desktops` (name, marked): the desktops
-    /// left, and for each desktop where what was on it ended.
+    /// Rule 7 run to the end: the desktops left, and where each desktop's windows ended.
     fn sweep(
         desktops: &[(&'static str, bool)],
     ) -> (Vec<&'static str>, Vec<(&'static str, &'static str)>) {

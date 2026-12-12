@@ -1,29 +1,17 @@
-//! How wingspan switches desktops with Windows' own slide (PRD section 5,
-//! "Windows slide, how": `animation = slide`): which way the target lies
-//! and the plan for the keys pressed for the user. Also the late reorder's
-//! delay, and when to look for changes of the current desktop wingspan
-//! did not make ([`OnScreen`]). Pure, no Windows imports.
+//! The slide's key plan (PRD section 5), the late reorder's delay and [`OnScreen`]; pure, no Windows imports.
 
 use std::time::{Duration, Instant};
 
-/// How long after the last enter the late reorder moves the new own
-/// desktops right of home. Windows always creates a desktop at the end of
-/// the row; moving it right after creating it is the leading suspect for
-/// an Explorer crash seen in M1 (inside its virtual-desktop code, about
-/// once in 85 two-window runs, never in 100 runs without the move), so it
-/// is moved a moment later, from a timer.
+/// Moving a desktop right after creating it is the suspect for an Explorer crash, so a timer does it later.
 pub const REORDER_DELAY: Duration = Duration::from_millis(1000);
 
-/// Which way a desktop lies from another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Left,
     Right,
 }
 
-/// Which way `target` lies from `current` in `order` (the desktops, left
-/// to right), if it is right next to it: Windows' slide shortcut only
-/// moves one desktop at a time.
+/// Only if right next to it: Windows' slide shortcut moves one desktop at a time.
 pub fn neighbour<T: PartialEq>(order: &[T], current: &T, target: &T) -> Option<Direction> {
     let from = order.iter().position(|d| d == current)?;
     let to = order.iter().position(|d| d == target)?;
@@ -49,9 +37,7 @@ pub enum Key {
     RightAlt,
     LeftArrow,
     RightArrow,
-    /// A key code no keyboard has and Windows assigns to nothing: pressed
-    /// between an Alt going down and up, it keeps Windows from taking that
-    /// as a lone Alt press (which opens the window's menu).
+    /// A code Windows assigns to nothing: pressed inside an Alt press, it stops a lone Alt opening the menu.
     Unassigned,
 }
 
@@ -69,25 +55,13 @@ impl Key {
     ];
 }
 
-/// A key going down or up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Press {
     Down,
     Up,
 }
 
-/// The key events for Windows' slide one desktop in `direction`, given the
-/// modifier keys the user is holding down (`held`).
-///
-/// The shortcut is `Win+Ctrl+arrow`. A Win or Ctrl the user already holds
-/// is used as it is (pressing or letting go of it would fight their hand;
-/// in particular a Win still held after `Win+↑` stays down, and letting go
-/// of it later opens no Start menu, because keys were pressed meanwhile).
-/// A held Shift or Alt would turn it into another shortcut, so it is let
-/// go first and pressed again afterwards, as the user still holds it.
-/// Around a held Alt the unassigned key is pressed, before it is let go
-/// and after it is pressed again, so neither our release nor the user's
-/// own later release counts as a lone Alt press.
+/// `Win+Ctrl+arrow`: held Win or Ctrl used as is, held Shift or Alt let go and re-pressed; no lone Win/Alt.
 pub fn slide_keys(direction: Direction, held: &[Key]) -> Vec<(Key, Press)> {
     let arrow = match direction {
         Direction::Left => Key::LeftArrow,
@@ -128,17 +102,7 @@ pub fn slide_keys(direction: Direction, held: &[Key]) -> Vec<(Key, Press)> {
     keys
 }
 
-/// The key events that put every key back as it was before `plan` (from
-/// [`slide_keys`] for the modifiers in `held`), when Windows took only its
-/// first `sent` events: each key the plan pressed and did not let go of is
-/// let go, latest first, and each held key it let go of is pressed again.
-/// Empty when the plan was sent whole, or not at all.
-///
-/// Like the plan, it never makes a lone Win or Alt press: before a Win the
-/// plan pressed is let go, the unassigned key is tapped (else the release
-/// could open the Start menu); after the plan let go of a held Alt, it is
-/// tapped at the end, once the Alt is down again (else the user's own
-/// release of it would open the window's menu).
+/// Puts keys back after Windows took only `sent` of `plan`'s events, never making a lone Win or Alt press.
 pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, Press)> {
     if sent == 0 || sent >= plan.len() {
         return Vec::new();
@@ -178,24 +142,13 @@ pub fn undo_keys(plan: &[(Key, Press)], sent: usize, held: &[Key]) -> Vec<(Key, 
     keys
 }
 
-/// How long after an enter wingspan watches for changes of the current
-/// desktop it did not make (see [`OnScreen`]). On the owner's PC the jumps
-/// back to the first desktop came 0.1 to 3 s after an enter.
+/// On the owner's PC the jumps back to the first desktop came 0.1 to 3 s after an enter.
 pub const WATCH_AFTER_ENTER: Duration = Duration::from_secs(5);
 
-/// How many times at most wingspan reads the current desktop during one
-/// watch after an enter (see [`OnScreen`]): the cost stays bounded even if
-/// the moments it looks at come thick and fast. A desktop switch cloaks or
-/// uncloaks every window of both desktops, each a moment to look at, so a
-/// jump away and back on a busy desktop takes a few dozen; each read is
-/// one short call into Explorer.
+/// Bounds the cost: a switch cloaks every window of both desktops, so a jump away and back takes a few dozen.
 pub const LOOKS_PER_WATCH: u32 = 100;
 
-/// What wingspan knows of the desktop on screen, to log the changes it
-/// did not make (by Windows, or by the user): the desktop it last put on
-/// screen itself or last read there, and the watch after the last enter.
-/// It never reads on its own: the caller asks at moments it handles anyway
-/// ([`OnScreen::look`]), then hands it what it read ([`OnScreen::read`]).
+/// The desktop on screen as wingspan knows it; it never reads on its own, the caller hands it reads.
 #[derive(Debug, Clone, Copy)]
 pub struct OnScreen<T> {
     known: Option<T>,
@@ -221,16 +174,12 @@ impl<T: Copy + PartialEq> OnScreen<T> {
         self.known = Some(desktop);
     }
 
-    /// An enter is over, `now`: the watch begins again, for
-    /// [`WATCH_AFTER_ENTER`] and [`LOOKS_PER_WATCH`] reads.
     pub fn watch(&mut self, now: Instant) {
         self.since = Some(now);
         self.looks = 0;
     }
 
-    /// Whether to read the current desktop `now`: within the watch after
-    /// the last enter and its reads (this one is counted). Returns how long
-    /// after the enter it is.
+    /// Within the watch and its reads (this one counts); returns how long after the enter it is.
     pub fn look(&mut self, now: Instant) -> Option<Duration> {
         let after = now.saturating_duration_since(self.since?);
         if after >= WATCH_AFTER_ENTER || self.looks >= LOOKS_PER_WATCH {
@@ -240,9 +189,7 @@ impl<T: Copy + PartialEq> OnScreen<T> {
         Some(after)
     }
 
-    /// The desktop read on screen: `(from, to)` if it is not the one
-    /// wingspan knew, a change it did not make. It is known from here on,
-    /// so the same change is told once, and a change back is told again.
+    /// `(from, to)` for a change wingspan did not make; known from then on, so each change is told once.
     pub fn read(&mut self, current: T) -> Option<(T, T)> {
         let before = self.known.replace(current)?;
         (before != current).then_some((before, current))
@@ -393,9 +340,7 @@ mod tests {
 
     #[test]
     fn every_key_pressed_is_let_go_and_held_keys_end_down() {
-        // For any combination of held modifiers: each key the plan presses
-        // and did not find held ends up again, each held key ends down, and
-        // the shortcut's arrow is pressed exactly once with Win and Ctrl down.
+        // Any held modifiers: pressed keys end up, held ones down, one arrow press with Win and Ctrl down.
         for bits in 0u16..256 {
             let held: Vec<Key> = Key::MODIFIERS
                 .iter()
@@ -444,13 +389,7 @@ mod tests {
         })
     }
 
-    /// Replays `events` on top of the keys in `held`. Fails on a Win or Alt
-    /// let go with no other key event since it went down (a lone press,
-    /// which opens the Start menu or the window's menu); for a held key,
-    /// "since it went down" counts from the start, as nothing is known
-    /// about what came before. Returns the keys down at the end, sorted,
-    /// and whether each Alt that went down again had another key event
-    /// after it (so the user's own release of it is no lone press either).
+    /// Fails on a lone Win or Alt; returns the keys left down, sorted, and if each re-pressed Alt was followed.
     fn replay(held: &[Key], events: &[(Key, Press)]) -> (Vec<Key>, bool) {
         let lone_matters = |k: Key| matches!(k, LeftWin | RightWin | LeftAlt | RightAlt);
         // Each key that is down, and how many other key events came since.
@@ -520,10 +459,7 @@ mod tests {
 
     #[test]
     fn every_cut_short_slide_ends_as_it_began() {
-        // For any held modifiers and any point where Windows stops taking
-        // the plan: the plan's part plus the undo leave exactly the held
-        // keys down, with no lone Win or Alt press, and any Alt that went
-        // down again is followed by another key.
+        // Any held modifiers and cut-off: plan part plus undo leave the held keys down, no lone Win or Alt.
         for held in all_held() {
             for direction in [Direction::Left, Direction::Right] {
                 let plan = slide_keys(direction, &held);

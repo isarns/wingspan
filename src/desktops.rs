@@ -1,10 +1,4 @@
-//! Virtual-desktop steps on top of `winvd`: give a window its own desktop
-//! next to home, and take it away again. Also the log of the changes of
-//! the current desktop that wingspan did not make ([`look_at_screen`]).
-//!
-//! Desktops are always named by GUID: indexes shift whenever a desktop is
-//! created, moved or removed. Every `winvd` call is a blocking call into
-//! Explorer on the calling thread.
+//! Virtual-desktop steps on `winvd`; desktops go by GUID (indexes shift), and each call blocks on Explorer.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -53,11 +47,7 @@ pub struct StepError {
 }
 
 impl StepError {
-    /// Whether it failed because Explorer, which serves the desktop API,
-    /// is not there (it was stopped or crashed: `ClassNotRegistered`,
-    /// `RpcServerNotAvailable`, `ComObjectNotConnected`) or is just
-    /// starting again (see [`decide::shell_starting`]). Such a step is worth
-    /// trying again a moment later; nothing is to be concluded from it.
+    /// Explorer stopped, crashed or is starting again: worth retrying a moment later, nothing to conclude.
     pub fn shell_away(&self) -> bool {
         match &self.error {
             winvd::Error::ClassNotRegistered
@@ -70,25 +60,20 @@ impl StepError {
 }
 
 impl std::fmt::Display for StepError {
-    /// `"<step>: <error>"`, for the log.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {:?}", self.step, self.error)
     }
 }
 
-/// Why [`enter`] gave up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnterFailed {
-    /// The step that failed.
     pub error: StepError,
-    /// Why undoing the steps before it failed too, if it did.
+    /// Why undoing the earlier steps failed too, if it did.
     pub undo: Option<StepError>,
-    /// The new desktop, if it could not be removed again and is known
-    /// (with the window's home): see [`remove_stray`].
+    /// The new desktop (with the window's home) if it could not be removed again: see [`remove_stray`].
     pub stray: Option<Pair>,
 }
 
-/// Labels a failed `winvd` call with the step it belongs to.
 fn step<T>(name: &'static str, result: winvd::Result<T>) -> Result<T, StepError> {
     result.map_err(|error| StepError { step: name, error })
 }
@@ -101,14 +86,12 @@ fn all_desktops() -> Result<Vec<GUID>, StepError> {
     )
 }
 
-/// Whether the desktop still exists. When Windows cannot say, it is taken
-/// to exist, so nothing is given up on by mistake.
+/// When Windows cannot say, it is taken to exist, so nothing is given up on by mistake.
 pub fn exists(desktop: GUID) -> bool {
     all_desktops().map_or(true, |ids| ids.contains(&desktop))
 }
 
-/// Removes `desktop`, with `fallback` taking anything on it. A desktop that
-/// is already gone (someone else removed it) counts as removed.
+/// A desktop already gone (someone else removed it) counts as removed.
 fn remove(desktop: GUID, fallback: GUID) -> Result<(), StepError> {
     match winvd::remove_desktop(desktop, fallback) {
         Ok(()) => Ok(()),
@@ -120,9 +103,7 @@ fn remove(desktop: GUID, fallback: GUID) -> Result<(), StepError> {
     }
 }
 
-/// The desktop `hwnd` is on now: its home, for an enter (the step "find
-/// home"). The first desktop call after a pause can take tens of ms; an
-/// enter asks once, before anything else (see [`enter`]).
+/// Asked once per enter, before anything else: the first desktop call after a pause can take tens of ms.
 pub fn home_of(hwnd: HWND) -> Result<GUID, StepError> {
     step(
         "find home",
@@ -130,15 +111,7 @@ pub fn home_of(hwnd: HWND) -> Result<GUID, StepError> {
     )
 }
 
-/// Gives `hwnd`, which is on `home` (see [`home_of`]), its own desktop:
-/// creates it (Windows puts it at the end of the row; [`reorder`] moves it
-/// right of home a moment later), names it after `app` with the wingspan
-/// marker, and moves the window there. Does not switch to it.
-///
-/// If any step after the create fails, the new desktop is removed again
-/// (anything on it falls back to the window's desktop, home), and the
-/// error names the step. If that removal fails too, the new desktop is
-/// handed back as a stray when its GUID is known.
+/// Created at the row's end ([`reorder`] moves it later); a step failing after the create undoes it.
 pub fn enter(hwnd: HWND, app: &str, home: GUID) -> Result<Pair, EnterFailed> {
     let failed = |error: StepError| EnterFailed {
         error,
@@ -149,8 +122,7 @@ pub fn enter(hwnd: HWND, app: &str, home: GUID) -> Result<Pair, EnterFailed> {
     let own = match step("create", created.get_id()) {
         Ok(own) => own,
         Err(e) => {
-            // Without its GUID the new desktop can still be removed by the
-            // handle `create_desktop` gave back.
+            // Without its GUID the new desktop can still be removed by the handle `create_desktop` gave back.
             let undo = step(
                 "remove",
                 winvd::remove_desktop(created, winvd::get_desktop(home)),
@@ -182,12 +154,7 @@ pub fn enter(hwnd: HWND, app: &str, home: GUID) -> Result<Pair, EnterFailed> {
     }
 }
 
-/// Removes a desktop that undoing a failed enter could not remove: what is
-/// on it goes to the window's home (or, if that is gone, to a neighbour:
-/// see [`landing`]). One that is already gone counts as removed, and so
-/// does one that is the last desktop (it cannot be removed; it is no
-/// longer in the way of anything). An error that is not
-/// [`StepError::shell_away`] means there is no point trying again.
+/// Already gone or the last desktop counts as removed; an error other than `shell_away` is final.
 pub fn remove_stray(pair: &Pair) -> Result<(), StepError> {
     let ids = all_desktops()?;
     if !ids.contains(&pair.own) {
@@ -199,8 +166,7 @@ pub fn remove_stray(pair: &Pair) -> Result<(), StepError> {
     }
 }
 
-/// Every desktop, left to right, with its name (empty if it cannot be
-/// read).
+/// Every desktop, left to right, with its name (empty if unreadable).
 fn named_desktops() -> Result<Vec<(GUID, String)>, StepError> {
     step(
         "list desktops",
@@ -212,23 +178,14 @@ fn named_desktops() -> Result<Vec<(GUID, String)>, StepError> {
     )
 }
 
-/// What [`sweep_leftovers`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Swept {
-    /// How many leftovers it removed.
     pub removed: u32,
-    /// Why it ended early, if a step found Explorer away or just starting
-    /// (see [`StepError::shell_away`]): the sweep is worth running again
-    /// once Explorer answers. Left to the caller to log.
+    /// Why it ended early (Explorer away or starting): run again once Explorer answers; the caller logs it.
     pub put_off: Option<String>,
 }
 
-/// Rule 7's first half: removes every desktop whose name carries the
-/// wingspan marker, except those in `keep` (own desktops still in use),
-/// one at a time, each with the desktop left of it (right of it, for the
-/// first desktop) taking what is on it; never the last desktop (see
-/// [`decide::next_leftover`]). Logs each removal, and any other failure
-/// that ends the sweep early.
+/// Rule 7's first half, sparing `keep`, one at a time, never the last (see [`decide::next_leftover`]).
 pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
     let mut removed = 0;
     let mut passes_left = None;
@@ -245,8 +202,7 @@ pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
                 break;
             }
         };
-        // Each pass removes a desktop: never more passes than there were
-        // desktops to begin with, whatever Windows reports.
+        // Each pass removes a desktop: never more passes than desktops at the start, whatever Windows says.
         let left = passes_left.get_or_insert(desktops.len());
         if *left == 0 {
             break;
@@ -268,8 +224,7 @@ pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
             if e.shell_away() {
                 return put_off(removed, format!("desktop={leftover:?} name={name:?}: {e}"));
             }
-            // Tried again at the next start (or quit), not now: the next
-            // pass would pick the same desktop.
+            // Tried again at the next start (or quit), not now: the next pass would pick the same desktop.
             log!(
                 "leftover not removed desktop={leftover:?} name={name:?}: {:?}",
                 e.error
@@ -285,14 +240,7 @@ pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
     }
 }
 
-/// The late reorder: moves each given window's own desktop right of its
-/// home where it is not there already (see
-/// [`decide::reorder_moves`]); `pairs` are the desktops of the windows to
-/// place, in the order the windows were entered. Each move is logged. A
-/// failure is logged and ends the pass, as the moves after it were planned
-/// on the order it would have made; nothing else depends on the order, so
-/// the windows stay tracked and nothing is undone (no later pass tries
-/// again: it places only windows entered after this pass).
+/// A failed move ends the pass (later moves assumed it) and is not retried; the windows stay tracked.
 pub fn reorder(pairs: &[Pair]) {
     let order = match all_desktops() {
         Ok(order) => order,
@@ -323,14 +271,11 @@ fn current() -> Result<GUID, StepError> {
     )
 }
 
-/// How long the slide may take to bring the target on screen before
-/// wingspan switches instantly instead (PRD section 5).
+/// After this, wingspan switches instantly instead (PRD section 5).
 const SLIDE_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// How often a wait for a desktop to come on screen looks again.
 const POLL: Duration = Duration::from_millis(10);
 
-/// Waits up to `timeout` for `desktop` to be on screen.
 fn arrives(desktop: GUID, timeout: Duration) -> bool {
     let end = Instant::now() + timeout;
     loop {
@@ -345,30 +290,16 @@ fn arrives(desktop: GUID, timeout: Duration) -> bool {
 }
 
 thread_local! {
-    /// What wingspan knows of the desktop on screen, for the log of the
-    /// changes it did not make (see [`look_at_screen`]). Every desktop
-    /// switch wingspan makes, and every look, is on the engine thread.
+    /// For the log of changes wingspan did not make; every switch and look is on the engine thread.
     static ON_SCREEN: RefCell<OnScreen<GUID>> = RefCell::new(OnScreen::default());
 }
 
-/// An enter is over, its own desktop on screen: for
-/// [`switches::WATCH_AFTER_ENTER`] from now, [`look_at_screen`] reads the
-/// desktop on screen when it is called.
+/// For [`switches::WATCH_AFTER_ENTER`] from now, [`look_at_screen`] reads the desktop on screen.
 pub fn watch_after_enter() {
     ON_SCREEN.with_borrow_mut(|seen| seen.watch(Instant::now()));
 }
 
-/// While the watch after an enter lasts (see [`watch_after_enter`]; at
-/// most [`switches::LOOKS_PER_WATCH`] reads each), reads the desktop on
-/// screen and logs a change wingspan did not make, by Windows or by the
-/// user: `desktop changed to=<desktop> at=<place> name=<name> from=<desktop>
-/// after_enter_ms=<ms> us=<µs>: not by wingspan`, the place counted from 1
-/// (a desktop with no name shows as "Desktop <place>"). Its time is when
-/// wingspan looked: called at moments it handles anyway (a window's
-/// events, which every switch brings, the late reorder, and the look,
-/// which runs only while Explorer is away), so it comes soon after the
-/// change, not at it. A read that fails is ignored. No thread of its own;
-/// on the engine thread.
+/// Logs a desktop change wingspan did not make, timed when wingspan looked: soon after the change, not at it.
 pub fn look_at_screen() {
     let Some(after) = ON_SCREEN.with_borrow_mut(|seen| seen.look(Instant::now())) else {
         return;
@@ -392,12 +323,7 @@ pub fn look_at_screen() {
     );
 }
 
-/// Makes `desktop` the one on screen: with Windows' own slide if `slide`
-/// and it is right next to the current one (see [`slide_to`]), otherwise,
-/// or if the slide does not arrive in time, instantly. Logs which way it
-/// went and how long it took. The desktop it puts on screen is
-/// wingspan's own doing: it is not logged as a change wingspan did not
-/// make (see [`look_at_screen`]).
+/// Slides only to a neighbour, else (or if late) switches instantly; not logged as someone else's change.
 pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), StepError> {
     let started = Instant::now();
     let mut why_not = String::new();
@@ -418,14 +344,7 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), StepError> {
     if switched.is_ok() {
         ON_SCREEN.with_borrow_mut(|seen| seen.put(desktop));
     }
-    // Nothing that follows a switch (the focus, removing the own desktop)
-    // starts before Windows reports it, or a bounded while has passed: it
-    // closes the race of removing a desktop Windows is still switching
-    // away from. It is not the cure for the Explorer crash seen in M1:
-    // with this wait the crash still came once in 100 runs of the
-    // two-window scenario. The leading suspect is the reorder
-    // (`move_desktop`) right after the create, which is why the own
-    // desktop is moved a moment later (see `switches::REORDER_DELAY`).
+    // Nothing after a switch starts before Windows reports it: removing a desktop mid-switch races.
     let late = switched.is_ok() && !arrives(desktop, ARRIVAL_TIMEOUT);
     log!(
         "switch to={desktop:?} path=instant ms={}{why_not}{}",
@@ -435,17 +354,7 @@ pub fn switch_to(desktop: GUID, slide: bool) -> Result<(), StepError> {
     switched
 }
 
-/// Windows' own slide to `desktop` (PRD section 5, "Windows slide, how"):
-/// if it is right next to the current desktop, presses `Win+Ctrl+arrow` for
-/// the user, minding the modifier keys they hold (see
-/// [`switches::slide_keys`]), and waits up to [`SLIDE_TIMEOUT`] for it to
-/// come on screen. The error says why it did not happen, for the log.
-///
-/// Windows reports the target as current when its slide starts; the slide
-/// itself then still plays. If the keys are handled only after the timeout
-/// (after the instant switch), they move the user one desktop further:
-/// nothing here can take them back, which is one reason the slide is not
-/// the default animation.
+/// Keys handled after the timeout move the user one desktop further; one reason slide is not the default.
 fn slide_to(desktop: GUID) -> Result<(), &'static str> {
     let order = all_desktops().map_err(|_| "list_failed")?;
     let here = current().map_err(|_| "list_failed")?;
@@ -455,8 +364,7 @@ fn slide_to(desktop: GUID) -> Result<(), &'static str> {
     let sent = press(&keys);
     if sent < keys.len() {
         if sent > 0 {
-            // Windows took only part of the batch: some key the plan
-            // pressed would stay down, or one the user holds would stay up.
+            // Windows took only part of the batch: a planned key would stay down, or a held one stay up.
             let undo = switches::undo_keys(&keys, sent, &held);
             let undone = press(&undo);
             log!(
@@ -474,8 +382,7 @@ fn slide_to(desktop: GUID) -> Result<(), &'static str> {
     }
 }
 
-/// The virtual-key code for a slide key, and whether Windows wants it
-/// marked as an extended key.
+/// The virtual-key code, and whether Windows wants it marked extended.
 fn virtual_key(key: Key) -> (VIRTUAL_KEY, bool) {
     match key {
         Key::LeftWin => (VK_LWIN, true),
@@ -493,7 +400,6 @@ fn virtual_key(key: Key) -> (VIRTUAL_KEY, bool) {
     }
 }
 
-/// The modifier keys that are down right now.
 fn held_modifiers() -> Vec<Key> {
     Key::MODIFIERS
         .into_iter()
@@ -507,9 +413,7 @@ fn held_modifiers() -> Vec<Key> {
         .collect()
 }
 
-/// Sends `keys` as one batch of input, so nothing else comes in between;
-/// returns how many of them Windows took (all of them, unless something
-/// such as a locked desktop blocks input).
+/// One batch so nothing comes between; returns how many Windows took (fewer if, say, the desktop is locked).
 fn press(keys: &[(Key, Press)]) -> usize {
     let inputs: Vec<INPUT> = keys
         .iter()
@@ -542,39 +446,19 @@ fn press(keys: &[(Key, Press)]) -> usize {
     sent as usize
 }
 
-/// What [`leave`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Left {
     /// The own desktop was on screen, so [`leave`] went home.
     pub was_on_screen: bool,
     /// Every step that failed, as `"<step>: <error>"`.
     pub failed: Vec<String>,
-    /// A step failed because Explorer is away (see
-    /// [`StepError::shell_away`]): the leave is not done and should be
-    /// tried again; every step can be (each is a no-op once done).
+    /// Explorer is away: the leave is not done; retry it whole (each step is a no-op once done).
     pub shell_away: bool,
-    /// The own desktop is gone: removed here, or gone already. False if
-    /// its removal failed or was never reached.
+    /// Removed here or gone already; false if its removal failed or was never reached.
     pub removed: bool,
 }
 
-/// Takes a window's own desktop away, step by step: puts the window
-/// (`Some`, when it still exists) back on home, goes to home (with the
-/// slide if `slide`) only if the own desktop is on screen (a user looking
-/// at any other desktop stays there), and removes the own desktop, with
-/// home taking anything left on it. If home is gone, a neighbour of the
-/// own desktop stands in for it (see [`landing`]). An own desktop that is
-/// already gone counts as removed.
-///
-/// `switched` runs right after the switch to home, before the removal, and
-/// only if that switch was made and succeeded: what has to happen in the
-/// moment after the switch (the focus) happens there.
-///
-/// Every step is tried even if an earlier one fails (removing the own
-/// desktop moves the window home anyway). If the desktop list cannot be
-/// read, it goes on as if home and the own desktop both still exist;
-/// unless Explorer is away, which makes every other step fail as well:
-/// then it stops there.
+/// Every step is tried even if one fails; only a user on the own desktop goes home, and `switched` runs then.
 pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce()) -> Left {
     let mut left = Left {
         was_on_screen: false,
@@ -633,19 +517,10 @@ pub fn leave(hwnd: Option<HWND>, pair: &Pair, slide: bool, switched: impl FnOnce
     left
 }
 
-/// How long wingspan waits for Windows to report a desktop on screen after
-/// an instant switch.
+/// How long wingspan waits for Windows to report a desktop on screen after an instant switch.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Where a leaving window goes (rule 6): home if it still exists, else
-/// the desktop left of its own desktop (or right of it, if the own desktop
-/// is first).
-///
-/// Ruling: "left of own" stands even though, for the first second after an
-/// enter (before the late reorder) or after a failed late reorder, the own
-/// desktop still sits at the end of the row, so its left neighbour is not
-/// the one home had: the window then lands on the row's last other
-/// desktop.
+/// Rule 6: home, else the own desktop's left neighbour (right if first), even before the late reorder.
 fn landing(pair: &Pair, ids: &[GUID]) -> Result<GUID, String> {
     if ids.contains(&pair.home) {
         return Ok(pair.home);
@@ -665,24 +540,18 @@ pub fn api_ok() -> Result<u32, String> {
     winvd::get_desktop_count().map_err(|e| format!("{e:?}"))
 }
 
-/// The name of the window's app, for its own desktop: see
-/// [`decide::app_label`].
 pub fn app_name(hwnd: HWND) -> String {
     let path = exe_path(hwnd);
     let description = path.as_deref().and_then(file_description);
     decide::app_label(description.as_deref(), path.as_deref())
 }
 
-/// The file name of the exe that owns the window (such as `game.exe`),
-/// for the exclusion list; `None` if Windows does not say (a process it
-/// does not let wingspan look into; an elevated one does say).
+/// `None` if Windows does not let wingspan look into the process (an elevated one does say).
 pub fn exe_file_name(hwnd: HWND) -> Option<String> {
     exe_path(hwnd).map(|path| settings::file_name(&path).to_owned())
 }
 
-/// Whether the window's program runs above wingspan (see
-/// [`decide::above`]): its integrity level against wingspan's own, which
-/// is read once.
+/// Its integrity level against wingspan's own, which is read once (see [`decide::above`]).
 pub fn runs_above(hwnd: HWND) -> Option<decide::Above> {
     static OWN: OnceLock<Option<u32>> = OnceLock::new();
     // SAFETY: the pseudo handle of this process; it needs no closing.
@@ -690,10 +559,7 @@ pub fn runs_above(hwnd: HWND) -> Option<decide::Above> {
     decide::above(own, owner_level(hwnd))
 }
 
-/// The integrity level of the program that owns the window; `None` if
-/// Windows does not let wingspan look (opening the process or its token is
-/// denied). Measured in the test VM: a program that is not elevated may
-/// open an elevated one's token and read its level.
+/// `None` if opening the process or token is denied (measured: non-elevated can read an elevated one's).
 fn owner_level(hwnd: HWND) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: plain query; `pid` outlives the call.
@@ -709,14 +575,12 @@ fn owner_level(hwnd: HWND) -> Option<u32> {
     level
 }
 
-/// A process's integrity level: the last part of its token's mandatory
-/// label (such as [`decide::MEDIUM`]).
+/// The last part of the token's mandatory label (such as [`decide::MEDIUM`]).
 fn integrity_level(process: HANDLE) -> Option<u32> {
     let mut token = HANDLE::default();
     // SAFETY: `token` is closed below on every path.
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
-    // u64 units keep the label, which starts with a pointer, aligned; the
-    // label and its SID take 28 bytes.
+    // u64 units keep the label (it starts with a pointer) aligned; the label and its SID take 28 bytes.
     let mut buffer = [0u64; 8];
     let mut len = 0;
     // SAFETY: the length passed is the buffer's real size in bytes.
@@ -732,8 +596,7 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
     // SAFETY: `token` is a handle we own.
     let _ = unsafe { CloseHandle(token) };
     read.ok()?;
-    // SAFETY: Windows filled the buffer with a TOKEN_MANDATORY_LABEL whose
-    // SID lies inside the buffer, which is still alive.
+    // SAFETY: Windows filled the buffer with a TOKEN_MANDATORY_LABEL whose SID lies inside the live buffer.
     unsafe {
         let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
         let last = u32::from(*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
@@ -741,7 +604,6 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
     }
 }
 
-/// Full path of the exe that owns the window.
 fn exe_path(hwnd: HWND) -> Option<String> {
     let mut pid = 0;
     // SAFETY: plain query; `pid` outlives the call.
@@ -768,13 +630,11 @@ fn exe_path(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(buffer.get(..len as usize)?))
 }
 
-/// The FileDescription string from an exe's version resource.
 fn file_description(path: &str) -> Option<String> {
     version_string(path, "FileDescription")
 }
 
-/// A string (such as `FileDescription` or `ProductVersion`) from an exe's
-/// version resource.
+/// A string (such as `ProductVersion`) from an exe's version resource.
 pub fn version_string(path: &str, name: &str) -> Option<String> {
     let path = HSTRING::from(path);
     // SAFETY: plain query on a NUL-terminated path.
@@ -787,8 +647,7 @@ pub fn version_string(path: &str, name: &str) -> Option<String> {
     // SAFETY: `data` holds at least `size` bytes.
     unsafe { GetFileVersionInfoW(&path, 0, size, data.as_mut_ptr().cast()) }.ok()?;
 
-    // Each (language, code page) the resource lists, then US English/Unicode,
-    // which is what most exes use.
+    // Each (language, code page) the resource lists, then US English/Unicode, which most exes use.
     let mut tables = Vec::new();
     if let Some(words) = query(&data, r"\VarFileInfo\Translation", true) {
         tables.extend(
@@ -809,15 +668,12 @@ pub fn version_string(path: &str, name: &str) -> Option<String> {
     })
 }
 
-/// A value from a version resource as UTF-16 units. Windows reports the
-/// length in bytes for binary values (`len_in_bytes`, e.g. the translation
-/// table) and in characters for strings.
+/// Windows gives the length in bytes for binary values (`len_in_bytes`) and in characters for strings.
 fn query<'a>(data: &'a [u32], key: &str, len_in_bytes: bool) -> Option<&'a [u16]> {
     let key = HSTRING::from(key);
     let mut value = std::ptr::null_mut();
     let mut len = 0u32;
-    // SAFETY: `data` is a version resource from GetFileVersionInfoW; the
-    // result points into it, so it lives as long as `data`.
+    // SAFETY: `data` is a version resource from GetFileVersionInfoW; the result points into it.
     let found = unsafe { VerQueryValueW(data.as_ptr().cast(), &key, &mut value, &mut len) };
     if !found.as_bool() || value.is_null() || len == 0 {
         return None;
