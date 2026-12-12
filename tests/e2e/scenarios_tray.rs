@@ -1,12 +1,4 @@
-//! The scenarios for the tray icon and its menu (PRD section 6), the
-//! settings the menu changes, and the exe's resources (icon, version
-//! information, manifest).
-//!
-//! The driver picks the menu's commands the way the menu hands them on:
-//! it posts `WM_COMMAND` with the ids in `wingspan::tray` to wingspan's
-//! window. It opens the real menu by sending the icon's click message, as
-//! Explorer does, and reads it back from the menu's window. Outcomes are
-//! checked through the settings file, the log and what wingspan then does.
+//! Tray scenarios (PRD section 6): commands posted as `WM_COMMAND` with `wingspan::tray`'s ids; exe resources.
 
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
@@ -56,22 +48,16 @@ use crate::scenarios_rules::*;
 use crate::scenarios_switches::*;
 use crate::windows::*;
 
-/// The file name of the driver copy whose window the menu scenarios
-/// exclude.
+/// The driver copy whose window the menu scenarios exclude.
 const OTHER_EXE: &str = "Other App.exe";
 
-/// How long an editor may take to show a file wingspan opened (the
-/// packaged Notepad starts slowly under emulation).
+/// The packaged Notepad starts slowly under emulation.
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long, once Explorer has settled after a restart, wingspan's icon
-/// may take to be back.
+/// How long the icon may take to come back once Explorer has settled after a restart.
 const ICON_BACK: Duration = Duration::from_secs(30);
 
-// ---------------------------------------------------------------- helpers
-
-/// Posts the menu's command `id` to wingspan's window, as the menu hands
-/// on what the user picked.
+/// Posts the menu's command `id` to wingspan's window, as the menu hands on what the user picked.
 pub fn command(app: &App, id: u16) -> Result<(), String> {
     let window = app.window()?;
     // SAFETY: posting to wingspan's window; no pointers.
@@ -79,8 +65,7 @@ pub fn command(app: &App, id: u16) -> Result<(), String> {
         .map_err(|e| format!("post command {id}: {e}"))
 }
 
-/// What the settings file says; an error if it cannot be read or has a
-/// line wingspan would warn about.
+/// An error if it cannot be read or has a line wingspan would warn about.
 pub fn file_settings(app: &App) -> Result<Settings, String> {
     let text = fs::read_to_string(app.settings_file())
         .map_err(|e| format!("read the settings file: {e}"))?;
@@ -117,8 +102,7 @@ pub fn logs(line: &str) -> Result<(), String> {
     })
 }
 
-/// The tray menus of process `pid` on screen (the menu, and a submenu
-/// that is open), as windows of class `#32768`.
+/// Process `pid`'s visible tray menus (the menu and an open submenu), class `#32768`.
 fn menus_shown(pid: u32) -> Vec<HWND> {
     let mut found = Vec::new();
     let mut after = HWND::default();
@@ -154,42 +138,21 @@ pub fn middle(rect: &RECT) -> POINT {
     }
 }
 
-/// Opens the tray menu as a right click on the icon does: Explorer lets
-/// wingspan take the foreground and sends the icon's message
-/// (`WM_CONTEXTMENU`, with the point: the icon's middle). The driver does
-/// the same; it gets the right to hand on the foreground with an empty
-/// input event (as wingspan's focus does). Returns the menu's window.
+/// As Explorer does for a right click: the driver hands wingspan the foreground (after an empty input), then posts.
 pub fn open_menu(app: &App) -> Result<HWND, String> {
     open_menu_at(app).map(|(menu, _, _)| menu)
 }
 
-/// When none of the driver's test windows has the foreground, one opens
-/// and is clicked, so the driver can hand the foreground on to wingspan
-/// for its menu; it closes when dropped. A notification left on screen
-/// (Windows keeps one up until it sees real input, which the test VM never
-/// gives) can hold the foreground otherwise: seen in the VM, Esc then went
-/// to `ShellExperienceHost` and the menu stayed open, 2 of 3 runs. A
-/// user's click on the icon has Explorer hand the foreground on instead.
+/// A toast left up (the VM never gives the input that dismisses it) can hold the foreground and eat Esc.
 fn foreground_for_the_menu() -> Option<TestWindow> {
     let now = foreground();
     (!test_windows().contains(&now)).then(|| TestWindow::open("e2e menu focus"))
 }
 
-/// How long the menu's window must stay visible with the same rectangle
-/// before the driver takes it as placed (see [`menu_settles`]).
+/// How long the menu's window must stay put before the driver takes it as placed (see [`menu_settles`]).
 const MENU_STILL: Duration = Duration::from_millis(250);
 
-/// A menu window just found visible: where it is once it has stayed
-/// visible with the same rectangle for [`MENU_STILL`] (or what it is
-/// [`TIMEOUT`] after it was found), and where it was when found, if that
-/// is elsewhere.
-///
-/// Measured in the 25H2 VM (30 menus, every `#32768` window polled without
-/// pause): inside `TrackPopupMenuEx` Windows makes the menu's window at
-/// (0, 0), sizes it there, sets it visible for 0.3 to 2 ms, hides it, and
-/// only then shows it at its place, 9 to 77 ms after the icon's message
-/// (13 of 29 menus). A driver that read the rectangle in that moment saw
-/// the menu "at (0, 0)". No other `#32768` window existed.
+/// Measured: Windows briefly shows the menu's window at (0, 0) before placing it, 9 to 77 ms after the message.
 fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
     let state_now = || {
         let mut rect = RECT::default();
@@ -216,9 +179,7 @@ fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
     (placed, first.filter(|_| first != placed))
 }
 
-/// [`open_menu`], also returning the point the icon's message gave, and
-/// where the menu's window first showed if it moved after that (see
-/// [`menu_settles`]).
+/// [`open_menu`], plus the point the message gave and where the menu first showed if it moved.
 fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
     let window = app.window()?;
     let focus = foreground_for_the_menu();
@@ -245,21 +206,16 @@ fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
             .copied()
             .ok_or_else(|| "the tray menu does not show".to_owned())
     })?;
-    // Not where Windows shows it for a moment while it opens: where it
-    // stays (see `menu_settles`).
+    // Not where Windows shows it for a moment while it opens: where it stays (see `menu_settles`).
     let (_, moved_from) = menu_settles(menu);
     drop(focus);
     Ok((menu, at, moved_from))
 }
 
-/// How far, in pixels, the menu's edges may be from where
-/// [`menu_is_at`] wants them.
+/// How far, in pixels, the menu's edges may be from where [`menu_is_at`] wants them.
 const MENU_PLACE_TOLERANCE: i32 = 4;
 
-/// The menu window `menu`, opened at `at` on the taskbar, is where the
-/// user clicked: its bottom edge at the point (at the monitor's bottom if
-/// the point is lower) or on the taskbar's top edge, and the point within
-/// its width or on its left or right edge. Returns where it is.
+/// Bottom edge at the point (or monitor bottom) or on the taskbar's top, the point within its width; returns it.
 fn menu_is_at(menu: HWND, at: POINT) -> Result<RECT, String> {
     let mut rect = RECT::default();
     // SAFETY: plain query; `rect` outlives it.
@@ -301,9 +257,7 @@ fn menu_is_at(menu: HWND, at: POINT) -> Result<RECT, String> {
     Ok(rect)
 }
 
-/// Closes the tray menu (and a submenu) as a user does, with Esc. Esc
-/// reaches the menu only if wingspan took the foreground, as it must for a
-/// click elsewhere to close the menu too.
+/// Esc reaches the menu only if wingspan took the foreground, as it must for a click elsewhere to close it.
 pub fn close_menu(app: &App) -> Result<(), String> {
     for _ in 0..3 {
         let open = menus_shown(app.pid()).len();
@@ -365,8 +319,7 @@ pub fn shown_menu(menu: HWND) -> Result<(HMENU, Vec<Item>), String> {
     Ok((handle, items(handle)))
 }
 
-/// Checks the menu against PRD section 6's order and `settings`' ticks;
-/// returns the apps it lists under `Excluded apps`, with their ticks.
+/// Against PRD section 6's order and `settings`' ticks; returns the apps under `Excluded apps` with their ticks.
 pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, bool)>, String> {
     let texts: Vec<&str> = menu.iter().map(|i| i.text.as_str()).collect();
     let label = format!("wingspan v{}", env!("CARGO_PKG_VERSION"));
@@ -430,8 +383,7 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
         .collect())
 }
 
-/// Visible top-level windows whose title starts with `file_name` (an
-/// editor names the file first: `settings.ini - Notepad`).
+/// Visible top-level windows whose title starts with `file_name` (`settings.ini - Notepad`).
 fn editor_windows(file_name: &str) -> Vec<HWND> {
     let mut found = Vec::new();
     let mut after = HWND::default();
@@ -454,9 +406,7 @@ fn editor_windows(file_name: &str) -> Vec<HWND> {
     found
 }
 
-/// Waits for an editor window showing `file_name`, then closes it as a
-/// user does (its process is ended if it will not close). Returns what it
-/// was, for a note.
+/// Then closes it as a user does (or ends its process); returns what it was, for a note.
 fn editor_shows(file_name: &str) -> Result<String, String> {
     let window = wait_for(EDITOR_TIMEOUT, || {
         editor_windows(file_name)
@@ -484,24 +434,13 @@ fn close_editors(file_name: &str) {
     }
 }
 
-/// The settings as the menu scenarios leave them, from the driver's
-/// defaults (see [`defaults`]).
+/// The driver's defaults (see [`defaults`]) with `change` made, as the menu scenarios leave them.
 pub fn with(change: impl FnOnce(&mut Settings)) -> Settings {
     let mut settings = defaults();
     change(&mut settings);
     settings
 }
 
-// --------------------------------------------------------------- scenarios
-
-/// wingspan's icon is in the notification area: Explorer knows where it
-/// is (`Shell_NotifyIconGetRect` for wingspan's window and icon id), the
-/// log says `tray: installed` once, and the icon's right-click message
-/// opens the real menu where the click was (see [`menu_is_at`]), in PRD
-/// section 6's order with the default ticks; Esc closes it. wingspan's
-/// window is hidden and a tool window (no taskbar button, not in
-/// Alt+Tab), and the engine never handled it as a user's window, even
-/// while it had the foreground for the menu.
 pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -565,10 +504,7 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// While the tray menu is open, the event engine keeps working: a tracked
-/// window restored then goes home (the menu's own message loop hands
-/// wingspan the window's events). Opening the menu on the window's own
-/// desktop leaves the user there.
+/// The menu's own message loop hands wingspan the window's events, so the engine keeps working under it.
 pub fn menu_open_engine_keeps_working(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -611,10 +547,6 @@ pub fn menu_open_engine_keeps_working(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Enabled` from the menu: the file says `enabled = false` and the
-/// tooltip says paused; a maximize then does nothing. Picked again: the
-/// file says `enabled = true`, the tooltip is plain again, and a maximize
-/// enters.
 pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -648,11 +580,7 @@ pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Each of the three animations from the menu: the file follows, and the
-/// change applies at once: the very next enter switches the new way (only
-/// home exists, so the slide reaches the own desktop). Each command logs
-/// one `settings saved` line, and the reload never reads the menu's own
-/// saves back (no `settings reload…` line, two looks after the last).
+/// Only home exists, so the slide reaches the own desktop; the reload never reads the menu's own saves back.
 pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -703,10 +631,6 @@ pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// An app whose window came to the foreground is first under `Excluded
-/// apps`: picked there, the file lists it and its window's maximize is
-/// left alone; picked again, the file no longer lists it and the maximize
-/// enters.
 pub fn menu_excludes_recent_app(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(OTHER_EXE);
     let app = App::start(&ctx.app);
@@ -744,10 +668,7 @@ pub fn menu_excludes_recent_app(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Edit list…` with no settings file (deleted once wingspan runs, so no
-/// first-run question shows): wingspan writes it (the defaults) and the
-/// user's editor for `.ini` shows it. `Open log`: the editor for `.log`
-/// shows wingspan's log. The driver closes both editors.
+/// The settings file is deleted once wingspan runs, so no first-run question shows.
 pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -769,19 +690,10 @@ pub fn menu_open_log_and_edit_list(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Every setting set away from its default through the menu, then a quit
-/// and a new start: the file still says so, the log's settings line at the
-/// start says so, the menu shows every tick (the excluded app listed
-/// although it has not been seen since the start), and wingspan behaves so:
-/// paused, a maximize is left alone; enabled again, the excluded app is
-/// still left alone while another enters with the slide. Start at login is
-/// left out: turned on, it writes the user's real `Run` value and hands
-/// over to the installed copy at the next start (see
-/// `menu_toggles_start_at_login` and `registry_follows_file_at_start`).
+/// Start at login is left out: it would write the user's real `Run` value and hand over at the next start.
 pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(OTHER_EXE);
-    // Checking on at first (as wingspan's own default), so the menu turns
-    // it off: the wingspan started again does not check (see `defaults`).
+    // Checking on at first (wingspan's default), so the menu turns it off and the restarted copy does not check.
     let checking = wingspan::settings::render(&with(|x| x.check_for_updates = true));
     let app = App::start_with(&ctx.app, Some(&checking));
     let s = Start::now();
@@ -869,13 +781,6 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The settings file is deleted while wingspan runs: the menu still opens,
-/// and a change from it writes the file again with every setting in force
-/// plus the change. Then the file is held open by another program, so it
-/// can neither be read nor replaced: the menu still opens, a change is
-/// logged as not saved and applies all the same (paused: a maximize is
-/// left alone); once the file is free, the next change is saved with
-/// everything in force, and no temporary file is left.
 pub fn settings_file_deleted_is_recreated(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = mac\nexclude = game.exe\n"));
     let s = Start::now();
@@ -942,9 +847,6 @@ pub fn settings_file_deleted_is_recreated(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Quit` from the menu is rule 8, as a quit by `WM_CLOSE`: a tracked
-/// window goes home, still maximized, focused, its own desktop is gone,
-/// and the process ends within [`QUIT_WITHIN`].
 pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
@@ -980,12 +882,6 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Quit` picked in the real menu with keys (Up selects the last item,
-/// Enter picks it), the user on a tracked window's own desktop: wingspan's
-/// hidden window has the foreground then (it took it for the menu), and
-/// rule 8 still sends the window home, still maximized, and gives it the
-/// foreground; its own desktop is gone, home is on screen, and the process
-/// ends within [`QUIT_WITHIN`].
 pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
@@ -1007,9 +903,7 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let quit = (shown.len() - 1) as u32;
     chord(&[VK_UP]);
     wait_for(TIMEOUT, || {
-        // SAFETY: plain query on a menu handle. For a menu or item that no
-        // longer exists it answers u32::MAX (-1), which has every bit set,
-        // MF_HILITE's too: that is never "selected".
+        // SAFETY: plain query on a menu handle; a gone menu answers u32::MAX, MF_HILITE set too: never "selected".
         let state = unsafe { GetMenuState(handle, quit, MF_BYPOSITION) };
         ensure!(
             state != u32::MAX && state & MF_HILITE.0 != 0,
@@ -1046,8 +940,7 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Whether wingspan's icon is back after an Explorer restart: a second
-/// `tray: installed` line, and Explorer knows where the icon is.
+/// A second `tray: installed` line, and Explorer knows where the icon is.
 fn icon_back(window: HWND) -> Result<(), String> {
     ensure!(
         count("tray: installed") == 2,
@@ -1057,8 +950,7 @@ fn icon_back(window: HWND) -> Result<(), String> {
     icon_rect(window).map(|_| ())
 }
 
-/// Looks for [`icon_back`] on a thread of its own while the driver waits
-/// for Explorer, and remembers when it first held. Stops when dropped.
+/// Watches for [`icon_back`] on its own thread while the driver waits for Explorer; stops when dropped.
 struct IconWatch {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Option<Instant>>>,
@@ -1103,11 +995,6 @@ impl Drop for IconWatch {
     }
 }
 
-/// Explorer restarts: once its taskbar is back, wingspan adds its icon
-/// again by itself (a second `tray: installed`), Explorer knows where it
-/// is, and the menu opens. The note says how long the icon took after
-/// Explorer was back (watched while the driver waits for Explorer to
-/// settle; the check itself comes after that, as before).
 pub fn tray_returns_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -1134,11 +1021,6 @@ pub fn tray_returns_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The exe's resources: version information (`FileDescription` and
-/// `ProductName` `wingspan`, `FileVersion` and `ProductVersion` the version
-/// wingspan logs when it starts, `LegalCopyright`), icon 1 in six sizes,
-/// and the manifest; and the running wingspan is per-monitor DPI aware
-/// (v2) through it, without a `dpi:` complaint in its log.
 pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -1178,8 +1060,7 @@ pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
     // SAFETY: the module loaded above; nothing points into it any more.
     let _ = unsafe { FreeLibrary(module) };
     let group = group.map_err(|e| format!("icon group 1: {e}"))?;
-    // GRPICONDIR: reserved, type, count; then 14 bytes per size, width
-    // first (0 meaning 256), then height.
+    // GRPICONDIR: reserved, type, count; then 14 bytes per size, width first (0 meaning 256), then height.
     let sizes: Vec<(u32, u32)> = group
         .get(6..)
         .unwrap_or_default()
@@ -1228,8 +1109,7 @@ pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
 
 /// Resource 1 of `kind` in `module`, copied out.
 fn resource(module: HMODULE, kind: PCWSTR) -> Result<Vec<u8>, String> {
-    // SAFETY: `module` is loaded; the resource's bytes are copied before
-    // it is freed.
+    // SAFETY: `module` is loaded; the resource's bytes are copied before it is freed.
     unsafe {
         // Resource 1 as an integer name.
         let found = FindResourceW(module, PCWSTR(std::ptr::without_provenance(1)), kind);
@@ -1242,8 +1122,6 @@ fn resource(module: HMODULE, kind: PCWSTR) -> Result<Vec<u8>, String> {
     }
 }
 
-// ------------------------------------------------------------------ proof
-
 /// What [`show`] holds on screen.
 #[derive(Debug, Clone, Copy)]
 pub enum Show {
@@ -1253,16 +1131,11 @@ pub enum Show {
     Tooltip,
     /// File Explorer showing wingspan.exe: its icon.
     ExeIcon,
-    /// The tray menu of the update scenarios' test build, offering
-    /// `Update to v9.9.9…` (needs `--fixtures`; see
-    /// `scenarios_update::hold_update_menu`).
+    /// The update test build's menu offering `Update to v9.9.9…` (needs `--fixtures`).
     UpdateMenu,
 }
 
-/// For screenshots: starts wingspan (excluding `game.exe`, with a window
-/// of `Other App.exe` seen), holds `what` on screen for `hold`, then puts
-/// everything back. `submenu` (`animation` or `excluded`) opens that
-/// submenu of the menu, by clicking its item as a user does.
+/// For screenshots: holds `what` on screen for `hold`; `submenu` opens that submenu by clicking it.
 pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Result<(), String> {
     if let Show::UpdateMenu = what {
         return crate::scenarios_update::hold_update_menu(ctx, hold);
@@ -1306,12 +1179,7 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
             close_menu(&app)?;
         }
         Show::Tooltip => {
-            // Windows 11 puts a new icon in the overflow, behind the
-            // taskbar's ^ button, and then says the icon is where that
-            // button is. Clicked, the overflow shows the icon, but where
-            // Explorer then says it is need not be where the overflow
-            // draws it (seen in the test VM: 45 px too low), so the
-            // tooltip may not show.
+            // Windows 11 puts a new icon in the overflow and may misreport where (45 px off in the VM).
             let window = app.window()?;
             let button = icon_rect(window)?;
             click_at(middle(&button));
@@ -1327,9 +1195,7 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
                 (button.left, button.top, button.right, button.bottom),
                 (rect.left, rect.top, rect.right, rect.bottom)
             );
-            // The tooltip shows when the pointer comes onto the icon and
-            // goes again after a few seconds: the pointer comes onto it
-            // anew every 2 s.
+            // A tooltip shows on hover and fades after a few seconds: the pointer comes back every 2 s.
             println!("e2e: pointer on the icon for {} s", hold.as_secs());
             let holding = Instant::now();
             while holding.elapsed() < hold {

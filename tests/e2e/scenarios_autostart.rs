@@ -1,15 +1,4 @@
-//! The scenarios for start at login (PRD section 6): the first-run
-//! question, the tray's tick, the installed copy and the `Run` value, the
-//! hand-over from a downloaded copy to the installed one, and `--login`.
-//!
-//! Each wingspan gets a private `LOCALAPPDATA` (its installed copy lives
-//! there), but the `Run` value is the user's real one: every scenario here
-//! that may write it removes it again, even when it fails
-//! ([`RunValueCleanup`]); the reset after each scenario fails one that
-//! leaves it.
-//!
-//! The driver answers the first-run question as a user does: it clicks the
-//! message box's `Yes` or `No` button.
+//! Start-at-login scenarios (PRD section 6); the `Run` value is the user's real one, so each removes it again.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,20 +32,13 @@ use crate::windows::*;
 /// Folders that stand for the user's downloads, made so far.
 static DOWNLOADS: AtomicU32 = AtomicU32::new(0);
 
-/// How long the driver watches for a first-run question that must not
-/// come (the question comes right after `ready:`).
+/// How long the driver watches for a question that must not come (it comes right after `ready:`).
 const NO_QUESTION_FOR: Duration = Duration::from_secs(5);
 
-/// How long after its `ready:` line, as the driver sees it, the window that
-/// was open before a `--login` start maximizes itself: well within
-/// wingspan's opening grace, as a program putting back its remembered
-/// state at sign-in.
+/// Well within wingspan's opening grace, as a program restoring its remembered state at sign-in.
 const LOGIN_MAXIMIZE_AFTER: Duration = Duration::from_millis(300);
 
-// ---------------------------------------------------------------- helpers
-
-/// Removes the `Run` value when dropped, so a scenario that turns start at
-/// login on leaves no real per-user state behind, even when it fails.
+/// Removes the `Run` value when dropped, so no real per-user state survives a failing scenario.
 pub struct RunValueCleanup;
 
 impl Drop for RunValueCleanup {
@@ -65,8 +47,7 @@ impl Drop for RunValueCleanup {
     }
 }
 
-/// The installed copy of the wingspan the scenario started last, in its
-/// private `LOCALAPPDATA`.
+/// The installed copy of the scenario's last wingspan, in its private `LOCALAPPDATA`.
 pub fn installed() -> Result<PathBuf, String> {
     app_local()
         .map(|local| autostart::installed_under(&local))
@@ -82,8 +63,7 @@ pub fn wanted(installed: &Path) -> String {
     run_value(&text(installed))
 }
 
-/// Writes the user's `Run` value as another program (or an earlier
-/// wingspan) would have.
+/// Writes the user's `Run` value as another program (or an earlier wingspan) would have.
 pub fn set_run_value(value: &str) -> Result<(), String> {
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
     // SAFETY: `data` is a NUL-terminated UTF-16 string of the size passed.
@@ -101,9 +81,7 @@ pub fn set_run_value(value: &str) -> Result<(), String> {
     .map_err(|e| format!("set-up: write the Run value: {e}"))
 }
 
-/// Waits for the `Run` value to be `want` (`None`: no value). wingspan
-/// copies the exe before it writes the value, which can wait for Windows
-/// to scan the new file: hence the hand-over's generous limit.
+/// wingspan copies the exe before writing the value, which can wait for a scan: hence the generous limit.
 pub fn run_value_is(want: Option<&str>) -> Result<(), String> {
     wait_for(HANDOVER_TIMEOUT, || {
         let now = autostart::registered();
@@ -141,8 +119,7 @@ fn runs_from(pid: u32, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The first-run questions on screen of the processes `pid` says yes to:
-/// dialogs (`#32770`) titled `wingspan`.
+/// First-run questions on screen (dialogs `#32770` titled `wingspan`) of the processes `pid` accepts.
 fn questions(mut pid: impl FnMut(u32) -> bool) -> Vec<HWND> {
     let title = HSTRING::from(QUESTION_TITLE);
     let mut found = Vec::new();
@@ -212,8 +189,7 @@ fn button(dialog: HWND, id: i32) -> Option<HWND> {
     unsafe { GetDlgItem(dialog, id) }.ok()
 }
 
-/// Checks the question: titled `wingspan`, saying [`QUESTION`], with a
-/// `Yes` and a `No` button and nothing else to press.
+/// Titled `wingspan`, saying [`QUESTION`], with only a `Yes` and a `No` button.
 fn question_is_plain(dialog: HWND) -> Result<(), String> {
     let title = window_text(dialog);
     ensure!(title == QUESTION_TITLE, "the question is titled {title:?}");
@@ -236,14 +212,7 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
     Ok(())
 }
 
-/// Answers the question as a user does: clicks its `Yes` (`yes`) or `No`
-/// button, which must be on screen and uncovered; waits for it to close.
-/// The click waits until the question's thread runs its message loop. If
-/// the question is still open [`TIMEOUT`] later, the scenario fails: a
-/// question that needs a second click is a finding. The button is then
-/// clicked once more, only so that the question closes before the next
-/// scenario, and the failure says what the screen looked like and whether
-/// that second click closed it.
+/// Clicks `Yes` or `No` as a user does; a question needing a second click fails the scenario (a finding).
 fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     let (id, name) = if yes {
         (IDYES.0, "Yes")
@@ -323,8 +292,7 @@ fn rect_of(window: HWND) -> Result<RECT, String> {
     Ok(rect)
 }
 
-/// wingspan's own defaults, but start at login `on`: what it writes at
-/// its first run (there is no settings file, so `--animation` has no say).
+/// wingspan's own defaults with start at login `on`: what its first run writes (`--animation` has no say).
 fn at_login(on: bool) -> Settings {
     Settings {
         start_at_login: on,
@@ -332,8 +300,7 @@ fn at_login(on: bool) -> Settings {
     }
 }
 
-/// The driver's settings (see [`defaults`]), but start at login `on`:
-/// what the scenarios that write their own settings file write.
+/// The driver's settings (see [`defaults`]) with start at login `on`, for scenarios writing their own file.
 pub fn written_at_login(on: bool) -> Settings {
     Settings {
         start_at_login: on,
@@ -341,8 +308,7 @@ pub fn written_at_login(on: bool) -> Settings {
     }
 }
 
-/// Checks the tray menu's `Start at login` tick (and the rest against
-/// `settings`).
+/// The tray menu's `Start at login` tick, and the rest against `settings`.
 fn tick_shows(app: &App, settings: &Settings) -> Result<(), String> {
     let menu = open_menu(app)?;
     let shown = shown_menu(menu).and_then(|(_, items)| menu_shows(&items, settings));
@@ -350,14 +316,6 @@ fn tick_shows(app: &App, settings: &Settings) -> Result<(), String> {
     shown.map(|_| ())
 }
 
-// --------------------------------------------------------------- scenarios
-
-/// No settings file (the first run): once wingspan is ready, one plain
-/// question shows, titled `wingspan`, `Start wingspan when you sign in?`
-/// with `You can change this later from the tray icon.` under it, and
-/// only `Yes` and `No`. `No` (clicked): the settings file now exists with
-/// `start_at_login = false`, no `Run` value; started again, wingspan asks
-/// nothing.
 pub fn first_run_asks_once(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -387,10 +345,6 @@ pub fn first_run_asks_once(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Yes` to the first-run question: the `Run` value is `run_value` of the
-/// installed copy, which exists and has the exe's exact bytes; the
-/// settings file says `start_at_login = true`; and wingspan hands over:
-/// the wingspan running now is the installed copy (no question from it).
 pub fn first_run_yes_enables(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -420,11 +374,7 @@ pub fn first_run_yes_enables(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Yes` to the first-run question while a window has its own desktop (the
-/// user went back home to answer): wingspan quits first, sending the window
-/// home maximized (rule 8), and only then starts the installed copy, which
-/// is then the one wingspan running (see `App::follow_handover`). The new
-/// copy leaves the window alone: it was maximized before it started.
+/// wingspan quits first (rule 8), then starts the installed copy, which leaves the pre-existing window alone.
 pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -461,10 +411,7 @@ pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `No` to the first-run question is remembered: started again, no
-/// question, the tick is off and there is no `Run` value; and that holds
-/// after the settings file is edited by hand to leave `start_at_login`
-/// out (any settings file means the first run is over).
+/// Any settings file means the first run is over, even one without `start_at_login`.
 pub fn first_run_no_is_remembered(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -493,10 +440,6 @@ pub fn first_run_no_is_remembered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// While the first-run question is open, wingspan works: a window
-/// maximized in front (the question is then no longer the foreground
-/// window) gets its own desktop, and restored it comes home. The
-/// question is still open; answered then, the file is written.
 pub fn first_run_does_not_block_core(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -525,9 +468,6 @@ pub fn first_run_does_not_block_core(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A quit (`WM_CLOSE`) while the first-run question is open: wingspan is
-/// gone within [`QUIT_WITHIN`], the question with it, and no settings file
-/// is written (the question comes again at the next start).
 pub fn first_run_quit_while_asking(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let app = App::start_with(&ctx.app, None);
@@ -560,11 +500,6 @@ pub fn first_run_quit_while_asking(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Start at login` from the menu: on, the installed copy is made (the
-/// exe's bytes), the `Run` value starts it, the file and the tick say on,
-/// and the same wingspan runs on (the menu hands nothing over). Off: the
-/// value is gone, so is the installed copy (wingspan does not run from
-/// it), and the file and the tick say off.
 pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let mut app = App::start(&ctx.app);
@@ -599,14 +534,7 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A hand edit of `start_at_login` that a change from the menu takes
-/// before the reload does (the command comes right after the edit, well
-/// within the reload's settle of two to four seconds): the `Run` value
-/// follows the edit all the same, and the menu's change is kept. The edit
-/// says on: after the settle the value starts the installed copy, which is
-/// made (the exe's bytes). It says off: the value is gone, and so is the
-/// installed copy (wingspan does not run from it). The same wingspan runs
-/// throughout (no hand-over).
+/// The menu's command comes right after the edit, well within the reload's two-to-four-second settle.
 pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let mut app = App::start(&ctx.app);
@@ -621,8 +549,7 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
     let mut notes = Vec::new();
     for on in [true, false] {
         let word = if on { "on" } else { "off" };
-        // The edit leaves `check_for_updates` as the menu left it; the
-        // menu's command then turns it the other way.
+        // The edit leaves `check_for_updates` as the menu left it; the menu's command then turns it the other way.
         let edited = with(|x| {
             x.start_at_login = on;
             x.check_for_updates = on;
@@ -639,8 +566,7 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
         })
         .map_err(|e| format!("{word}: {e}"))?;
         let handled = wrote.elapsed();
-        // The reload reads a changed file at its second look that finds it
-        // unchanged: never sooner than RELOAD_EVERY after the edit.
+        // The reload reads a changed file at its second unchanged look: never sooner than RELOAD_EVERY after it.
         ensure!(
             handled < RELOAD_EVERY,
             "{word}: set-up: the menu's change was seen {} ms after the edit, so the reload may have taken the edit first",
@@ -664,8 +590,7 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
                 "{word}: the installed copy is still there"
             );
         }
-        // The line the change made for the file writes last, just before
-        // its thread is done (so the next round's change is not refused).
+        // The change's thread writes this line last, just before it is done (so the next change is not refused).
         let followed = wait_for(TIMEOUT, || {
             lines_starting(&format!("start at login: the settings file says {word}"))
                 .pop()
@@ -685,11 +610,6 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
-/// Start at login turned on from a copy in a folder the user later cleans
-/// (a download): the `Run` value starts the installed copy, which is still
-/// there with the same bytes once that folder is gone; and the value's
-/// command, run as Windows runs it at sign-in, starts that copy (with
-/// `--login`, no hand-over).
 pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -705,8 +625,7 @@ pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     command(&app, CMD_START_AT_LOGIN)?;
     run_value_is(Some(&wanted(&installed)))?;
     app.quit();
-    // Windows may hold an exe for a moment after its process ended (seen
-    // in the test VM: access denied right after the quit).
+    // Windows may hold an exe a moment after its process ended (access denied right after the quit, in the VM).
     wait_for(TIMEOUT, || {
         fs::remove_dir_all(&downloads).map_err(|e| format!("clean the downloads: {e}"))
     })?;
@@ -738,11 +657,6 @@ pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// At the start the registry is made to match the settings file, with one
-/// log line. The file says on and there is no `Run` value: it is written
-/// (the installed copy made), and the copy started from elsewhere hands
-/// over to it. The file says off and a `Run` value is there: it is
-/// removed (and the installed copy, which does not run).
 pub fn registry_follows_file_at_start(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -784,9 +698,6 @@ pub fn registry_follows_file_at_start(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login on and the installed copy running: the user runs the
-/// downloaded copy again. It exits 0 within 2 s and changes nothing: the
-/// installed copy runs on, its log is as it was, and it is the same file.
 pub fn second_copy_still_exits_quietly(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -833,10 +744,6 @@ pub fn second_copy_still_exits_quietly(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login on, but the installed copy is not wingspan (a stub file
-/// with no version): the copy the user started copies itself over it,
-/// starts it and exits; the installed copy, now the exe's exact bytes, is
-/// what runs.
 pub fn handover_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -864,13 +771,7 @@ pub fn handover_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Started with `--login` (as the `Run` value starts it): a window that
-/// was open before wingspan started, in front, maximizes itself
-/// [`LOGIN_MAXIMIZE_AFTER`] after the `ready:` line, as a program putting
-/// back its remembered state at sign-in. It is still opening for
-/// wingspan, so it is left alone (`opened maximized`); maximized by hand
-/// later, it enters as usual. (Without `--login` the same window enters at
-/// once: `existing_window_can_be_entered_at_once`.)
+/// Still opening for wingspan, so left alone; without `--login` it enters at once (another scenario checks).
 pub fn login_start_leaves_opening_windows_alone(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e at login");
@@ -903,15 +804,12 @@ pub fn login_start_leaves_opening_windows_alone(ctx: &Ctx) -> Result<(), String>
     finish(&s)
 }
 
-// ------------------------------------------------------------------ attach
-
 /// What `--attach` does with the wingspan that runs already.
 #[derive(Debug, Clone, Copy)]
 pub enum Attach {
     /// A test window maximized enters; restored, it comes home.
     Maximize,
-    /// The first-run question is answered yes; then the installed copy
-    /// runs.
+    /// The first-run question is answered yes; then the installed copy runs.
     AnswerYes,
     /// `Start at login` is picked in the menu.
     StartAtLogin,
@@ -923,8 +821,7 @@ fn running() -> Result<(HWND, u32), String> {
     Ok((window, window_pid(window)))
 }
 
-/// `--attach`: works with the wingspan that runs (started at sign-in, say)
-/// and the user's real folders, and resets nothing.
+/// Uses the running wingspan (started at sign-in, say) and the user's real folders; resets nothing.
 pub fn attach(action: Attach) -> Result<(), String> {
     real_folders();
     match action {

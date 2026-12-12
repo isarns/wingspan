@@ -1,31 +1,4 @@
-//! The scenarios for the update checks, the verified download, and the
-//! install with its hand-over and roll-back (PRD section 7), against a
-//! release server inside the driver.
-//!
-//! They run the test build from the fixtures folder (`--fixtures <dir>`,
-//! made by `tests/update-fixtures.sh`), not `--app`: a build with the cargo
-//! feature `update-test-key`, version [`APP_VERSION`], that trusts only the
-//! fixtures' throw-away key, checks 2 s after it is ready (a release build
-//! waits 30 s), and takes its update source from `WINGSPAN_UPDATE_URL`,
-//! which the driver points at its own [`Server`] on `127.0.0.1`. Each
-//! start runs a copy of it in a folder of its own ([`AppFolder`]): an
-//! update replaces the exe it runs from. The server answers as GitHub
-//! does:
-//!
-//! - `/releases/latest`: 302 to `/releases/tag/v<tag>`, 302 to `/releases`
-//!   (no release yet), or 404 (what an anonymous request to a private
-//!   repository gets), as the scenario says;
-//! - `/releases/download/v<X>/<file>`: 302 to `/cdn/<file>` (GitHub sends
-//!   downloads on to another host);
-//! - `/cdn/wingspan.exe.minisig` and `/cdn/wingspan.exe`: the files, or a
-//!   broken download as the scenario says (see [`Served`]).
-//!
-//! Every request is recorded, so a scenario checks what wingspan asked for
-//! and that it asked for nothing more. Outcomes are read from wingspan's
-//! log (the new version an update starts goes on with the same log): the
-//! checks', downloads' and installs' `update:` lines and the
-//! notifications' `tray: notify "…"` lines; the menu is read back from its
-//! window.
+//! Update scenarios (PRD section 7) against a release server in the driver; they run the `--fixtures` test build.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -66,44 +39,32 @@ const OLDER: &str = "0.0.0";
 /// The version of `newest.exe` in the fixtures (the second of two updates).
 const NEWEST: &str = "10.0.0";
 
-/// The version of `rc.exe` in the fixtures: a release candidate, newer
-/// than [`APP_VERSION`].
+/// The version of `rc.exe` in the fixtures: a release candidate, newer than [`APP_VERSION`].
 const RC: &str = "0.1.0-rc.1";
 
-/// The exit code of `broken.exe` in the fixtures, which ends at once when
-/// it is started with `--handover` (see `tests/fixtures/broken-updates`).
+/// `broken.exe`'s exit code: it ends at once when started with `--handover` (see `tests/fixtures/broken-updates`).
 const BROKEN_EXIT: i32 = 3;
 
-/// The exit code of `crashes.exe` in the fixtures, which says it runs and
-/// then ends before it is ready (see `tests/fixtures/broken-updates`).
+/// `crashes.exe`'s exit code: it says it runs, then ends before it is ready.
 const CRASH_EXIT: i32 = 4;
 
-/// How long the copy an update started has, once it runs, to have
-/// deleted the version before it (`wingspan.old.exe`).
+/// How long the copy an update started has, once it runs, to delete `wingspan.old.exe`.
 const OLD_GONE_WITHIN: Duration = Duration::from_secs(10);
 
-/// How long an update may take to say it failed: the download, the swap,
-/// and the new version starting and ending (the first start of a new exe
-/// under emulation, which Windows scans first, is slow).
+/// A new exe's first start under emulation, which Windows scans first, is slow.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long `declining_changes_nothing` watches a notification nobody
-/// acts on.
+/// How long `declining_changes_nothing` watches a notification nobody acts on.
 const DECLINED_FOR: Duration = Duration::from_secs(5);
 
-/// How long a check or a download may take to show its outcome in the
-/// log: the first check comes 2 s after `ready:`, and the emulated exe's
-/// first HTTP request is slow.
+/// The first check comes 2 s after `ready:`, and the emulated exe's first HTTP request is slow.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// For `auto_check_respects_setting`: how long after `ready:` no request
-/// may reach the server (a test build's first check is due 2 s after it).
+/// No request may reach the server this long after `ready:` (a test build's first check is due after 2 s).
 const QUIET_AFTER_READY: Duration = Duration::from_secs(10);
 
 /// How many bytes the server sends at most for an endless download.
 const ENDLESS: u64 = 64 * 1024 * 1024;
-
-// ---------------------------------------------------------------- fixtures
 
 /// The fixtures folder (`--fixtures`).
 struct Fixtures {
@@ -138,8 +99,7 @@ impl Fixtures {
         Arc::new(fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())))
     }
 
-    /// A plan that names `latest` as the latest release and serves
-    /// `newer.exe` with its good signature, whole.
+    /// Names `latest` as the latest release and serves `newer.exe` with its good signature, whole.
     fn plan(&self, latest: Latest) -> Plan {
         Plan {
             latest,
@@ -167,10 +127,7 @@ fn listing(dir: &Path) -> Vec<(String, u64)> {
 /// App folders made so far, for their names.
 static APP_FOLDERS: AtomicU32 = AtomicU32::new(0);
 
-/// A folder of its own for the app under test (as the user's downloads,
-/// or wherever the user keeps wingspan), with a copy of the fixtures'
-/// `wingspan.exe` in it: an update replaces the exe it runs from, and the
-/// fixtures stay as they are.
+/// A copy of the fixtures' `wingspan.exe` in its own folder: an update replaces the exe it runs from.
 struct AppFolder {
     dir: PathBuf,
 }
@@ -191,8 +148,7 @@ impl AppFolder {
         folder
     }
 
-    /// The Mark-of-the-Web of the exe (its `Zone.Identifier` stream, as a
-    /// browser writes for a download).
+    /// The exe's Mark-of-the-Web (its `Zone.Identifier` stream, as a browser writes for a download).
     fn mark(&self) -> PathBuf {
         let mut path = self.exe().into_os_string();
         path.push(":Zone.Identifier");
@@ -213,8 +169,6 @@ impl AppFolder {
     }
 }
 
-// ------------------------------------------------------------------ server
-
 /// What `/releases/latest` answers.
 #[derive(Clone)]
 enum Latest {
@@ -233,21 +187,17 @@ enum Served {
     Whole,
     /// With one byte in its middle changed.
     OneByteChanged,
-    /// Its `Content-Length` says all of it, but the connection closes after
-    /// half.
+    /// Its `Content-Length` says all of it, but the connection closes after half.
     CutOff,
-    /// No `Content-Length`; zeros until the client stops reading (or
-    /// [`ENDLESS`] bytes).
+    /// No `Content-Length`; zeros until the client stops reading (or [`ENDLESS`] bytes).
     Endless,
     /// A `Content-Length` of [`ENDLESS`], then zeros as for `Endless`.
     DeclaredHuge,
-    /// The download redirects to `localhost` (the same server under
-    /// another host name).
+    /// Redirects to `localhost` (the same server under another host name).
     ElsewhereRedirect,
     /// The download redirects three times (on the same host).
     LongRedirects,
-    /// Its `Content-Length` says all of it; half comes at once, the rest
-    /// only [`STALL`] later.
+    /// Its `Content-Length` says all of it; half comes at once, the rest [`STALL`] later.
     Stalled,
 }
 
@@ -279,8 +229,7 @@ struct Shared {
     hits: Vec<Hit>,
 }
 
-/// A release server on `127.0.0.1`, a thread per connection, every answer
-/// with `Connection: close`. Stopped when dropped.
+/// A release server on `127.0.0.1`, a thread per connection, `Connection: close`; stopped when dropped.
 struct Server {
     port: u16,
     shared: Arc<Mutex<Shared>>,
@@ -404,8 +353,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The request's path and `Host`, read up to the blank line that ends its
-/// head (a `GET` has no body).
+/// The request's path and `Host`, read up to the blank line ending its head (a `GET` has no body).
 fn read_head(stream: &mut TcpStream) -> Option<(String, String)> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1024];
@@ -588,10 +536,7 @@ fn zeros(stream: &mut TcpStream) -> u64 {
     sent
 }
 
-// ----------------------------------------------------------------- helpers
-
-/// The driver's settings (see [`defaults`]), but checking for updates, as
-/// wingspan's own default is.
+/// The driver's settings (see [`defaults`]) but checking for updates, as wingspan's own default is.
 fn checking() -> Settings {
     Settings {
         check_for_updates: true,
@@ -599,9 +544,7 @@ fn checking() -> Settings {
     }
 }
 
-/// Starts a copy of the app under test in a folder of its own, with
-/// `settings` ([`checking`] when `None`) and its update source the server
-/// at `base`, and waits for it to be ready.
+/// A copy in its own folder with `settings` ([`checking`] if `None`) and the server at `base`; waits for ready.
 fn start_app(fx: &Fixtures, base: &str, settings: Option<&Settings>) -> (App, AppFolder) {
     start_app_after(fx, base, settings, |_| {})
 }
@@ -639,8 +582,7 @@ fn outcome(n: usize) -> Result<String, String> {
     })
 }
 
-/// Waits for the `n`-th (from 1) outcome of a download in the log
-/// (`update: verified v…` or `update: refused v… (…)`); returns it.
+/// The `n`-th (from 1) download outcome (`update: verified v…` or `update: refused v… (…)`).
 fn verdict(n: usize) -> Result<String, String> {
     wait_for(UPDATE_TIMEOUT, || {
         log_lines()
@@ -687,9 +629,7 @@ fn notifications_are(want: &[String]) -> Result<(), String> {
     })
 }
 
-/// The tray menu's item texts, read from the open menu (which is closed
-/// again). (A notification left on screen cannot keep the driver from
-/// opening it: see `open_menu`.)
+/// The tray menu's item texts, read from the open menu (closed again).
 fn menu_texts(app: &App) -> Result<Vec<String>, String> {
     let menu = open_menu(app)?;
     let shown = shown_menu(menu).map(|(_, items)| items);
@@ -697,8 +637,7 @@ fn menu_texts(app: &App) -> Result<Vec<String>, String> {
     Ok(shown?.into_iter().map(|item| item.text).collect())
 }
 
-/// The tray menu's `Update to v…` item, as it shows: its text, and whether
-/// it is greyed out (`None`: the menu has none).
+/// The `Update to v…` item: its text and whether it is greyed out (`None`: no such item).
 fn update_item(app: &App) -> Result<Option<(String, bool)>, String> {
     let menu = open_menu(app)?;
     let shown = shown_menu(menu).map(|(_, items)| items);
@@ -709,8 +648,7 @@ fn update_item(app: &App) -> Result<Option<(String, bool)>, String> {
         .map(|item| (item.text, item.grayed)))
 }
 
-/// The menu, as PRD section 6 orders it, with `Update to v<offered>…` when
-/// a version is offered.
+/// The menu in PRD section 6's order, with `Update to v<offered>…` when a version is offered.
 fn want_menu(offered: Option<&str>) -> Vec<String> {
     let label = format!("wingspan v{APP_VERSION} (test build)");
     let mut want: Vec<String> = [
@@ -733,8 +671,7 @@ fn want_menu(offered: Option<&str>) -> Vec<String> {
     want
 }
 
-/// The paths of a download of `version`: the signature, then the exe, each
-/// through one redirect.
+/// The signature, then the exe, each through one redirect.
 fn download_paths(version: &str) -> Vec<String> {
     [
         format!("/releases/download/v{version}/wingspan.exe.minisig"),
@@ -745,10 +682,7 @@ fn download_paths(version: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// The app under test, started against a server naming [`NEWER`] as the
-/// latest release, with its automatic check offering it. Keep `server`
-/// bound (`server: _server` at least): a field left to `..` is dropped at
-/// once, and the server with it, so a download then cannot connect.
+/// Keep `server` bound (`server: _server` at least): left to `..` it drops at once and downloads cannot connect.
 struct Offered {
     fx: Fixtures,
     server: Server,
@@ -762,8 +696,7 @@ fn offered_newer(ctx: &Ctx, change: impl FnOnce(&Fixtures, &mut Plan)) -> Result
     offered_newer_after(ctx, change, |_| {})
 }
 
-/// [`offered_newer`], with `prepare` done to the app's folder before the
-/// start.
+/// [`offered_newer`], with `prepare` done to the app's folder before the start.
 fn offered_newer_after(
     ctx: &Ctx,
     change: impl FnOnce(&Fixtures, &mut Plan),
@@ -800,12 +733,7 @@ fn updated(version: &str) -> String {
     notified(&format!("wingspan was updated to v{version}"))
 }
 
-/// Picks `Update to v9.9.9…` and waits for the `n`-th download outcome;
-/// checks it is the refusal `code` with its sentence, said in a new
-/// notification (`Could not download v9.9.9: …` for a download cut off,
-/// `wingspan v9.9.9 was refused. …` for the rest), that the same wingspan
-/// runs on, and that nothing in its folder was touched. Returns the paths
-/// asked for since the pick.
+/// Picks the update and checks the `n`-th outcome is refusal `code`, told the user; returns the paths since.
 fn refused(
     app: &mut App,
     server: &Server,
@@ -854,11 +782,7 @@ fn line_starting(start: &str, timeout: Duration) -> Result<String, String> {
     })
 }
 
-/// Picks `Update to v<version>…` and follows the hand-over: the wingspan
-/// that ran ends once the new version said it is ready, the new version
-/// runs from `exe` (see `App::follow`), said `wingspan <version> started`,
-/// and its folder holds no `wingspan.old.exe` within [`OLD_GONE_WITHIN`].
-/// Returns the new version's process id.
+/// Follows the hand-over to the new version at `exe`; `wingspan.old.exe` goes within [`OLD_GONE_WITHIN`].
 fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     let before = count(&format!("wingspan {version} started"));
     command(app, CMD_UPDATE)?;
@@ -888,8 +812,7 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
         patient(OLD_GONE_WITHIN),
         log_tail(8)
     );
-    // How long the old copy took to end once the new version was ready:
-    // the new version deletes the file as soon as that process is gone.
+    // How long the old copy took to end once the new one was ready: the file goes as soon as that process does.
     let deleted = lines_starting_with(&format!("update: deleted {}", names.old))
         .pop()
         .unwrap_or_default();
@@ -901,13 +824,6 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     Ok(pid)
 }
 
-// --------------------------------------------------------------- scenarios
-
-/// A newer release: the automatic check (2 s after `ready:` in a test
-/// build) finds it, notifies once, and the menu offers `Update to v9.9.9…`
-/// between `Check for updates now` and `Open log`. Nothing is downloaded:
-/// the only request is for the latest release. The test build says it is
-/// one (first log line, the menu's label).
 pub fn check_finds_newer(ctx: &Ctx) -> Result<(), String> {
     let Offered { server, app, s, .. } = offered_newer(ctx, |_, _| {})?;
     let lines = log_lines();
@@ -945,9 +861,6 @@ pub fn check_finds_newer(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The latest release is the running version: the automatic check says
-/// nothing (no notification); `Check for updates now` says it is up to
-/// date; so it does when the latest is older. No `Update to` item.
 pub fn check_up_to_date(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::Tag(APP_VERSION)));
@@ -990,10 +903,6 @@ pub fn check_up_to_date(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// No release to see: a redirect to `/releases` (none yet), then 404 (an
-/// anonymous request to a private repository): the automatic check says
-/// nothing; `Check for updates now` says no releases were found, both
-/// times.
 pub fn check_no_releases(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::NoReleases));
@@ -1030,10 +939,6 @@ pub fn check_no_releases(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The update source does not answer (nothing listens): the automatic
-/// check is logged and says nothing; the core is unaffected (a maximize
-/// enters, a restore comes home); and the next check still happens: once
-/// the server is up, `Check for updates now` finds the newer release.
 pub fn offline_check_is_quiet(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let port = free_port();
@@ -1076,10 +981,7 @@ pub fn offline_check_is_quiet(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `check_for_updates = false` in the settings file before the start: no
-/// request reaches the server within 10 s of `ready:` (the timer did
-/// fire: the log says the check was skipped). `Check for updates now`
-/// still checks, and the server does get that request.
+/// The log shows the timer did fire (the check was skipped), so the silence is the setting's doing.
 pub fn auto_check_respects_setting(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::Tag(NEWER)));
@@ -1124,9 +1026,6 @@ pub fn auto_check_respects_setting(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The latest release is a pre-release (`v9.9.9-rc.1`): not offered, no
-/// notification, no `Update to` item, and the update command does
-/// nothing (no download).
 pub fn prerelease_is_not_offered(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let server = Server::start(fx.plan(Latest::Tag("9.9.9-rc.1")));
@@ -1152,9 +1051,6 @@ pub fn prerelease_is_not_offered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A download whose bytes do not match the signature (one byte of the exe
-/// changed) is refused, and so is one signed with a key wingspan does not
-/// trust; each is said in a notification, and wingspan runs on.
 pub fn bad_signature_is_refused(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1194,8 +1090,6 @@ pub fn bad_signature_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A genuine signature with the right key, but for another file (its
-/// signed comment names `other.exe`): refused.
 pub fn wrong_file_is_refused(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -1218,8 +1112,6 @@ pub fn wrong_file_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A genuine, correctly signed older release (v0.0.0) served as v9.9.9:
-/// a downgrade, refused.
 pub fn downgrade_is_refused(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -1243,8 +1135,6 @@ pub fn downgrade_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The exe's download is cut off after half (its `Content-Length` says
-/// all of it): refused as cut off.
 pub fn truncated_download_is_refused(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1274,9 +1164,6 @@ pub fn truncated_download_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// An exe larger than 20 MiB: refused at once when its `Content-Length`
-/// says so, and, with none, once 20 MiB have come (the server never gets
-/// to send all it would). The refusal names that cap.
 pub fn oversized_download_is_refused(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -1320,10 +1207,6 @@ pub fn oversized_download_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The exe's download is sent on to another host (`localhost`, the same
-/// server under another name): refused before it is followed, and the
-/// user is told the host only, never the address. Then a chain of three
-/// redirects on the same host: refused at the third.
 pub fn redirect_to_other_host_is_refused(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -1368,19 +1251,7 @@ pub fn redirect_to_other_host_is_refused(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-// ------------------------------------------------------- install, roll back
-
-/// `Update to v9.9.9…`: `Updating to v9.9.9…` is said at once; the
-/// signature, then the exe, each through one redirect, are downloaded and
-/// verified; the exe is swapped, and the new version runs: the process
-/// running is 9.9.9 (its log's `started` line says so), from the same
-/// path, with the exe's bytes (`newer.exe`'s), and the version before
-/// (`wingspan.old.exe`) is gone within [`OLD_GONE_WITHIN`]. The settings
-/// file is as it was, the new version's tray icon is there and says it
-/// was updated, and a maximize enters. The exe the user started carried a
-/// Mark-of-the-Web (as a download does); the installed one carries none
-/// (wingspan writes its bytes itself), so Windows asks nothing when it
-/// starts.
+/// The installed exe carries no Mark-of-the-Web (wingspan writes its bytes), so Windows asks nothing at start.
 pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1444,10 +1315,6 @@ pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login on, so wingspan runs from the installed copy (handed
-/// over to from the copy the user started): the update replaces the
-/// installed copy in place, and the `Run` value, unchanged, still starts
-/// it: the new version.
 pub fn update_keeps_start_at_login(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let fx = Fixtures::of(ctx)?;
@@ -1483,11 +1350,7 @@ pub fn update_keeps_start_at_login(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login on, with the fixture `on_disk` as the installed copy;
-/// the user starts the fixture `started` from a folder of its own, and it
-/// hands over to the installed copy (see `App::follow_handover`). Returns
-/// the wingspan that runs then, the installed copy's path and the log's
-/// `hand-over:` lines.
+/// Start at login on with fixture `on_disk` installed; `started`, run from its own folder, hands over to it.
 fn hand_over_between(
     fx: &Fixtures,
     on_disk: &str,
@@ -1506,11 +1369,6 @@ fn hand_over_between(
     Ok((app, place, handed))
 }
 
-/// Start at login on, and the installed copy is a release candidate,
-/// v0.1.0-rc.1 (`rc.exe`), newer than the copy the user starts, v0.0.1:
-/// that copy keeps the installed one (an installed copy is never replaced
-/// by an older one), says so, and hands over to it. The installed copy,
-/// with its own bytes, is what runs, and it says it is v0.1.0-rc.1.
 pub fn handover_keeps_newer_installed_rc(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let fx = Fixtures::of(ctx)?;
@@ -1531,11 +1389,6 @@ pub fn handover_keeps_newer_installed_rc(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Start at login on, and the installed copy is v0.0.1 (`wingspan.exe`);
-/// the user starts a release candidate, v0.1.0-rc.1 (`rc.exe`), which is
-/// newer: it copies itself over the installed copy, says why, and hands
-/// over to it. The installed copy, now `rc.exe`'s exact bytes, is what
-/// runs, and v0.0.1 never started.
 pub fn handover_rc_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let fx = Fixtures::of(ctx)?;
@@ -1561,10 +1414,6 @@ pub fn handover_rc_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
-/// A newer version is offered and the notification is not acted on:
-/// nothing is downloaded (the only request is for the latest release) and
-/// the exe is as it was; a check asked for later offers it again, and
-/// still nothing is downloaded, up to the quit.
 pub fn declining_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -1612,13 +1461,6 @@ pub fn declining_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The "newer" exe is signed as it should be but cannot start: it ends at
-/// once when it is started with `--handover` (`broken.exe`, see
-/// `tests/fixtures/broken-updates`). The update says it failed and that
-/// v0.0.1 still runs; the same wingspan runs on, from an exe with its own
-/// bytes again, nothing else is left in its folder, and its work never
-/// stopped: a window that had its own desktop before the click still has
-/// it, and restored it comes home.
 pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1676,9 +1518,7 @@ pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The current user may not write to a folder (a deny entry for the
-/// folder's "add a file", which a folder like Program Files gives a user
-/// in effect); removed again when dropped.
+/// A deny entry for the folder's "add a file" (as Program Files gives a user in effect); removed when dropped.
 struct WriteDenied {
     dir: PathBuf,
     who: String,
@@ -1725,9 +1565,6 @@ impl Drop for WriteDenied {
     }
 }
 
-/// The folder wingspan runs from cannot be written to: the update says it
-/// failed because of that, and nothing changes (the same wingspan runs,
-/// its folder holds what it held). Nothing is retried elevated.
 pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         mut app,
@@ -1768,11 +1605,6 @@ pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window has its own desktop when the update is picked: before the
-/// wingspan that ran ends, it sends it home (rule 8, said in its log), so
-/// it is home, still maximized, with no desktop left over; the new version
-/// leaves it alone (it was maximized before it started), and restored and
-/// maximized again, it enters with the new version.
 pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         mut app,
@@ -1807,14 +1639,6 @@ pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
-/// Power was lost between the update's two renames: in the installed
-/// copy's folder (start at login on) there is no `wingspan.exe`, only the
-/// version before as `wingspan.old.exe` and the new one, written, as
-/// `wingspan.exe.update`. Started, `wingspan.old.exe` puts itself back as
-/// `wingspan.exe` (said in its log), deletes the new file, and runs
-/// without a hand-over (it runs from the installed copy's place now); the
-/// `Run` value is as it was. Started again from there, it starts as any
-/// other time.
 pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let fx = Fixtures::of(ctx)?;
@@ -1848,8 +1672,7 @@ pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
         lines_starting_with("hand-over")
     );
     run_value_is(Some(&value))?;
-    // Windows keeps naming the process after the file it was started from
-    // (`wingspan.old.exe`): no process named `wingspan.exe` runs.
+    // Windows keeps naming the process after the file it started from (`wingspan.old.exe`).
     let others = running_wingspans()?;
     ensure!(
         app.is_running() && others.is_empty(),
@@ -1873,10 +1696,6 @@ pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Two updates in a row: to v9.9.9, then, once the new version's own check
-/// (asked for) finds v10.0.0, from it to v10.0.0; each time the version
-/// before is gone, and the last one runs from the same path with
-/// `newest.exe`'s bytes.
 pub fn second_update_after_first(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -1906,8 +1725,7 @@ pub fn second_update_after_first(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `SetErrorMode`'s "no message box for a critical error": a program that
-/// cannot load a DLL then just ends, with no box waiting for a click.
+/// `SetErrorMode`'s "no box for a critical error": a program that cannot load a DLL just ends.
 const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 
 #[link(name = "kernel32")]
@@ -1919,16 +1737,7 @@ unsafe extern "system" {
 /// The planted `winhttp.dll` of `planted_dll_is_ignored`.
 const PLANTED_DLL: &str = "not a DLL: a planted winhttp.dll that wingspan must never load\n";
 
-/// A file named `winhttp.dll` that is no DLL lies next to the exe (as one
-/// planted in a downloads folder would): wingspan loads the DLLs it
-/// imports from System32 only, so it starts as ever, and its checks, which
-/// go through WinHTTP, work.
-///
-/// So that this can fail: `winhttp.dll` must not be one of Windows' known
-/// DLLs (those are never looked for next to an exe), and the control, the
-/// same build linked without that search order (`nodllflag.exe`), next to
-/// the same planted file, must not start at all (the loader takes the
-/// planted file and gives up before wingspan's first line).
+/// Fails only if `winhttp.dll` is no KnownDLL and the control (`nodllflag.exe`) does not start beside the plant.
 pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
     let fx = Fixtures::of(ctx)?;
     let known = Command::new("reg")
@@ -1991,8 +1800,7 @@ pub fn planted_dll_is_ignored(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Posts `WM_CLOSE` to `app`'s window, as the tray's `Quit` does, without
-/// waiting for anything.
+/// `WM_CLOSE` as the tray's `Quit` does, without waiting.
 fn ask_to_quit(app: &App) -> Result<(), String> {
     let window = app.window()?;
     // SAFETY: posting to wingspan's window; no pointers.
@@ -2000,13 +1808,6 @@ fn ask_to_quit(app: &App) -> Result<(), String> {
         .map_err(|e| format!("post WM_CLOSE: {e}"))
 }
 
-/// A quit once the swap has begun waits for it (it is put off, said in the
-/// log and a notification), so it never cuts the swap or its roll-back
-/// short: the new version (`slow-broken.exe`) ends 5 s after it was
-/// started, never saying it runs, and the quit comes in between. The
-/// version before goes back in its place, and only then wingspan quits:
-/// its exe is its own again, nothing else is in its folder, and no wingspan
-/// runs.
 pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
     let put_off = "quit: put off until the update under way is done";
     let Offered {
@@ -2022,8 +1823,7 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
     })?;
     let pid = app.pid();
     command(&app, CMD_UPDATE)?;
-    // The new version runs, and nothing has said it runs yet: the swap is
-    // under way, and stays so for about 5 s.
+    // The new version runs and has not said so yet: the swap is under way for about 5 s.
     line_starting("update: started ", INSTALL_TIMEOUT)?;
     ask_to_quit(&app)?;
     logs(put_off)?;
@@ -2061,13 +1861,7 @@ pub fn quit_during_update_waits_for_it(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Start at login` picked while an update's swap is under way (the new
-/// version, `slow-broken.exe`, ends 5 s after it was started, never saying
-/// it runs): the exe in the app's folder is the new version then, which has
-/// not proven itself, so the pick is refused, said in the log, and nothing
-/// is copied or registered. Once the version before is back and runs on,
-/// the same pick turns start at login on, with the version before's exe as
-/// the installed copy.
+/// Mid-swap the app's exe is the unproven new version, so start at login refuses until the old one is back.
 pub fn start_at_login_waits_for_the_swap(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let Offered {
@@ -2114,8 +1908,7 @@ pub fn start_at_login_waits_for_the_swap(ctx: &Ctx) -> Result<(), String> {
         })
     };
     command(&app, CMD_UPDATE)?;
-    // The new version runs, and nothing has said it runs yet: the swap is
-    // under way, and stays so for about 5 s.
+    // The new version runs and has not said so yet: the swap is under way for about 5 s.
     line_starting("update: started ", INSTALL_TIMEOUT)?;
     command(&app, CMD_START_AT_LOGIN)?;
     let during = change(0)?;
@@ -2150,12 +1943,6 @@ pub fn start_at_login_waits_for_the_swap(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A quit while the exe is still downloading (the server holds back its
-/// second half) goes ahead at once: only memory holds the update, so
-/// nothing waits for it. wingspan is gone within the usual quit time, the
-/// download was still under way, its exe and folder are as they were, and
-/// its log has neither a put-off quit nor a swap. Before the quit, while
-/// the update runs, the menu's `Update to v9.9.9…` is greyed out.
 pub fn quit_during_download_quits_at_once(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         server,
@@ -2208,17 +1995,6 @@ pub fn quit_during_download_quits_at_once(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The "newer" exe is signed as it should be, says it runs, and then
-/// crashes in its own start, before it is ready (`crashes.exe`, see
-/// `tests/fixtures/broken-updates`). The wingspan that ran has already sent
-/// its tracked window home (rule 8) and let go of the mutex; it puts the
-/// version before back under its name, starts it again and ends. So the
-/// version before runs again, from the same path, with its own bytes, no
-/// `wingspan.old.exe` (nor anything else) is left in its folder, the window
-/// is home and still maximized, the user is told by the version that runs
-/// again, and that version works (a maximize enters). It offers v9.9.9
-/// again at once (`Update to v9.9.9…`, not greyed out), though its own
-/// check fails (the server's latest release no longer has a version tag).
 pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
@@ -2230,8 +2006,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         plan.exe = fx.read("crashes.exe");
         plan.sig = fx.read("crashes.exe.minisig");
     })?;
-    // The download does not ask for the latest release: only the check of
-    // the version that runs again does.
+    // The download does not ask for the latest release; only the restarted version's check does.
     server.set(|plan| plan.latest = Latest::Tag("nightly"));
     let w = TestWindow::open("e2e update crashed");
     maximize_by_api(&w);
@@ -2302,9 +2077,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// For a screenshot (`--hold-update-menu <secs>`): the test build offered
-/// v9.9.9 (as `check_finds_newer` sets it up), its tray menu open with
-/// `Update to v9.9.9…` for `hold`; then everything is put back.
+/// For a screenshot (`--hold-update-menu <secs>`): the update menu open for `hold`, then all put back.
 pub fn hold_update_menu(ctx: &Ctx, hold: Duration) -> Result<(), String> {
     let Offered {
         server: _server,
