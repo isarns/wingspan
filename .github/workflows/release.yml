@@ -19,10 +19,11 @@ on:
 
 permissions: {}
 
-# One run per tag.
+# One run per tag at a time. A tag pushed again waits for the run in flight
+# rather than cancelling it halfway through signing or publishing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -76,27 +77,47 @@ jobs:
 
       # Both sides: the release exe must not say it is a test build, and the
       # test build must, or the string looked for is not the one a test build
-      # carries and the first check would pass whatever it was given.
+      # carries and the first check would pass whatever it was given. A file
+      # that is missing, empty or unreadable fails the step: it never counts
+      # as "not a test build".
       - name: Check wingspan.exe is not a test build
         run: |
-          if ! grep -q -a -F "$TEST_BUILD_LINE" "$RUNNER_TEMP/test-build.exe"; then
+          [[ -n "$TEST_BUILD_LINE" ]] || { echo "::error::TEST_BUILD_LINE is empty"; exit 1; }
+          says_test_build() { # 0: it does, 1: it does not; anything else ends the step
+            [[ -s "$1" ]] || { echo "::error::$1 is missing or empty"; exit 1; }
+            local status=0
+            grep -q -a -F "$TEST_BUILD_LINE" "$1" || status=$?
+            (( status <= 1 )) || { echo "::error::could not read $1"; exit 1; }
+            return "$status"
+          }
+          if ! says_test_build "$RUNNER_TEMP/test-build.exe"; then
             echo "::error::a test build does not contain '$TEST_BUILD_LINE': this check no longer tells a test build apart"
             exit 1
           fi
-          if grep -q -a -F "$TEST_BUILD_LINE" dist/wingspan.exe; then
+          if says_test_build dist/wingspan.exe; then
             echo "::error::wingspan.exe is a test build (feature update-test-key); it is not released"
             exit 1
           fi
 
       # The key the sign job signs with must be the one this exe trusts, or
-      # the release could not verify the next one.
+      # the release could not verify the next one. The key line must be a
+      # whole Ed25519 public key (56 base64 characters, as src/update.rs
+      # demands): an empty or short one would be found in any file.
       - name: Check wingspan.exe trusts keys/release.pub
         run: |
           key=$(sed -n 2p keys/release.pub)
-          if ! grep -q -a -F "$key" dist/wingspan.exe; then
-            echo "::error::wingspan.exe does not contain the key in keys/release.pub"
+          if [[ ! "$key" =~ ^[A-Za-z0-9+/]{56}$ ]]; then
+            echo "::error::keys/release.pub has no Ed25519 public key on its second line"
             exit 1
           fi
+          [[ -s dist/wingspan.exe ]] || { echo "::error::dist/wingspan.exe is missing or empty"; exit 1; }
+          status=0
+          grep -q -a -F "$key" dist/wingspan.exe || status=$?
+          case $status in
+            0) ;;
+            1) echo "::error::wingspan.exe does not contain the key in keys/release.pub"; exit 1 ;;
+            *) echo "::error::could not read dist/wingspan.exe"; exit 1 ;;
+          esac
 
       # /DEPENDENTLOADFLAG:0x800 (.cargo/config.toml): the DLLs wingspan
       # imports load from System32 only. LLVM is on the runner image.
