@@ -10,7 +10,7 @@ Maximize a window on Windows 11 and it gets its own virtual desktop, right next 
 ## What it does
 
 - A window you maximize by hand (the button, a double-click on the title bar, `Win+↑`, or a drag to the top of the screen) moves to a new desktop of its own, and you go with it.
-- Restore it and it goes back to the desktop it came from. Close it, or hide it to the tray, and you go back there. Its desktop is removed.
+- Restore it and it goes back to the desktop it came from. Close it, or hide it to the tray, and you go back there if you were on its desktop. Its desktop is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
 - Settings live in the tray menu and in one small text file. Menu changes apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
@@ -151,9 +151,9 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 ## Troubleshooting
 
-- **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did and why.
+- **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did.
 - **The tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach Windows' virtual desktops when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
-- **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check for updates now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan undoes it and the window stays where it is, still maximized.
+- **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check for updates now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan usually undoes it and the window stays where it is, still maximized.
 - **Desktops left over after a crash:** start wingspan again; it removes them.
 - **A window does not get its own desktop:** see [what does not give a window its own desktop](#how-it-behaves). The log names a window that maximized itself while opening (`opened maximized`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). The other cases leave no line.
 
