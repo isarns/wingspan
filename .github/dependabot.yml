@@ -19,6 +19,12 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
+    # windows must stay on the version winvd uses (PRD section 8), so that
+    # both share one HWND and GUID type; a bump on its own breaks the build.
+    # It moves only together with winvd, by hand. This also holds back
+    # security updates for it, which would break the build the same way.
+    ignore:
+      - dependency-name: "windows"
     commit-message:
       prefix: "build"
       include: "scope"
