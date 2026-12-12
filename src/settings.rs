@@ -1,18 +1,4 @@
-//! The settings file (PRD section 6): one small text file,
-//! `%APPDATA%\wingspan\settings.ini`, that the user may edit by hand, that
-//! the tray menu writes, and that wingspan reads again while it runs.
-//!
-//! The format: UTF-8 text, one `key = value` per line. `#` starts a comment
-//! at the start of a line or after a space or tab (so a file name such as
-//! `c#.exe` can still be listed). Blank lines are fine. Keys, and the words
-//! `true`, `false`, `mac`, `slide` and `off`, ignore letter case. An unknown
-//! key, a line that is not `key = value`, or a bad value is skipped with a
-//! warning; a key with a bad value keeps its default.
-//!
-//! Parsing and rendering are pure, as are the tray menu's helpers (the
-//! `Excluded apps` list). Reading, writing and re-reading the file use only
-//! the standard library; the reload's timer and the menu's changes are
-//! Windows glue.
+//! The settings file (PRD section 6); `#` starts a comment only at line start or after blanks (`c#.exe`).
 
 use std::fs;
 use std::io;
@@ -21,28 +7,20 @@ use std::time::{Duration, SystemTime};
 
 use crate::log;
 
-/// What the user chose.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// Rule 1 fires (`enabled = false`: paused).
+    /// Rule 1 fires; `false` is paused.
     pub enabled: bool,
-    /// How wingspan goes to and from a window's own desktop.
     pub animation: Animation,
-    /// Run wingspan when the user signs in.
     pub start_at_login: bool,
-    /// Look for a newer version now and then.
     pub check_for_updates: bool,
-    /// File names of programs whose windows never get their own desktop.
+    /// Exe file names whose windows never get their own desktop.
     pub exclude: Vec<String>,
 }
 
-/// The animation setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Animation {
-    /// The custom-drawn Mac-style animation (`mac`): an enter grows the
-    /// window into its own desktop, a restore's leave hands it over to home
-    /// under a freeze-frame (see `anim`); the switches under it are
-    /// instant.
+    /// Custom-drawn: an enter grows the window, a restore hands over under a freeze-frame; switches are instant.
     Mac,
     /// Windows' own desktop slide (`slide`).
     Slide,
@@ -76,9 +54,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Whether a program with this exe file name (such as `game.exe`) is
-    /// on the exclusion list. Letter case (ASCII) and spaces around the
-    /// names do not matter.
+    /// Ignores ASCII case and spaces around the names.
     pub fn is_excluded(&self, exe_file_name: &str) -> bool {
         let name = exe_file_name.trim();
         !name.is_empty()
@@ -99,20 +75,13 @@ impl Settings {
     }
 }
 
-// ------------------------------------------------------- tray helpers
-
 /// wingspan's own exe: never offered for exclusion.
 pub const OWN_EXE: &str = "wingspan.exe";
 
 /// How many recently seen apps the tray's `Excluded apps` menu lists.
 pub const RECENT_MAX: usize = 10;
 
-/// The tray's `Excluded apps` menu: the apps in `recent` (most recent
-/// first) up to [`RECENT_MAX`], then the apps on the exclusion list
-/// `excluded` that are not among them, so each excluded app can be
-/// unticked. Each comes with its tick (excluded or not). Names compare
-/// ignoring case (and spaces around them); each app is listed once, and
-/// wingspan's own exe never.
+/// Recent apps up to [`RECENT_MAX`], then excluded ones not among them so each can be unticked; ours never.
 pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, bool)> {
     let mut menu: Vec<(String, bool)> = Vec::new();
     let add = |name: &str, menu: &mut Vec<(String, bool)>| {
@@ -142,8 +111,7 @@ pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, boo
     menu
 }
 
-/// Ticks or unticks `exe` on the exclusion list: removes every entry that
-/// names it (ignoring case), or adds it at the end if none did.
+/// Removes every entry naming `exe` (ignoring case), or adds it at the end if none did.
 pub fn toggle_excluded(settings: &mut Settings, exe: &str) {
     let exe = exe.trim();
     let before = settings.exclude.len();
@@ -155,8 +123,7 @@ pub fn toggle_excluded(settings: &mut Settings, exe: &str) {
     }
 }
 
-/// Puts `exe` first in `recent` (most recent first, each name once,
-/// ignoring case), keeping at most [`RECENT_MAX`].
+/// Most recent first, each name once ignoring case, at most [`RECENT_MAX`].
 pub fn push_recent(recent: &mut Vec<String>, exe: &str) {
     if exe.is_empty() {
         return;
@@ -171,8 +138,7 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// The settings in `text` (the file's content), and one human-readable
-/// warning per line that was skipped.
+/// The settings, and one human-readable warning per skipped line.
 pub fn parse(text: &str) -> (Settings, Vec<String>) {
     let mut settings = Settings::default();
     let mut warnings = Vec::new();
@@ -250,10 +216,7 @@ fn boolean(value: &str) -> Option<bool> {
     }
 }
 
-/// The file's content for `settings`: a two-line header, then every key in
-/// a fixed order. `parse(&render(s)) == (s, [])` for every `s` whose
-/// exclusion entries are as [`parse`] makes them: trimmed, not empty, and
-/// with no comma and no `#` after a space or tab.
+/// Round-trips through [`parse`] for exclusion entries as it makes them (trimmed, no comma, no ` #`).
 pub fn render(settings: &Settings) -> String {
     let mut exclude = String::from("exclude =");
     if !settings.exclude.is_empty() {
@@ -275,20 +238,13 @@ pub fn render(settings: &Settings) -> String {
     )
 }
 
-/// Whether a reload may take `new_text`, the file as just read, after
-/// `previous_text`, the last content taken: not when the new text is empty
-/// (or only white space) and the previous was not. An editor that saves by
-/// truncating the file and then writing it can be caught in between; the
-/// settings in force then stay, and the next change of the file is read.
+/// Refuses empty text after non-empty: an editor that truncates then writes can be caught in between.
 pub fn accept_reload(previous_text: &str, new_text: &str) -> bool {
     let blank = |text: &str| text.trim_start_matches('\u{FEFF}').trim().is_empty();
     !blank(new_text) || blank(previous_text)
 }
 
-// ------------------------------------------------------------------ file
-
-/// `%APPDATA%\wingspan\settings.ini`. Windows always sets `APPDATA` for a
-/// signed-in user; without it, the temp folder stands in.
+/// Windows always sets `APPDATA` for a signed-in user; without it, the temp folder stands in.
 pub fn path() -> PathBuf {
     let appdata = std::env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
@@ -296,13 +252,11 @@ pub fn path() -> PathBuf {
     path_under(&appdata)
 }
 
-/// Where the settings file lives under an `APPDATA` folder.
 pub fn path_under(appdata: &Path) -> PathBuf {
     appdata.join("wingspan").join("settings.ini")
 }
 
-/// The settings in the file; the defaults when there is no file (which is
-/// not created). Each warning, and a file that cannot be read, is logged.
+/// The defaults when there is no file (none is created); warnings and read errors are logged.
 pub fn load() -> Settings {
     let (_, settings, warnings) = Reload::start(path());
     for warning in warnings {
@@ -311,16 +265,13 @@ pub fn load() -> Settings {
     settings
 }
 
-/// What the settings file says about start at login, read quietly (the
-/// reload logs its warnings when it reads it): `None` when there is no
-/// file, or it cannot be read.
+/// Read quietly (the reload logs the warnings); `None` with no file or an unreadable one.
 pub fn file_start_at_login() -> Option<bool> {
     let bytes = fs::read(path()).ok()?;
     Some(parse(&String::from_utf8_lossy(&bytes)).0.start_at_login)
 }
 
-/// Writes the file: creates its folder, writes a temporary file next to it
-/// and renames that over it, so no reader ever sees half of it.
+/// Writes a temporary file and renames it over, so no reader ever sees half of it.
 pub fn save(settings: &Settings) -> Result<(), String> {
     save_to(&path(), settings)
 }
@@ -342,8 +293,7 @@ fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
     })
 }
 
-/// The file's content; empty when there is no file. Bytes that are not
-/// UTF-8 are replaced, so they spoil only their own line.
+/// Empty when there is no file; non-UTF-8 bytes are replaced, so they spoil only their own line.
 fn read_text(path: &Path) -> io::Result<String> {
     match fs::read(path) {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
@@ -352,8 +302,7 @@ fn read_text(path: &Path) -> io::Result<String> {
     }
 }
 
-/// What tells the reload the file changed: its size and last write time;
-/// `None` while there is no file.
+/// Size and last write time; `None` while there is no file.
 type Stamp = Option<(u64, SystemTime)>;
 
 fn stamp(path: &Path) -> Stamp {
@@ -361,15 +310,9 @@ fn stamp(path: &Path) -> Stamp {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
-/// How often the reload looks at the file.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
-/// When the reload reads the file: once it has changed and then stopped
-/// changing. A look that finds a new stamp only remembers it; the file is
-/// read at the next look that finds that same stamp again. So a file that
-/// is still being written (an editor that truncates it first, then writes)
-/// is not read half way, and a change is taken two to four seconds after
-/// its last write. Pure, over any stamp `S`.
+/// Reads once a changed stamp holds for one more look, so a half-written file is never read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Settle<S> {
     /// The stamp of the file as last read.
@@ -381,7 +324,6 @@ struct Settle<S> {
 }
 
 impl<S: Copy + PartialEq> Settle<S> {
-    /// For a file last read at `read`.
     fn new(read: S) -> Self {
         Settle {
             read,
@@ -390,7 +332,7 @@ impl<S: Copy + PartialEq> Settle<S> {
         }
     }
 
-    /// A look found the file at `now`: whether to read it now.
+    /// Whether to read the file found at `now`.
     fn look(&mut self, now: S) -> bool {
         if now == self.read {
             self.seen = None;
@@ -401,26 +343,19 @@ impl<S: Copy + PartialEq> Settle<S> {
         stopped
     }
 
-    /// The file was read at `stamp` (and taken, or skipped as empty or
-    /// gone): later looks wait for it to change from there. Not called when
-    /// the read failed, so the next look that finds the same stamp reads
-    /// it again.
+    /// Not called when the read failed, so the next look at the same stamp reads it again.
     fn done(&mut self, stamp: S) {
         *self = Settle::new(stamp);
     }
 
-    /// A read of the file at `stamp` failed: whether that is news for the
-    /// log. Only the first failure at a stamp is; the same file failing
-    /// again at the next looks (each reads it again) is not, until it
-    /// changes or is read.
+    /// Whether the failure is news for the log: only the first at a stamp.
     fn failed(&mut self, stamp: S) -> bool {
         let news = self.failed != Some(stamp);
         self.failed = Some(stamp);
         news
     }
 
-    /// The file is wanted now, found at `now`: the next look that finds it
-    /// so reads it, without waiting for another one.
+    /// The next look that finds `now` reads it, without waiting for another.
     fn hurry(&mut self, now: S) {
         if now != self.read {
             self.seen = Some(now);
@@ -428,28 +363,19 @@ impl<S: Copy + PartialEq> Settle<S> {
     }
 }
 
-/// Hand edits picked up without a restart: looks at the file now and then
-/// ([`Reload::poll`]) and reads it again once its size or last write time
-/// changed and then stayed the same for one look (see [`Settle`]).
+/// Hand edits picked up without a restart (see [`Settle`]).
 pub struct Reload {
     path: PathBuf,
-    /// When to read the file again.
     settle: Settle<Stamp>,
-    /// The content the settings in force came from (or that a change made
-    /// in wingspan wrote: see [`Reload::save`]).
+    /// The content the settings in force came from, or that wingspan last wrote.
     text: String,
-    /// The settings in force.
     settings: Settings,
 }
 
 impl Reload {
-    /// Reads the file at `path` as it is now: returns the reload, the
-    /// settings in the file (the defaults when there is none, or when it
-    /// cannot be read, which is logged and tried again at the next looks)
-    /// and the warnings for its lines.
+    /// An unreadable file gives the defaults, logged and retried at the next looks.
     pub fn start(path: PathBuf) -> (Reload, Settings, Vec<String>) {
-        // The stamp comes first, so a change made during the read is seen
-        // at the next look.
+        // The stamp comes first, so a change made during the read is seen at the next look.
         let stamp = stamp(&path);
         let (settle, text) = match read_text(&path) {
             Ok(text) => (Settle::new(stamp), text),
@@ -458,8 +384,7 @@ impl Reload {
                     "settings: cannot read {}: {e}; using the defaults until it can be read",
                     path.display()
                 );
-                // As if there were no file: the file there now is read
-                // once two looks find it unchanged. This failure is logged.
+                // As if there were no file: it is read once two looks find it unchanged.
                 let mut settle = Settle::new(None);
                 settle.failed(stamp);
                 (settle, String::new())
@@ -475,14 +400,7 @@ impl Reload {
         (reload, settings, warnings)
     }
 
-    /// Looks at the file: the new settings when it changed, stopped
-    /// changing (see [`Settle`]) and was taken. Logs `settings reloaded: …`
-    /// with the warnings and the settings now in force; or, when it keeps
-    /// the settings in force, why. A file that is empty (see
-    /// [`accept_reload`]) or gone (an editor may delete it before putting
-    /// the new one in place) keeps them until its next change; one that
-    /// cannot be read keeps them, and the next look reads it again (that
-    /// is logged once for as long as the file stays as it is).
+    /// An empty or gone file (an editor's save in progress) keeps the settings until its next change.
     pub fn poll(&mut self) -> Option<Settings> {
         let now = stamp(&self.path);
         if !self.settle.look(now) {
@@ -521,34 +439,22 @@ impl Reload {
         Some(settings)
     }
 
-    /// The settings in force: as the file was last taken, or as a change
-    /// made in wingspan last left them.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    /// Whether [`Reload::start`] read a file (an empty one too): not when
-    /// there was none, or it could not be read (then its settings are the
-    /// defaults, which no file said).
+    /// Not when there was none or it could not be read (its settings are then defaults no file said).
     pub fn read_a_file(&self) -> bool {
         self.settle.read.is_some()
     }
 
-    /// A change of the file that the looks have not taken yet (a hand edit
-    /// saved less than two looks ago): read now, as [`Reload::poll`] would
-    /// at its next look, before wingspan changes the settings itself, so
-    /// the change is made on top of it rather than overwriting it.
+    /// A hand edit not yet taken, read now so a change made in wingspan goes on top of it, not over it.
     pub fn take_pending(&mut self) -> Option<Settings> {
         self.settle.hurry(stamp(&self.path));
         self.poll()
     }
 
-    /// A change made in wingspan (the tray menu): `settings` are in force
-    /// from now on, and written to the file (see [`save`]), which is
-    /// created again if it is gone. The looks that follow find the file as
-    /// written and read nothing. If it cannot be written, the settings are
-    /// in force all the same, until the file changes or the next change is
-    /// saved.
+    /// In force even if the write fails (until the file changes or the next save); a gone file is made again.
     pub fn save(&mut self, settings: &Settings) -> Result<(), String> {
         self.settings = settings.clone();
         save_to(&self.path, settings)?;
@@ -558,10 +464,7 @@ impl Reload {
     }
 }
 
-// ------------------------------------------------------ reload timer
-
-/// The id of the reload's timer on wingspan's window (the late reorder's
-/// is `watch`'s 1).
+/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, the tray 4.
 pub const RELOAD_TIMER: usize = 2;
 
 #[cfg(windows)]
@@ -569,28 +472,14 @@ thread_local! {
     static RELOAD: std::cell::RefCell<Option<Reload>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Settings read from the file put in force: handed to `watch`, and the
-/// `Run` value made to follow `start_at_login` (see
-/// `autostart::follow_file`, which changes nothing when it matches
-/// already). Every way settings are taken from the file comes through
-/// here: the reload's looks ([`on_timer`]), the read when wingspan turns
-/// ready ([`start_reload`]) or when the tray needs the settings before
-/// that, and a hand edit that a change made in wingspan takes first
-/// ([`change`]). So a hand edit of `start_at_login` always moves the `Run`
-/// value. Applying them moves no window: they only change what the next
-/// decision sees.
+/// Every settings read from the file comes here, so a hand edit of `start_at_login` always moves `Run`.
 #[cfg(windows)]
 fn apply_from_file(settings: &Settings) {
     crate::watch::set_settings(settings);
     crate::autostart::follow_file(settings.start_at_login);
 }
 
-/// Reads the settings file, logs the settings in force and the file's
-/// warnings, puts the settings in force (through [`apply_from_file`] when
-/// a file said them; the defaults with no file only go to `watch`) and
-/// starts looking at the file every [`RELOAD_EVERY`]. `window` is a window
-/// of this thread whose procedure passes `WM_TIMER` for [`RELOAD_TIMER`]
-/// on to [`on_timer`].
+/// `window`'s procedure must pass `WM_TIMER` for [`RELOAD_TIMER`] on to [`on_timer`].
 #[cfg(windows)]
 pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
@@ -603,8 +492,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     let from_file = reload.read_a_file();
     RELOAD.set(Some(reload));
     let ms = RELOAD_EVERY.as_millis() as u32;
-    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives
-    // through its message loop.
+    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
     if unsafe { SetTimer(window, RELOAD_TIMER, ms, None) } == 0 {
         log!(
             "settings: no reload timer: {}; hand edits apply at the next start",
@@ -618,9 +506,6 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     }
 }
 
-/// `WM_TIMER` for [`RELOAD_TIMER`]: looks at the file and, when it changed
-/// and was taken, puts the new settings in force (see
-/// [`apply_from_file`]).
 #[cfg(windows)]
 pub fn on_timer() {
     let changed = RELOAD.with_borrow_mut(|reload| reload.as_mut().and_then(Reload::poll));
@@ -629,15 +514,7 @@ pub fn on_timer() {
     }
 }
 
-// ------------------------------------------------------ the tray's side
-
-/// Runs `with` on the reload. Before [`start_reload`] ran (wingspan is
-/// idle, see `watch::start`), one is made first from the file as it is,
-/// without a timer, so the tray menu shows and changes the settings in the
-/// file even then ([`start_reload`] replaces it later, reading the file
-/// again). Returns what `with` returned, and the settings of a reload just
-/// made from a file, which the caller puts in force (see
-/// [`apply_from_file`]) once the reload is no longer borrowed.
+/// Before [`start_reload`] (idle), makes a timerless reload from the file so the tray still works.
 #[cfg(windows)]
 fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) {
     RELOAD.with_borrow_mut(|slot| {
@@ -653,7 +530,6 @@ fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) 
     })
 }
 
-/// The settings in force, for the tray menu.
 #[cfg(windows)]
 pub fn in_force() -> Settings {
     let (settings, made) = with_reload(|reload| reload.settings().clone());
@@ -663,20 +539,7 @@ pub fn in_force() -> Settings {
     settings
 }
 
-/// A change made in wingspan (the tray menu, the first-run answer),
-/// applied at once: `change` is made to the settings in force, they are
-/// put in force and then saved (see [`Reload::save`]): `settings saved:
-/// …`, or why the file could not be written (the change is in force all
-/// the same).
-///
-/// A hand edit of the file that the looks have not taken yet is taken
-/// first (see [`Reload::take_pending`]), so the change is made on top of
-/// it; the settings then came from the file in part and are put in force
-/// as any settings read from it are (see [`apply_from_file`]): a hand edit
-/// of `start_at_login` moves the `Run` value here too. A `change` that
-/// sets `start_at_login` itself makes the `Run` value follow it on its
-/// own (see `autostart`); following the file then changes nothing, or is
-/// refused while that change is being made.
+/// Takes a pending hand edit first (see [`Reload::take_pending`]), then applies and saves `change`.
 #[cfg(windows)]
 pub fn change(change: impl FnOnce(&mut Settings)) {
     let ((settings, edited), made) = with_reload(|reload| {
@@ -696,8 +559,7 @@ pub fn change(change: impl FnOnce(&mut Settings)) {
     }
 }
 
-/// The settings file, for `Edit list…`: written first, with the settings
-/// in force, if there is none.
+/// For `Edit list…`: written first, with the settings in force, if there is none.
 #[cfg(windows)]
 pub fn ensure_file() -> PathBuf {
     let path = path();
@@ -940,8 +802,7 @@ mod tests {
     #[test]
     fn excluded_menu_lists_union() {
         let recent = names(&["Code.exe", "game.exe", "chrome.exe"]);
-        // One excluded app was seen recently (in another letter case), two
-        // were not, one of them listed twice.
+        // One excluded app seen recently (other case), two not, one of them listed twice.
         let excluded = names(&["GAME.EXE", "old tool.exe", " Old Tool.EXE ", "steam.exe"]);
         assert_eq!(
             excluded_menu(&recent, &excluded),
@@ -1173,8 +1034,7 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(reload.poll(), None);
         assert_eq!(reload.poll(), None);
-        // A file that cannot be written: the change is in force all the
-        // same, and the error says which file.
+        // Unwritable: the change is in force all the same, and the error names the file.
         fs::remove_dir_all(&folder).unwrap();
         fs::create_dir_all(&path).unwrap();
         let error = reload.save(&changed()).unwrap_err();
@@ -1227,8 +1087,7 @@ mod tests {
         assert!(settle.look(20));
         settle.done(20);
         assert!(!settle.look(20));
-        // At start, a file that could not be read counts as none: it is
-        // read once two looks find it unchanged.
+        // At start, an unreadable file counts as none: read once two looks find it unchanged.
         let mut settle: Settle<Option<u64>> = Settle::new(None);
         assert!(!settle.look(None), "still no file");
         assert!(!settle.look(Some(20)));
@@ -1260,8 +1119,7 @@ mod tests {
 
     #[test]
     fn a_file_unreadable_from_the_start_is_logged_once() {
-        // A folder where the file should be: it has a stamp, but reading
-        // it fails on every system.
+        // A folder where the file should be: it has a stamp, but reading it fails everywhere.
         let folder =
             std::env::temp_dir().join(format!("wingspan-unreadable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
@@ -1271,8 +1129,7 @@ mod tests {
         assert_eq!(settings, Settings::default());
         let at = stamp(&path);
         assert!(at.is_some());
-        // The start logged the failure at this stamp: the looks that read
-        // it again (and fail) do not log it again.
+        // The start logged the failure at this stamp: the looks that fail again stay quiet.
         for _ in 0..4 {
             assert_eq!(reload.poll(), None);
             assert!(!reload.settle.failed(at));
