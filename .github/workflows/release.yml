@@ -229,7 +229,9 @@ jobs:
 
   publish:
     name: Publish
-    needs: sign
+    needs: [sign, attest]
+    # Never without its attestation once public; while private, attest is skipped and publish runs.
+    if: ${{ !cancelled() && needs.sign.result == 'success' && (needs.attest.result == 'success' || needs.attest.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
