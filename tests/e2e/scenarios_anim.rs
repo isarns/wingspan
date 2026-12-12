@@ -1,17 +1,4 @@
-//! The scenarios for the Mac-style animation (`animation = mac`): the
-//! enter's grow, the leave's freeze-frame hand-over, the overlay they
-//! show, and every way they end early (see `wingspan::anim`).
-//!
-//! In the test VM (no GPU) these judge correctness only: end states, the
-//! overlay's life, the log. How fast or smooth the motion is cannot be
-//! judged there (M4 Task 1, F6); it is noted, not checked. An animation
-//! that wingspan gave up on (the animation thread's guard, or the engine's
-//! watchdog) and finished the instant way passes if the end state is
-//! right; such give-ups are counted in the notes. The two scenarios that
-//! check one animation run its course (`animated_enter_matches_instant`,
-//! `animated_leave_matches_instant`) take a give-up for a set-up miss and
-//! try again, at most three times, so a build whose animation always fails
-//! cannot pass.
+//! Mac-style animation scenarios; the GPU-less VM judges correctness only, never speed or smoothness.
 
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
@@ -41,7 +28,6 @@ use crate::scenarios_life::*;
 use crate::scenarios_rules::GRACE_MARGIN;
 use crate::windows::*;
 
-/// The settings that pick the Mac-style animation.
 const MAC: &str = "animation = mac\n";
 
 /// The log's `anim:` lines, oldest first.
@@ -75,9 +61,7 @@ pub fn overlay_of(pid: u32) -> Option<HWND> {
     None
 }
 
-/// Waits for the overlay of the wingspan `app`, and for its animation
-/// thread to say it is ready (until then enters are instant): it makes it
-/// when it first reads `animation = mac`.
+/// Also waits for its animation thread to be ready (enters are instant until then); made on `animation = mac`.
 fn overlay(app: &App) -> Result<HWND, String> {
     wait_for(TIMEOUT, || {
         let overlay =
@@ -121,14 +105,7 @@ fn windows_of(pid: u32) -> Vec<HWND> {
         .collect()
 }
 
-/// Whether Alt+Tab lists `window` (Raymond Chen's "Which windows appear in
-/// the Alt+Tab list?", with Windows 8's cloaking): visible, not cloaked
-/// (as a window of another desktop is), not a tool window unless it is an
-/// app window, and the last active visible popup of its root owner.
-///
-/// The shell's rules re-built, not observed: no public API lists what
-/// Alt+Tab shows. For the overlay this comes down to a style check (a tool
-/// window, not an app window). The same goes for [`has_taskbar_button`].
+/// Raymond Chen's Alt+Tab rules re-built (no public API lists it): for the overlay, a style check.
 fn in_alt_tab(window: HWND) -> bool {
     let ex = ex_style(window);
     if !visible(window)
@@ -160,10 +137,7 @@ fn alt_tab_windows() -> Vec<HWND> {
         .collect()
 }
 
-/// Whether the taskbar shows a button for `window` ("Managing Taskbar
-/// Buttons": a visible window that is an app window, or that has no owner
-/// and is neither a tool window nor one that is never activated). Re-built,
-/// like [`in_alt_tab`]: for the overlay, a style check.
+/// "Managing Taskbar Buttons" re-built, like [`in_alt_tab`]: for the overlay, a style check.
 fn has_taskbar_button(window: HWND) -> bool {
     let ex = ex_style(window);
     // SAFETY: plain query.
@@ -176,15 +150,7 @@ fn has_taskbar_button(window: HWND) -> bool {
 /// How long [`look_until`] pauses between two looks.
 const LOOK_EVERY: Duration = Duration::from_millis(1);
 
-/// Polls `cond` every [`LOOK_EVERY`] until it holds (true) or `timeout`
-/// (made [`patient`]) passes (false): for something that lasts only a few
-/// compositor frames.
-/// It sleeps between looks instead of spinning: the guest has four
-/// processors, and a driver spinning on one of them (re-reading the whole
-/// log every turn, in [`overlay_gone_after_kill`]) takes time from
-/// wingspan's animation thread, whose latency these scenarios judge. A
-/// millisecond loses nothing: the Mac sees the guest at about 30 frames a
-/// second, and Rust's sleep uses a high-resolution timer on Windows.
+/// Sleeps 1 ms rather than spinning: a spinning driver takes CPU from the animation thread these scenarios time.
 fn look_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + patient(timeout);
     while Instant::now() < end {
@@ -195,8 +161,6 @@ fn look_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
     cond()
 }
-
-// ------------------------------------------------- shows, hides, cloaks
 
 static EVENTS: Mutex<Vec<(u32, isize)>> = Mutex::new(Vec::new());
 
@@ -217,10 +181,7 @@ unsafe extern "system" fn on_event(
     }
 }
 
-/// Every window shown, hidden, cloaked or uncloaked while it runs, in the
-/// order Windows reported them: out-of-context hooks on a thread of its
-/// own, whose queue gets each event as it happens, whichever process it
-/// comes from.
+/// Shows, hides, cloaks and uncloaks in Windows' order, via out-of-context hooks on a thread of its own.
 struct WindowEvents {
     thread: u32,
     pump: Option<JoinHandle<()>>,
@@ -234,8 +195,7 @@ impl WindowEvents {
             .clear();
         let (sent, received) = mpsc::channel();
         let pump = thread::spawn(move || {
-            // SAFETY: `on_event` matches WINEVENTPROC; this thread pumps
-            // messages until it is told to quit.
+            // SAFETY: `on_event` matches WINEVENTPROC; this thread pumps messages until it is told to quit.
             let hooks = [
                 (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
@@ -316,22 +276,13 @@ fn describe_events(events: &[(u32, isize)], overlay: HWND, w: HWND) -> String {
     named.join(", ")
 }
 
-// ------------------------------------------------- what the log tells
-
-/// The value of `name=` in a log line, if it has one. Words end at a space,
-/// a colon or a semicolon, so `stage=EnterMoved: the window closed or hid;
-/// instant` reads `EnterMoved` (unlike `scenarios_switches::field`, which
-/// splits at spaces only).
+/// Words end at a space, colon or semicolon (unlike `scenarios_switches::field`, which splits at spaces only).
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split([' ', ':', ';'])
         .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
 }
 
-/// One animation as wingspan's log tells it (see `wingspan::anim`): the
-/// engine's `anim: asked`, the animation thread's `anim: shown`, its last
-/// line (`anim: enter done`, `… cut`, or `anim: failed` before it came
-/// up), the engine's `anim: abort` or `anim: watchdog` if it ended it
-/// early, and the engine's `anim: over`.
+/// One animation as the log tells it: asked, shown, its last line, an abort or watchdog, and over.
 #[derive(Debug, Default, Clone)]
 struct Told {
     seq: u64,
@@ -354,8 +305,7 @@ impl Told {
             .unwrap_or("")
     }
 
-    /// What ended it, as the engine's `over` line says (`Done`, `Abort`,
-    /// `Watchdog`, `Failed`, `Ended`).
+    /// What ended it, as the `over` line says (`Done`, `Abort`, `Watchdog`, `Failed`, `Ended`).
     fn cause(&self) -> &str {
         self.over
             .as_deref()
@@ -368,16 +318,12 @@ impl Told {
         self.how() == "done"
     }
 
-    /// wingspan gave up on it and finished the instant way: the animation
-    /// thread could not go on or its guard took it down (`Failed`), or the
-    /// engine's watchdog did. Counted, not a failure; a set-up miss where
-    /// a scenario checks the animation itself (see [`gave_up_miss`]).
+    /// Finished the instant way after `Failed` or the watchdog: counted; a set-up miss where animation is checked.
     fn gave_up(&self) -> bool {
         self.how() == "instant" && matches!(self.cause(), "Failed" | "Watchdog")
     }
 
-    /// The engine ended it early because the window changed, or wingspan
-    /// quit or stopped.
+    /// Ended early because the window changed, or wingspan quit or stopped.
     fn aborted(&self) -> bool {
         self.cause() == "Abort"
     }
@@ -390,8 +336,7 @@ impl Told {
             .and_then(|v| v.parse().ok())
     }
 
-    /// From the maximize to the grow's end, as the animation thread says
-    /// (an enter that reached its end).
+    /// From the maximize to the grow's end, as the animation thread says (an enter that reached its end).
     fn total_ms(&self) -> Option<u64> {
         self.end
             .as_deref()
@@ -409,11 +354,7 @@ impl Told {
     }
 }
 
-/// The animations of the window logged as `id` in `lines`, in the order
-/// they were asked for. Lines are tied to their animation by `seq=`,
-/// whatever their order: the animation thread can log `anim: shown`
-/// before the engine, descheduled after handing the animation over, gets
-/// to log `anim: asked`.
+/// Tied by `seq=`, not order: the thread can log `anim: shown` before the engine logs `anim: asked`.
 fn told(lines: &[String], id: &str) -> Vec<Told> {
     let about = |l: &&String| l.starts_with("anim: ") && l.split(' ').any(|word| word == id);
     let seq_of = |l: &String| field(l, "seq").and_then(|v| v.parse::<u64>().ok());
@@ -456,9 +397,7 @@ fn told(lines: &[String], id: &str) -> Vec<Told> {
     all
 }
 
-/// A count of how `all` ended, and the times they took, for a note:
-/// `N animations: D done, G gave up, A aborted; enter ms […], up_ms […];
-/// move_ms […]; composed/refreshes […]`.
+/// How `all` ended and the times they took, for a note.
 fn tally(all: &[Told]) -> String {
     let count = |f: fn(&Told) -> bool| all.iter().filter(|t| f(t)).count();
     let totals: Vec<String> = all
@@ -494,8 +433,7 @@ fn tally(all: &[Told]) -> String {
     )
 }
 
-/// Waits until every animation of `id` asked for since log line `since`
-/// is over (its `anim: over` line), and returns them.
+/// Waits until every animation of `id` since log line `since` has its `anim: over` line.
 fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
     wait_for(TIMEOUT, || {
         let lines = log_lines().split_off(since.min(log_lines().len()));
@@ -510,13 +448,7 @@ fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
     })
 }
 
-/// An animation that ran its course: its lines in order, the overlay up
-/// across the window's move and the switch (Windows' own reports in
-/// `events`: the overlay shown, the window cloaked, uncloaked, the overlay
-/// hidden, once each), and, for an enter, every edge going the one way to
-/// the maximized frame, and the move's time and DWM's counts in its last
-/// line. One wingspan gave up on is no such animation: the callers try
-/// their set-up again (see [`Told::gave_up`]). Returns a note.
+/// Lines in order, overlay up across move and switch (each event once), an enter monotonic; a give-up is a miss.
 fn ran_its_course(
     t: &Told,
     lines: &[String],
@@ -584,8 +516,7 @@ fn ran_its_course(
     Ok(format!("{end}; {story}"))
 }
 
-/// The enter or leave line without its own desktop and the focus note
-/// (which says how the focus came, not where it ended).
+/// The line without its own desktop and focus note (which says how the focus came, not where it ended).
 fn shape(line: &str, own: GUID) -> String {
     line.replace(&format!("{own:?}"), "<own>")
         .split(" focus=")
@@ -594,16 +525,7 @@ fn shape(line: &str, own: GUID) -> String {
         .to_owned()
 }
 
-/// Whether the overlay is down now: hidden, or drawing nothing (the
-/// engine took its thumbnail down: an `anim: over … taken_down=true` line
-/// for the window logged as `id` from log line `since` on). The overlay
-/// has no content of its own: without its thumbnail nothing of it shows.
-///
-/// `IsWindowVisible` alone is not the check: when the animation thread
-/// hangs in a DWM call (seen on a CPU-starved guest), the engine takes the
-/// thumbnail down at once, but the hide waits for that thread (only the
-/// thread that owns a window can hide it), so the overlay reads as
-/// visible, drawing nothing, until the thread wakes.
+/// Hidden, or its thumbnail taken down: a hide waits for a thread hung in DWM, so `IsWindowVisible` lags.
 fn overlay_down(overlay: HWND, id: &str, since: usize) -> bool {
     !visible(overlay)
         || log_lines().get(since..).is_some_and(|new| {
@@ -615,8 +537,7 @@ fn overlay_down(overlay: HWND, id: &str, since: usize) -> bool {
         })
 }
 
-/// Whether Windows reported the overlay shown and, after its last show,
-/// hidden again, in `events` (`None`: it was never shown).
+/// Whether `events` show the overlay shown and, after its last show, hidden (`None`: never shown).
 fn came_up_and_went_down(events: &[(u32, isize)], overlay: HWND) -> Option<bool> {
     let mine: Vec<u32> = events
         .iter()
@@ -627,8 +548,7 @@ fn came_up_and_went_down(events: &[(u32, isize)], overlay: HWND) -> Option<bool>
     Some(mine[last_up..].contains(&EVENT_OBJECT_HIDE))
 }
 
-/// A number from `seed` (xorshift), for moments to try at random; the
-/// seed is noted, so a run can be told apart.
+/// xorshift; the seed is noted, so a run can be told apart.
 fn next_random(seed: &mut u64) -> u64 {
     *seed ^= *seed << 13;
     *seed ^= *seed >> 7;
@@ -644,12 +564,7 @@ fn random_seed() -> u64 {
         | 1
 }
 
-/// An enter of the window logged as `id` that wingspan ended because the
-/// window closed before anything was done for it (`anim: abort …
-/// stage=EnterAsked: the window closed or hid`, from log line `since` on)
-/// is not carried out on the dead window: no `enter` line of any kind
-/// (`enter …`, `enter failed …`) about it follows the abort. Returns
-/// whether such an abort came.
+/// An enter aborted at `EnterAsked` (window closed) is not carried out: no `enter` line follows; true if one came.
 fn no_enter_after_closed_abort(id: &str, since: usize) -> Result<bool, String> {
     let lines = log_lines().split_off(since.min(log_lines().len()));
     let abort = format!("anim: abort {id} ");
@@ -671,13 +586,7 @@ fn no_enter_after_closed_abort(id: &str, since: usize) -> Result<bool, String> {
     Ok(true)
 }
 
-/// An enter of the window logged as `id` that wingspan ended because the
-/// window closed while it grew on its own desktop (`anim: abort …
-/// stage=EnterMoved: the window closed or hid`, from log line `since` on)
-/// is undone without a switch, as the instant path ends open, maximize,
-/// close: no `switch to=` line follows the abort (the user never sees the
-/// empty own desktop), and the enter is logged as failed. Returns whether
-/// such an abort came.
+/// An enter aborted at `EnterMoved` (window closed) is undone without a switch; true if such an abort came.
 fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, String> {
     let lines = log_lines().split_off(since.min(log_lines().len()));
     let abort = format!("anim: abort {id} ");
@@ -706,9 +615,7 @@ fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, Str
     Ok(true)
 }
 
-/// Waits until the log has `anim: shown` for the window logged as `id`
-/// from log line `since` on (looking every [`LOOK_EVERY`]); whether it
-/// came.
+/// Waits (every [`LOOK_EVERY`]) for `anim: shown` about `id` from log line `since` on; whether it came.
 fn shown_since(id: &str, since: usize) -> bool {
     let shown = format!("anim: shown {id} ");
     look_until(TIMEOUT, || {
@@ -718,14 +625,9 @@ fn shown_since(id: &str, since: usize) -> bool {
     })
 }
 
-// --------------------------------------------------------------- scenarios
-
-/// One round of [`animated_enter_matches_instant`] or
-/// [`animated_leave_matches_instant`]: how it ended, and what the log and
-/// Windows told of it.
+/// One round of an `animated_*_matches_instant` scenario: how it ended, and what the log and Windows told.
 struct Round {
-    /// The enter or leave line (its own desktop and the focus note aside,
-    /// see [`shape`]), and the window's frame after it.
+    /// The enter or leave line (see [`shape`]), and the window's frame after it.
     end: (String, RECT),
     own: GUID,
     /// The animations asked for (none with `animation = off`).
@@ -757,9 +659,7 @@ impl Round {
     }
 }
 
-/// A set-up miss: wingspan gave up on `t` (see [`Told::gave_up`]) and
-/// finished it the instant way, so it shows nothing of the animation a
-/// scenario checks.
+/// A set-up miss: wingspan finished `t` the instant way, showing nothing of the animation checked.
 fn gave_up_miss(t: &Told) -> String {
     format!(
         "wingspan gave up on the {} ({}) and finished it the instant way: {:?}",
@@ -769,9 +669,7 @@ fn gave_up_miss(t: &Told) -> String {
     )
 }
 
-/// `w` (logged as `id`, restored at `restored`) maximized and restored
-/// again, with `mac` (`animation = mac`) or not, the enter recorded: see
-/// [`animated_enter_matches_instant`].
+/// `w` maximized and restored, with `mac` or not, the enter recorded.
 fn enter_round(
     w: &TestWindow,
     s: &Start,
@@ -787,9 +685,7 @@ fn enter_round(
     maximize_by_api(w);
     let own = entered(w, s.home, &s.desktops)?;
     let maximized = w.rect();
-    // Recording stops once the animation is over: the overlay hides two
-    // compositor frames after the switch, which `entered` may see before
-    // that.
+    // Recording stops once the animation is over: the overlay hides two compositor frames after the switch.
     let all = if mac {
         all_over(id, before)?
     } else {
@@ -814,9 +710,7 @@ fn enter_round(
     })
 }
 
-/// `w` (logged as `id`, restored at `restored`) maximized and restored
-/// again, with `mac` (`animation = mac`) or not, the leave recorded: see
-/// [`animated_leave_matches_instant`].
+/// `w` maximized and restored, with `mac` or not, the leave recorded.
 fn leave_round(
     w: &TestWindow,
     s: &Start,
@@ -855,27 +749,7 @@ fn leave_round(
     })
 }
 
-/// With `animation = mac`, an enter is a grow over the instant path, and
-/// ends exactly as the instant path does. The same window is maximized
-/// and restored with `animation = off`, then with `mac` (a settings
-/// reload): both times it gets its own desktop right of home, on screen,
-/// maximized to the same frame and focused, with the same enter line (its
-/// own desktop and the focus note aside), and restored it is back home at
-/// its old place, focused. With `off` wingspan has no overlay and logs no
-/// `anim:` line. With `mac` the grow must run its course:
-///
-/// - The log: `anim: shown` before the switch, then `anim: enter done`
-///   saying every edge went one way to the maximized frame
-///   (`monotonic=true reached=true`), with the move's time and DWM's
-///   counts, and `anim: over … how=done`.
-/// - What Windows reported, in order: the overlay shown, then the window
-///   cloaked (moved to its own desktop), then uncloaked (the switch), then
-///   the overlay hidden; once each.
-///
-/// A grow wingspan gave up on (see [`Told::gave_up`]) is a set-up miss:
-/// the `mac` round is tried again, at most `SET_UP_TRIES` times, so a
-/// build whose grow always fails cannot pass. The total time (maximize to
-/// the grow's end) is noted, not judged.
+/// A grow wingspan gave up on is a set-up miss, retried up to `SET_UP_TRIES` times: one always failing fails.
 pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
@@ -911,25 +785,7 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// With `animation = mac`, a restore's leave is a freeze-frame hand-over
-/// and ends exactly as the instant path does. The same window is entered,
-/// then restored with `animation = off`, and again with `mac`: both times
-/// it is back home at its old place, focused, with the same leave line
-/// (the focus note aside). With `off` no `anim:` line comes with the
-/// leave. With `mac` the freeze-frame must run its course:
-///
-/// - The log: `anim: shown` before the switch home, then `anim: leave
-///   done`, and `anim: over … how=done`.
-/// - The overlay was up across the move and the switch: Windows reported
-///   the overlay shown, then the window cloaked (moved home, which is not
-///   on screen yet), then uncloaked (the switch home), then the overlay
-///   hidden; once each.
-///
-/// A leave wingspan gave up on (see [`Told::gave_up`]) is a set-up miss:
-/// the `mac` round is tried again, at most `SET_UP_TRIES` times. Windows
-/// shrinks the window itself on its own desktop before wingspan acts on
-/// the restore (its second look, `RESTORE_SETTLE` later), so there is no
-/// shrinking rectangle to check.
+/// Windows shrinks the window itself before wingspan acts (its second look), so there is no shrink to check.
 pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
@@ -960,17 +816,7 @@ pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The overlay, while it shows an animation, is click-through and
-/// invisible to the shell's window lists: what is under the middle of the
-/// monitor is not the overlay, Alt+Tab would not list it, and it has no
-/// taskbar button (see [`in_alt_tab`], [`has_taskbar_button`]; the same
-/// rules find the test window in both). It is caught on screen by watching
-/// it from the maximize on, up to five enters.
-///
-/// `WindowFromPoint` is the real check: it asks Windows what a click there
-/// would hit. The Alt+Tab and taskbar checks are style checks (a tool
-/// window that is never activated, not an app window), the rules re-built:
-/// no public API lists what Alt+Tab or the taskbar shows.
+/// `WindowFromPoint` is the real click-through check; the Alt+Tab and taskbar checks are re-built style rules.
 pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), String> {
     const TRIES: u32 = 5;
     let app = App::start_with(&ctx.app, Some(MAC));
@@ -1043,12 +889,6 @@ pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
-/// wingspan is killed while an enter's grow is on screen (the real enter,
-/// killed the moment the log says `anim: shown`, while the overlay is
-/// seen up; tried again until a kill lands so, at most ten times): no
-/// window of the dead process is left, the overlay with them. The next
-/// start removes what the enter left (rule 7): the window is back home,
-/// maximized, and nothing is left over.
 pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     const TRIES: u32 = 10;
     let s = Start::now();
@@ -1065,9 +905,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
             );
-            // wingspan logs nothing when it sees an untracked window
-            // restored; a maximize before it has seen that would be no
-            // change to it.
+            // wingspan logs nothing on seeing an untracked window restored: give it a moment before the maximize.
             thread::sleep(OPEN_WAIT);
         }
         if foreground() != w.hwnd() {
@@ -1105,9 +943,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
             "round {round}: a window of the killed wingspan is on screen"
         );
 
-        // A kill between creating the own desktop and naming it leaves an
-        // empty desktop without the marker, which no start can tell from
-        // the user's own: removed here, and said.
+        // A kill between creating and naming the own desktop leaves an unmarked empty desktop: removed, and said.
         let unnamed: Vec<_> = desktops()
             .into_iter()
             .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
@@ -1137,23 +973,10 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     ))
 }
 
-/// wingspan is killed at a random moment of an animated enter, ten times:
-/// from the moment the log says `anim: shown` for the window, after a
-/// random pause of up to the overlay's time on screen (at first
-/// [`DURATION_MS`]; once a round's kill came after its animation was over,
-/// that animation's `up_ms`, so the next pauses fall while an overlay is
-/// up in this guest). Each time no window of the dead process is left,
-/// the overlay with them, nothing of it is under the window; the next
-/// start removes what the enter left (rule 7): the window is back home,
-/// maximized, and nothing is left over. Each kill's moment, and whether
-/// the overlay was up just before it, is noted.
-///
-/// At least one kill must land while the overlay is up. If none of the ten
-/// did, up to five more rounds kill the moment `anim: shown` is seen.
+/// At least one kill must land while the overlay is up; else up to five more rounds kill at `anim: shown`.
 pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> {
     const ROUNDS: u32 = 10;
-    /// Rounds added, each killing at once, while no kill has landed with
-    /// the overlay up.
+    /// Rounds added, each killing at once, while no kill has landed with the overlay up.
     const MORE: u32 = 5;
     let s = Start::now();
     let w = TestWindow::open("e2e kill during animation");
@@ -1174,9 +997,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
             );
-            // wingspan logs nothing when it sees an untracked window
-            // restored; a maximize before it has seen that would be no
-            // change to it.
+            // wingspan logs nothing on seeing an untracked window restored: give it a moment before the maximize.
             thread::sleep(OPEN_WAIT);
         }
         if foreground() != w.hwnd() {
@@ -1208,8 +1029,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
             })
             .find_map(Told::up_ms)
         {
-            // Over before the kill: the next pauses fall within the time
-            // its overlay was up.
+            // Over before the kill: the next pauses fall within the time its overlay was up.
             span = u32::try_from(up_ms).unwrap_or(DURATION_MS).min(DURATION_MS);
         }
 
@@ -1231,9 +1051,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
             "round {round}: a window of the killed wingspan is on screen"
         );
 
-        // A kill between creating the own desktop and naming it leaves an
-        // empty desktop without the marker, which no start can tell from
-        // the user's own: removed here, and said.
+        // A kill between creating and naming the own desktop leaves an unmarked empty desktop: removed, and said.
         let unnamed: Vec<_> = desktops()
             .into_iter()
             .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
@@ -1264,32 +1082,9 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
     finish(&s)
 }
 
-/// The window an enter is about to animate dies around it, at moments
-/// from just after its maximize to half a second later: M1's
-/// `close_during_enter_leaves_nothing` (the driver closes it some ms after
-/// maximizing it) with `animation = mac`, and before that windows that
-/// destroy themselves on their own thread µs after their maximize, the
-/// nearest the driver gets to the thumbnail's registration. After each:
-/// the overlay, if Windows reported it shown, was hidden again (or its
-/// thumbnail taken down by the engine, see [`overlay_down`]), the desktops
-/// are as at the start, at most one `anim: failed` line names the window,
-/// an enter aborted because the window died before anything was done for
-/// it is dropped (see [`no_enter_after_closed_abort`]), and an enter that
-/// went through is followed by its leave. At least one animation must have
-/// been under way, and in at least one try Windows must have reported the
-/// overlay shown and then hidden again.
-///
-/// Despite its name, no registration fails here: a failed registration
-/// could not be provoked from outside wingspan. The window would have to
-/// die between wingspan's look at it and the registration, about a
-/// millisecond apart, and the guest's timing wanders more than that (48
-/// tries of a search for that moment in the VM: none landed). Where one
-/// lands, the checks above cover it. The transition itself (registration
-/// failed → `FAILED` before `UP` → the enter the instant way, overlay
-/// down) is unit-tested in `wingspan::motion` (`step`).
+/// No registration actually fails here (unprovokable from outside); `wingspan::motion::step` unit-tests that path.
 pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
-    /// How a try's window ends: destroyed by its own thread this many µs
-    /// after its maximize, or closed by the driver this many ms after.
+    /// Destroyed by its own thread this many µs after its maximize, or closed by the driver this many ms after.
     enum Death {
         Own(u64),
         Closed(u64),
@@ -1408,26 +1203,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The window is closed at moments from the overlay's first frame to
-/// 300 ms after it, while its enter is animated: the animation ends
-/// early, the overlay goes, and the end state is the instant path's:
-/// nothing left over, the user on home. It ends one of two ways: with the
-/// engine waiting for the animation thread, at once (`anim: abort …
-/// closed`, the rest the instant way); with the engine in the middle of
-/// a step (the move, the switch), when that step finds the window gone
-/// and undoes the enter (`released/Ended`). An enter aborted before
-/// anything was done for it (the overlay not up yet) is dropped, not
-/// carried out on the dead window (see [`no_enter_after_closed_abort`]);
-/// one aborted during the grow, once the window was on its own desktop,
-/// is undone without a switch (see [`no_switch_after_moved_close_abort`]).
-///
-/// At least one of the six closes must land during the grow, on the
-/// window's own desktop (stage `EnterMoved`), so that last check is made.
-/// The guest's timing decides where a close lands (in the test VM many
-/// grows start at their end, which leaves that stage no time), so a round
-/// of six where none did is a set-up miss, tried again (at most
-/// [`CLOSE_TRIES`] rounds); every other check holds in every round. The
-/// stage each abort came in is noted.
+/// One close must land in `EnterMoved` (on the own desktop); a round of six with none is a miss, retried.
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1491,19 +1267,9 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// How many rounds of six closes [`close_during_animation`] tries for one
-/// that lands during the grow. In the test VM many grows start at their
-/// end, which leaves that stage no time: in five runs (M4 Task 4) 10 of 15
-/// rounds missed, and two runs needed four. Twelve keep the chance that a
-/// run misses in all of them under one in a hundred.
+/// Many VM grows start at their end, leaving `EnterMoved` no time; twelve rounds keep a full miss under 1 in 100.
 const CLOSE_TRIES: u32 = 12;
 
-/// The window is restored at moments from the overlay's first frame to
-/// 300 ms after it, while its enter is animated: the enter ends at once
-/// the instant way (`anim: abort … restored`), the overlay goes, and the
-/// restore then has its turn: the window is back home at its old place,
-/// focused, nothing left over (the instant path's end for the same two
-/// steps). At least one restore must land while the enter is under way.
 pub fn restore_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1544,14 +1310,6 @@ pub fn restore_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// An enter followed at once by the leave, five times: restored as soon
-/// as the maximize is done (rounds 1, 3, 5), or as soon as wingspan has
-/// asked for the grow (rounds 2, 4). Each time the window is back home at
-/// its old place, focused, nothing left over. All along, Windows reported
-/// the overlay shown and hidden in turn, never shown again while up (one
-/// action at a time: never two overlays, never a stuck one), it is hidden
-/// at the end, no animation was replaced while up (`… cut … the next one
-/// came`), and every animation asked for is over.
 pub fn enter_then_leave_back_to_back(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1607,12 +1365,6 @@ pub fn enter_then_leave_back_to_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window whose restored frame is mostly off its monitor (placed so
-/// that only 100 px of it are on the screen) is maximized by hand: it
-/// enters the instant way, with one `anim: failed … mostly off its
-/// monitor; instant` line and no animation asked for, and ends as any
-/// enter does. (A window that opened maximized and was never restored has
-/// no restored frame either, but then it cannot be maximized by hand.)
 pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1621,8 +1373,7 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let id = log_id(&w);
     let monitor = w.monitor();
     w.place(monitor.right - 100, monitor.top + 100, 640, 420);
-    // wingspan notes the window's frame as it hears of the move (one
-    // event, handled at once while it is idle); a moment for that.
+    // wingspan notes the window's frame as it hears of the move; a moment for that.
     thread::sleep(OPEN_WAIT);
     if foreground() != w.hwnd() {
         w.activate();
@@ -1647,12 +1398,6 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A Chromium window (class `Chrome_WidgetWin_1`, as Edge's, Chrome's and
-/// Electron apps' windows are) maximized by hand enters the instant way,
-/// with one `anim: skipped … class=Chrome_WidgetWin_1: …; instant` line and
-/// no animation asked for, and ends as any enter does: such a window's
-/// thumbnail goes stale on its own desktop (M4 Task 3, see
-/// `wingspan::motion::grows_stale`).
 pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1684,8 +1429,7 @@ pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Whether Windows animates, by its two settings (see
-/// `wingspan::motion::WindowsAnimates`): `(effects, min_max)`.
+/// Windows' two animation settings (see `wingspan::motion::WindowsAnimates`): `(effects, min_max)`.
 fn windows_animation() -> Result<(bool, bool), String> {
     let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
     let mut effects = TRUE;
@@ -1694,8 +1438,7 @@ fn windows_animation() -> Result<(bool, bool), String> {
         cbSize: size,
         iMinAnimate: 1,
     };
-    // SAFETY: plain queries into a BOOL and an ANIMATIONINFO that outlive
-    // them, the latter's size given as Windows asks.
+    // SAFETY: plain queries into a BOOL and an ANIMATIONINFO that outlive them, the latter sized as Windows asks.
     unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -1715,10 +1458,7 @@ fn windows_animation() -> Result<(bool, bool), String> {
     Ok((effects.as_bool(), min_max.iMinAnimate != 0))
 }
 
-/// Sets Windows' two animation settings (see [`windows_animation`]), in
-/// this session's memory only: not written to the user's profile (no
-/// `SPIF_UPDATEINIFILE`) and not announced to other programs (no
-/// `SPIF_SENDCHANGE`).
+/// In this session's memory only: no `SPIF_UPDATEINIFILE`, no `SPIF_SENDCHANGE`.
 fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String> {
     let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
     let size = size_of::<ANIMATIONINFO>() as u32;
@@ -1726,9 +1466,7 @@ fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String>
         cbSize: size,
         iMinAnimate: i32::from(min_max),
     };
-    // SAFETY: plain calls. For the animation effects Windows takes the
-    // BOOL itself in the pointer's place; the ANIMATIONINFO outlives its
-    // call, its size given as Windows asks.
+    // SAFETY: plain calls; effects take the BOOL in the pointer's place; the ANIMATIONINFO outlives its call.
     unsafe {
         SystemParametersInfoW(
             SPI_SETCLIENTAREAANIMATION,
@@ -1747,12 +1485,7 @@ fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String>
     }
 }
 
-/// Windows' two animation settings as the driver set them for one
-/// scenario: what they were is put back when this is dropped, whether the
-/// scenario passes, fails or panics. The change lives in this session's
-/// memory only (see [`set_windows_animation`]), so even a driver killed
-/// meanwhile leaves it only until the next sign-in. wingspan itself never
-/// changes either setting.
+/// Puts the settings back when dropped, whatever happens; memory-only, so a killed driver's change ends at sign-out.
 struct WindowsAnimation {
     found: (bool, bool),
 }
@@ -1765,8 +1498,7 @@ impl WindowsAnimation {
         })
     }
 
-    /// Sets them to `want` (`(effects, min_max)`), and checks that Windows
-    /// says so.
+    /// Sets them to `want` (`(effects, min_max)`) and checks Windows says so.
     fn set(&self, want: (bool, bool)) -> Result<(), String> {
         set_windows_animation(want)?;
         let now = windows_animation()?;
@@ -1795,17 +1527,7 @@ impl Drop for WindowsAnimation {
     }
 }
 
-/// With one of Windows' animations off (the driver sets them for this
-/// scenario, and puts back what it found whatever happens, see
-/// [`WindowsAnimation`]), an enter with `animation = mac` takes the
-/// instant path: one `anim: skipped …; instant` line naming the setting
-/// that is off, no enter animation asked for, and it ends as any enter
-/// does. First the animation effects alone are off (`Windows' animation
-/// effects are off`), then the minimize and maximize animation alone
-/// (`Windows' minimize and maximize animation is off`). The leave stays
-/// the freeze-frame hand-over: its animation is asked for each time.
-/// wingspan reads the settings at each enter: with both on again, the
-/// next enter is animated (asked for), with no such line.
+/// The leave stays the freeze-frame hand-over either way; the settings are read at each enter.
 pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1877,21 +1599,7 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Fifty animated round trips (maximize, restore), each waited for by its
-/// enter and leave lines: every animation asked for says the watchdog was
-/// armed (`anim: asked … watchdog=armed`) and, once over, that it was
-/// disarmed (`anim: over … watchdog=disarmed`). An animation that ran its
-/// course had its overlay up for about a second at most (`up_ms` in the
-/// animation thread's last line: no more than twice [`WATCHDOG`]); one
-/// that stayed up longer must have been taken down by a guard (the
-/// animation thread's, `… cut …: watchdog`) or the engine's watchdog,
-/// which is noted with how long it was up: in the test VM a guest stall
-/// can keep both threads from running for seconds (seen: the engine 10 s
-/// in one desktop call, the animation thread 8 s in one `DwmFlush`), and
-/// each guard then fires the moment its thread runs again; nothing can act
-/// sooner. A stuck animation cannot be provoked from outside the product;
-/// the watchdog's transitions themselves are unit-tested
-/// (`wingspan::motion::step`).
+/// A guest stall can freeze both threads for seconds (VM); stuck animations are unit-tested in `wingspan::motion`.
 pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
     const CYCLES: usize = 50;
     let app = App::start_with(&ctx.app, Some(MAC));
@@ -1987,10 +1695,7 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Explorer is restarted between two animated round trips of the same
-/// window: the second enter and leave are still animated (the overlay is
-/// wingspan's, not the shell's: it is shown again after the restart) and
-/// end as ever: own desktop, then back home at the old place, focused.
+/// The overlay is wingspan's, not the shell's: it shows again after the restart.
 pub fn animation_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -2028,16 +1733,7 @@ pub fn animation_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 8, quit, during an animation: M2's `quit_sends_everything_home`
-/// with `animation = mac`, the quit asked for the moment the second
-/// window's grow is on screen (`anim: shown`). The animation ends first
-/// (`anim: abort … wingspan quits`, the rest of the enter the instant
-/// way), then the quit does what it always does: wingspan is gone within
-/// `QUIT_WITHIN`, no window of it is left (the overlay with them), both
-/// windows are on home and still maximized, no desktop carries the
-/// marker, and the user is on home with the second window focused. If the
-/// animation was over before the quit came, that is a set-up miss, tried
-/// again (at most `SET_UP_TRIES` times).
+/// If the animation was over before the quit came, that is a set-up miss, retried.
 pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let landed = set_up_tries(&s, || {
@@ -2103,45 +1799,7 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window B opens; a moment later ([`FIRST_SIGHT`]) the user maximizes
-/// window A, whose animated enter then holds wingspan's turn; right after
-/// that, B maximizes itself (as an app putting back the state it
-/// remembered while the user works in another window, see
-/// [`TestWindow::open_maximizing`]), so B's maximize, which comes after
-/// A's in wingspan's queue, waits behind A's enter. A's enter ends as ever (A on its own desktop, tracked). B is
-/// left alone (no enter line, no desktop of its own), and wingspan judged
-/// it by the opening grace: `opened maximized` for B in the log, after
-/// A's enter line (B's turn came after A's enter, as it must).
-///
-/// The grace has to be judged by when B's maximize happened, not by when
-/// its turn came. A landing counts only if B's turn came more than
-/// [`OPEN_GRACE`] (and [`SIGHT_LAG`]) after B opened, at the earliest
-/// [`FIRST_SIGHT`] plus the time from A's `anim: asked` to B's
-/// `opened maximized` line (noted), while B maximized itself within the
-/// grace. Judged by the time its turn came (as before the event times
-/// were used), B's opening would then be over: no `opened maximized` line.
-/// B itself is not in the foreground by then (A's switch took the user to
-/// A's own desktop), so without that line nothing would tell the two
-/// apart.
-///
-/// The set-up wants A's enter animated (`anim: asked`; a build that logs no
-/// ask: `anim: shown`) and B's turn late enough (above); else it is a miss,
-/// tried again (at most [`SET_UP_TRIES`] times). B's turn must come after
-/// A's enter line (a check). Whether B's maximize came before A's enter was
-/// over is not asked: in the test VM B's own maximize often lands just
-/// after A's enter line (A's enter is short when the overlay is late, as
-/// the catch-up then starts the grow at its end), while A's flight still
-/// holds the turn; and a B that maximized after the flight has its turn at
-/// once, too soon for the bound above. Whether B maximized within the grace
-/// is B's own measure (from before it showed to after it maximized: never
-/// shorter than the time between the two events wingspan judges).
-/// Maximizing itself makes B the foreground window, so a B whose maximize
-/// came after the grace is rightly entered: a B entered or not judged by
-/// the grace (no `opened maximized` line) is a miss if it did not maximize
-/// well within the grace, else a failure. B lives on a thread of the
-/// driver: a helper process (the constraints' `--maximize-after-ms 100`
-/// helper) starts too slowly in the test VM to land inside the animation,
-/// and one that asks for the foreground fights the driver's click for it.
+/// B's grace must be judged by when its maximize happened, not when its turn came behind A's animated enter.
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -2168,8 +1826,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         let b = TestWindow::open_maximizing("e2e opens maximized during animation", told);
         thread::sleep(FIRST_SIGHT);
         maximize_by_api(&a);
-        // A's maximize is in wingspan's queue now: B's comes after it, so
-        // its turn comes after A's enter.
+        // A's maximize is in wingspan's queue now: B's comes after it, so its turn comes after A's enter.
         let _ = go.send(());
         // The window says when it maximized just after it did.
         let maximized = wait_until(TIMEOUT, || {
@@ -2178,8 +1835,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         let animated = maximized && wait_until(TIMEOUT, || a_said(&began));
         let b_id = log_id(&b);
         let b_after = b.maximized_after();
-        // Only a B that maximized itself well within wingspan's grace is
-        // sure to be judged by it.
+        // Only a B that maximized itself well within wingspan's grace is sure to be judged by it.
         let b_late = b_after.unwrap_or(OPEN_GRACE) + GRACE_MARGIN >= OPEN_GRACE;
         let miss = if !maximized {
             Some("B did not maximize itself".to_owned())
@@ -2213,9 +1869,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             Ok(own)
         })
         .map_err(|e| format!("A: {e}"))?;
-        // B is left alone: no enter, no desktop of its own. (B's maximize
-        // made it the foreground window: one that came after the grace is
-        // entered, rightly.)
+        // B is left alone; B's maximize made it foreground, so one after the grace is rightly entered.
         let b_after = b_after.unwrap_or_default().as_millis();
         let late = |what: String| {
             format!(
@@ -2241,7 +1895,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             }
             return Err(format!("B: {e}"));
         }
-        // ... by the grace, judged by when its maximize happened.
+        // And judged by the grace, timed by when its maximize happened.
         let raw: Vec<String> = log_text().lines().skip(since).map(str::to_owned).collect();
         let at = |prefix: &str| {
             raw.iter().find_map(|l| {
@@ -2279,8 +1933,7 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             line_of(&grace_prefix) > line_of(&entered),
             "B's maximize had its turn before A's enter was done: A's enter did not hold the turn"
         );
-        // B opened FIRST_SIGHT or more before A's maximize, which came
-        // before A's ask: B's turn came this long after B opened, or later.
+        // B opened FIRST_SIGHT or more before A's maximize, before A's ask: its turn came this much later, or more.
         let turn = FIRST_SIGHT.as_millis() + u128::from(grace_ms.saturating_sub(began_ms));
         if turn <= (OPEN_GRACE + SIGHT_LAG).as_millis() {
             drop(b);
@@ -2307,21 +1960,11 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
     finish(&s)
 }
 
-/// How long after B opens [`open_maximized_during_animation_is_left_alone`]
-/// maximizes A: wingspan has seen B open by then, and B, maximizing itself
-/// right after A, still does so well within the grace that began then.
-/// Whether A's enter then holds the turn until that grace is over depends
-/// on how long the enter takes (in the test VM most of a second or more);
-/// a landing where it did not is a set-up miss.
+/// wingspan has seen B open by then, and B, maximizing right after A, stays well within its grace.
 const FIRST_SIGHT: Duration = Duration::from_millis(300);
 
-/// How many times [`open_maximized_during_animation_is_left_alone`] tries
-/// its set-up. Since the catch-up counts the overlay's put-up (M4 Task 3),
-/// A's enter in the test VM often starts at its end and is over quickly:
-/// many tries end with B's turn within the grace (a miss).
+/// A's enter in the VM often starts at its end and is over quickly, so many tries miss.
 const SET_UP_TRIES: u32 = 12;
 
-/// How long wingspan may take to handle B's first event while it has
-/// nothing else to do: a build that judged the grace by when events were
-/// handled counted it from then, not from when B opened.
+/// How long wingspan may take to handle B's first event when idle (a handling-time grace would count from then).
 const SIGHT_LAG: Duration = Duration::from_millis(50);

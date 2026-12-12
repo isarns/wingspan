@@ -1,95 +1,4 @@
-//! End-to-end driver: starts the real `wingspan.exe` in a Windows desktop
-//! session, opens and drives its own test windows the way a user would, and
-//! checks the outcome through the virtual-desktop API.
-//!
-//! ```text
-//! e2e.exe --app C:\ws\wingspan.exe [--only <substring>] [--repeat <n>]
-//!         [--animation off|slide|mac] [--fresh-explorer] [--patience <n>]
-//!         [--poll-ms <ms>] [--pause-in-task-view <secs>]
-//!         [--fixtures C:\ws\fx] [--list]
-//! e2e.exe --app C:\ws\wingspan.exe --hold-menu <secs> [--submenu <name>]
-//! e2e.exe --app C:\ws\wingspan.exe --hover-icon <secs> | --show-exe <secs>
-//! e2e.exe --app C:\ws\wingspan.exe --fixtures C:\ws\fx --hold-update-menu <secs>
-//! e2e.exe --attach maximize | answer-yes | start-at-login
-//! ```
-//!
-//! Prints `PASS <name>` or `FAIL <name>: <reason>` per scenario (indented
-//! notes may come before it), then `e2e: <passed> passed, <failed> failed`.
-//! `--repeat <n>` runs the chosen scenarios `n` times over, and the lines
-//! then name the round (`PASS <name> [3/300]`). `--poll-ms <ms>` sets how
-//! often the driver looks again while it waits for something (default 10).
-//! The exit code is the number of failures. `--animation` sets the
-//! `animation` line of the settings file the driver writes for every
-//! scenario that does not write its own (default `off`, as wingspan's own
-//! default). `--fresh-explorer` restarts Explorer and waits until it has
-//! settled (as the scenarios that restart it do) before the first
-//! scenario, and before every scenario after one whose wingspan showed
-//! its overlay (its log has `anim: shown`, or `anim: asked`, which comes
-//! first: an overlay can be on screen before its `shown` line, or without
-//! one when wingspan is killed then), so each starts on a calm Explorer:
-//! in the test VM, which has no GPU, a shown overlay leaves Explorer
-//! burning CPU on every later desktop change until it restarts (M4 Task 1,
-//! F6; not seen on a real PC). Off by default; each restart costs about
-//! half a minute. `--patience <n>`
-//! (a whole number, at least 1, default 1) makes every wait for an
-//! outcome (an end state, a window appearing, a ready line) `n` times as
-//! long, for a guest too starved to keep to the usual timeouts; how long
-//! something must keep holding, and the clock windows of the timing
-//! set-ups, stay as they are (see `checks::patient`). Run with no
-//! arguments at all, as a plain `cargo test` does, it runs nothing and
-//! exits 0; any other run without a usable `--app` is an error (exit 1).
-//!
-//! `--fixtures <dir>` is the folder `tests/update-fixtures.sh` made (copied
-//! to the VM). The update scenarios (`scenarios_update`) run the test
-//! build in it, `<dir>\wingspan.exe`, not `--app`, and fail without it;
-//! every other scenario runs `--app`, the normal build. Only the update
-//! scenarios give the wingspan they start `WINGSPAN_UPDATE_URL` (their own
-//! release server's address; see [`driver::set_update_url`]).
-//!
-//! Every wingspan the driver starts gets fresh private folders through
-//! `APPDATA`, `LOCALAPPDATA` and `TEMP` (and `TMP`), under
-//! `%TEMP%\wingspan-e2e`: its settings file, its installed copy and its log
-//! live there (see [`driver::App`]). The driver writes the settings file
-//! (the defaults) before it starts a wingspan, so no first-run question
-//! shows, unless a scenario asks for none. The `Run` registry value is the
-//! user's real one: a scenario that writes it removes it, and the reset
-//! after every scenario fails it if one is left (and removes it).
-//!
-//! `--pause-in-task-view <secs>` holds Task View open for that long in
-//! `maximize_by_api_enters` while the window has its own desktop, for a
-//! screenshot. `--hold-menu`, `--hover-icon` and `--show-exe` run no
-//! scenario: each starts wingspan and holds something on screen for that
-//! many seconds, for a screenshot: the tray menu (with its `Animation` or
-//! `Excluded apps` submenu open, `--submenu animation|excluded`), the
-//! pointer over the tray icon (its tooltip), or File Explorer showing the
-//! exe (its icon). See `scenarios_tray::show`.
-//!
-//! `--attach <action>` uses the wingspan that runs already (started at
-//! sign-in, with the user's real folders) instead of starting one, and does
-//! no reset: `maximize` checks a test window's maximize enters and its
-//! restore comes home; `answer-yes` waits for the first-run question and
-//! answers yes, then for the installed copy to run; `start-at-login`
-//! picks `Start at login` in the menu. See `scenarios_autostart::attach`.
-//!
-//! `--window <title> [--show-maximized] [--maximize-after-ms <n>]
-//! [--fullscreen-toggle] [--self-activate]` is internal: the driver starts
-//! a copy of itself with it to host one test window in another process
-//! (see [`windows::host_window`]).
-//!
-//! Some scenarios need the Windows test VM's harness: a scheduled task
-//! `ws-elevated` that runs `C:\ws\elevated.cmd` elevated in the desktop
-//! session (`elevated_window_is_left_alone`), and the right to stop and
-//! start Explorer (the scenarios with `explorer` or `idle` in their name).
-//!
-//! Writing a scenario: a `fn(&Ctx) -> Result<(), String>` added to
-//! [`driver::SCENARIOS`]. `reset()` runs before and after each one. The one
-//! after it fails the scenario if it had to stop a wingspan or remove a
-//! desktop carrying the wingspan marker, or if wingspan logged a panic; a
-//! key or mouse button left held down fails it too. Every scenario that
-//! starts wingspan ends with `finish`, which checks the desktops itself.
-//! Helpers panic when the driver itself cannot do its job (the scenario then
-//! fails with that message); scenarios check outcomes with `ensure!`. Wait
-//! for outcomes with `wait_until`/`wait_for`, never with a fixed sleep.
+//! End-to-end driver for the real wingspan.exe (see `USAGE`); scenarios wait on outcomes, never on fixed sleeps.
 
 /// Fails the scenario with a formatted reason unless `cond` holds.
 #[cfg(windows)]
@@ -106,9 +15,7 @@ fn main() {
     use ::windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
-    // The same real-pixel rectangles wingspan sees (it makes this call
-    // first thing too), for the driver and its helper windows alike.
-    // SAFETY: plain call with a constant, before any window exists.
+    // SAFETY: plain call with a constant, before any window exists; the same real pixels wingspan sees.
     if let Err(e) =
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
     {
@@ -184,8 +91,7 @@ mod driver {
         pub app: PathBuf,
         /// `--pause-in-task-view`: how long to hold Task View open.
         pub task_view: Option<Duration>,
-        /// `--fixtures`: the update scenarios' folder (see
-        /// `scenarios_update`).
+        /// `--fixtures`: the update scenarios' folder (see `scenarios_update`).
         pub fixtures: Option<PathBuf>,
     }
 
@@ -510,8 +416,6 @@ mod driver {
         ),
     ];
 
-    // ---------------------------------------------------------------- runner
-
     /// The command line, parsed.
     #[derive(Default)]
     struct Options {
@@ -525,7 +429,7 @@ mod driver {
         poll: Option<Duration>,
         /// `--animation`.
         animation: Option<Animation>,
-        /// `--fresh-explorer`: restart Explorer before every scenario.
+        /// `--fresh-explorer`: restart Explorer before the first scenario and after any that showed the overlay.
         fresh_explorer: bool,
         /// `--patience`: how many times longer to wait for outcomes.
         patience: Option<u32>,
@@ -541,8 +445,7 @@ mod driver {
         other: Vec<String>,
     }
 
-    /// The value after `flag`; a missing value, or another flag in its
-    /// place, is an error.
+    /// A missing value, or another flag in its place, is an error.
     fn value(
         args: &mut impl Iterator<Item = String>,
         flag: &str,
@@ -718,8 +621,7 @@ mod driver {
             if let Some(patience) = options.patience {
                 set_patience(patience);
             }
-            // No reset: the wingspan, the user's folders and the `Run`
-            // value are the real ones.
+            // No reset: the wingspan, the user's folders and the `Run` value are the real ones.
             return match guarded(|| attach(action)) {
                 Ok(()) => {
                     println!("e2e: attached: {action:?} done");
@@ -814,8 +716,7 @@ mod driver {
         }
         let (mut passed, mut failed) = (0usize, 0usize);
         let total = rounds as usize * chosen.len();
-        // `--fresh-explorer`: before the first scenario, then after any
-        // that showed the overlay.
+        // `--fresh-explorer`: before the first scenario, then after any that showed the overlay.
         let mut restart = options.fresh_explorer;
         'rounds: for round in 1..=rounds {
             for &&(name, scenario) in &chosen {
@@ -837,8 +738,7 @@ mod driver {
                     Ran::Failed => failed += 1,
                     Ran::ShellRestarted => {
                         failed += 1;
-                        // Every later scenario would only fail on the
-                        // broken shell and hide what happened here.
+                        // Every later scenario would only fail on the broken shell and hide what happened here.
                         println!(
                             "e2e: stopping: explorer.exe restarted; {} scenarios not run",
                             total - passed - failed
@@ -852,10 +752,7 @@ mod driver {
         failed as i32
     }
 
-    /// Whether a wingspan started after the first `started` ones showed its
-    /// overlay, by its log (see [`log_shows_overlay`]), or by the log of
-    /// one started again in the same folders, which the new one replaced
-    /// (see [`App::launch_here`]).
+    /// Also checks a log [`App::launch_here`] replaced in the same folders.
     fn overlay_shown_since(started: u32) -> bool {
         let replaced = OVERLAY_IN_REPLACED_LOG.swap(false, Ordering::Relaxed);
         replaced
@@ -865,10 +762,7 @@ mod driver {
             })
     }
 
-    /// Whether the wingspan log at `path` says the overlay was shown:
-    /// `anim: shown`, or `anim: asked`, which comes first (an overlay can
-    /// be on screen before its `shown` line, and without one if wingspan
-    /// is killed then). A log that cannot be read says no.
+    /// `anim: asked` counts too: an overlay can show before `shown`, or without it if wingspan is killed.
     fn log_shows_overlay(path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| {
             text.lines().any(|line| {
@@ -879,14 +773,10 @@ mod driver {
         })
     }
 
-    /// A log that [`App::launch_here`] deleted said the overlay was shown
-    /// (for `--fresh-explorer`, see [`overlay_shown_since`]).
+    /// A log [`App::launch_here`] deleted said the overlay was shown.
     static OVERLAY_IN_REPLACED_LOG: AtomicBool = AtomicBool::new(false);
 
-    /// `--fresh-explorer`: Explorer restarted and settled before the next
-    /// scenario (see [`restart_shell`]), noted under it. A restart that
-    /// does not come back is noted too; the scenario then runs anyway and
-    /// fails on its own terms.
+    /// In the GPU-less VM a shown overlay leaves Explorer burning CPU on every desktop change until it restarts.
     fn fresh_explorer() {
         let mut back = None;
         let restarted = guarded(|| {
@@ -923,8 +813,7 @@ mod driver {
         let restarted = shell_restarted(shell);
         let shell_restarted = restarted.is_some();
         if shell_restarted || outcome.is_err() {
-            // What wingspan did last, for finding out what went wrong (or
-            // what Explorer choked on).
+            // What wingspan did last, for finding out what went wrong (or what Explorer choked on).
             for line in log_tail(20) {
                 note(format!("log: {line}"));
             }
@@ -957,8 +846,7 @@ mod driver {
         }
     }
 
-    /// The cleanup after a scenario: `reset`, failing on what a passing
-    /// scenario cannot have left behind.
+    /// `reset`, failing on what a passing scenario cannot have left behind.
     fn after_scenario() -> Result<(), String> {
         let left = reset();
         let mut problems = Vec::new();
@@ -995,8 +883,7 @@ mod driver {
             .map(window_pid)
     }
 
-    /// The shell when a scenario starts, after waiting a while for a shell
-    /// that is just restarting.
+    /// After waiting a while for a shell that is just restarting.
     fn shell_at_start() -> Option<u32> {
         let mut shell = None;
         wait_until(READY_TIMEOUT, || {
@@ -1014,9 +901,7 @@ mod driver {
         SHELL_RESTART_EXPECTED.store(true, Ordering::Relaxed);
     }
 
-    /// The watchdog: a complaint if the shell's explorer.exe is not the one
-    /// the scenario started with (it crashed and Windows restarted it), or
-    /// there is no taskbar.
+    /// A complaint if explorer.exe is not the one the scenario started with (it crashed), or there is no taskbar.
     fn shell_restarted(at_start: Option<u32>) -> Option<String> {
         let now = shell_pid();
         (!SHELL_RESTART_EXPECTED.load(Ordering::Relaxed) && (now.is_none() || now != at_start))
@@ -1078,9 +963,7 @@ mod driver {
         }
     }
 
-    /// The ids of the `wingspan.exe` processes that run now, as `tasklist`
-    /// lists them, without any that already ended (a process that ended
-    /// can stay listed while a handle to it is open).
+    /// From `tasklist`, minus processes that ended (one can stay listed while a handle to it is open).
     pub fn running_wingspans() -> Result<Vec<u32>, String> {
         let listed = Command::new("tasklist")
             .args(["/fi", "imagename eq wingspan.exe", "/fo", "csv", "/nh"])
@@ -1094,8 +977,7 @@ mod driver {
             listed.status,
             String::from_utf8_lossy(&listed.stdout)
         );
-        // `"wingspan.exe","1234","Console","1","10,000 K"` per process; a
-        // line of its own when there is none.
+        // `"wingspan.exe","1234","Console","1","10,000 K"` per process; a line of its own when there is none.
         Ok(String::from_utf8_lossy(&listed.stdout)
             .lines()
             .filter_map(|line| {
@@ -1123,18 +1005,13 @@ mod driver {
         }
     }
 
-    /// wingspan's hidden window (class and title `wingspan`), if a
-    /// wingspan is running.
+    /// wingspan's hidden window (class and title `wingspan`), if one runs.
     pub fn app_window() -> Option<HWND> {
         // SAFETY: plain query with static strings.
         unsafe { FindWindowW(w!("wingspan"), w!("wingspan")) }.ok()
     }
 
-    // ------------------------------------------------------------------ app
-
-    /// Where the driver keeps what it makes for a run (each wingspan's
-    /// folders, renamed copies of itself): `%TEMP%\wingspan-e2e`, emptied
-    /// when the driver starts.
+    /// `%TEMP%\wingspan-e2e`: each wingspan's folders and renamed driver copies; emptied when the driver starts.
     pub fn scratch() -> PathBuf {
         std::env::temp_dir().join("wingspan-e2e")
     }
@@ -1149,8 +1026,7 @@ mod driver {
     /// The current scenario's wingspan folders; none until it starts one.
     static FOLDERS: Mutex<Option<Folders>> = Mutex::new(None);
 
-    /// Wingspans started so far, for their folder names (`app-<n>`, see
-    /// [`fresh_folders`]).
+    /// Wingspans started so far, for their folder names (`app-<n>`).
     static STARTED: AtomicU32 = AtomicU32::new(0);
 
     /// The log of the wingspan the current scenario started, if any.
@@ -1162,8 +1038,7 @@ mod driver {
             .map(|f| wingspan::log::path_in(&f.temp))
     }
 
-    /// The `LOCALAPPDATA` of the wingspan the current scenario started (its
-    /// installed copy lives there), if any.
+    /// The `LOCALAPPDATA` (home of the installed copy) of the scenario's wingspan, if any.
     pub fn app_local() -> Option<PathBuf> {
         FOLDERS
             .lock()
@@ -1172,9 +1047,7 @@ mod driver {
             .map(|f| f.local.clone())
     }
 
-    /// Fresh private folders for the next wingspan the scenario starts,
-    /// with its settings file written first when `settings` is given (none:
-    /// its first run). Returns the settings file.
+    /// Writes the settings file first when `settings` is given (none: a first run); returns its path.
     pub fn fresh_folders(settings: Option<&str>) -> PathBuf {
         let run = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
         let root = scratch().join(format!("app-{run}"));
@@ -1204,8 +1077,7 @@ mod driver {
         settings_file
     }
 
-    /// For `--attach`: the folders are the user's real ones, as the
-    /// wingspan started at sign-in has them.
+    /// For `--attach`: the user's real folders, as the wingspan started at sign-in has them.
     pub fn real_folders() {
         let var = |name: &str| {
             std::env::var_os(name)
@@ -1222,14 +1094,7 @@ mod driver {
     /// The animation of the driver's settings (`--animation`).
     static ANIMATION: Mutex<Animation> = Mutex::new(Animation::Off);
 
-    /// The driver's settings: wingspan's defaults, with the animation
-    /// `--animation` chose (by default `off`, wingspan's own default), and
-    /// `check_for_updates = false`: a wingspan that runs half a minute
-    /// would otherwise ask GitHub for the latest release, and once one is
-    /// newer than the build under test, its notification would be on the
-    /// screen for every later scenario (the test VM never gives the input
-    /// that takes one away). The update scenarios check against their own
-    /// release server, with the setting as each of them needs it.
+    /// With `check_for_updates = false`: a newer GitHub release's toast would stay up for every later scenario.
     pub fn defaults() -> Settings {
         Settings {
             animation: *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner),
@@ -1238,27 +1103,20 @@ mod driver {
         }
     }
 
-    /// The settings file's text the driver writes for a scenario that
-    /// does not write its own: [`defaults`], as wingspan writes them.
+    /// [`defaults`] as wingspan writes them, for a scenario that writes no settings of its own.
     pub fn default_settings() -> String {
         wingspan::settings::render(&defaults())
     }
 
-    /// The update source the wingspans the current scenario starts get as
-    /// `WINGSPAN_UPDATE_URL` (see [`set_update_url`]).
+    /// Given as `WINGSPAN_UPDATE_URL` to the wingspans the scenario starts (see [`set_update_url`]).
     static UPDATE_URL: Mutex<Option<String>> = Mutex::new(None);
 
-    /// From now on (until the scenario ends), every wingspan the scenario
-    /// starts gets `WINGSPAN_UPDATE_URL` = `url` (`None`: no such
-    /// variable). Only a test build reads it (see `scenarios_update`).
+    /// Until the scenario ends; only a test build reads it (see `scenarios_update`).
     pub fn set_update_url(url: Option<String>) {
         *UPDATE_URL.lock().unwrap_or_else(PoisonError::into_inner) = url;
     }
 
-    /// Starts wingspan.exe with the current scenario's folders, without
-    /// handing it the driver's console handles: a copy that outlived the
-    /// driver would otherwise hold the VM job's output file open and break
-    /// every later job.
+    /// Without the driver's console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
     }
@@ -1294,36 +1152,22 @@ mod driver {
             .spawn()
     }
 
-    /// How long wingspan may take to pick up a settings file the driver
-    /// wrote: it reads the file at the second look that finds it as
-    /// written, two to four seconds after the write (see
-    /// `wingspan::settings::Reload`), plus time for the emulated exe.
+    /// wingspan reads a written file two to four seconds later (see `wingspan::settings::Reload`), plus emulation.
     pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(8);
 
-    /// How long a wingspan may take to hand over to the installed copy and
-    /// end: copying the exe there can wait for Windows to scan the new
-    /// file (seen in the test VM: 13 s under load).
+    /// Copying the exe can wait for Windows to scan the new file (13 s under load in the VM).
     pub const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// How long a wingspan that installs an update may take to end: the
-    /// download and the swap, up to `wingspan::update::RUNS_WITHIN` for the
-    /// new version to say it runs, rule 8, up to
-    /// `wingspan::update::READY_WITHIN` for it to say it is ready (or, if it
-    /// is not, the roll-back and the version before started again), then
-    /// its end (which in the test VM has taken 10 to 20 s after its last
-    /// line while Explorer was starved).
+    /// Download, swap, `RUNS_WITHIN`, rule 8, `READY_WITHIN` or a roll-back, then an exit that can lag 10 to 20 s.
     pub const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(150);
 
-    /// A wingspan the driver did not start itself: the installed copy that
-    /// a wingspan it started handed over to (see [`App::follow_handover`]).
-    /// Killed on drop unless it already ended.
+    /// The installed copy a started wingspan handed over to (see [`App::follow_handover`]); killed on drop.
     struct Adopted {
         pid: u32,
         process: HANDLE,
     }
 
     impl Adopted {
-        /// Waits up to `timeout` for it to end; whether it did.
         fn ended_within(&self, timeout: Duration) -> bool {
             let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
             // SAFETY: a process handle this owns.
@@ -1347,24 +1191,18 @@ mod driver {
     /// A running wingspan.exe. Killed on drop unless it already ended.
     pub struct App {
         child: Child,
-        /// Its settings file.
         settings: PathBuf,
-        /// The copy it handed over to, once followed: from then on, that
-        /// is the wingspan this stands for.
+        /// The copy it handed over to, once followed: from then on, the wingspan this stands for.
         adopted: Option<Adopted>,
     }
 
     impl App {
-        /// Starts wingspan with fresh private folders and its settings file
-        /// (the defaults), and waits for its `ready:` log line.
+        /// Fresh private folders and the default settings file; waits for `ready:`.
         pub fn start(path: &Path) -> App {
             App::start_with(path, Some(&default_settings()))
         }
 
-        /// Starts wingspan with fresh private folders (`APPDATA`,
-        /// `LOCALAPPDATA`, `TEMP`), writing its settings file there first
-        /// when `settings` is given (`None`: its first run, no file), and
-        /// waits for its `ready:` log line.
+        /// Fresh `APPDATA`, `LOCALAPPDATA` and `TEMP`, the settings file only when given (`None`: a first run).
         pub fn start_with(path: &Path, settings: Option<&str>) -> App {
             fresh_folders(settings);
             let mut app = App::launch_here(path, &[]);
@@ -1372,9 +1210,7 @@ mod driver {
             app
         }
 
-        /// Starts wingspan as [`App::start`] does, for a scenario in which
-        /// the desktop API cannot answer: waits for its `idle:` log line
-        /// instead.
+        /// For a scenario in which the desktop API cannot answer: waits for `idle:` instead.
         pub fn start_idle(path: &Path) -> App {
             fresh_folders(Some(&default_settings()));
             let mut app = App::launch_here(path, &[]);
@@ -1385,9 +1221,7 @@ mod driver {
             app
         }
 
-        /// Starts wingspan again in the folders of the one the scenario
-        /// started last (its settings file is still there; its log is
-        /// cleared), and waits for its `ready:` log line.
+        /// In the last wingspan's folders (settings kept, log cleared); waits for `ready:`.
         pub fn start_again(path: &Path) -> App {
             App::start_again_args(path, &[])
         }
@@ -1402,10 +1236,7 @@ mod driver {
             app
         }
 
-        /// Starts wingspan with `args` in the folders the scenario made
-        /// last (see [`fresh_folders`]); does not wait for anything. The
-        /// log of a wingspan that ran there before is deleted first, so a
-        /// `ready:` line in it is never taken for the new one's.
+        /// Deletes an earlier log there first, so its `ready:` is never taken for the new one's; no wait.
         pub fn launch_here(path: &Path, args: &[&str]) -> App {
             let appdata = FOLDERS
                 .lock()
@@ -1433,9 +1264,7 @@ mod driver {
             }
         }
 
-        /// Waits for a `ready:` line of a wingspan just started (panics if
-        /// it says `idle:` instead, ends, or says neither in time); returns
-        /// the log then.
+        /// Panics if it says `idle:` instead, ends, or says neither in time; returns the log then.
         pub fn ready(&mut self) -> Vec<String> {
             let lines = self.settled();
             if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
@@ -1444,9 +1273,7 @@ mod driver {
             lines
         }
 
-        /// Waits for the `ready:` or `idle:` line of a wingspan just
-        /// started; returns the log then. Panics if it ended, or logged
-        /// neither in time.
+        /// Waits for `ready:` or `idle:`; panics if it ended or logged neither in time.
         fn settled(&mut self) -> Vec<String> {
             let settled = wait_until(READY_TIMEOUT, || {
                 !self.is_running()
@@ -1467,11 +1294,7 @@ mod driver {
             lines
         }
 
-        /// The wingspan started hands over to the installed copy (see
-        /// `wingspan::autostart`): see [`App::follow`], for the copy its
-        /// log names (`hand-over: started <path> (pid <n>)`), which must run
-        /// from the installed copy's place. Returns the log's `hand-over:`
-        /// lines.
+        /// [`App::follow`] for the copy the log names, which must run from the installed copy's place.
         pub fn follow_handover(&mut self) -> Result<Vec<String>, String> {
             let installed = app_local()
                 .map(|local| wingspan::autostart::installed_under(&local))
@@ -1483,13 +1306,7 @@ mod driver {
                 .collect())
         }
 
-        /// The wingspan this stands for ends by itself within `timeout`
-        /// (exit code 0) once it has started another, which its log names
-        /// on its last line that starts with `started` and ends with `(pid
-        /// <n>)`; that one logs `ready:` after that line. Then the one that
-        /// ended is gone, exactly one wingspan runs, and it is the one
-        /// started, running from `exe`. From then on this stands for it.
-        /// Returns its process id.
+        /// Exits 0 within `timeout` after starting the copy its log names, which says `ready:`; then stands for it.
         pub fn follow(
             &mut self,
             started: &str,
@@ -1568,8 +1385,7 @@ mod driver {
             match &self.adopted {
                 Some(adopted) => {
                     let mut code = 0u32;
-                    // SAFETY: a process handle `Adopted` owns, opened with
-                    // the right to query it; `code` outlives the call.
+                    // SAFETY: a process handle `Adopted` owns, opened with query rights; `code` outlives the call.
                     unsafe { GetExitCodeProcess(adopted.process, &mut code) }
                         .ok()
                         .map(|()| code as i32)
@@ -1589,14 +1405,11 @@ mod driver {
                 .ok_or_else(|| "wingspan's window not found".to_owned())
         }
 
-        /// Its settings file.
         pub fn settings_file(&self) -> &Path {
             &self.settings
         }
 
-        /// Writes its settings file as an editor that truncates and then
-        /// writes does, and waits for wingspan's next `settings reloaded`
-        /// line (two to four seconds later); returns it.
+        /// As an editor that truncates then writes; returns wingspan's next `settings reloaded` line.
         pub fn write_settings(&self, text: &str) -> Result<String, String> {
             let reloaded = || {
                 log_lines()
@@ -1626,7 +1439,6 @@ mod driver {
             }
         }
 
-        /// Waits up to `timeout` for the process to end; whether it did.
         fn ended_within(&mut self, timeout: Duration) -> bool {
             match &self.adopted {
                 Some(adopted) => adopted.ended_within(timeout),
@@ -1634,8 +1446,7 @@ mod driver {
             }
         }
 
-        /// Asks wingspan to quit (`WM_CLOSE` to its window), waits for the
-        /// process to end and returns how long that took.
+        /// `WM_CLOSE` to its window; returns how long the process took to end.
         pub fn quit(mut self) -> Duration {
             let window = app_window()
                 .filter(|&w| window_pid(w) == self.pid())
@@ -1652,8 +1463,7 @@ mod driver {
             took
         }
 
-        /// Ends wingspan the way `taskkill /f` does (no clean-up of any
-        /// kind: as a crash) and waits for the process to be gone.
+        /// As `taskkill /f` (no clean-up at all, as a crash); waits for the process to be gone.
         pub fn kill(mut self) {
             let pid = self.pid().to_string();
             let killed = Command::new("taskkill")
@@ -1671,10 +1481,7 @@ mod driver {
             }
         }
 
-        /// Ends wingspan as [`App::kill`] does (no clean-up of any kind),
-        /// but at once: `TerminateProcess` on the handle the driver has,
-        /// with no `taskkill` to start first, for a kill timed to a
-        /// moment. Waits for the process to be gone.
+        /// As [`App::kill`], but at once (`TerminateProcess`, no `taskkill`), for a kill timed to a moment.
         pub fn terminate(mut self) {
             if let Err(e) = self.child.kill() {
                 panic!("terminate wingspan: {e}");
@@ -1687,8 +1494,7 @@ mod driver {
             }
         }
 
-        /// Waits up to `timeout` for wingspan to end by itself; how long
-        /// it took, or `None` if it still runs (it is killed when dropped).
+        /// How long it took to end by itself, or `None` if it still runs (killed on drop).
         pub fn ends_within(&mut self, timeout: Duration) -> Option<Duration> {
             let waiting = Instant::now();
             self.ended_within(timeout).then(|| waiting.elapsed())
@@ -1705,10 +1511,7 @@ mod driver {
         }
     }
 
-    /// The wingspans that hand-overs and updates logged in the current
-    /// scenario's log started (`hand-over: started <path> (pid <n>)`,
-    /// `update: started <path> (pid <n>); …`), for the reset: one that no
-    /// scenario followed may still wait for its turn, with no window yet.
+    /// Copies hand-overs and updates started in this scenario's log: one no scenario followed may still wait.
     pub fn handed_over_pids() -> Vec<u32> {
         log_lines()
             .iter()
