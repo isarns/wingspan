@@ -59,6 +59,11 @@ pub fn patient(timeout: Duration) -> Duration {
     timeout.saturating_mul(PATIENCE.load(Ordering::Relaxed))
 }
 
+/// With new desktop-API objects (a thread's own can stay dead once Explorer restarted).
+pub fn on_fresh_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// The last look starts after the deadline: a driver stalled mid-look never fails what held.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + patient(timeout);
