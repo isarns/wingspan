@@ -557,7 +557,7 @@ impl TestWindow {
     fn expect_at(&self, point: POINT, part: Option<u32>, what: &str) {
         // SAFETY: plain queries.
         let on_top = || unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        // Explorer puts it over the screen for ~350 ms after a slide (26H2), as for a user.
+        // Explorer puts it over the screen for ~350 ms after a slide, as for a user.
         let preview = || class_name(on_top()) == "VirtualDesktopHotkeySwitcher";
         if preview() {
             let waiting = Instant::now();
