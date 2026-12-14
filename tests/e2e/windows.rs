@@ -555,19 +555,31 @@ impl TestWindow {
 
     /// Panics unless `point` is on this window, uncovered, and (if given) the hit-test part `part`.
     fn expect_at(&self, point: POINT, part: Option<u32>, what: &str) {
+        // SAFETY: plain queries.
+        let on_top = || unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        // Explorer puts it over the screen for ~350 ms after a slide (26H2), as for a user.
+        let preview = || class_name(on_top()) == "VirtualDesktopHotkeySwitcher";
+        if preview() {
+            let waiting = Instant::now();
+            let gone = wait_until(TIMEOUT, || !preview());
+            note(format!(
+                "{what}: Windows' switch preview covered it; {} after {} ms",
+                if gone { "gone" } else { "still there" },
+                waiting.elapsed().as_millis()
+            ));
+        }
         // Screen x in the low word, y in the high word.
         let lparam = ((point.y as isize) << 16) | (point.x as isize & 0xFFFF);
-        // SAFETY: a window of this test; plain queries.
-        let (hit, on_top) = unsafe {
-            (
-                SendMessageW(self.hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lparam)).0,
-                GetAncestor(WindowFromPoint(point), GA_ROOT) == self.hwnd,
-            )
-        };
-        if part.is_some_and(|part| hit != part as isize) || !on_top {
+        // SAFETY: a window of this test.
+        let hit = unsafe { SendMessageW(self.hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lparam)) }.0;
+        let top = on_top();
+        if part.is_some_and(|part| hit != part as isize) || top != self.hwnd {
             panic!(
-                "{:?}: {what} at ({}, {}) hit-tests as {hit}, want {part:?}; uncovered: {on_top}",
-                self.title, point.x, point.y
+                "{:?}: {what} at ({}, {}) hit-tests as {hit}, want {part:?}; on top there: {}",
+                self.title,
+                point.x,
+                point.y,
+                describe(top)
             );
         }
     }
