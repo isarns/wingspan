@@ -1,27 +1,51 @@
-/* System fonts, light and dark; the one accent is the tray icon's green (assets/icon.svg). */
+/* System fonts, light and dark; the one accent is the logo's blue (media/icon.svg). */
 
 :root {
   color-scheme: light dark;
-  --bg: #ffffff;
-  --text: #1d1d1f;
-  --muted: #56585e;
-  --line: #e2e2e6;
-  --surface: #f4f4f6;
-  --link: #0b6518;
-  --accent: #28c840;
-  --on-accent: #04210a;
-  --accent-edge: #0b6518;
+  --blue: #0F6CBD;
+  --blue-light: #4CA2F0;
+  --blue-deep: #0A4A85;
+  --wash: linear-gradient(180deg, #EAF1FB 0%, #F7F9FC 45%, #FFFFFF 100%);
+  --bg: #FFFFFF;
+  --text: #1B1B1B;
+  --muted: #555555;
+  --line: #E5E5E5;
+  --surface: #F3F3F3;
+  --link: var(--blue);
+  --button: var(--blue);
+  --button-hover: var(--blue-deep);
+  --on-button: #FFFFFF;
+  --secondary: #FFFFFF;
+  --secondary-hover: #F5F5F5;
+  --secondary-edge: #D6D6D6;
+  --focus: var(--text);
+  --shadow-demo: 0 12px 40px rgba(15, 108, 189, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08);
+  --shadow-figure: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #151516;
-    --text: #ececee;
-    --muted: #a8aab0;
-    --line: #313236;
-    --surface: #222326;
-    --link: #28c840;
-    --accent-edge: #28c840;
+    --wash: linear-gradient(180deg, #18222F 0%, #161B22 45%, #161616 100%);
+    --bg: #161616;
+    --text: #F3F3F3;
+    --muted: #A9B1BB;
+    --line: #2F3640;
+    --surface: #20262E;
+    --link: var(--blue-light);
+    --button: var(--blue-light);
+    --button-hover: #62ABF5;
+    --on-button: #04111F;
+    --secondary: #232A33;
+    --secondary-hover: #2B333D;
+    --secondary-edge: #3E4752;
+    --shadow-demo: 0 12px 40px rgba(76, 162, 240, 0.14), 0 2px 6px rgba(0, 0, 0, 0.5);
+    --shadow-figure: 0 1px 3px rgba(0, 0, 0, 0.5);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
   }
 }
 
@@ -31,11 +55,13 @@
   box-sizing: border-box;
 }
 
+/* The wash spans about the first screen, as in the mock, not the whole long page. */
 body {
   margin: 0;
-  background: var(--bg);
+  background: var(--bg) var(--wash) no-repeat;
+  background-size: 100% 60rem;
   color: var(--text);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-size: 1.0625rem;
   line-height: 1.6;
 }
@@ -58,8 +84,8 @@ a:hover {
 }
 
 a:focus-visible {
-  outline: 3px solid var(--accent-edge);
-  outline-offset: 3px;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
   border-radius: 4px;
 }
 
@@ -96,28 +122,72 @@ strong {
   font-weight: 600;
 }
 
+/* Header bar: as wide as the demo, so the logo lines up with its left edge. */
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  max-width: 62.5rem;
+  margin: 0 auto;
+  padding: 1rem 1.25rem;
+  font-size: 0.9375rem;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 600;
+}
+
+.bar nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+}
+
+.bar nav a {
+  padding: 0.25rem 0;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.bar nav a:hover {
+  text-decoration: underline;
+}
+
 /* Top of the page */
 
 .hero {
   max-width: 44rem;
   margin: 0 auto;
-  padding: 4.5rem 1.25rem 2.5rem;
+  padding: 3rem 0 3.5rem;
   text-align: center;
 }
 
 .logo {
-  margin: 0 auto 1rem;
+  margin: 0 auto 1.25rem;
 }
 
 h1 {
   margin: 0;
-  font-size: 2.75rem;
+  font-size: 3rem;
+  font-weight: 700;
   line-height: 1.1;
   letter-spacing: -0.02em;
 }
 
+/* Each half wraps on its own, so no line breaks inside "green button". */
+h1 span {
+  display: inline-block;
+}
+
 .pitch {
   margin: 1.25rem 0 0;
+  color: var(--muted);
   font-size: 1.25rem;
   line-height: 1.5;
 }
@@ -126,32 +196,37 @@ h1 {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  align-items: center;
-  gap: 0.75rem 1.5rem;
+  gap: 0.5rem;
   margin: 2rem 0 0;
 }
 
 .button {
   display: inline-block;
-  padding: 0.75rem 1.4rem;
-  border: 2px solid var(--accent-edge);
-  border-radius: 999px;
-  background: var(--accent);
-  color: var(--on-accent);
+  padding: 0.5rem 1.25rem;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--button);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.15);
+  color: var(--on-button);
+  font-size: 0.9375rem;
   font-weight: 600;
   text-decoration: none;
 }
 
 .button:hover {
-  text-decoration: underline;
+  background: var(--button-hover);
 }
 
-.button:focus-visible {
-  border-radius: 999px;
+.button.secondary {
+  border-color: var(--secondary-edge);
+  background: var(--secondary);
+  box-shadow: none;
+  color: var(--text);
+  font-weight: 400;
 }
 
-.quiet {
-  font-weight: 600;
+.button.secondary:hover {
+  background: var(--secondary-hover);
 }
 
 .fine {
@@ -174,17 +249,20 @@ main {
 }
 
 .demo video {
+  border-radius: 8px;
   background: var(--surface);
+  box-shadow: var(--shadow-demo);
 }
 
 .demo figcaption {
+  margin-top: 1.25rem;
   text-align: center;
 }
 
-.demo video,
 figure img {
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 8px;
+  box-shadow: var(--shadow-figure);
 }
 
 section {
@@ -195,7 +273,9 @@ section {
 h2 {
   margin: 0 0 1rem;
   font-size: 1.5rem;
+  font-weight: 600;
   line-height: 1.25;
+  scroll-margin-top: 1.5rem;
 }
 
 p {
@@ -254,8 +334,12 @@ footer p:last-child {
 }
 
 @media (max-width: 30rem) {
+  .bar nav {
+    gap: 0 1rem;
+  }
+
   .hero {
-    padding-top: 3rem;
+    padding-top: 2rem;
   }
 
   h1 {
@@ -268,9 +352,5 @@ footer p:last-child {
 
   section {
     margin-top: 2.75rem;
-  }
-
-  .actions {
-    flex-direction: column;
   }
 }
