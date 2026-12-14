@@ -10,9 +10,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETSTATE, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetDlgItem,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IDCANCEL, IDNO, IDYES, IsWindow,
-    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, WM_COMMAND,
-    WM_NULL, WS_EX_TOPMOST, WindowFromPoint,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_NOTOPMOST, IDCANCEL, IDNO, IDYES,
+    IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageTimeoutW, SendMessageW, SetWindowPos, WM_COMMAND, WM_NULL,
+    WS_EX_TOPMOST, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::autostart::{
@@ -222,6 +223,33 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
     Ok(())
 }
 
+/// Made not topmost from outside, the question is put back on top by wingspan's timer, and said so.
+fn put_back_on_top(dialog: HWND) -> Result<(), String> {
+    // SAFETY: a z-order change of the question; no activation.
+    unsafe {
+        SetWindowPos(
+            dialog,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|e| format!("set-up: make the question not topmost: {e}"))?;
+    wait_for(Duration::from_millis(500), || {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(dialog, GWL_EXSTYLE) } as u32;
+        ensure!(
+            style & WS_EX_TOPMOST.0 != 0,
+            "the question is not topmost again (extended style {style:#x})"
+        );
+        Ok(())
+    })?;
+    logs("first run: the question was not topmost; now it is")
+}
+
 /// Clicks `Yes` or `No` as a user does; a question needing a second click fails (a finding).
 fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     let (id, name) = if yes {
@@ -332,6 +360,7 @@ pub fn first_run_asks_once(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, None);
     let dialog = question_shows(&app)?;
     question_is_plain(dialog)?;
+    put_back_on_top(dialog)?;
     ensure!(
         !app.settings_file().exists(),
         "the settings file exists before the answer"
