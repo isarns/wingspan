@@ -1,13 +1,7 @@
-// The resources compiled into wingspan.exe: its icon, its version
-// information and its manifest (build.rs compiles this file).
-//
-// build.rs writes wingspan-resources.h into OUT_DIR, which is on the include
-// path: the version from Cargo.toml, and the full paths of the icon and the
-// manifest next to this file.
+// wingspan.exe's icon, version and manifest; build.rs writes the header (version, paths).
 #include "wingspan-resources.h"
 
-// The first icon group: the one Explorer shows for the exe, and the tray
-// icon (tray.rs loads icon 1).
+// The first icon group: Explorer shows it for the exe, and tray.rs loads it (icon 1).
 1 ICON WINGSPAN_ICON
 
 // RT_MANIFEST (24), CREATEPROCESS_MANIFEST_RESOURCE_ID (1).
