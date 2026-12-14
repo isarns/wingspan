@@ -118,8 +118,9 @@ pub fn install(window: HWND) {
         t.taskbar_created = taskbar_created;
     });
     // Explorer runs as the user: a wingspan running as administrator would not get these otherwise.
+    let elevated = crate::desktops::runs_elevated();
     for message in [taskbar_created, WM_TRAY] {
-        if message == 0 {
+        if message == 0 || !elevated {
             continue;
         }
         // SAFETY: our own window.
