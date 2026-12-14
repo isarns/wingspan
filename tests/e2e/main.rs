@@ -1461,6 +1461,11 @@ mod driver {
 
         /// As an editor that truncates then writes; returns the next `settings reloaded` line.
         pub fn write_settings(&self, text: &str) -> Result<String, String> {
+            self.write_settings_bytes(text.as_bytes())
+        }
+
+        /// [`App::write_settings`] with any bytes.
+        pub fn write_settings_bytes(&self, bytes: &[u8]) -> Result<String, String> {
             let reloaded = || {
                 log_lines()
                     .into_iter()
@@ -1472,13 +1477,15 @@ mod driver {
                 fs::create_dir_all(folder)
                     .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
             }
-            fs::write(&self.settings, text)
+            fs::write(&self.settings, bytes)
                 .unwrap_or_else(|e| panic!("write {}: {e}", self.settings.display()));
             wait_for(RELOAD_TIMEOUT, || {
-                reloaded()
-                    .get(before)
-                    .cloned()
-                    .ok_or_else(|| format!("no `settings reloaded` line after writing {text:?}"))
+                reloaded().get(before).cloned().ok_or_else(|| {
+                    format!(
+                        "no `settings reloaded` line after writing {:?}",
+                        String::from_utf8_lossy(bytes)
+                    )
+                })
             })
         }
 
