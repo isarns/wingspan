@@ -106,6 +106,7 @@ exclude =
 - One `key = value` per line. Keys, and the words `true`, `false`, `off`, `mac` and `slide`, ignore letter case.
 - `#` starts a comment at the start of a line or after a space or tab, so `exclude = c#.exe` lists `c#.exe`.
 - A line wingspan cannot read is skipped, and a key with a bad value keeps its default. The log says which line.
+- Start at login follows the file only when a line wingspan can read says `start_at_login = true` or `false`. A missing or bad value, or a file wingspan cannot read, leaves start at login as it is. The file may be UTF-8 or UTF-16 (as Notepad saves either).
 - With no settings file, wingspan uses the defaults (and asks the first-run question).
 
 ## Mac-like setup

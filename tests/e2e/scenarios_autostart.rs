@@ -610,8 +610,9 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
-/// A file wingspan cannot read cleanly leaves start at login alone; UTF-16 after its mark is read.
+/// A file that does not clearly say start_at_login changes nothing; UTF-16 after its mark is read.
 pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
+    const KEPT: &str = "start at login: the settings file does not say on or off in a line wingspan can read; left as it is";
     let _cleanup = RunValueCleanup;
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -626,43 +627,72 @@ pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
         wait_until(TIMEOUT, || installed.exists()),
         "set-up: no installed copy"
     );
-    let reloaded = |bytes: &[u8]| -> Result<String, String> {
-        let before = lines_starting("settings reloaded").len();
-        fs::write(&file, bytes).map_err(|e| format!("write the settings file: {e}"))?;
+    let write =
+        |bytes: &[u8]| fs::write(&file, bytes).map_err(|e| format!("write the settings file: {e}"));
+    let kept = |what: &str, before: usize| {
         wait_for(RELOAD_TIMEOUT, || {
-            lines_starting("settings reloaded")
-                .get(before)
-                .cloned()
-                .ok_or_else(|| "no new `settings reloaded` line".to_owned())
+            ensure!(count(KEPT) > before, "no log line {KEPT:?}");
+            Ok(())
         })
+        .and_then(|()| {
+            holds(OBSERVE, || {
+                let now = autostart::registered();
+                ensure!(
+                    now.as_deref() == Some(value.as_str()),
+                    "the Run value is {now:?}, want {value:?}"
+                );
+                ensure!(installed.exists(), "the installed copy is gone");
+                Ok(())
+            })
+        })
+        .map_err(|e| format!("{what}: {e}"))
     };
     let off = wingspan::settings::render(&with(|x| x.start_at_login = false));
+    let junk: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for (what, bytes) in [
+        (
+            "a byte of another code page",
+            [b"# \xC4rger\n".as_slice(), off.as_bytes()].concat(),
+        ),
+        (
+            "start_at_login = yes",
+            off.replace("start_at_login = false", "start_at_login = yes")
+                .into_bytes(),
+        ),
+        (
+            "no start_at_login line",
+            off.replace("start_at_login = false\n", "").into_bytes(),
+        ),
+        (
+            "UTF-16 without its mark",
+            off.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        ),
+        ("4 KiB of junk", junk.clone()),
+    ] {
+        let before = count(KEPT);
+        write(&bytes)?;
+        kept(what, before)?;
+    }
 
-    // It says off, but a comment holds a byte of another code page.
-    reloaded(&[b"# \xC4rger\n".as_slice(), off.as_bytes()].concat())?;
-    logs("settings: the file is not clean UTF-8 or UTF-16 text; start at login stays as it is")?;
-    holds(OBSERVE, || {
-        let now = autostart::registered();
-        ensure!(
-            now.as_deref() == Some(value.as_str()),
-            "the Run value is {now:?}, want {value:?}"
-        );
-        ensure!(installed.exists(), "the installed copy is gone");
-        Ok(())
-    })
-    .map_err(|e| format!("a file not cleanly read: {e}"))?;
+    // At a start (as at sign-in, from the installed copy): an empty file, then junk.
+    app.quit();
+    for (what, bytes) in [("empty at a start", Vec::new()), ("junk at a start", junk)] {
+        write(&bytes)?;
+        let again = App::start_again(&installed);
+        kept(what, 0)?;
+        again.quit();
+    }
 
-    // As Notepad saves "UTF-16 LE".
+    // As Notepad saves "UTF-16 LE": read, so start at login goes off.
+    let app = App::start_again(&installed);
     let utf16: Vec<u8> = [0xFF, 0xFE]
         .into_iter()
         .chain(off.encode_utf16().flat_map(u16::to_le_bytes))
         .collect();
-    let line = reloaded(&utf16)?;
+    let line = app.write_settings_bytes(&utf16)?;
     run_value_is(None).map_err(|e| format!("UTF-16: {e}"))?;
-    ensure!(
-        wait_until(TIMEOUT, || !installed.exists()),
-        "UTF-16: the installed copy is still there"
-    );
     logs("start at login: the settings file says off; the Run value is removed")?;
     note(line);
     app.quit();
