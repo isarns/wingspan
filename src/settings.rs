@@ -54,14 +54,13 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Ignores ASCII case and spaces around the names.
+    /// Ignores letter case and spaces around the names (see [`same_name`]).
     pub fn is_excluded(&self, exe_file_name: &str) -> bool {
-        let name = exe_file_name.trim();
-        !name.is_empty()
+        !exe_file_name.trim().is_empty()
             && self
                 .exclude
                 .iter()
-                .any(|entry| entry.trim().eq_ignore_ascii_case(name))
+                .any(|entry| same_name(entry, exe_file_name))
     }
 
     /// For the log: `enabled=true animation=off exclude=2`.
@@ -73,6 +72,17 @@ impl Settings {
             self.exclude.len()
         )
     }
+}
+
+/// Ignoring spaces around them and the case of any letter, as `autostart::same_path` does.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let lower = |name: &str| {
+        name.trim()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    lower(a) == lower(b)
 }
 
 /// wingspan's own exe: never offered for exclusion.
@@ -87,16 +97,12 @@ pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, boo
     let add = |name: &str, menu: &mut Vec<(String, bool)>| {
         let name = name.trim();
         if name.is_empty()
-            || name.eq_ignore_ascii_case(OWN_EXE)
-            || menu
-                .iter()
-                .any(|(listed, _)| listed.eq_ignore_ascii_case(name))
+            || same_name(name, OWN_EXE)
+            || menu.iter().any(|(listed, _)| same_name(listed, name))
         {
             return;
         }
-        let ticked = excluded
-            .iter()
-            .any(|entry| entry.trim().eq_ignore_ascii_case(name));
+        let ticked = excluded.iter().any(|entry| same_name(entry, name));
         menu.push((name.to_owned(), ticked));
     };
     for name in recent {
@@ -115,9 +121,7 @@ pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, boo
 pub fn toggle_excluded(settings: &mut Settings, exe: &str) {
     let exe = exe.trim();
     let before = settings.exclude.len();
-    settings
-        .exclude
-        .retain(|entry| !entry.trim().eq_ignore_ascii_case(exe));
+    settings.exclude.retain(|entry| !same_name(entry, exe));
     if settings.exclude.len() == before && !exe.is_empty() {
         settings.exclude.push(exe.to_owned());
     }
@@ -128,7 +132,7 @@ pub fn push_recent(recent: &mut Vec<String>, exe: &str) {
     if exe.is_empty() {
         return;
     }
-    recent.retain(|seen| !seen.eq_ignore_ascii_case(exe));
+    recent.retain(|seen| !same_name(seen, exe));
     recent.insert(0, exe.to_owned());
     recent.truncate(RECENT_MAX);
 }
@@ -755,6 +759,12 @@ mod tests {
             assert!(!settings.is_excluded(name), "{name:?}");
         }
         assert!(!Settings::default().is_excluded("game.exe"));
+        // Any letter, as Windows matches file names.
+        let (settings, _) = parse("exclude = ärger.exe, ΣΟΦΙΑ.EXE\n");
+        for name in ["Ärger.exe", "ÄRGER.EXE", "σοφια.exe"] {
+            assert!(settings.is_excluded(name), "{name:?}");
+        }
+        assert!(!settings.is_excluded("arger.exe"));
     }
 
     #[test]
@@ -874,6 +884,9 @@ mod tests {
         let mut empty = Settings::default();
         toggle_excluded(&mut empty, "x.exe");
         assert_eq!(empty.exclude, ["x.exe"]);
+        toggle_excluded(&mut empty, "Ärger.exe");
+        toggle_excluded(&mut empty, "ÄRGER.EXE");
+        assert_eq!(empty.exclude, ["x.exe"]);
     }
 
     #[test]
@@ -891,6 +904,18 @@ mod tests {
         assert_eq!(recent[RECENT_MAX - 1], "app10.exe");
         push_recent(&mut recent, "");
         assert_eq!(recent[0], "app19.exe", "an empty name is not an app");
+        push_recent(&mut recent, "Ärger.exe");
+        push_recent(&mut recent, "ärger.EXE");
+        assert_eq!(recent[..2], ["ärger.EXE", "app19.exe"]);
+    }
+
+    #[test]
+    fn same_name_ignores_any_letter_case() {
+        assert!(same_name("Ärger.exe", " ärger.EXE "));
+        assert!(same_name("WINGSPAN.exe", OWN_EXE));
+        assert!(!same_name("ärger.exe", "arger.exe"));
+        let menu = excluded_menu(&names(&["Ärger.exe", "ärger.exe"]), &names(&["ÄRGER.EXE"]));
+        assert_eq!(menu, [("Ärger.exe".to_owned(), true)]);
     }
 
     #[test]

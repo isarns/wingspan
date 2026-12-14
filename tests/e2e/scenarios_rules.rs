@@ -21,8 +21,8 @@ use crate::scenarios_core::*;
 use crate::scenarios_switches::*;
 use crate::windows::*;
 
-/// The file name the exclusion scenarios give a copy of the driver.
-const EXCLUDED_EXE: &str = "Excluded App.EXE";
+/// The file name the exclusion scenarios give a copy of the driver; listed with a lower-case ë.
+const EXCLUDED_EXE: &str = "Ëxcluded App.EXE";
 
 /// For [`OBSERVE`]: desktops as at the start, `w` on home, no enter beyond `enters_before`.
 pub fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
@@ -629,7 +629,7 @@ pub fn excluded_app_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let exe = renamed_driver(EXCLUDED_EXE);
     let _app = App::start_with(
         &ctx.app,
-        Some("exclude = notepad.exe ,  excluded app.exe , game.exe\n"),
+        Some("exclude = notepad.exe ,  ëxcluded app.exe , game.exe\n"),
     );
     let s = Start::now();
     let x = TestWindow::open_helper(
@@ -679,7 +679,7 @@ pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
     restore_by_api(&x);
     back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("not excluded yet: {e}"))?;
 
-    let line = app.write_settings("exclude = EXCLUDED APP.EXE\n")?;
+    let line = app.write_settings("exclude = ëXCLUDED APP.EXE\n")?;
     maximize_by_api(&x);
     ensure!(
         wait_until(TIMEOUT, || x.is_maximized()),
@@ -838,11 +838,11 @@ fn left_alone_until(s: &Start, x: &TestWindow, until: Instant) -> Result<usize, 
 
 /// An editor's stepwise save (empty, half, whole): read only once it stops changing, once.
 pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
-    const WHOLE: &str = "enabled = true\nexclude = excluded app.exe\n";
+    const WHOLE: &str = "enabled = true\nexclude = ëxcluded app.exe\n";
     const HALF: &str = "enabled = true\nexcl";
     const STEP: Duration = Duration::from_secs(1);
     let exe = renamed_driver(EXCLUDED_EXE);
-    let app = App::start_with(&ctx.app, Some("exclude = excluded app.exe\n"));
+    let app = App::start_with(&ctx.app, Some("exclude = ëxcluded app.exe\n"));
     let s = Start::now();
     let x = TestWindow::open_helper(
         "e2e torn write",
