@@ -653,6 +653,104 @@ pub fn late_reorder_moves_one_desktop_a_pass(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A leave just before a pending pass puts the move off by a whole delay after the leave.
+pub fn late_reorder_waits_after_a_leave(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let home = current();
+    let other = winvd::create_desktop()
+        .and_then(|d| d.get_id())
+        .map_err(|e| format!("create a desktop: {e:?}"))?;
+    let s = Start::now();
+    ensure!(
+        s.home == home && s.desktops == [home, other],
+        "set-up: desktops {}, home on screen: {}",
+        order(&s.desktops),
+        s.home == home
+    );
+    let a = TestWindow::open("e2e A");
+    let b = TestWindow::open("e2e B");
+    let (a_id, b_id) = (log_id(&a), log_id(&b));
+    let (left_at, a_at) = set_up_tries(&s, || {
+        let (a_before, b_before) = (logged("enter", &a_id).len(), logged("leave", &b_id).len());
+        b.activate();
+        maximize_by_api(&b);
+        let own_b = entered(&b, home, &s.desktops).map_err(|e| format!("B: {e}"))?;
+        go_to(home);
+        a.activate();
+        maximize_by_api(&a);
+        wait_for(TIMEOUT, || {
+            ensure!(
+                logged("enter", &a_id).len() > a_before,
+                "no enter line for A"
+            );
+            Ok(())
+        })?;
+        let a_at = last_logged_at("enter", &a_id).ok_or("no time on A's enter")?;
+        b.show(SW_SHOWNOACTIVATE);
+        wait_for(TIMEOUT, || {
+            ensure!(
+                logged("leave", &b_id).len() > b_before,
+                "no leave line for B"
+            );
+            Ok(())
+        })?;
+        let left_at = last_logged_at("leave", &b_id).ok_or("no time on B's leave")?;
+        let early: Vec<String> = timed_reorder_lines()
+            .into_iter()
+            .filter(|&(ms, _)| ms > a_at && ms < left_at)
+            .map(|(_, line)| line)
+            .collect();
+        if early.is_empty() {
+            return Ok(Ok((left_at, a_at)));
+        }
+        restore_by_api(&a);
+        ensure!(
+            wait_until(TIMEOUT, || logged("leave", &a_id).len() > a_before),
+            "A did not leave"
+        );
+        Ok(Err(format!(
+            "A's pass came before B's leave ({} ms after A's enter): {early:?}; B's desktop {own_b:?}",
+            left_at.saturating_sub(a_at)
+        )))
+    })?;
+    let own_a = desktop_of(a.hwnd()).ok_or("A is on no desktop")?;
+    let placed = inserted_after(&s.desktops, home, own_a);
+    let pass = wait_for(REORDER_DELAY * 2 + REORDER_WAIT, || {
+        timed_reorder_lines()
+            .into_iter()
+            .find(|&(ms, _)| ms > left_at)
+            .ok_or_else(|| "no reorder line since B's leave".to_owned())
+    })?;
+    ensure!(
+        pass.1
+            .starts_with(&format!("reorder own={own_a:?} to=1 ms=")),
+        "reorder line {pass:?}, want A's desktop to 1"
+    );
+    // The timer's ticks may round its delay down a little.
+    let gap = pass.0 - left_at;
+    ensure!(
+        gap + 50 >= REORDER_DELAY.as_millis() as u64,
+        "the move came {gap} ms after B's leave, want a whole reorder delay"
+    );
+    holds(OBSERVE, || {
+        let now = desktops();
+        ensure!(
+            now == placed,
+            "desktops {}, want {}",
+            order(&now),
+            order(&placed)
+        );
+        Ok(())
+    })?;
+    note(format!(
+        "B left {} ms after A's enter; A's desktop moved {gap} ms after that",
+        left_at.saturating_sub(a_at)
+    ));
+    restore_by_api(&a);
+    back_home(&a, home, &s.desktops, None).map_err(|e| format!("A: {e}"))?;
+    finish(&s)
+}
+
 /// Lines for desktop changes wingspan did not make (`desktops::look_at_screen`), oldest first.
 fn unasked_changes() -> Vec<String> {
     log_lines()
