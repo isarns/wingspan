@@ -270,11 +270,24 @@ pub fn path_under(appdata: &Path) -> PathBuf {
     appdata.join("wingspan").join("settings.ini")
 }
 
-/// Read quietly (the reload logs the warnings); `None` unless it says (see [`Reload::says`]).
+/// Read quietly (the reload logs the warnings); `None` unless it counts (see [`login_ignored`]).
 pub fn file_start_at_login() -> Option<bool> {
     let (text, clean) = decode(&fs::read(path()).ok()?);
     let (settings, _, said) = parse_said(&text);
-    (clean && said).then_some(settings.start_at_login)
+    login_ignored(clean, said)
+        .is_none()
+        .then_some(settings.start_at_login)
+}
+
+/// Why the file's `start_at_login` is not followed, if it is not: unclean text, or no good line.
+pub fn login_ignored(clean: bool, said: bool) -> Option<&'static str> {
+    if !clean {
+        Some("the settings file is not clean UTF-8 or UTF-16 text")
+    } else if !said {
+        Some("the settings file does not say on or off in a line wingspan can read")
+    } else {
+        None
+    }
 }
 
 /// Writes a temporary file and renames it over, so no reader ever sees half of it.
@@ -411,8 +424,8 @@ pub struct Reload {
     settle: Settle<Stamp>,
     /// The content the settings in force came from, or that wingspan last wrote.
     text: String,
-    /// See [`Reload::says`].
-    says: bool,
+    /// See [`Reload::ignored`].
+    ignored: Option<&'static str>,
     settings: Settings,
 }
 
@@ -439,7 +452,7 @@ impl Reload {
             path,
             settle,
             text,
-            says: clean && said,
+            ignored: login_ignored(clean, said),
             settings: settings.clone(),
         };
         (reload, settings, warnings)
@@ -474,7 +487,7 @@ impl Reload {
         }
         let (settings, warnings, said) = parse_said(&text);
         self.text = text;
-        self.says = clean && said;
+        self.ignored = login_ignored(clean, said);
         self.settings = settings.clone();
         if warnings.is_empty() {
             log!("settings reloaded: no warnings");
@@ -494,9 +507,9 @@ impl Reload {
         self.settle.read.is_some()
     }
 
-    /// Clean text (see [`decode`]) set `start_at_login` in a good line: only then is it followed.
-    pub fn says(&self) -> bool {
-        self.says
+    /// Why the file in force does not drive start at login (see [`login_ignored`]).
+    pub fn ignored(&self) -> Option<&'static str> {
+        self.ignored
     }
 
     /// A hand edit not yet taken, read now so a change made in wingspan goes on top of it.
@@ -510,7 +523,7 @@ impl Reload {
         self.settings = settings.clone();
         save_to(&self.path, settings)?;
         self.text = render(settings);
-        self.says = true;
+        self.ignored = None;
         self.settle.done(stamp(&self.path));
         Ok(())
     }
@@ -526,14 +539,11 @@ thread_local! {
 
 /// Every settings read from the file comes here, so a hand edit of `start_at_login` moves `Run`.
 #[cfg(windows)]
-fn apply_from_file(settings: &Settings, says: bool) {
+fn apply_from_file(settings: &Settings, ignored: Option<&str>) {
     crate::watch::set_settings(settings);
-    if says {
-        crate::autostart::follow_file(settings.start_at_login);
-    } else {
-        log!(
-            "start at login: the settings file does not say on or off in a line wingspan can read; left as it is"
-        );
+    match ignored {
+        None => crate::autostart::follow_file(settings.start_at_login),
+        Some(why) => log!("start at login: {why}; left as it is"),
     }
 }
 
@@ -547,7 +557,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     for warning in warnings {
         log!("settings: {warning}");
     }
-    let (from_file, says) = (reload.read_a_file(), reload.says());
+    let (from_file, ignored) = (reload.read_a_file(), reload.ignored());
     RELOAD.set(Some(reload));
     let ms = RELOAD_EVERY.as_millis() as u32;
     // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
@@ -558,7 +568,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
         );
     }
     if from_file {
-        apply_from_file(&settings, says);
+        apply_from_file(&settings, ignored);
     } else {
         crate::watch::set_settings(&settings);
     }
@@ -568,22 +578,24 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
 pub fn on_timer() {
     let changed = RELOAD.with_borrow_mut(|reload| {
         let reload = reload.as_mut()?;
-        reload.poll().map(|settings| (settings, reload.says()))
+        reload.poll().map(|settings| (settings, reload.ignored()))
     });
-    if let Some((settings, says)) = changed {
-        apply_from_file(&settings, says);
+    if let Some((settings, ignored)) = changed {
+        apply_from_file(&settings, ignored);
     }
 }
 
 /// A timerless reload before [`start_reload`]; the caller applies `made` once the borrow ends.
 #[cfg(windows)]
-fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<(Settings, bool)>) {
+fn with_reload<T>(
+    with: impl FnOnce(&mut Reload) -> T,
+) -> (T, Option<(Settings, Option<&'static str>)>) {
     RELOAD.with_borrow_mut(|slot| {
         let mut made = None;
         let reload = slot.get_or_insert_with(|| {
             let (reload, settings, _) = Reload::start(path());
             if reload.read_a_file() {
-                made = Some((settings, reload.says()));
+                made = Some((settings, reload.ignored()));
             }
             reload
         });
@@ -594,8 +606,8 @@ fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<(Settings, 
 #[cfg(windows)]
 pub fn in_force() -> Settings {
     let (settings, made) = with_reload(|reload| reload.settings().clone());
-    if let Some((made, says)) = made {
-        apply_from_file(&made, says);
+    if let Some((made, ignored)) = made {
+        apply_from_file(&made, ignored);
     }
     settings
 }
@@ -603,19 +615,19 @@ pub fn in_force() -> Settings {
 /// Takes a pending hand edit first (see [`Reload::take_pending`]), then applies and saves `change`.
 #[cfg(windows)]
 pub fn change(change: impl FnOnce(&mut Settings)) {
-    let ((settings, edited, says), made) = with_reload(|reload| {
+    let ((settings, edited, ignored), made) = with_reload(|reload| {
         let edited = reload.take_pending().is_some();
         let mut settings = reload.settings().clone();
-        let says = reload.says();
-        if !says {
+        let ignored = reload.ignored();
+        if ignored.is_some() {
             // The file did not say: it is written again with start at login as it is.
             settings.start_at_login = crate::autostart::is_enabled();
         }
         change(&mut settings);
-        (settings, edited, says)
+        (settings, edited, ignored)
     });
     if edited || made.is_some() {
-        apply_from_file(&settings, says);
+        apply_from_file(&settings, ignored);
     } else {
         crate::watch::set_settings(&settings);
     }
@@ -1179,16 +1191,37 @@ mod tests {
     }
 
     #[test]
+    fn the_log_names_why_start_at_login_is_left() {
+        assert_eq!(login_ignored(true, true), None);
+        for said in [true, false] {
+            assert_eq!(
+                login_ignored(false, said),
+                Some("the settings file is not clean UTF-8 or UTF-16 text"),
+                "a good line in unclean text is still left"
+            );
+        }
+        assert_eq!(
+            login_ignored(true, false),
+            Some("the settings file does not say on or off in a line wingspan can read")
+        );
+    }
+
+    #[test]
     fn a_reload_knows_whether_its_text_says_start_at_login() {
         let folder = scratch("says");
         let path = path_under(&folder);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let line = "start_at_login = true\n";
         let (reload, _, _) = Reload::start(path.clone());
-        assert!(!reload.says(), "no file");
+        assert!(reload.ignored().is_some(), "no file");
         fs::write(&path, "").unwrap();
         let (reload, _, _) = Reload::start(path.clone());
-        assert!(reload.read_a_file() && !reload.says(), "an empty file");
+        assert_eq!(
+            reload.ignored(),
+            login_ignored(true, false),
+            "an empty file"
+        );
+        assert!(reload.read_a_file());
         fs::write(
             &path,
             line.encode_utf16()
@@ -1197,22 +1230,29 @@ mod tests {
         )
         .unwrap();
         let (mut reload, settings, _) = Reload::start(path.clone());
-        assert!(
-            reload.read_a_file() && !reload.says(),
+        assert!(reload.read_a_file());
+        assert_eq!(
+            reload.ignored(),
+            login_ignored(false, false),
             "UTF-16 without its mark"
         );
         assert!(!settings.start_at_login);
         reload.save(&changed()).unwrap();
-        assert!(reload.says(), "wingspan's own text");
+        assert_eq!(reload.ignored(), None, "wingspan's own text");
         fs::write(&path, utf16(line, [0xFF, 0xFE], u16::to_le_bytes)).unwrap();
         reload.take_pending().unwrap();
-        assert!(reload.says() && reload.settings().start_at_login);
+        assert_eq!(reload.ignored(), None);
+        assert!(reload.settings().start_at_login);
         fs::write(&path, b"start_at_login = false\nenabled = true\xFF\n").unwrap();
         reload.take_pending().unwrap();
-        assert!(!reload.says(), "a replaced byte anywhere");
+        assert_eq!(
+            reload.ignored(),
+            login_ignored(false, true),
+            "a replaced byte anywhere"
+        );
         fs::write(&path, "enabled = false\nstart_at_login = yes\n").unwrap();
         reload.take_pending().unwrap();
-        assert!(!reload.says(), "a bad value");
+        assert_eq!(reload.ignored(), login_ignored(true, false), "a bad value");
         fs::remove_dir_all(&folder).unwrap();
     }
 
