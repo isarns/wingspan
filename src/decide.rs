@@ -675,10 +675,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_order_ends_in_place_and_stays_there() {
-        // Any order of h, x and own desktops a, b, c: ends h, c, b, a; a second pass moves nothing.
-        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+    /// Every order of h, x and own desktops a, b, c.
+    fn every_order() -> Vec<Vec<&'static str>> {
         let mut orders = vec![vec![]];
         for d in ["h", "x", "a", "b", "c"] {
             orders = orders
@@ -693,7 +691,14 @@ mod tests {
                 .collect();
         }
         assert_eq!(orders.len(), 120);
-        for order in orders {
+        orders
+    }
+
+    #[test]
+    fn every_order_ends_in_place_and_stays_there() {
+        // Ends h, c, b, a; a second pass moves nothing.
+        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+        for order in every_order() {
             let moves = reorder_moves(&order, &pairs);
             let after = moved(&order, &moves);
             let h = after.iter().position(|&d| d == "h").unwrap();
@@ -703,6 +708,29 @@ mod tests {
             assert_eq!(x_left(&after), x_left(&order), "{order:?}: {moves:?}");
             assert!(moves.len() <= 3, "{order:?}: {moves:?}");
             assert!(reorder_moves(&after, &pairs).is_empty(), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn one_move_per_pass_ends_where_the_whole_plan_does() {
+        // Each pass reads the order again and makes only the first move of its plan.
+        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+        for order in every_order() {
+            let plan = reorder_moves(&order, &pairs);
+            let mut now = order.clone();
+            let mut passes = 0;
+            while let Some(&first) = reorder_moves(&now, &pairs).first() {
+                let next = moved(&now, &[first]);
+                assert_ne!(next, now, "{first:?} changes nothing in {now:?}");
+                now = next;
+                passes += 1;
+                assert!(
+                    passes <= pairs.len(),
+                    "{order:?}: still moving after {now:?}"
+                );
+            }
+            assert_eq!(now, moved(&order, &plan), "{order:?}");
+            assert_eq!(passes, plan.len(), "{order:?}");
         }
     }
 
