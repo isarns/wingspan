@@ -236,7 +236,18 @@ const SWITCH_LANDS: Duration = Duration::from_secs(1);
 
 /// The driver's own switch to `desktop` (never wingspan's); waits until it is on screen.
 pub fn go_to(desktop: GUID) {
+    let since = log_lines().len();
     for ask in 1..=SWITCH_ASKS {
+        // Only Explorer's dropping it is retried: a switch of wingspan's meanwhile fails at once.
+        if let Some(line) = log_lines()
+            .get(since..)
+            .and_then(|new| new.iter().find(|l| l.starts_with("switch ")).cloned())
+        {
+            panic!(
+                "switch desktop: wingspan switched while the driver's switch to {:08X} was landing: {line}",
+                desktop.data1
+            );
+        }
         winvd::switch_desktop(desktop).unwrap_or_else(|e| panic!("switch desktop: {e:?}"));
         let wait = if ask == SWITCH_ASKS {
             TIMEOUT
