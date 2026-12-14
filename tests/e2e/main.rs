@@ -729,7 +729,7 @@ mod driver {
                     note("fresh Explorer: kept (no overlay shown since the last restart)");
                 }
                 let started = STARTED.load(Ordering::Relaxed);
-                let ran = run_one(&ctx, &name, scenario);
+                let ran = on_fresh_thread(|| run_one(&ctx, &name, scenario));
                 restart = options.fresh_explorer && overlay_shown_since(started);
                 match ran {
                     Ran::Passed => passed += 1,

@@ -101,7 +101,7 @@ impl ShellDown {
         ensure!(killed.success(), "taskkill /f /im explorer.exe: {killed}");
         ensure!(
             wait_until(TIMEOUT, || shell_pid().is_none()
-                && winvd::get_desktop_count().is_err()),
+                && on_fresh_thread(|| winvd::get_desktop_count().is_err())),
             "set-up: Explorer's taskbar or the desktop API is still there"
         );
         Ok(down)
@@ -151,9 +151,9 @@ fn start_shell() -> Result<ShellBack, String> {
     if shell_pid().is_none() {
         spawn_shell()?;
     }
-    wait_for(SHELL_TIMEOUT, shell_back)?;
+    wait_for(SHELL_TIMEOUT, || on_fresh_thread(shell_back))?;
     let at = Instant::now();
-    let settled = shell_settled()?;
+    let settled = on_fresh_thread(shell_settled)?;
     Ok(ShellBack {
         at,
         back: at.duration_since(started),
