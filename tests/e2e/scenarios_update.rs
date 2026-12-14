@@ -782,6 +782,19 @@ fn line_starting(start: &str, timeout: Duration) -> Result<String, String> {
     })
 }
 
+/// The swap took its second-name path: two renames would leave a moment without `wingspan.exe`.
+fn single_step_swap(lines: &[String]) -> Result<(), String> {
+    let fallback: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("two renames instead"))
+        .collect();
+    ensure!(
+        fallback.is_empty(),
+        "the swap fell back to two renames: {fallback:?}"
+    );
+    Ok(())
+}
+
 /// Follows the hand-over to the version at `exe`; the old exe goes within [`OLD_GONE_WITHIN`].
 fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     let before = count(&format!("wingspan {version} started"));
@@ -801,6 +814,7 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
         "the wingspan that ended did not say it saw the new version ready ({ready:?}): {:?}",
         log_lines()
     );
+    single_step_swap(&log_lines())?;
     let folder = exe.parent().ok_or("the exe has no folder")?;
     let names = SwapNames::of("wingspan.exe");
     let old = folder.join(&names.old);
@@ -1744,6 +1758,7 @@ pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
         SwapNames::of("wingspan.exe").old,
         patient(INSTALL_TIMEOUT)
     );
+    single_step_swap(&lines)?;
     let holds = whose(&fx, &folder.exe());
     ensure!(
         holds == "wingspan.exe's bytes" || holds == "newer.exe's bytes",
