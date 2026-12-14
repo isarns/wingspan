@@ -1996,8 +1996,8 @@ const HELD_PAST: Duration = Duration::from_millis(100);
 /// The hold ends at least this long before wingspan's watchdog would fire for A.
 const WATCHDOG_MARGIN: Duration = Duration::from_millis(200);
 
-/// Below this much left, [`watch_till`] spins: a VM sleep can wake up to ~150 ms late.
-const SPIN_LAST: Duration = Duration::from_millis(200);
+/// Below this much left, [`watch_till`] only yields: a VM sleep can wake up to ~150 ms late.
+const YIELD_LAST: Duration = Duration::from_millis(200);
 
 /// Watches `done` until `until`, never later; whether it held by then.
 fn watch_till(until: Instant, mut done: impl FnMut() -> bool) -> bool {
@@ -2008,10 +2008,10 @@ fn watch_till(until: Instant, mut done: impl FnMut() -> bool) -> bool {
         if left.is_zero() {
             return seen;
         }
-        if left > SPIN_LAST {
+        if left > YIELD_LAST {
             thread::sleep(Duration::from_millis(5));
         } else {
-            std::hint::spin_loop();
+            thread::yield_now();
         }
     }
 }
