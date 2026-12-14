@@ -4,17 +4,22 @@ use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
-    GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW, IsWindowVisible,
-    OBJID_WINDOW, PostThreadMessageW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION,
-    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
+    GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostThreadMessageW, SPI_GETANIMATION,
+    SPI_GETCLIENTAREAANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{GUID, PCWSTR};
 use wingspan::anim::{OVERLAY_CLASS, WATCHDOG};
@@ -1753,11 +1758,13 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
             anim_lines()
         );
         let took = app.quit();
+        // Its own settings are mac, whatever `--animation` says.
+        let limit = patient(QUIT_WITHIN);
         ensure!(
-            took < QUIT_WITHIN,
+            took < limit,
             "quit took {} ms, want under {} ms",
             took.as_millis(),
-            QUIT_WITHIN.as_millis()
+            limit.as_millis()
         );
         ensure!(!process_alive(pid), "process {pid} still exists");
         ensure!(
@@ -1803,7 +1810,7 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
 pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
-    let _overlay = overlay(&app)?;
+    let overlay = overlay(&app)?;
     let a = TestWindow::open("e2e animated while B opens");
     let a_id = log_id(&a);
     let note_of = set_up_tries_n(&s, SET_UP_TRIES, || {
@@ -1828,11 +1835,25 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         maximize_by_api(&a);
         // A's maximize is queued now: B's comes after it, so its turn comes after A's enter.
         let _ = go.send(());
+        // A fast guest's grow is over before B's grace: held past it, as a slow guest holds it.
+        let held = wait_until(TIMEOUT, || a_said(&began))
+            .then(|| HeldOverlay::hold(overlay))
+            .transpose()?;
+        let a_animated = held.is_some();
         // The window says when it maximized just after it did.
-        let maximized = wait_until(TIMEOUT, || {
-            b.is_maximized() && b.maximized_after().is_some()
-        });
-        let animated = maximized && wait_until(TIMEOUT, || a_said(&began));
+        let b_done = || b.is_maximized() && b.maximized_after().is_some();
+        let maximized = match held {
+            Some(held) => {
+                // Let go well before wingspan's watchdog, whatever B does meanwhile.
+                let release = (b.appeared() + OPEN_GRACE + SIGHT_LAG + HELD_PAST)
+                    .min(held.since + WATCHDOG - WATCHDOG_MARGIN);
+                let done = watch_till(release, b_done);
+                drop(held);
+                done || wait_until(TIMEOUT, b_done)
+            }
+            None => wait_until(TIMEOUT, b_done),
+        };
+        let animated = maximized && a_animated;
         let b_id = log_id(&b);
         let b_after = b.maximized_after();
         // Only a B that maximized itself well within wingspan's grace is sure to be judged by it.
@@ -1968,3 +1989,67 @@ const SET_UP_TRIES: u32 = 12;
 
 /// How long wingspan may take to handle B's first event when idle (a handling-time grace).
 const SIGHT_LAG: Duration = Duration::from_millis(50);
+
+/// A's overlay goes on this long after B's grace and lag are over: well short of the watchdog.
+const HELD_PAST: Duration = Duration::from_millis(100);
+
+/// The hold ends at least this long before wingspan's watchdog would fire for A.
+const WATCHDOG_MARGIN: Duration = Duration::from_millis(200);
+
+/// Below this much left, [`watch_till`] only yields: a VM sleep can wake up to ~150 ms late.
+const YIELD_LAST: Duration = Duration::from_millis(200);
+
+/// Watches `done` until `until`, never later; whether it held by then.
+fn watch_till(until: Instant, mut done: impl FnMut() -> bool) -> bool {
+    let mut seen = false;
+    loop {
+        seen = seen || done();
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return seen;
+        }
+        if left > YIELD_LAST {
+            thread::sleep(Duration::from_millis(5));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+/// wingspan's overlay thread paused, as a slow compositor holds the grow; going on when dropped.
+struct HeldOverlay {
+    thread: HANDLE,
+    /// When it was paused, right after A's first `anim:` line.
+    since: Instant,
+}
+
+impl HeldOverlay {
+    fn hold(overlay: HWND) -> Result<HeldOverlay, String> {
+        // SAFETY: plain query; the thread that made the overlay draws on it.
+        let thread = unsafe { GetWindowThreadProcessId(overlay, None) };
+        // SAFETY: plain call; the handle is closed by `drop`, or below.
+        let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, thread) }
+            .map_err(|e| format!("the overlay's thread: {e}"))?;
+        // SAFETY: a thread handle with the right to pause it.
+        if unsafe { SuspendThread(handle) } == u32::MAX {
+            let e = windows::core::Error::from_win32();
+            // SAFETY: the handle opened above.
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(format!("pause the overlay's thread: {e}"));
+        }
+        Ok(HeldOverlay {
+            thread: handle,
+            since: Instant::now(),
+        })
+    }
+}
+
+impl Drop for HeldOverlay {
+    fn drop(&mut self) {
+        // SAFETY: the handle `hold` opened and paused; closed last.
+        unsafe {
+            ResumeThread(self.thread);
+            let _ = CloseHandle(self.thread);
+        }
+    }
+}

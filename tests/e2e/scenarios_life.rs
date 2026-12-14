@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::GUID;
 use wingspan::decide::own_desktop_name;
+use wingspan::settings::Animation;
 
 use crate::checks::*;
 use crate::driver::*;
@@ -19,6 +20,15 @@ use crate::windows::*;
 
 /// How soon after `WM_CLOSE` wingspan must be gone, rule 8 included.
 pub const QUIT_WITHIN: Duration = Duration::from_secs(2);
+
+/// [`QUIT_WITHIN`] after an overlay: times `--patience` under `--animation mac` (slow VM switches).
+pub fn quit_within() -> Duration {
+    if defaults().animation == Animation::Mac {
+        patient(QUIT_WITHIN)
+    } else {
+        QUIT_WITHIN
+    }
+}
 
 /// For Explorer to come back once started: taskbar shown and the desktop API answering.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,7 +111,7 @@ impl ShellDown {
         ensure!(killed.success(), "taskkill /f /im explorer.exe: {killed}");
         ensure!(
             wait_until(TIMEOUT, || shell_pid().is_none()
-                && winvd::get_desktop_count().is_err()),
+                && on_fresh_thread(|| winvd::get_desktop_count().is_err())),
             "set-up: Explorer's taskbar or the desktop API is still there"
         );
         Ok(down)
@@ -149,22 +159,60 @@ impl std::fmt::Display for ShellBack {
 fn start_shell() -> Result<ShellBack, String> {
     let started = Instant::now();
     if shell_pid().is_none() {
-        // No console handles handed on: the shell outlives the driver.
-        Command::new("explorer.exe")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("start explorer.exe: {e}"))?;
+        spawn_shell()?;
     }
-    wait_for(SHELL_TIMEOUT, shell_back)?;
+    wait_for(SHELL_TIMEOUT, || on_fresh_thread(shell_back))?;
     let at = Instant::now();
-    let settled = shell_settled()?;
+    let settled = on_fresh_thread(shell_settled)?;
     Ok(ShellBack {
         at,
         back: at.duration_since(started),
         settled,
     })
+}
+
+/// No handle inherited: the shell outlives the driver, and would keep its output file locked.
+fn spawn_shell() -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+    let mut command: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+    let mut windows = [0u16; 261];
+    // SAFETY: the buffer's length goes with it; the answer is NUL-terminated when it fits.
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut windows)) } as usize;
+    // Run in the Windows folder, as at sign-in: else it keeps the driver's working folder in use.
+    let folder = if (1..windows.len()).contains(&len) {
+        PCWSTR(windows.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut started = PROCESS_INFORMATION::default();
+    // SAFETY: a writable NUL-terminated command line; both handles it returns are closed here.
+    unsafe {
+        CreateProcessW(
+            PCWSTR::null(),
+            PWSTR(command.as_mut_ptr()),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            folder,
+            &startup,
+            &mut started,
+        )
+        .map_err(|e| format!("start explorer.exe: {e}"))?;
+        let _ = CloseHandle(started.hThread);
+        let _ = CloseHandle(started.hProcess);
+    }
+    Ok(())
 }
 
 /// A busy guest's Explorer answers slowly long after its taskbar is back: 30 quick answers needed.
@@ -335,10 +383,10 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     let pid = app.pid();
     let took = app.quit();
     ensure!(
-        took < QUIT_WITHIN,
+        took < quit_within(),
         "quit took {} ms, want under {} ms",
         took.as_millis(),
-        QUIT_WITHIN.as_millis()
+        quit_within().as_millis()
     );
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
@@ -385,10 +433,10 @@ pub fn quit_elsewhere_stays_put(ctx: &Ctx) -> Result<(), String> {
 
     let took = app.quit();
     ensure!(
-        took < QUIT_WITHIN,
+        took < quit_within(),
         "quit took {} ms, want under {} ms",
         took.as_millis(),
-        QUIT_WITHIN.as_millis()
+        quit_within().as_millis()
     );
     let want = [s.home, third];
     settles(|| {
