@@ -814,7 +814,7 @@ fn switches_to(to: GUID) -> Vec<String> {
 
 /// Home is the only desktop, so the own desktop is right next to it, where the slide reaches.
 pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start(&ctx.app);
+    let app = App::start_with(&ctx.app, Some(&instant_settings()));
     let s = Start::now();
     ensure!(
         s.desktops == [s.home],
@@ -828,7 +828,7 @@ pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
         (Some("animation = slide\n"), "slide"),
         (Some("animation = mac\n"), "instant"),
     ] {
-        let what = settings.map_or("the driver's settings", str::trim);
+        let what = settings.map_or("animation = off", str::trim);
         if let Some(text) = settings {
             app.write_settings(text)?;
         }
