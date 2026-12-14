@@ -222,6 +222,7 @@ mod driver {
         ("paused_does_not_enter", paused_does_not_enter),
         ("paused_still_leaves", paused_still_leaves),
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
+        ("store_app_is_itself", store_app_is_itself),
         (
             "exclusion_applies_without_restart",
             exclusion_applies_without_restart,
