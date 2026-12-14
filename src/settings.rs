@@ -256,15 +256,6 @@ pub fn path_under(appdata: &Path) -> PathBuf {
     appdata.join("wingspan").join("settings.ini")
 }
 
-/// The defaults when there is no file (none is created); warnings and read errors are logged.
-pub fn load() -> Settings {
-    let (_, settings, warnings) = Reload::start(path());
-    for warning in warnings {
-        log!("settings: {warning}");
-    }
-    settings
-}
-
 /// Read quietly (the reload logs the warnings); `None` with no file or an unreadable one.
 pub fn file_start_at_login() -> Option<bool> {
     let bytes = fs::read(path()).ok()?;

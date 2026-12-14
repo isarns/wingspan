@@ -92,11 +92,6 @@ pub struct Frames {
     pub maximized: Option<Rect>,
 }
 
-/// The frames last seen of `hwnd`, if known; call on the thread that runs [`start`].
-pub fn frames(hwnd: HWND) -> Option<Frames> {
-    STATE.with_borrow(|s| s.windows.get(&(hwnd.0 as isize)).map(|w| w.frames))
-}
-
 /// Where DWM does not say, the frame seen before stays.
 fn frames_after(hwnd: HWND, known: Frames, now: &Now, tracked: bool) -> Frames {
     let shown = !now.gone && !now.minimized && !now.fullscreen;
@@ -1131,7 +1126,7 @@ fn handle(hwnd: HWND, seen: Seen) {
         action
     };
     if action == Action::Leave && !now.gone {
-        // ponytail: blocks the message loop for RESTORE_SETTLE; use a timer if that ever matters.
+        // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
         thread::sleep(RESTORE_SETTLE);
         now = read(hwnd, destroyed);
         action = decide(facts(hwnd, &known, &now));
