@@ -618,6 +618,11 @@ pub fn runs_elevated() -> bool {
     decide::elevated(own_level())
 }
 
+/// See [`decide::update_allowed`]; from any thread.
+pub fn may_update() -> bool {
+    decide::update_allowed(own_level())
+}
+
 /// Read once.
 fn own_level() -> Option<u32> {
     static OWN: OnceLock<Option<u32>> = OnceLock::new();
