@@ -92,11 +92,6 @@ pub struct Frames {
     pub maximized: Option<Rect>,
 }
 
-/// The frames last seen of `hwnd`, if known; call on the thread that runs [`start`].
-pub fn frames(hwnd: HWND) -> Option<Frames> {
-    STATE.with_borrow(|s| s.windows.get(&(hwnd.0 as isize)).map(|w| w.frames))
-}
-
 /// Where DWM does not say, the frame seen before stays.
 fn frames_after(hwnd: HWND, known: Frames, now: &Now, tracked: bool) -> Frames {
     let shown = !now.gone && !now.minimized && !now.fullscreen;
@@ -152,8 +147,10 @@ struct State {
     /// The start's sweep was put off (Explorer away or starting); the look runs it once it answers.
     sweep_due: bool,
     enters: u64,
-    /// `enters` at the late reorder's last pass: the next places only windows entered after it.
+    /// `enters` when the late reorder last finished: the next pass places windows entered since.
     placed: u64,
+    /// Passes since `placed` moved on or a window entered: each made one move of a longer plan.
+    passes: usize,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
     /// Apps seen in front or maximized, most recent first (see [`recent_apps`]).
@@ -606,15 +603,25 @@ fn on_reorder_timer() {
         return;
     }
     stop_reorder_timer();
+    let mut again = false;
     let ran = !overlay_up()
         && exclusive(|| {
-            let pairs = entered_since_last_pass();
-            if !pairs.is_empty() {
-                desktops::reorder(&pairs);
-            }
+            let (enters, pairs) = entered_since_last_pass();
+            let more = !pairs.is_empty() && desktops::reorder(&pairs);
+            STATE.with_borrow_mut(|s| {
+                // Each pass moves one desktop; a plan never has more moves than pairs.
+                again = more && s.passes < pairs.len();
+                if again {
+                    s.passes += 1;
+                } else {
+                    s.placed = enters;
+                    s.passes = 0;
+                }
+            });
             desktops::look_at_screen();
         });
-    if !ran {
+    // The next move comes a whole delay after this one.
+    if !ran || again {
         start_reorder_timer();
     }
 }
@@ -688,18 +695,20 @@ fn catch_up() {
     }
 }
 
-/// Marks every window entered up to now as placed.
-fn entered_since_last_pass() -> Vec<Pair> {
-    STATE.with_borrow_mut(|s| {
-        let since = std::mem::replace(&mut s.placed, s.enters);
+/// The enter count now, and the windows still tracked that entered since the last finished pass.
+fn entered_since_last_pass() -> (u64, Vec<Pair>) {
+    STATE.with_borrow(|s| {
         let mut tracked: Vec<(u64, Pair)> = s
             .windows
             .values()
-            .filter(|w| w.entered > since)
+            .filter(|w| w.entered > s.placed)
             .filter_map(|w| w.tracked.map(|pair| (w.entered, pair)))
             .collect();
         tracked.sort_by_key(|&(entered, _)| entered);
-        tracked.into_iter().map(|(_, pair)| pair).collect()
+        (
+            s.enters,
+            tracked.into_iter().map(|(_, pair)| pair).collect(),
+        )
     })
 }
 
@@ -1084,13 +1093,17 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 fn handle(hwnd: HWND, seen: Seen) {
     let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
-    let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
+    let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
             let first = WindowState::first_sight(hwnd, Some(seen.first));
             STATE.with_borrow_mut(|s| s.windows.insert(key, first));
         }
         return;
     };
+    if known.exe.is_none() && !destroyed {
+        // A Store app's frame names its app once the app is in it.
+        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    }
 
     let mut now = read(hwnd, destroyed);
     if now.maximized && !known.was_maximized {
@@ -1131,7 +1144,7 @@ fn handle(hwnd: HWND, seen: Seen) {
         action
     };
     if action == Action::Leave && !now.gone {
-        // ponytail: blocks the message loop for RESTORE_SETTLE; use a timer if that ever matters.
+        // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
         thread::sleep(RESTORE_SETTLE);
         now = read(hwnd, destroyed);
         action = decide(facts(hwnd, &known, &now));
@@ -1206,7 +1219,7 @@ fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
     });
 }
 
-/// Forgets a gone untracked window; an enter restarts the reorder timer, none tracked stops it.
+/// Forgets a gone untracked window; an enter or a leave restarts the reorder timer.
 fn record(pending: Pending, outcome: Outcome) {
     let Pending {
         key,
@@ -1221,9 +1234,11 @@ fn record(pending: Pending, outcome: Outcome) {
         postponed,
     } = outcome;
     let frames = frames_after(hwnd, known.frames, &now, tracked.is_some());
-    let timer_unneeded = STATE.with_borrow_mut(|s| {
+    let left = known.tracked.is_some() && tracked.is_none();
+    let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
             s.enters += 1;
+            s.passes = 0;
             s.enters
         } else {
             known.entered
@@ -1253,14 +1268,17 @@ fn record(pending: Pending, outcome: Outcome) {
                 },
             );
         }
-        s.timer_set && !s.windows.values().any(|w| w.tracked.is_some())
+        (s.timer_set, s.windows.values().any(|w| w.tracked.is_some()))
     });
     if entered {
         // Counted from the last enter: restarted on every one.
         start_reorder_timer();
         desktops::watch_after_enter();
-    } else if timer_unneeded {
+    } else if timer_set && !any_tracked {
         stop_reorder_timer();
+    } else if timer_set && left {
+        // Explorer crashed on a move 3 ms after a leave removed a desktop: a whole delay again.
+        start_reorder_timer();
     }
 }
 

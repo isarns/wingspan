@@ -15,17 +15,14 @@
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
     </application>
   </compatibility>
-  <!-- Per-monitor DPI aware (v2) from the first instruction: window and
-       monitor rectangles are real pixels on a scaled display (rule 5
-       compares them exactly), and the tray icon and menu are sharp. -->
+  <!-- Per-monitor DPI aware (v2): real pixels for rule 5, a sharp tray icon and menu. -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
-  <!-- Common controls v6: the themed menu, and LoadIconMetric for the tray
-       icon. -->
+  <!-- Common controls v6: the themed menu, and LoadIconMetric for the tray icon. -->
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>

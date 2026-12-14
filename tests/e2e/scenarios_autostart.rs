@@ -10,9 +10,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETSTATE, FindWindowExW, GA_ROOT, GetAncestor, GetCursorPos, GetDlgItem, GetWindowRect,
-    GetWindowTextW, IDCANCEL, IDNO, IDYES, IsWindow, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, WM_COMMAND, WM_NULL, WindowFromPoint,
+    BM_GETSTATE, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetDlgItem,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_NOTOPMOST, IDCANCEL, IDNO, IDYES,
+    IsWindow, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageTimeoutW, SendMessageW, SetWindowPos, WM_COMMAND, WM_NULL,
+    WS_EX_TOPMOST, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::autostart::{
@@ -190,8 +192,17 @@ fn button(dialog: HWND, id: i32) -> Option<HWND> {
     unsafe { GetDlgItem(dialog, id) }.ok()
 }
 
-/// Titled `wingspan`, saying [`QUESTION`], with only a `Yes` and a `No` button.
+/// Titled `wingspan`, topmost, saying [`QUESTION`], with only a `Yes` and a `No` button.
 fn question_is_plain(dialog: HWND) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(dialog, GWL_EXSTYLE) } as u32;
+        ensure!(
+            style & WS_EX_TOPMOST.0 != 0,
+            "the question is not topmost (extended style {style:#x})"
+        );
+        Ok(())
+    })?;
     let title = window_text(dialog);
     ensure!(title == QUESTION_TITLE, "the question is titled {title:?}");
     let said = question_text(dialog);
@@ -211,6 +222,33 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
         "the question has a Cancel button"
     );
     Ok(())
+}
+
+/// Made not topmost from outside, the question is put back on top by wingspan's timer, and said so.
+fn put_back_on_top(dialog: HWND) -> Result<(), String> {
+    // SAFETY: a z-order change of the question; no activation.
+    unsafe {
+        SetWindowPos(
+            dialog,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|e| format!("set-up: make the question not topmost: {e}"))?;
+    wait_for(Duration::from_millis(500), || {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(dialog, GWL_EXSTYLE) } as u32;
+        ensure!(
+            style & WS_EX_TOPMOST.0 != 0,
+            "the question is not topmost again (extended style {style:#x})"
+        );
+        Ok(())
+    })?;
+    logs("first run: the question was not topmost; now it is")
 }
 
 /// Clicks `Yes` or `No` as a user does; a question needing a second click fails (a finding).
@@ -349,6 +387,7 @@ pub fn first_run_asks_once(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, None);
     let dialog = question_shows(&app)?;
     question_is_plain(dialog)?;
+    put_back_on_top(dialog)?;
     ensure!(
         !app.settings_file().exists(),
         "the settings file exists before the answer"
@@ -633,6 +672,104 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
         ));
     }
     note(notes.join("; "));
+    app.quit();
+    finish(&s)
+}
+
+/// A file that does not clearly say start_at_login changes nothing; UTF-16 after its mark is read.
+pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
+    const UNCLEAN: &str =
+        "start at login: the settings file is not clean UTF-8 or UTF-16 text; left as it is";
+    const UNSAID: &str = "start at login: the settings file does not say on or off in a line wingspan can read; left as it is";
+    let _cleanup = RunValueCleanup;
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let installed = installed()?;
+    let file = app.settings_file().to_owned();
+    app.write_settings(&wingspan::settings::render(&with(|x| {
+        x.start_at_login = true;
+    })))?;
+    let value = wanted(&installed);
+    run_value_is(Some(&value)).map_err(|e| format!("set-up: {e}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || installed.exists()),
+        "set-up: no installed copy"
+    );
+    let write =
+        |bytes: &[u8]| fs::write(&file, bytes).map_err(|e| format!("write the settings file: {e}"));
+    let kept = |what: &str, line: &str, before: usize| {
+        wait_for(RELOAD_TIMEOUT, || {
+            ensure!(count(line) > before, "no log line {line:?}");
+            Ok(())
+        })
+        .and_then(|()| {
+            holds(OBSERVE, || {
+                let now = autostart::registered();
+                ensure!(
+                    now.as_deref() == Some(value.as_str()),
+                    "the Run value is {now:?}, want {value:?}"
+                );
+                ensure!(installed.exists(), "the installed copy is gone");
+                Ok(())
+            })
+        })
+        .map_err(|e| format!("{what}: {e}"))
+    };
+    let off = wingspan::settings::render(&with(|x| x.start_at_login = false));
+    let junk: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for (what, bytes, line) in [
+        (
+            "a byte of another code page",
+            [b"# \xC4rger\n".as_slice(), off.as_bytes()].concat(),
+            UNCLEAN,
+        ),
+        (
+            "start_at_login = yes",
+            off.replace("start_at_login = false", "start_at_login = yes")
+                .into_bytes(),
+            UNSAID,
+        ),
+        (
+            "no start_at_login line",
+            off.replace("start_at_login = false\n", "").into_bytes(),
+            UNSAID,
+        ),
+        (
+            "UTF-16 without its mark",
+            off.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            UNCLEAN,
+        ),
+        ("4 KiB of junk", junk.clone(), UNCLEAN),
+    ] {
+        let before = count(line);
+        write(&bytes)?;
+        kept(what, line, before)?;
+    }
+
+    // At a start (as at sign-in, from the installed copy): an empty file, then junk.
+    app.quit();
+    for (what, bytes, line) in [
+        ("empty at a start", Vec::new(), UNSAID),
+        ("junk at a start", junk, UNCLEAN),
+    ] {
+        write(&bytes)?;
+        let again = App::start_again(&installed);
+        kept(what, line, 0)?;
+        again.quit();
+    }
+
+    // As Notepad saves "UTF-16 LE": read, so start at login goes off.
+    let app = App::start_again(&installed);
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(off.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let line = app.write_settings_bytes(&utf16)?;
+    run_value_is(None).map_err(|e| format!("UTF-16: {e}"))?;
+    logs("start at login: the settings file says off; the Run value is removed")?;
+    note(line);
     app.quit();
     finish(&s)
 }

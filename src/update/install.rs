@@ -24,18 +24,6 @@ pub const READY_WITHIN: Duration = Duration::from_secs(60);
 /// Rule 8's leaves may each wait on a desktop switch, which a starved Explorer stretches out.
 pub const MUTEX_WITHIN: Duration = Duration::from_secs(5 * 60);
 
-/// The new version waits this long for its starter to end before deleting its file, the old exe.
-const OLD_ENDS_WITHIN: Duration = Duration::from_secs(60);
-
-/// A process that ended may still hold its file for a moment.
-const OLD_DELETE_FOR: Duration = Duration::from_secs(30);
-
-/// Windows may hold an ended process's exe (13 s once, in the VM); giving up leaves the wrong exe.
-const ROLL_BACK_FOR: Duration = Duration::from_secs(30);
-
-/// Windows waits only a few seconds for a program before it offers to end it.
-pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
-
 /// The files an update works with, next to the running exe `<stem>.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapNames {
@@ -219,12 +207,23 @@ mod windows_glue {
 
     use super::super::{Refusal, VERSION, Version};
     use super::{
-        Failure, OLD_DELETE_FOR, OLD_ENDS_WITHIN, READY_WITHIN, ROLL_BACK_FOR, RUNS_WITHIN,
-        SwapNames, UPDATED_ARG, event_stem, exit_code_text, failed_args, ready_event,
-        restored_name, runs_event,
+        Failure, READY_WITHIN, RUNS_WITHIN, SwapNames, UPDATED_ARG, event_stem, exit_code_text,
+        failed_args, ready_event, restored_name, runs_event,
     };
     use crate::autostart::{self, retrying, retrying_for};
     use crate::log;
+
+    /// The new version waits this long for its starter to end before deleting the old exe.
+    const OLD_ENDS_WITHIN: Duration = Duration::from_secs(60);
+
+    /// A process that ended may still hold its file for a moment.
+    const OLD_DELETE_FOR: Duration = Duration::from_secs(30);
+
+    /// An ended process's exe may stay held (13 s once in the VM); giving up leaves the wrong one.
+    const ROLL_BACK_FOR: Duration = Duration::from_secs(30);
+
+    /// Windows waits only a few seconds for a program before it offers to end it.
+    pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
 
     /// How long a new version that did not start may take to end once told to.
     const END_WITHIN: Duration = Duration::from_secs(5);
@@ -453,27 +452,7 @@ mod windows_glue {
         };
         log!("update: writing v{version} to {}", new.display());
         write_checked(&new, verified_exe)?;
-        if let Err(e) = retrying(|| rename(&exe, &old, false)) {
-            let _ = fs::remove_file(&new);
-            return Err(not_placed(&e, &format!("{exe_name} to {}", names.old)));
-        }
-        if let Err(e) = retrying(|| rename(&new, &exe, false)) {
-            let _ = fs::remove_file(&new);
-            return match retrying_for(ROLL_BACK_FOR, || rename(&old, &exe, false)) {
-                Ok(()) => {
-                    log!("update: {} is {exe_name} again", names.old);
-                    Err(not_placed(&e, &format!("{} to {exe_name}", names.new)))
-                }
-                Err(back) => {
-                    log!(
-                        "update: rename {} to {exe_name}: {e}; and {} cannot be renamed back: {back}",
-                        names.new,
-                        names.old
-                    );
-                    Err(Refusal::NotBack(Failure::NotPlaced))
-                }
-            };
-        }
+        put_in_place(&exe, &new, &old)?;
         log!(
             "update: {exe_name} is v{version} now; the version before is {}",
             names.old
@@ -495,6 +474,47 @@ mod windows_glue {
                     Restored::InPlace => Err(Refusal::DidNotStart(why)),
                     Restored::AsOld => Err(Refusal::NotBack(failure)),
                 }
+            }
+        }
+    }
+
+    /// `old` becomes a second name of `exe` first, so a kill at any moment leaves an exe at `exe`.
+    fn put_in_place(exe: &Path, new: &Path, old: &Path) -> Result<(), Refusal> {
+        let (exe_name, new_name, old_name) = (name_of(exe), name_of(new), name_of(old));
+        match fs::hard_link(exe, old) {
+            // std renames with POSIX semantics: they replace a running exe that has another name.
+            Ok(()) => match retrying(|| fs::rename(new, exe)) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    log!("update: {new_name} cannot replace {exe_name} ({e}); two renames instead");
+                    if let Err(e) = retrying(|| fs::remove_file(old)) {
+                        let _ = fs::remove_file(new);
+                        return Err(Refusal::NotPlaced(format!("delete {old_name}: {e}")));
+                    }
+                }
+            },
+            Err(e) => {
+                log!("update: {exe_name} cannot get a second name ({e}); two renames instead")
+            }
+        }
+        if let Err(e) = retrying(|| rename(exe, old, false)) {
+            let _ = fs::remove_file(new);
+            return Err(not_placed(&e, &format!("{exe_name} to {old_name}")));
+        }
+        let Err(e) = retrying(|| rename(new, exe, false)) else {
+            return Ok(());
+        };
+        let _ = fs::remove_file(new);
+        match retrying_for(ROLL_BACK_FOR, || rename(old, exe, false)) {
+            Ok(()) => {
+                log!("update: {old_name} is {exe_name} again");
+                Err(not_placed(&e, &format!("{new_name} to {exe_name}")))
+            }
+            Err(back) => {
+                log!(
+                    "update: rename {new_name} to {exe_name}: {e}; and {old_name} cannot be renamed back: {back}"
+                );
+                Err(Refusal::NotBack(Failure::NotPlaced))
             }
         }
     }
@@ -906,6 +926,51 @@ mod windows_glue {
                 "a running exe could not be renamed: {:?}",
                 renamed.err().map(|e: io::Error| e.to_string())
             );
+        }
+
+        /// `put_in_place`, and the start after a kill between its link and its rename, count on it.
+        #[test]
+        fn a_running_exe_with_a_second_name_loses_either_name() {
+            let dir = std::env::temp_dir().join(format!("wingspan-link-{}", std::process::id()));
+            fs::create_dir_all(&dir).expect("probe folder");
+            let exe = dir.join("probe.exe");
+            let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+            fs::copy(
+                std::path::Path::new(&system).join(r"System32\cmd.exe"),
+                &exe,
+            )
+            .expect("copy cmd.exe");
+            let mut running = Command::new(&exe)
+                .args(["/d", "/k"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start the probe exe");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let (second, other) = (dir.join("probe.old.exe"), dir.join("other.exe"));
+            fs::write(&other, b"another exe").expect("write another file");
+
+            let unlinked = fs::hard_link(&exe, &second).and_then(|()| fs::remove_file(&second));
+            let refused = rename(&other, &exe, true);
+            let replaced = fs::hard_link(&exe, &second).and_then(|()| fs::rename(&other, &exe));
+            let now = fs::read(&exe).ok();
+            let still = running.try_wait().ok().flatten().is_none();
+
+            let _ = running.kill();
+            let _ = running.wait();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                unlinked.is_ok(),
+                "a second name of a running exe could not be deleted: {unlinked:?}"
+            );
+            assert!(refused.is_err(), "a running exe was renamed over");
+            assert!(
+                replaced.is_ok(),
+                "a running exe with a second name could not be renamed over: {replaced:?}"
+            );
+            assert_eq!(now.as_deref(), Some(&b"another exe"[..]));
+            assert!(still, "the probe exe ended");
         }
     }
 }

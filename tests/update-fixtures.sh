@@ -1,60 +1,5 @@
 #!/usr/bin/env bash
-# Builds what the update tests need, on the Mac, with throw-away minisign
-# keys made in a temporary folder and deleted at the end: no secret key is
-# ever kept, and none of these keys is trusted by a release build.
-#
-#   tests/update-fixtures.sh <dir>     the end-to-end driver's fixtures
-#   tests/update-fixtures.sh vectors   the unit tests' vectors, in tests/data/update
-#
-# <dir> gets (copy it to the VM and give the driver `--fixtures <its path>`;
-# the names and versions are the driver's, see tests/e2e/scenarios_update.rs):
-#   wingspan.exe              the app under test: feature update-test-key,
-#                             version 0.0.1, trusting the test key
-#   newer.exe                 the same build at version 9.9.9
-#   older.exe                 the same build at version 0.0.0
-#   newest.exe                the same build at version 10.0.0
-#   rc.exe                    the same build at version 0.1.0-rc.1, a release
-#                             candidate newer than wingspan.exe (start at
-#                             login's hand-over compares the two)
-#   broken.exe                tests/fixtures/broken-updates, exits-at-handover:
-#                             ends at once when started with --handover (a
-#                             new version that cannot start)
-#   crashes.exe               tests/fixtures/broken-updates, exits-once-it-runs:
-#                             says it runs, then ends before it is ready (a
-#                             new version that crashes in its own start)
-#   slow-broken.exe           tests/fixtures/broken-updates, exits-later: ends
-#                             5 s after it was started with --handover,
-#                             never saying it runs
-#   nodllflag.exe             wingspan.exe's build linked with
-#                             /DEPENDENTLOADFLAG:0x0, so the loader looks for
-#                             the DLLs it imports next to it first (the
-#                             control of planted_dll_is_ignored)
-#   newer.exe.minisig         newer.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
-#   newer.wrong-file.minisig  newer.exe, test key, "wingspan v9.9.9 other.exe x86_64-pc-windows-msvc"
-#   newer.other-key.minisig   newer.exe, another key, the right comment
-#   older.exe.minisig         older.exe, test key, "wingspan v0.0.0 wingspan.exe x86_64-pc-windows-msvc"
-#   newest.exe.minisig        newest.exe, test key, "wingspan v10.0.0 wingspan.exe x86_64-pc-windows-msvc"
-#   broken.exe.minisig        broken.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
-#   crashes.exe.minisig       crashes.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
-#   slow-broken.exe.minisig   slow-broken.exe, test key, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
-#
-# tests/data/update gets the vectors src/update.rs tests with (public key,
-# signatures and the signed text only):
-#   key.pub                   the vectors' public key
-#   payload.txt               stands in for wingspan.exe
-#   other.txt                 another file
-#   v9.9.9.minisig            payload.txt, "wingspan v9.9.9 wingspan.exe x86_64-pc-windows-msvc"
-#   v0.9.0.minisig            payload.txt, "wingspan v0.9.0 wingspan.exe x86_64-pc-windows-msvc"
-#   other-file.minisig        other.txt, the v9.9.9 comment
-#   wrong-file.minisig        payload.txt, "wingspan v9.9.9 other.exe x86_64-pc-windows-msvc"
-#   other-key.minisig         payload.txt, another key, the v9.9.9 comment
-#   legacy.minisig            payload.txt, the v9.9.9 comment, legacy (not prehashed) format
-#
-# Needs minisign 2 (`brew install minisign`; `-E` makes Ed25519 keys, which
-# wingspan verifies, instead of minisign 2's post-quantum default) and, for
-# <dir>, cargo-xwin and llvm-readobj with the PATH from the builder rules. The builds use
-# their own target folder, target/update-fixtures, so the normal release
-# exe in target/x86_64-pc-windows-msvc is never a test build.
+# The e2e driver's update fixtures (<dir>) or the unit tests' vectors, signed with throw-away keys.
 
 set -euo pipefail
 
@@ -73,7 +18,7 @@ trap 'rm -rf "$keys"' EXIT
 target=x86_64-pc-windows-msvc
 comment() { echo "wingspan v$1 $2 $target"; }
 
-# Two throw-away Ed25519 key pairs without a password (-W).
+# Two throw-away key pairs, no password (-W); -E: Ed25519, not minisign 2's post-quantum default.
 minisign -G -E -W -p "$keys/test.pub" -s "$keys/test.key" > /dev/null
 minisign -G -E -W -p "$keys/other.pub" -s "$keys/other.key" > /dev/null
 
@@ -102,6 +47,7 @@ out=$1
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 test_key=$(sed -n 2p "$keys/test.pub")
+# Its own target folder, so the normal release exe is never a test build.
 build_dir="$repo/target/update-fixtures"
 
 command -v llvm-readobj > /dev/null || { echo "llvm-readobj is missing (see the builder rules' PATH)" >&2; exit 1; }
@@ -129,13 +75,11 @@ build 9.9.9 newer.exe
 build 0.0.0 older.exe
 build 10.0.0 newest.exe
 build 0.1.0-rc.1 rc.exe
-# Arrays in cargo's configuration add up, and the linker takes the last
-# /DEPENDENTLOADFLAG it is given: this one undoes .cargo/config.toml's.
+# The linker takes the last /DEPENDENTLOADFLAG: this one undoes .cargo/config.toml's.
 build 0.0.1 nodllflag.exe "$build_dir/no-dll-flag" \
     --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","link-arg=/DEPENDENTLOADFLAG:0x0"]'
 
-# The new versions that fail to start: a package of its own (no wingspan
-# code in it), each signed as wingspan v9.9.9.
+# The new versions that fail to start: a package of their own, each signed as wingspan v9.9.9.
 (
     cd "$repo/tests/fixtures/broken-updates"
     CARGO_TARGET_DIR="$build_dir/broken-updates" XWIN_ACCEPT_LICENSE=1 \
@@ -154,16 +98,14 @@ sign test "$out/broken.exe" "$out/broken.exe.minisig" "$(comment 9.9.9 wingspan.
 sign test "$out/crashes.exe" "$out/crashes.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 sign test "$out/slow-broken.exe" "$out/slow-broken.exe.minisig" "$(comment 9.9.9 wingspan.exe)"
 
-# The wingspan builds must say what they are (a build that ignored the
-# feature or the version would make every scenario meaningless).
+# A build that ignored the feature or the version would make every scenario meaningless.
 for exe in wingspan.exe newer.exe older.exe newest.exe rc.exe nodllflag.exe; do
     grep -q -a -F 'TEST BUILD: trusts a test key' "$out/$exe" \
         || { echo "$exe does not announce itself as a test build" >&2; exit 1; }
     grep -q -a -F "$test_key" "$out/$exe" \
         || { echo "$exe does not hold the test key" >&2; exit 1; }
 done
-# The DLL search: System32 only for the builds an update installs, the
-# exe's own folder first for the control.
+# DLL search: System32 only for builds an update installs; the exe's folder first for the control.
 for exe in wingspan.exe newer.exe newest.exe; do
     [[ $(dll_flag "$exe") == 0x800 ]] || { echo "$exe: DependentLoadFlags $(dll_flag "$exe"), want 0x800" >&2; exit 1; }
 done

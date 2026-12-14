@@ -68,7 +68,9 @@ mod driver {
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, PostMessageW, WM_CLOSE, WM_COMMAND,
+    };
     use windows::core::{PCWSTR, w};
     use wingspan::settings::{Animation, Settings};
 
@@ -185,6 +187,14 @@ mod driver {
             late_reorder_places_two_windows,
         ),
         (
+            "late_reorder_moves_one_desktop_a_pass",
+            late_reorder_moves_one_desktop_a_pass,
+        ),
+        (
+            "late_reorder_waits_after_a_leave",
+            late_reorder_waits_after_a_leave,
+        ),
+        (
             "late_reorder_leaves_placed_desktops_alone",
             late_reorder_leaves_placed_desktops_alone,
         ),
@@ -218,6 +228,7 @@ mod driver {
         ("paused_does_not_enter", paused_does_not_enter),
         ("paused_still_leaves", paused_still_leaves),
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
+        ("store_app_is_itself", store_app_is_itself),
         (
             "exclusion_applies_without_restart",
             exclusion_applies_without_restart,
@@ -290,6 +301,10 @@ mod driver {
         (
             "hand_edit_of_start_at_login_moves_run_value",
             hand_edit_of_start_at_login_moves_run_value,
+        ),
+        (
+            "settings_encoding_and_start_at_login",
+            settings_encoding_and_start_at_login,
         ),
         (
             "autostart_points_at_installed_copy",
@@ -397,6 +412,11 @@ mod driver {
             update_during_tracking_sends_windows_home,
         ),
         ("power_loss_repair", power_loss_repair),
+        ("kill_mid_swap_leaves_an_exe", kill_mid_swap_leaves_an_exe),
+        (
+            "elevated_wingspan_does_not_update",
+            elevated_wingspan_does_not_update,
+        ),
         ("second_update_after_first", second_update_after_first),
         ("planted_dll_is_ignored", planted_dll_is_ignored),
         ("bad_signature_is_refused", bad_signature_is_refused),
@@ -424,6 +444,8 @@ mod driver {
         task_view: Option<Duration>,
         window: Option<String>,
         helper: HelperFlags,
+        /// `--post close|<command id>`: WM_CLOSE or WM_COMMAND to the wingspan that runs.
+        post: Option<String>,
         list: bool,
         repeat: Option<u32>,
         poll: Option<Duration>,
@@ -482,6 +504,7 @@ mod driver {
                     options.task_view = Some(Duration::from_secs(secs));
                 }
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
+                "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
                 "--self-activate" => options.helper.self_activate = true,
@@ -604,6 +627,9 @@ mod driver {
         };
         if let Some(title) = &options.window {
             return host_window(title, &options.helper);
+        }
+        if let Some(what) = &options.post {
+            return post_to_wingspan(what);
         }
         if options.list {
             for (name, _) in SCENARIOS {
@@ -1044,6 +1070,32 @@ mod driver {
         }
     }
 
+    /// For a wingspan run as administrator: only a copy of the driver run so can post to it.
+    fn post_to_wingspan(what: &str) -> i32 {
+        let (message, id) = match what {
+            "close" => (WM_CLOSE, 0),
+            id => match id.parse::<u16>() {
+                Ok(id) => (WM_COMMAND, id),
+                Err(_) => {
+                    println!("e2e: --post needs close or a command id, not {what:?}");
+                    return 1;
+                }
+            },
+        };
+        let Some(window) = app_window() else {
+            println!("e2e: --post: no wingspan runs");
+            return 1;
+        };
+        // SAFETY: posting to wingspan's window; no pointers.
+        match unsafe { PostMessageW(window, message, WPARAM(usize::from(id)), LPARAM(0)) } {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("e2e: --post {what}: {e}");
+                1
+            }
+        }
+    }
+
     /// wingspan's hidden window (class and title `wingspan`), if one runs.
     pub fn app_window() -> Option<HWND> {
         // SAFETY: plain query with static strings.
@@ -1458,6 +1510,11 @@ mod driver {
 
         /// As an editor that truncates then writes; returns the next `settings reloaded` line.
         pub fn write_settings(&self, text: &str) -> Result<String, String> {
+            self.write_settings_bytes(text.as_bytes())
+        }
+
+        /// [`App::write_settings`] with any bytes.
+        pub fn write_settings_bytes(&self, bytes: &[u8]) -> Result<String, String> {
             let reloaded = || {
                 log_lines()
                     .into_iter()
@@ -1469,13 +1526,15 @@ mod driver {
                 fs::create_dir_all(folder)
                     .unwrap_or_else(|e| panic!("create {}: {e}", folder.display()));
             }
-            fs::write(&self.settings, text)
+            fs::write(&self.settings, bytes)
                 .unwrap_or_else(|e| panic!("write {}: {e}", self.settings.display()));
             wait_for(RELOAD_TIMEOUT, || {
-                reloaded()
-                    .get(before)
-                    .cloned()
-                    .ok_or_else(|| format!("no `settings reloaded` line after writing {text:?}"))
+                reloaded().get(before).cloned().ok_or_else(|| {
+                    format!(
+                        "no `settings reloaded` line after writing {:?}",
+                        String::from_utf8_lossy(bytes)
+                    )
+                })
             })
         }
 

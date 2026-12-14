@@ -214,6 +214,17 @@ pub fn shell_starting(code: i32) -> bool {
     matches!(code as u32, E_NOTIMPL | RPC_E_DISCONNECTED)
 }
 
+/// The window class of a Store app's frame, which `ApplicationFrameHost.exe` owns.
+pub const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+/// The process a window shows: a Store app's frame shows its child from another process, if any.
+pub fn app_process(class: &str, owner: u32, children: &[u32]) -> Option<u32> {
+    if class != STORE_FRAME_CLASS {
+        return Some(owner);
+    }
+    children.iter().copied().find(|&child| child != owner)
+}
+
 pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
     if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
         return description.to_owned();
@@ -258,6 +269,16 @@ pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
         Some(other) if other > own.unwrap_or(MEDIUM) => Some(Above::Elevated),
         Some(_) => None,
     }
+}
+
+/// Run as administrator: above [`MEDIUM`]; an unreadable own level counts as [`MEDIUM`], as above.
+pub fn elevated(own: Option<u32>) -> bool {
+    own.unwrap_or(MEDIUM) > MEDIUM
+}
+
+/// An update starts the new exe at wingspan's level: only at Medium or below, and never unread.
+pub fn update_allowed(own: Option<u32>) -> bool {
+    own.is_some_and(|level| level <= MEDIUM)
 }
 
 #[cfg(test)]
@@ -675,10 +696,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_order_ends_in_place_and_stays_there() {
-        // Any order of h, x and own desktops a, b, c: ends h, c, b, a; a second pass moves nothing.
-        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+    /// Every order of h, x and own desktops a, b, c.
+    fn every_order() -> Vec<Vec<&'static str>> {
         let mut orders = vec![vec![]];
         for d in ["h", "x", "a", "b", "c"] {
             orders = orders
@@ -693,7 +712,14 @@ mod tests {
                 .collect();
         }
         assert_eq!(orders.len(), 120);
-        for order in orders {
+        orders
+    }
+
+    #[test]
+    fn every_order_ends_in_place_and_stays_there() {
+        // Ends h, c, b, a; a second pass moves nothing.
+        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+        for order in every_order() {
             let moves = reorder_moves(&order, &pairs);
             let after = moved(&order, &moves);
             let h = after.iter().position(|&d| d == "h").unwrap();
@@ -704,6 +730,39 @@ mod tests {
             assert!(moves.len() <= 3, "{order:?}: {moves:?}");
             assert!(reorder_moves(&after, &pairs).is_empty(), "{order:?}");
         }
+    }
+
+    #[test]
+    fn one_move_per_pass_ends_where_the_whole_plan_does() {
+        // Each pass reads the order again and makes only the first move of its plan.
+        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
+        for order in every_order() {
+            let plan = reorder_moves(&order, &pairs);
+            let mut now = order.clone();
+            let mut passes = 0;
+            while let Some(&first) = reorder_moves(&now, &pairs).first() {
+                let next = moved(&now, &[first]);
+                assert_ne!(next, now, "{first:?} changes nothing in {now:?}");
+                now = next;
+                passes += 1;
+                assert!(
+                    passes <= pairs.len(),
+                    "{order:?}: still moving after {now:?}"
+                );
+            }
+            assert_eq!(now, moved(&order, &plan), "{order:?}");
+            assert_eq!(passes, plan.len(), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_store_frame_shows_the_app_it_hosts() {
+        assert_eq!(app_process("Notepad", 7, &[]), Some(7));
+        assert_eq!(app_process("Notepad", 7, &[9]), Some(7));
+        assert_eq!(app_process(STORE_FRAME_CLASS, 7, &[7, 9, 7]), Some(9));
+        // Not in its frame yet (or suspended): said later.
+        assert_eq!(app_process(STORE_FRAME_CLASS, 7, &[7, 7]), None);
+        assert_eq!(app_process(STORE_FRAME_CLASS, 7, &[]), None);
     }
 
     #[test]
@@ -843,6 +902,24 @@ mod tests {
                 "own {own:#x} other {other:#x}"
             );
         }
+    }
+
+    #[test]
+    fn elevated_is_above_medium() {
+        assert!(elevated(Some(0x3000)), "High: run as administrator");
+        assert!(elevated(Some(0x4000)), "System");
+        assert!(!elevated(Some(MEDIUM)));
+        assert!(!elevated(Some(0x1000)), "Low");
+        assert!(!elevated(None));
+    }
+
+    #[test]
+    fn an_update_needs_a_level_read_and_not_above_medium() {
+        assert!(update_allowed(Some(MEDIUM)));
+        assert!(update_allowed(Some(0x1000)), "Low");
+        assert!(!update_allowed(Some(0x3000)), "High: run as administrator");
+        assert!(!update_allowed(Some(0x4000)), "System");
+        assert!(!update_allowed(None), "unread: refused, unlike `elevated`");
     }
 
     #[test]

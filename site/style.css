@@ -1,6 +1,4 @@
-/* One page, system fonts, light and dark from the reader's setting. The
-   only accent is the tray icon's green (assets/icon.svg): #28C840 for the
-   circle, #0B6518 for the arrows. */
+/* System fonts, light and dark; the one accent is the tray icon's green (assets/icon.svg). */
 
 :root {
   color-scheme: light dark;
@@ -42,8 +40,7 @@ body {
   line-height: 1.6;
 }
 
-/* Explicit width and height in the HTML give each image and the video
-   their shape before they load, so nothing moves. */
+/* The HTML's width and height give each image and the video its shape before it loads. */
 img,
 video {
   display: block;
@@ -72,8 +69,7 @@ kbd {
   font-size: 0.9em;
 }
 
-/* A key combination is <kbd class="keys"> around one <kbd> per key; it
-   stays on one line. */
+/* A key combination: <kbd class="keys"> around one <kbd> per key, on one line. */
 kbd {
   display: inline-block;
   padding: 0 0.35em;
@@ -166,8 +162,7 @@ h1 {
 
 /* The demo, and the sections below it */
 
-/* The demo is as wide as its recording (960 px); the text keeps a shorter
-   line, as wide as the top of the page. */
+/* The demo is as wide as its recording (960 px); the text as wide as the top of the page. */
 main {
   max-width: 62.5rem;
   margin: 0 auto;
