@@ -59,6 +59,11 @@ pub fn patient(timeout: Duration) -> Duration {
     timeout.saturating_mul(PATIENCE.load(Ordering::Relaxed))
 }
 
+/// With new desktop-API objects (a thread's own can stay dead once Explorer restarted).
+pub fn on_fresh_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// The last look starts after the deadline: a driver stalled mid-look never fails what held.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + patient(timeout);
@@ -223,12 +228,56 @@ pub fn order(list: &[GUID]) -> String {
     format!("[{}]", ids.join(" "))
 }
 
-/// Switches to `desktop` and waits until it is on screen.
+/// Explorer now and then drops a switch asked right after a fresh start: the driver asks again.
+const SWITCH_ASKS: u32 = 3;
+
+/// How long one of the driver's switches may take to land before it asks again.
+const SWITCH_LANDS: Duration = Duration::from_secs(1);
+
+/// A wingspan switch that undid the driver's has landed, and wingspan logs it one poll later.
+const SWITCH_LOGGED: Duration = Duration::from_millis(500);
+
+/// The driver's own switch to `desktop` (never wingspan's); waits until it is on screen.
 pub fn go_to(desktop: GUID) {
-    winvd::switch_desktop(desktop).unwrap_or_else(|e| panic!("switch desktop: {e:?}"));
-    if !wait_until(TIMEOUT, || current() == desktop) {
-        panic!("switch desktop: {:08X} not on screen", desktop.data1);
+    let since = log_lines().len();
+    // Only a switch Explorer dropped is asked for again: one of wingspan's meanwhile fails.
+    let no_wingspan_switch = || {
+        if let Some(line) = log_lines()
+            .get(since..)
+            .and_then(|new| new.iter().find(|l| l.starts_with("switch ")).cloned())
+        {
+            panic!(
+                "switch desktop: wingspan switched while the driver's switch to {:08X} was landing: {line}",
+                desktop.data1
+            );
+        }
+    };
+    for ask in 1..=SWITCH_ASKS {
+        if ask > 1 {
+            no_wingspan_switch();
+        }
+        winvd::switch_desktop(desktop).unwrap_or_else(|e| panic!("switch desktop: {e:?}"));
+        let wait = if ask == SWITCH_ASKS {
+            TIMEOUT
+        } else {
+            SWITCH_LANDS
+        };
+        if wait_until(wait, || current() == desktop) {
+            if ask > 1 {
+                thread::sleep(patient(SWITCH_LOGGED));
+                no_wingspan_switch();
+                note(format!(
+                    "switch desktop: {:08X} on screen after ask {ask}",
+                    desktop.data1
+                ));
+            }
+            return;
+        }
     }
+    panic!(
+        "switch desktop: {:08X} not on screen after {SWITCH_ASKS} asks",
+        desktop.data1
+    );
 }
 
 /// What `reset` had to clean up that only a misbehaving wingspan leaves.
