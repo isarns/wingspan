@@ -705,9 +705,9 @@ pub fn background_restore_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
 /// Later than wingspan may still ask for the focus, sooner than a person usually reacts.
 const LATE_CLICK: Duration = Duration::from_millis(150);
 
-/// Instant switch only: with the slide, a click 150 ms after the switch never reaches W.
+/// Instant switch whatever `--animation` says: with the slide, a click 150 ms after it misses W.
 pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
+    let _app = App::start_with(&ctx.app, Some(&instant_settings()));
     let s = Start::now();
     let a = TestWindow::open("e2e A");
     let normal = a.rect();
