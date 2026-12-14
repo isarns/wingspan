@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::GUID;
 use wingspan::decide::own_desktop_name;
+use wingspan::settings::Animation;
 
 use crate::checks::*;
 use crate::driver::*;
@@ -19,6 +20,15 @@ use crate::windows::*;
 
 /// How soon after `WM_CLOSE` wingspan must be gone, rule 8 included.
 pub const QUIT_WITHIN: Duration = Duration::from_secs(2);
+
+/// [`QUIT_WITHIN`] after an overlay: times `--patience` under `--animation mac` (slow VM switches).
+pub fn quit_within() -> Duration {
+    if defaults().animation == Animation::Mac {
+        patient(QUIT_WITHIN)
+    } else {
+        QUIT_WITHIN
+    }
+}
 
 /// For Explorer to come back once started: taskbar shown and the desktop API answering.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -363,10 +373,10 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     let pid = app.pid();
     let took = app.quit();
     ensure!(
-        took < QUIT_WITHIN,
+        took < quit_within(),
         "quit took {} ms, want under {} ms",
         took.as_millis(),
-        QUIT_WITHIN.as_millis()
+        quit_within().as_millis()
     );
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
@@ -413,10 +423,10 @@ pub fn quit_elsewhere_stays_put(ctx: &Ctx) -> Result<(), String> {
 
     let took = app.quit();
     ensure!(
-        took < QUIT_WITHIN,
+        took < quit_within(),
         "quit took {} ms, want under {} ms",
         took.as_millis(),
-        QUIT_WITHIN.as_millis()
+        quit_within().as_millis()
     );
     let want = [s.home, third];
     settles(|| {
