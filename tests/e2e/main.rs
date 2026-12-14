@@ -397,6 +397,7 @@ mod driver {
             update_during_tracking_sends_windows_home,
         ),
         ("power_loss_repair", power_loss_repair),
+        ("kill_mid_swap_leaves_an_exe", kill_mid_swap_leaves_an_exe),
         ("second_update_after_first", second_update_after_first),
         ("planted_dll_is_ignored", planted_dll_is_ignored),
         ("bad_signature_is_refused", bad_signature_is_refused),

@@ -1695,6 +1695,82 @@ pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Which fixture's bytes `path` holds, if any.
+fn whose(fx: &Fixtures, path: &Path) -> String {
+    match fs::read(path) {
+        Err(_) => "nothing (no such file)".to_owned(),
+        Ok(bytes) => ["wingspan.exe", "newer.exe"]
+            .into_iter()
+            .find(|name| bytes == *fx.read(name))
+            .map_or_else(
+                || format!("{} other bytes", bytes.len()),
+                |name| format!("{name}'s bytes"),
+            ),
+    }
+}
+
+/// Killed as soon as the version before has its second name, right where two renames left a gap.
+pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        fx,
+        server: _server,
+        app,
+        s,
+        folder,
+    } = offered_newer(ctx, |_, _| {})?;
+    let w = TestWindow::open("e2e kill mid-swap");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    let old = folder.file(&SwapNames::of("wingspan.exe").old);
+    command(&app, CMD_UPDATE)?;
+    let end = Instant::now() + patient(INSTALL_TIMEOUT);
+    // No sleep between looks: the kill must land within the swap.
+    while !old.exists() && Instant::now() < end {
+        thread::yield_now();
+    }
+    let seen = old.exists();
+    app.terminate();
+    // A new version started meanwhile is killed too: one more kill mid-swap.
+    let started = handed_over_pids();
+    for &pid in &started {
+        end_process(pid, Duration::ZERO);
+        wait_until(TIMEOUT, || !process_alive(pid));
+    }
+    let (at_kill, lines) = (folder.listing(), log_lines());
+    ensure!(
+        seen,
+        "set-up: no {} within {:?}; log: {lines:?}",
+        SwapNames::of("wingspan.exe").old,
+        patient(INSTALL_TIMEOUT)
+    );
+    let holds = whose(&fx, &folder.exe());
+    ensure!(
+        holds == "wingspan.exe's bytes" || holds == "newer.exe's bytes",
+        "after the kill wingspan.exe holds {holds}; folder {at_kill:?}; log tail {:?}",
+        &lines[lines.len().saturating_sub(4)..]
+    );
+    let mut again = App::launch_here(&folder.exe(), &[]);
+    again.ready();
+    wait_for(TIMEOUT, || {
+        let left = folder.listing();
+        ensure!(
+            left.len() == 1 && left[0].0 == "wingspan.exe",
+            "the app's folder holds {left:?} after the start, want only wingspan.exe"
+        );
+        Ok(())
+    })?;
+    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+        .map_err(|e| format!("after the next start: {e}"))?;
+    still_enters(&s, &w).map_err(|e| format!("after the next start: {e}"))?;
+    again.quit();
+    note(format!(
+        "folder at the kill {at_kill:?}; wingspan.exe held {holds} and started; new versions started before the kill: {}; last line {:?}",
+        started.len(),
+        lines.last().cloned().unwrap_or_default()
+    ));
+    finish(&s)
+}
+
 pub fn second_update_after_first(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         fx,
