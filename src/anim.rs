@@ -130,7 +130,12 @@ pub struct Animator {
     shared: Arc<Shared>,
     commands: Sender<Command>,
     seq: std::cell::Cell<u64>,
+    /// The animation thread, until [`Animator::stop`] has waited for it.
+    thread: std::cell::Cell<Option<thread::JoinHandle<()>>>,
 }
+
+/// How long a stop waits for the animation thread to end; one stuck in DWM is left behind.
+const STOP_WITHIN: Duration = Duration::from_millis(250);
 
 /// Returns at once; until the thread says it is ready, enters and leaves are instant.
 pub fn start(engine: HWND) -> Animator {
@@ -143,10 +148,10 @@ pub fn start(engine: HWND) -> Animator {
     });
     let theirs = Arc::clone(&shared);
     let engine = engine.0 as isize;
-    if let Err(e) = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("animation".to_owned())
-        .spawn(move || run(engine, received, theirs))
-    {
+        .spawn(move || run(engine, received, theirs));
+    if let Err(e) = &spawned {
         log!("anim: unavailable: no animation thread: {e}; enters stay instant");
         shared.status.store(UNAVAILABLE, Ordering::SeqCst);
     }
@@ -154,6 +159,7 @@ pub fn start(engine: HWND) -> Animator {
         shared,
         commands,
         seq: std::cell::Cell::new(0),
+        thread: std::cell::Cell::new(spawned.ok()),
     }
 }
 
@@ -261,10 +267,24 @@ impl Animator {
         unsafe { IsWindowVisible(self.overlay()) }.as_bool()
     }
 
-    /// Ends the animation thread, the overlay with it; does not wait.
+    /// Ends the animation thread, the overlay with it, waiting at most [`STOP_WITHIN`] for it.
     pub fn stop(&self) {
         self.shared.wanted.store(0, Ordering::SeqCst);
         let _ = self.send(Command::Stop);
+        if let Some(animation) = self.thread.take() {
+            let give_up = Instant::now() + STOP_WITHIN;
+            while !animation.is_finished() && Instant::now() < give_up {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if animation.is_finished() {
+                let _ = animation.join();
+            } else {
+                log!(
+                    "anim: the animation thread is still busy after {} ms; not waited for",
+                    STOP_WITHIN.as_millis()
+                );
+            }
+        }
         log!("anim: stopped us={}", log::micros());
     }
 }
