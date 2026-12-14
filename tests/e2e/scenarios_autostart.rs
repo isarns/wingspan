@@ -622,7 +622,9 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
 
 /// A file that does not clearly say start_at_login changes nothing; UTF-16 after its mark is read.
 pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
-    const KEPT: &str = "start at login: the settings file does not say on or off in a line wingspan can read; left as it is";
+    const UNCLEAN: &str =
+        "start at login: the settings file is not clean UTF-8 or UTF-16 text; left as it is";
+    const UNSAID: &str = "start at login: the settings file does not say on or off in a line wingspan can read; left as it is";
     let _cleanup = RunValueCleanup;
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -639,9 +641,9 @@ pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
     );
     let write =
         |bytes: &[u8]| fs::write(&file, bytes).map_err(|e| format!("write the settings file: {e}"));
-    let kept = |what: &str, before: usize| {
+    let kept = |what: &str, line: &str, before: usize| {
         wait_for(RELOAD_TIMEOUT, || {
-            ensure!(count(KEPT) > before, "no log line {KEPT:?}");
+            ensure!(count(line) > before, "no log line {line:?}");
             Ok(())
         })
         .and_then(|()| {
@@ -661,37 +663,44 @@ pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
     let junk: Vec<u8> = (0..4096u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
-    for (what, bytes) in [
+    for (what, bytes, line) in [
         (
             "a byte of another code page",
             [b"# \xC4rger\n".as_slice(), off.as_bytes()].concat(),
+            UNCLEAN,
         ),
         (
             "start_at_login = yes",
             off.replace("start_at_login = false", "start_at_login = yes")
                 .into_bytes(),
+            UNSAID,
         ),
         (
             "no start_at_login line",
             off.replace("start_at_login = false\n", "").into_bytes(),
+            UNSAID,
         ),
         (
             "UTF-16 without its mark",
             off.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            UNCLEAN,
         ),
-        ("4 KiB of junk", junk.clone()),
+        ("4 KiB of junk", junk.clone(), UNCLEAN),
     ] {
-        let before = count(KEPT);
+        let before = count(line);
         write(&bytes)?;
-        kept(what, before)?;
+        kept(what, line, before)?;
     }
 
     // At a start (as at sign-in, from the installed copy): an empty file, then junk.
     app.quit();
-    for (what, bytes) in [("empty at a start", Vec::new()), ("junk at a start", junk)] {
+    for (what, bytes, line) in [
+        ("empty at a start", Vec::new(), UNSAID),
+        ("junk at a start", junk, UNCLEAN),
+    ] {
         write(&bytes)?;
         let again = App::start_again(&installed);
-        kept(what, 0)?;
+        kept(what, line, 0)?;
         again.quit();
     }
 
