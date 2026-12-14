@@ -1754,10 +1754,10 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
         );
         let took = app.quit();
         ensure!(
-            took < QUIT_WITHIN,
+            took < quit_within(),
             "quit took {} ms, want under {} ms",
             took.as_millis(),
-            QUIT_WITHIN.as_millis()
+            quit_within().as_millis()
         );
         ensure!(!process_alive(pid), "process {pid} still exists");
         ensure!(

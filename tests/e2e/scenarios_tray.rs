@@ -856,8 +856,8 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     let pid = app.pid();
     command(&app, CMD_QUIT)?;
     let took = app
-        .ends_within(QUIT_WITHIN)
-        .ok_or_else(|| format!("still running {QUIT_WITHIN:?} after Quit"))?;
+        .ends_within(quit_within())
+        .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
         all_home_maximized(&s, &[("the window", &w)])?;
@@ -914,8 +914,8 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let pid = app.pid();
     chord(&[VK_RETURN]);
     let took = app
-        .ends_within(QUIT_WITHIN)
-        .ok_or_else(|| format!("still running {QUIT_WITHIN:?} after Quit"))?;
+        .ends_within(quit_within())
+        .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
         all_home_maximized(&s, &[("the window", &w)])?;
