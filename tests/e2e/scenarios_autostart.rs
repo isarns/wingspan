@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETSTATE, FindWindowExW, GA_ROOT, GetAncestor, GetCursorPos, GetDlgItem, GetWindowRect,
     GetWindowTextW, IDCANCEL, IDNO, IDYES, IsWindow, IsWindowVisible, PostMessageW,
@@ -249,7 +250,7 @@ fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
     // SAFETY: plain query; a stale handle answers false.
     let closed = || !unsafe { IsWindow(dialog) }.as_bool();
     let clicked = Instant::now();
-    click_at(at);
+    press(pressed, at);
     if wait_until(TIMEOUT, closed) {
         let took = clicked.elapsed();
         if took > Duration::from_secs(1) {
@@ -275,13 +276,39 @@ fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
         cursor.y,
         rect_of(dialog).map(|r| (r.left, r.top, r.right, r.bottom))
     );
-    click_at(at);
+    press(pressed, at);
     let second = if wait_until(TIMEOUT, closed) {
         "a second click closed it"
     } else {
         "a second click did not close it either"
     };
     Err(format!("{looked}; {second}"))
+}
+
+/// As a hand clicks an inactive window's button: the pointer rests till it shows hot, then a press.
+fn press(button: HWND, at: POINT) {
+    /// `BM_GETSTATE`: the pointer is over the button.
+    const BST_HOT: usize = 0x200;
+    move_to(at);
+    wait_until(Duration::from_secs(1), || {
+        let mut state = 0;
+        // SAFETY: a message with no pointers, with a timeout; `state` outlives the call.
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                button,
+                BM_GETSTATE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut state),
+            )
+        };
+        answered.0 != 0 && state & BST_HOT != 0
+    });
+    send(&[mouse(MOUSEEVENTF_LEFTDOWN)], "click");
+    thread::sleep(Duration::from_millis(50));
+    send(&[mouse(MOUSEEVENTF_LEFTUP)], "click");
 }
 
 /// Where a window is on screen.
