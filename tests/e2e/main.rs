@@ -297,6 +297,10 @@ mod driver {
             hand_edit_of_start_at_login_moves_run_value,
         ),
         (
+            "settings_encoding_and_start_at_login",
+            settings_encoding_and_start_at_login,
+        ),
+        (
             "autostart_points_at_installed_copy",
             autostart_points_at_installed_copy,
         ),
