@@ -234,7 +234,7 @@ const SWITCH_ASKS: u32 = 3;
 /// How long one of the driver's switches may take to land before it asks again.
 const SWITCH_LANDS: Duration = Duration::from_secs(1);
 
-/// wingspan logs a switch of its own once it arrives: up to 500 ms after it asked.
+/// A wingspan switch that undid the driver's has landed, and wingspan logs it one poll later.
 const SWITCH_LOGGED: Duration = Duration::from_millis(500);
 
 /// The driver's own switch to `desktop` (never wingspan's); waits until it is on screen.
