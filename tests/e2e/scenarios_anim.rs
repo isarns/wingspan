@@ -1758,11 +1758,13 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
             anim_lines()
         );
         let took = app.quit();
+        // Its own settings are mac, whatever `--animation` says.
+        let limit = patient(QUIT_WITHIN);
         ensure!(
-            took < quit_within(),
+            took < limit,
             "quit took {} ms, want under {} ms",
             took.as_millis(),
-            quit_within().as_millis()
+            limit.as_millis()
         );
         ensure!(!process_alive(pid), "process {pid} still exists");
         ensure!(
