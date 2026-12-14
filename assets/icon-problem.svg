@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16">
+  <!-- icon.svg with an amber badge; source of wingspan-problem.ico (task icon). -->
+  <defs>
+    <linearGradient id="front" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4CA2F0"/>
+      <stop offset="1" stop-color="#0A4A85"/>
+    </linearGradient>
+  </defs>
+  <path d="M1 9.6A1.6 1.6 0 0 1 2.6 8H3V10.5A2.5 2.5 0 0 0 5.5 13H9V13.4A1.6 1.6 0 0 1 7.4 15H2.6A1.6 1.6 0 0 1 1 13.4Z" fill="#A9CCEE"/>
+  <path d="M4 6.6A1.6 1.6 0 0 1 5.6 5H6V7.5A2.5 2.5 0 0 0 8.5 10H12V10.4A1.6 1.6 0 0 1 10.4 12H5.6A1.6 1.6 0 0 1 4 10.4Z" fill="#5C9BD8"/>
+  <rect x="7" y="2" width="8" height="7" rx="1.6" fill="url(#front)"/>
+  <circle cx="12.6" cy="12.6" r="3.4" fill="#F7B500" stroke="#FFFFFF" stroke-width="1"/>
+  <rect x="12.1" y="10.6" width="1" height="2.4" rx="0.5" fill="#3A2A00"/>
+  <circle cx="12.6" cy="14.1" r="0.55" fill="#3A2A00"/>
+</svg>
