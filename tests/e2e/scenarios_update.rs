@@ -840,6 +840,7 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
 
 pub fn check_finds_newer(ctx: &Ctx) -> Result<(), String> {
     let Offered { server, app, s, .. } = offered_newer(ctx, |_, _| {})?;
+    logs("tray: icon update")?;
     let lines = log_lines();
     ensure!(
         lines.first().map(String::as_str) == Some(TEST_BUILD_LINE),

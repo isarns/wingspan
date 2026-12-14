@@ -28,6 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+pub use crate::look::TrayState;
+
+use crate::look::{self, Picture};
 use crate::settings::{self, Animation, Settings};
 use crate::update::{self, Version};
 use crate::{autostart, log, watch};
@@ -61,26 +64,6 @@ pub const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// About a minute's worth; after that only `TaskbarCreated` brings the icon back.
 pub const RETRIES: u32 = 12;
 
-/// What the tooltip says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayState {
-    Running,
-    /// `Enabled` is unticked.
-    Paused,
-    /// The desktop API is unreachable: wingspan is idle (PRD section 4).
-    Unavailable,
-}
-
-impl TrayState {
-    pub fn tooltip(self) -> &'static str {
-        match self {
-            TrayState::Running => "wingspan",
-            TrayState::Paused => "wingspan (paused)",
-            TrayState::Unavailable => "wingspan: virtual desktops unavailable, see log",
-        }
-    }
-}
-
 #[derive(Default)]
 struct Tray {
     /// wingspan's window: owns the icon and the menu.
@@ -92,6 +75,8 @@ struct Tray {
     version_4: bool,
     /// To destroy when replaced or removed; `None` while it is Windows' shared stock icon.
     picture: Option<HICON>,
+    /// The picture asked of Explorer when the icon was added or last changed.
+    shown: Option<Picture>,
     /// What the tooltip says (none set yet: `Running`'s).
     state: Option<TrayState>,
     menu_open: bool,
@@ -204,7 +189,7 @@ pub fn remove() {
     }
 }
 
-/// Logs `tray: tooltip "…"` when it changes.
+/// Logs `tray: tooltip "…"` when it changes; the picture follows.
 pub fn set_state(state: TrayState) {
     let changed = TRAY.with_borrow_mut(|t| {
         (t.state != Some(state)).then(|| {
@@ -228,6 +213,51 @@ pub fn set_state(state: TrayState) {
             );
         }
     }
+    refresh_picture();
+}
+
+/// Swaps the icon's picture if the state or an offered update asks for another; logs `tray: icon …`.
+pub fn refresh_picture() {
+    let (window, installed, shown, state) =
+        TRAY.with_borrow(|t| (t.window, t.installed, t.shown, t.state));
+    let want = wanted(state);
+    // Not there: `add` shows the right one.
+    if !installed || shown == Some(want) {
+        return;
+    }
+    let (picture, owned, exact) = picture(want);
+    let mut data = icon_data(window);
+    data.uFlags = NIF_ICON | NIF_SHOWTIP;
+    data.hIcon = picture;
+    // SAFETY: the data outlives the call.
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        let error = windows::core::Error::from_win32();
+        if owned {
+            // SAFETY: the icon just loaded, used by nothing.
+            let _ = unsafe { DestroyIcon(picture) };
+        }
+        log!("tray: cannot change the icon: {error}");
+        return;
+    }
+    let old = TRAY.with_borrow_mut(|t| {
+        t.shown = Some(want);
+        std::mem::replace(&mut t.picture, owned.then_some(picture))
+    });
+    if let Some(old) = old {
+        // SAFETY: the icon's earlier picture, no longer shown.
+        let _ = unsafe { DestroyIcon(old) };
+    }
+    if exact {
+        log!("tray: icon {}", want.word());
+    }
+}
+
+/// For the state (none set yet: `Running`) and whether an update is offered.
+fn wanted(state: Option<TrayState>) -> Picture {
+    look::picture(
+        state.unwrap_or(TrayState::Running),
+        update::offered().is_some(),
+    )
 }
 
 /// A toast on Windows 11, titled `wingspan`; logs `tray: notify "…"` or why it could not.
@@ -300,7 +330,8 @@ fn still_there() -> bool {
 /// Takes out one this window may still have there first, and asks for version 4 click messages.
 fn add() -> Result<(), String> {
     let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
-    let (picture, owned) = picture();
+    let want = wanted(state);
+    let (picture, owned, exact) = picture(want);
     let mut data = icon_data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY;
@@ -335,6 +366,7 @@ fn add() -> Result<(), String> {
     let old = TRAY.with_borrow_mut(|t| {
         t.installed = true;
         t.version_4 = version_4;
+        t.shown = Some(want);
         std::mem::replace(&mut t.picture, owned.then_some(picture))
     });
     if let Some(old) = old {
@@ -342,6 +374,9 @@ fn add() -> Result<(), String> {
         let _ = unsafe { DestroyIcon(old) };
     }
     log!("tray: installed");
+    if exact && want != Picture::Working {
+        log!("tray: icon {}", want.word());
+    }
     Ok(())
 }
 
@@ -354,20 +389,32 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// The exe's icon 1 at tray size, else the stock icon; the bool says whether it is ours to destroy.
-fn picture() -> (HICON, bool) {
-    // SAFETY: the module handle of this exe; icon 1 as an integer resource.
-    let loaded = unsafe {
+/// The exe's icon `id` at tray size.
+fn load(id: u16) -> windows::core::Result<HICON> {
+    // SAFETY: the module handle of this exe; the icon as an integer resource.
+    unsafe {
         GetModuleHandleW(None).and_then(|module| {
             LoadIconMetric(
                 HINSTANCE(module.0),
-                PCWSTR(ICON_ID as usize as *const u16),
+                PCWSTR(usize::from(id) as *const u16),
                 LIM_SMALL,
             )
         })
+    }
+}
+
+/// `want`, else the logo, else the stock icon; the bools: ours to destroy, and `want` itself.
+fn picture(want: Picture) -> (HICON, bool, bool) {
+    let loaded = match load(want.resource()) {
+        Ok(picture) => return (picture, true, true),
+        Err(e) if want != Picture::Working => {
+            log!("tray: no icon {}: {e}; using the logo", want.resource());
+            load(Picture::Working.resource())
+        }
+        Err(e) => Err(e),
     };
     match loaded {
-        Ok(picture) => (picture, true),
+        Ok(picture) => (picture, true, false),
         Err(e) => {
             log!("tray: no icon in the exe: {e}; using Windows' application icon");
             // SAFETY: a stock icon.
@@ -375,7 +422,7 @@ fn picture() -> (HICON, bool) {
                 log!("tray: no application icon either: {e}; the icon is blank");
                 HICON::default()
             });
-            (stock, false)
+            (stock, false, false)
         }
     }
 }

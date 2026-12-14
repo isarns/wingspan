@@ -284,6 +284,11 @@ mod driver {
             "tray_returns_after_explorer_restart",
             tray_returns_after_explorer_restart,
         ),
+        ("tray_picture_follows_pause", tray_picture_follows_pause),
+        (
+            "tray_picture_survives_explorer_restart",
+            tray_picture_survives_explorer_restart,
+        ),
         ("exe_has_icon_and_version", exe_has_icon_and_version),
         ("first_run_asks_once", first_run_asks_once),
         ("first_run_yes_enables", first_run_yes_enables),

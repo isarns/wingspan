@@ -95,6 +95,8 @@ fn run() -> u32 {
         tray::install(window);
         update::start(window);
         update::started(updated.as_deref(), failed);
+        // A failed update is offered again.
+        tray::refresh_picture();
     }) {
         Ok(()) => 0,
         Err(e) => {
@@ -347,6 +349,7 @@ mod window {
             }
             wingspan::update::WM_UPDATE => {
                 wingspan::update::on_news();
+                wingspan::tray::refresh_picture();
                 LRESULT(0)
             }
             WM_TIMER => {

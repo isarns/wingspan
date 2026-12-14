@@ -1021,6 +1021,51 @@ pub fn tray_returns_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A `tray: icon …` line is logged only once Explorer took the picture asked for.
+pub fn tray_picture_follows_pause(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    logs("tray: installed")?;
+    command(&app, CMD_ENABLED)?;
+    logs("tray: icon paused")?;
+    command(&app, CMD_ENABLED)?;
+    logs("tray: icon working")?;
+    let pictures = lines_starting("tray: icon ");
+    ensure!(
+        pictures == ["tray: icon paused", "tray: icon working"],
+        "want the paused picture, then the logo again: {pictures:?}"
+    );
+    app.quit();
+    finish(&s)
+}
+
+pub fn tray_picture_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let window = app.window()?;
+    logs("tray: installed")?;
+    command(&app, CMD_ENABLED)?;
+    logs("tray: icon paused")?;
+    let away = restart_shell()?;
+    wait_for(ICON_BACK, || icon_back(window))
+        .map_err(|e| format!("after Explorer restarted: {e}"))?;
+    wait_for(TIMEOUT, || {
+        let lines = log_lines();
+        let installed = lines.iter().rposition(|l| l == "tray: installed");
+        let paused = lines.iter().rposition(|l| l == "tray: icon paused");
+        ensure!(
+            count("tray: icon paused") == 2 && paused > installed,
+            "want a second `tray: icon paused` after the second `tray: installed`: {lines:?}"
+        );
+        Ok(())
+    })?;
+    command(&app, CMD_ENABLED)?;
+    logs("tray: icon working")?;
+    note(away.to_string());
+    app.quit();
+    finish(&s)
+}
+
 pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
