@@ -1839,17 +1839,21 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         let held = wait_until(TIMEOUT, || a_said(&began))
             .then(|| HeldOverlay::hold(overlay))
             .transpose()?;
+        let a_animated = held.is_some();
         // The window says when it maximized just after it did.
-        let maximized = wait_until(TIMEOUT, || {
-            b.is_maximized() && b.maximized_after().is_some()
-        });
-        let animated = maximized && held.is_some();
-        if let Some(held) = held {
-            thread::sleep(
-                (OPEN_GRACE + SIGHT_LAG + HELD_PAST).saturating_sub(b.appeared().elapsed()),
-            );
-            drop(held);
-        }
+        let b_done = || b.is_maximized() && b.maximized_after().is_some();
+        let maximized = match held {
+            Some(held) => {
+                // Let go well before wingspan's watchdog, whatever B does meanwhile.
+                let release = (b.appeared() + OPEN_GRACE + SIGHT_LAG + HELD_PAST)
+                    .min(held.since + WATCHDOG - WATCHDOG_MARGIN);
+                let done = watch_till(release, b_done);
+                drop(held);
+                done || wait_until(TIMEOUT, b_done)
+            }
+            None => wait_until(TIMEOUT, b_done),
+        };
+        let animated = maximized && a_animated;
         let b_id = log_id(&b);
         let b_after = b.maximized_after();
         // Only a B that maximized itself well within wingspan's grace is sure to be judged by it.
@@ -1989,8 +1993,35 @@ const SIGHT_LAG: Duration = Duration::from_millis(50);
 /// A's overlay goes on this long after B's grace and lag are over: well short of the watchdog.
 const HELD_PAST: Duration = Duration::from_millis(100);
 
+/// The hold ends at least this long before wingspan's watchdog would fire for A.
+const WATCHDOG_MARGIN: Duration = Duration::from_millis(200);
+
+/// Below this much left, [`watch_till`] spins: a VM sleep can wake up to ~150 ms late.
+const SPIN_LAST: Duration = Duration::from_millis(200);
+
+/// Watches `done` until `until`, never later; whether it held by then.
+fn watch_till(until: Instant, mut done: impl FnMut() -> bool) -> bool {
+    let mut seen = false;
+    loop {
+        seen = seen || done();
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return seen;
+        }
+        if left > SPIN_LAST {
+            thread::sleep(Duration::from_millis(5));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// wingspan's overlay thread paused, as a slow compositor holds the grow; going on when dropped.
-struct HeldOverlay(HANDLE);
+struct HeldOverlay {
+    thread: HANDLE,
+    /// When it was paused, right after A's first `anim:` line.
+    since: Instant,
+}
 
 impl HeldOverlay {
     fn hold(overlay: HWND) -> Result<HeldOverlay, String> {
@@ -2006,7 +2037,10 @@ impl HeldOverlay {
             let _ = unsafe { CloseHandle(handle) };
             return Err(format!("pause the overlay's thread: {e}"));
         }
-        Ok(HeldOverlay(handle))
+        Ok(HeldOverlay {
+            thread: handle,
+            since: Instant::now(),
+        })
     }
 }
 
@@ -2014,8 +2048,8 @@ impl Drop for HeldOverlay {
     fn drop(&mut self) {
         // SAFETY: the handle `hold` opened and paused; closed last.
         unsafe {
-            ResumeThread(self.0);
-            let _ = CloseHandle(self.0);
+            ResumeThread(self.thread);
+            let _ = CloseHandle(self.thread);
         }
     }
 }
