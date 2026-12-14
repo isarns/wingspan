@@ -621,7 +621,12 @@ pub fn change(change: impl FnOnce(&mut Settings)) {
     }
     match with_reload(|reload| reload.save(&settings)).0 {
         Ok(()) => log!("settings saved: {}", settings.describe()),
-        Err(e) => log!("settings not saved: {e}; the change applies until wingspan quits"),
+        Err(e) => {
+            log!("settings not saved: {e}; the change applies until wingspan quits");
+            crate::tray::notify(
+                "Could not save the settings file, so this change lasts only until wingspan quits.",
+            );
+        }
     }
 }
 
