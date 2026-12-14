@@ -24,18 +24,6 @@ pub const READY_WITHIN: Duration = Duration::from_secs(60);
 /// Rule 8's leaves may each wait on a desktop switch, which a starved Explorer stretches out.
 pub const MUTEX_WITHIN: Duration = Duration::from_secs(5 * 60);
 
-/// The new version waits this long for its starter to end before deleting its file, the old exe.
-const OLD_ENDS_WITHIN: Duration = Duration::from_secs(60);
-
-/// A process that ended may still hold its file for a moment.
-const OLD_DELETE_FOR: Duration = Duration::from_secs(30);
-
-/// Windows may hold an ended process's exe (13 s once, in the VM); giving up leaves the wrong exe.
-const ROLL_BACK_FOR: Duration = Duration::from_secs(30);
-
-/// Windows waits only a few seconds for a program before it offers to end it.
-pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
-
 /// The files an update works with, next to the running exe `<stem>.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapNames {
@@ -219,12 +207,23 @@ mod windows_glue {
 
     use super::super::{Refusal, VERSION, Version};
     use super::{
-        Failure, OLD_DELETE_FOR, OLD_ENDS_WITHIN, READY_WITHIN, ROLL_BACK_FOR, RUNS_WITHIN,
-        SwapNames, UPDATED_ARG, event_stem, exit_code_text, failed_args, ready_event,
-        restored_name, runs_event,
+        Failure, READY_WITHIN, RUNS_WITHIN, SwapNames, UPDATED_ARG, event_stem, exit_code_text,
+        failed_args, ready_event, restored_name, runs_event,
     };
     use crate::autostart::{self, retrying, retrying_for};
     use crate::log;
+
+    /// The new version waits this long for its starter to end before deleting the old exe.
+    const OLD_ENDS_WITHIN: Duration = Duration::from_secs(60);
+
+    /// A process that ended may still hold its file for a moment.
+    const OLD_DELETE_FOR: Duration = Duration::from_secs(30);
+
+    /// An ended process's exe may stay held (13 s once in the VM); giving up leaves the wrong one.
+    const ROLL_BACK_FOR: Duration = Duration::from_secs(30);
+
+    /// Windows waits only a few seconds for a program before it offers to end it.
+    pub const UNDO_AT_SESSION_END_WITHIN: Duration = Duration::from_secs(5);
 
     /// How long a new version that did not start may take to end once told to.
     const END_WITHIN: Duration = Duration::from_secs(5);
