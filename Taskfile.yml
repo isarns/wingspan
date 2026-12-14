@@ -55,7 +55,7 @@ tasks:
     cmd: cargo build --release --target {{.TARGET}} --locked
 
   icon:
-    desc: Rebuild the exe and tray state icons assets/wingspan*.ico (16, 20, 24, 32, 48 and 256 px) from assets/icon*.svg
+    desc: Rebuild the icon files assets/wingspan*.ico (16, 20, 24, 32, 48 and 256 px) from assets/icon*.svg
     platforms: [darwin]
     preconditions:
       - sh: command -v sips
@@ -67,12 +67,15 @@ tasks:
       SIZES: [16, 20, 24, 32, 48, 256]
     cmds:
       - rm -rf .task/icon && mkdir -p .task/icon
-      # Each size from the SVG itself, not scaled down from the largest.
+      # Each size from its own drawing icon<state>-<size>.svg when there is one, else from icon<state>.svg; never scaled down.
       - for:
           matrix:
             STATE: { ref: .STATES }
             SIZE: { ref: .SIZES }
-        cmd: sips -s format png -z {{.ITEM.SIZE}} {{.ITEM.SIZE}} assets/icon{{.ITEM.STATE}}.svg --out .task/icon/{{.ITEM.SIZE}}{{.ITEM.STATE}}.png > /dev/null
+        cmd: |
+          src=assets/icon{{.ITEM.STATE}}-{{.ITEM.SIZE}}.svg
+          [ -f "$src" ] || src=assets/icon{{.ITEM.STATE}}.svg
+          sips -s format png -z {{.ITEM.SIZE}} {{.ITEM.SIZE}} "$src" --out .task/icon/{{.ITEM.SIZE}}{{.ITEM.STATE}}.png > /dev/null
       - for: { var: STATES, as: STATE }
         cmd: >-
           ffmpeg -loglevel error -y
