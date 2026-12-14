@@ -55,7 +55,7 @@
   box-sizing: border-box;
 }
 
-/* The wash spans about the first screen, as in the mock, not the whole long page. */
+/* The wash covers about the first screen, then the plain page colour takes over. */
 body {
   margin: 0;
   background: var(--bg) var(--wash) no-repeat;
@@ -180,7 +180,7 @@ h1 {
   letter-spacing: -0.02em;
 }
 
-/* Each half wraps on its own, so no line breaks inside "green button". */
+/* Each half wraps on its own, so the headline breaks after the comma. */
 h1 span {
   display: inline-block;
 }
