@@ -185,6 +185,10 @@ mod driver {
             late_reorder_places_two_windows,
         ),
         (
+            "late_reorder_moves_one_desktop_a_pass",
+            late_reorder_moves_one_desktop_a_pass,
+        ),
+        (
             "late_reorder_leaves_placed_desktops_alone",
             late_reorder_leaves_placed_desktops_alone,
         ),

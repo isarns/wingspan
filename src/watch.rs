@@ -147,8 +147,10 @@ struct State {
     /// The start's sweep was put off (Explorer away or starting); the look runs it once it answers.
     sweep_due: bool,
     enters: u64,
-    /// `enters` at the late reorder's last pass: the next places only windows entered after it.
+    /// `enters` when the late reorder last finished: the next pass places windows entered since.
     placed: u64,
+    /// Passes since `placed` moved on or a window entered: each made one move of a longer plan.
+    passes: usize,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
     /// Apps seen in front or maximized, most recent first (see [`recent_apps`]).
@@ -601,15 +603,25 @@ fn on_reorder_timer() {
         return;
     }
     stop_reorder_timer();
+    let mut again = false;
     let ran = !overlay_up()
         && exclusive(|| {
-            let pairs = entered_since_last_pass();
-            if !pairs.is_empty() {
-                desktops::reorder(&pairs);
-            }
+            let (enters, pairs) = entered_since_last_pass();
+            let more = !pairs.is_empty() && desktops::reorder(&pairs);
+            STATE.with_borrow_mut(|s| {
+                // Each pass moves one desktop; a plan never has more moves than pairs.
+                again = more && s.passes < pairs.len();
+                if again {
+                    s.passes += 1;
+                } else {
+                    s.placed = enters;
+                    s.passes = 0;
+                }
+            });
             desktops::look_at_screen();
         });
-    if !ran {
+    // The next move comes a whole delay after this one.
+    if !ran || again {
         start_reorder_timer();
     }
 }
@@ -683,18 +695,20 @@ fn catch_up() {
     }
 }
 
-/// Marks every window entered up to now as placed.
-fn entered_since_last_pass() -> Vec<Pair> {
-    STATE.with_borrow_mut(|s| {
-        let since = std::mem::replace(&mut s.placed, s.enters);
+/// The enter count now, and the windows still tracked that entered since the last finished pass.
+fn entered_since_last_pass() -> (u64, Vec<Pair>) {
+    STATE.with_borrow(|s| {
         let mut tracked: Vec<(u64, Pair)> = s
             .windows
             .values()
-            .filter(|w| w.entered > since)
+            .filter(|w| w.entered > s.placed)
             .filter_map(|w| w.tracked.map(|pair| (w.entered, pair)))
             .collect();
         tracked.sort_by_key(|&(entered, _)| entered);
-        tracked.into_iter().map(|(_, pair)| pair).collect()
+        (
+            s.enters,
+            tracked.into_iter().map(|(_, pair)| pair).collect(),
+        )
     })
 }
 
@@ -1219,6 +1233,7 @@ fn record(pending: Pending, outcome: Outcome) {
     let timer_unneeded = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
             s.enters += 1;
+            s.passes = 0;
             s.enters
         } else {
             known.entered

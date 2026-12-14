@@ -524,6 +524,135 @@ pub fn late_reorder_leaves_placed_desktops_alone(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
+/// The log time of the last `verb` line for `id`.
+fn last_logged_at(verb: &str, id: &str) -> Option<u64> {
+    log_text().lines().rev().find_map(|line| {
+        let (ms, msg) = line.trim_start().split_once(' ')?;
+        let mut words = msg.split(' ');
+        (words.next() == Some(verb) && words.any(|w| w == id))
+            .then(|| ms.parse().ok())
+            .flatten()
+    })
+}
+
+/// The `reorder` lines with their log times, oldest first.
+fn timed_reorder_lines() -> Vec<(u64, String)> {
+    log_text()
+        .lines()
+        .filter_map(|line| {
+            let (ms, msg) = line.trim_start().split_once(' ')?;
+            let ms = ms.parse().ok()?;
+            msg.starts_with("reorder").then(|| (ms, msg.to_owned()))
+        })
+        .collect()
+}
+
+/// Two windows entered within the delay need two moves: one a pass, a whole delay apart.
+pub fn late_reorder_moves_one_desktop_a_pass(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let home = current();
+    let other = winvd::create_desktop()
+        .and_then(|d| d.get_id())
+        .map_err(|e| format!("create a desktop: {e:?}"))?;
+    let s = Start::now();
+    ensure!(
+        s.home == home && s.desktops == [home, other],
+        "set-up: desktops {}, home on screen: {}",
+        order(&s.desktops),
+        s.home == home
+    );
+    let a = TestWindow::open("e2e A");
+    let b = TestWindow::open("e2e B");
+    let (a_id, b_id) = (log_id(&a), log_id(&b));
+    let entered_at = |id: &str, before: usize| {
+        wait_for(TIMEOUT, || {
+            ensure!(logged("enter", id).len() > before, "no enter line for {id}");
+            last_logged_at("enter", id).ok_or_else(|| format!("no time on {id}'s enter"))
+        })
+    };
+    let a_entered = set_up_tries(&s, || {
+        let (a_before, b_before) = (logged("enter", &a_id).len(), logged("enter", &b_id).len());
+        b.activate();
+        maximize_by_api(&b);
+        let b_at = entered_at(&b_id, b_before)?;
+        go_to(home);
+        a.activate();
+        maximize_by_api(&a);
+        let a_at = entered_at(&a_id, a_before)?;
+        let early: Vec<String> = timed_reorder_lines()
+            .into_iter()
+            .filter(|&(ms, _)| ms > b_at && ms < a_at)
+            .map(|(_, line)| line)
+            .collect();
+        if early.is_empty() {
+            return Ok(Ok(a_at));
+        }
+        restore_by_api(&a);
+        ensure!(
+            wait_until(TIMEOUT, || logged("leave", &a_id).len() > a_before),
+            "A did not leave"
+        );
+        restore_by_api(&b);
+        Ok(Err(format!(
+            "B's pass came before A's enter ({} ms after B's): {early:?}",
+            a_at.saturating_sub(b_at)
+        )))
+    })?;
+    let own_a = desktop_of(a.hwnd()).ok_or("A is on no desktop")?;
+    let own_b = desktop_of(b.hwnd()).ok_or("B is on no desktop")?;
+    let placed = [home, own_a, own_b, other];
+    let passes = wait_for(REORDER_DELAY * 2 + REORDER_WAIT, || {
+        let passes: Vec<(u64, String)> = timed_reorder_lines()
+            .into_iter()
+            .filter(|&(ms, _)| ms > a_entered)
+            .collect();
+        ensure!(
+            passes.len() >= 2,
+            "reorder lines since A's enter: {passes:?}"
+        );
+        Ok(passes)
+    })?;
+    holds(OBSERVE, || {
+        let now = desktops();
+        ensure!(
+            now == placed,
+            "desktops {}, want {}",
+            order(&now),
+            order(&placed)
+        );
+        let since = timed_reorder_lines()
+            .into_iter()
+            .filter(|&(ms, _)| ms > a_entered)
+            .count();
+        ensure!(since == 2, "{since} reorder lines since A's enter, want 2");
+        Ok(())
+    })?;
+    let (first, second) = (&passes[0], &passes[1]);
+    ensure!(
+        first
+            .1
+            .starts_with(&format!("reorder own={own_a:?} to=1 ms="))
+            && second
+                .1
+                .starts_with(&format!("reorder own={own_b:?} to=2 ms=")),
+        "reorder lines {passes:?}, want A's desktop to 1, then B's to 2"
+    );
+    // The timer's ticks may round its delay down a little.
+    let gap = second.0 - first.0;
+    ensure!(
+        gap + 50 >= REORDER_DELAY.as_millis() as u64,
+        "the second move came {gap} ms after the first, want a whole reorder delay"
+    );
+    note(format!("second move {gap} ms after the first"));
+
+    restore_by_api(&a);
+    let only_b = inserted_after(&s.desktops, home, own_b);
+    back_home(&a, home, &only_b, None).map_err(|e| format!("A: {e}"))?;
+    b.show(SW_SHOWNOACTIVATE);
+    sent_home_quietly(&b, home, &s.desktops, home, a.hwnd()).map_err(|e| format!("B: {e}"))?;
+    finish(&s)
+}
+
 /// Lines for desktop changes wingspan did not make (`desktops::look_at_screen`), oldest first.
 fn unasked_changes() -> Vec<String> {
     log_lines()

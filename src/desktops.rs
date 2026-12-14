@@ -240,27 +240,31 @@ pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
     }
 }
 
-/// A failed move ends the pass (later moves assumed it), not retried; the windows stay tracked.
-pub fn reorder(pairs: &[Pair]) {
+/// The plan's first move only (Explorer has crashed after quick moves); true if more are planned.
+pub fn reorder(pairs: &[Pair]) -> bool {
     let order = match all_desktops() {
         Ok(order) => order,
         Err(e) => {
             log!("reorder failed: {e}");
-            return;
+            return false;
         }
     };
     let pairs: Vec<(GUID, GUID)> = pairs.iter().map(|p| (p.home, p.own)).collect();
-    for (own, to) in decide::reorder_moves(&order, &pairs) {
-        let started = Instant::now();
-        if let Err(e) = winvd::move_desktop(own, to) {
-            log!("reorder failed own={own:?} to={to}: {e:?}");
-            return;
-        }
-        log!(
-            "reorder own={own:?} to={to} ms={}",
-            started.elapsed().as_millis()
-        );
+    let moves = decide::reorder_moves(&order, &pairs);
+    let Some(&(own, to)) = moves.first() else {
+        return false;
+    };
+    let started = Instant::now();
+    if let Err(e) = winvd::move_desktop(own, to) {
+        // Not retried; the windows stay tracked.
+        log!("reorder failed own={own:?} to={to}: {e:?}");
+        return false;
     }
+    log!(
+        "reorder own={own:?} to={to} ms={}",
+        started.elapsed().as_millis()
+    );
+    moves.len() > 1
 }
 
 /// The desktop on screen.
