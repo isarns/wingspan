@@ -849,6 +849,33 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
             _ => Err(format!("want one `tray: installed` line: {lines:?}")),
         }
     })?;
+    // Added while idle: the problem picture, then the logo once ready; added later: never a problem.
+    let picture = if installed < readies[0] {
+        wait_for(TIMEOUT, || {
+            let lines = log_lines();
+            ensure!(
+                lines.get(installed + 1).map(String::as_str) == Some("tray: icon problem"),
+                "want `tray: icon problem` straight after `tray: installed`: {lines:?}"
+            );
+            ensure!(
+                lines
+                    .iter()
+                    .rposition(|l| l == "tray: icon working")
+                    .is_some_and(|w| w > readies[0]),
+                "want `tray: icon working` after `ready:`: {lines:?}"
+            );
+            Ok(())
+        })?;
+        "icon added while idle: problem picture, then the logo once ready"
+    } else {
+        let problem = lines_starting("tray: icon problem");
+        ensure!(
+            problem.is_empty(),
+            "the icon added once ready showed the problem picture: {:?}",
+            log_lines()
+        );
+        "icon added once ready: no problem picture"
+    };
     let lines = log_lines();
     let running = lines
         .iter()
@@ -860,7 +887,7 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
         "want the tooltip unavailable while idle, then plain once ready, and the icon added once the taskbar is back: {lines:?}"
     );
     note(format!(
-        "{}; {back}; `{ready}` seen {} ms after it settled",
+        "{}; {back}; `{ready}` seen {} ms after it settled; {picture}",
         lines[idle[0]],
         took.as_millis()
     ));

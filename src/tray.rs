@@ -225,29 +225,29 @@ pub fn refresh_picture() {
     if !installed || shown == Some(want) {
         return;
     }
-    let (picture, owned, exact) = picture(want);
+    let loaded = picture(want);
     let mut data = icon_data(window);
     data.uFlags = NIF_ICON | NIF_SHOWTIP;
-    data.hIcon = picture;
+    data.hIcon = loaded.icon;
     // SAFETY: the data outlives the call.
     if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
         let error = windows::core::Error::from_win32();
-        if owned {
+        if loaded.owned {
             // SAFETY: the icon just loaded, used by nothing.
-            let _ = unsafe { DestroyIcon(picture) };
+            let _ = unsafe { DestroyIcon(loaded.icon) };
         }
         log!("tray: cannot change the icon: {error}");
         return;
     }
     let old = TRAY.with_borrow_mut(|t| {
         t.shown = Some(want);
-        std::mem::replace(&mut t.picture, owned.then_some(picture))
+        std::mem::replace(&mut t.picture, loaded.owned.then_some(loaded.icon))
     });
     if let Some(old) = old {
         // SAFETY: the icon's earlier picture, no longer shown.
         let _ = unsafe { DestroyIcon(old) };
     }
-    if exact {
+    if loaded.exact {
         log!("tray: icon {}", want.word());
     }
 }
@@ -303,6 +303,8 @@ pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     if taskbar_created != 0 && msg == taskbar_created {
         // A retry may have added it to this taskbar already; a new Explorer knows nothing of it.
         if TRAY.with_borrow(|t| t.installed) && still_there() {
+            // A picture change that failed meanwhile is tried again.
+            refresh_picture();
             return true;
         }
         match add() {
@@ -331,11 +333,11 @@ fn still_there() -> bool {
 fn add() -> Result<(), String> {
     let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
     let want = wanted(state);
-    let (picture, owned, exact) = picture(want);
+    let loaded = picture(want);
     let mut data = icon_data(window);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY;
-    data.hIcon = picture;
+    data.hIcon = loaded.icon;
     copy_text(
         &mut data.szTip,
         state.unwrap_or(TrayState::Running).tooltip(),
@@ -347,9 +349,9 @@ fn add() -> Result<(), String> {
     };
     if !added {
         let error = windows::core::Error::from_win32();
-        if owned {
+        if loaded.owned {
             // SAFETY: the icon just loaded, used by nothing.
-            let _ = unsafe { DestroyIcon(picture) };
+            let _ = unsafe { DestroyIcon(loaded.icon) };
         }
         TRAY.with_borrow_mut(|t| t.installed = false);
         return Err(format!("Shell_NotifyIcon add: {error}"));
@@ -367,14 +369,14 @@ fn add() -> Result<(), String> {
         t.installed = true;
         t.version_4 = version_4;
         t.shown = Some(want);
-        std::mem::replace(&mut t.picture, owned.then_some(picture))
+        std::mem::replace(&mut t.picture, loaded.owned.then_some(loaded.icon))
     });
     if let Some(old) = old {
         // SAFETY: the icon's earlier picture, no longer shown.
         let _ = unsafe { DestroyIcon(old) };
     }
     log!("tray: installed");
-    if exact && want != Picture::Working {
+    if loaded.exact && want != Picture::Working {
         log!("tray: icon {}", want.word());
     }
     Ok(())
@@ -403,26 +405,49 @@ fn load(id: u16) -> windows::core::Result<HICON> {
     }
 }
 
-/// `want`, else the logo, else the stock icon; the bools: ours to destroy, and `want` itself.
-fn picture(want: Picture) -> (HICON, bool, bool) {
-    let loaded = match load(want.resource()) {
-        Ok(picture) => return (picture, true, true),
+/// An icon [`picture`] loaded.
+struct Loaded {
+    icon: HICON,
+    /// Ours to destroy; not Windows' shared stock icon.
+    owned: bool,
+    /// The picture asked for, not a stand-in.
+    exact: bool,
+}
+
+/// `want`, else the logo, else the stock icon.
+fn picture(want: Picture) -> Loaded {
+    let logo = match load(want.resource()) {
+        Ok(icon) => {
+            return Loaded {
+                icon,
+                owned: true,
+                exact: true,
+            };
+        }
         Err(e) if want != Picture::Working => {
             log!("tray: no icon {}: {e}; using the logo", want.resource());
             load(Picture::Working.resource())
         }
         Err(e) => Err(e),
     };
-    match loaded {
-        Ok(picture) => (picture, true, false),
+    match logo {
+        Ok(icon) => Loaded {
+            icon,
+            owned: true,
+            exact: false,
+        },
         Err(e) => {
             log!("tray: no icon in the exe: {e}; using Windows' application icon");
             // SAFETY: a stock icon.
-            let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_else(|e| {
+            let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_else(|e| {
                 log!("tray: no application icon either: {e}; the icon is blank");
                 HICON::default()
             });
-            (stock, false, false)
+            Loaded {
+                icon,
+                owned: false,
+                exact: false,
+            }
         }
     }
 }

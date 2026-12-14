@@ -72,6 +72,7 @@ mod tests {
         assert_eq!(picture(Unavailable, true), Picture::Problem);
         assert_eq!(picture(Unavailable, false), Picture::Problem);
         assert_eq!(picture(Paused, true), Picture::Paused);
+        assert_eq!(picture(Paused, false), Picture::Paused);
         assert_eq!(picture(Running, true), Picture::Update);
         assert_eq!(picture(Running, false), Picture::Working);
         assert_eq!(
