@@ -6,26 +6,35 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#151516" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#EAF1FB" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#18222F" media="(prefers-color-scheme: dark)">
   <title>wingspan: the Mac's green button for Windows 11</title>
   <meta name="description" content="Maximize a window on Windows 11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac.">
   <link rel="icon" href="media/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="hero">
-    <img class="logo" src="media/icon.svg" width="72" height="72" alt="">
-    <h1>wingspan</h1>
-    <p class="pitch">Maximize a window on Windows&nbsp;11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore it and it comes back; close it and you come back. Either way the extra desktop goes away.</p>
-    <p class="actions">
-      <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download the latest release</a>
-      <a class="quiet" href="https://github.com/isarns/wingspan/releases">All releases</a>
-    </p>
-    <p class="fine">Windows&nbsp;11 24H2 or later. One exe, no installer, no administrator rights.</p>
+  <header class="bar">
+    <span class="brand"><img src="media/icon-20.svg" width="20" height="20" alt="">wingspan</span>
+    <nav>
+      <a href="#behaves">How it works</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/isarns/wingspan">GitHub</a>
+    </nav>
   </header>
 
   <main>
+    <div class="hero">
+      <img class="logo" src="media/icon.svg" width="56" height="56" alt="">
+      <h1><span>The Mac's green button,</span> <span>for Windows&nbsp;11</span></h1>
+      <p class="pitch">Maximize a window on Windows&nbsp;11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore it and it comes back; close it and you come back. Either way the extra desktop goes away.</p>
+      <p class="actions">
+        <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download wingspan</a>
+        <a class="button secondary" href="https://github.com/isarns/wingspan/releases">All releases</a>
+      </p>
+      <p class="fine">Windows&nbsp;11 24H2 or later. One exe, no installer, no administrator rights.</p>
+    </div>
+
     <!-- No autoplay: everyone sees the still first; the browser's own controls play the video. -->
     <figure class="demo">
       <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="720" controls loop muted playsinline preload="none">
