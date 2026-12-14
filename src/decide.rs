@@ -276,6 +276,11 @@ pub fn elevated(own: Option<u32>) -> bool {
     own.unwrap_or(MEDIUM) > MEDIUM
 }
 
+/// An update starts the new exe at wingspan's level: only at Medium or below, and never unread.
+pub fn update_allowed(own: Option<u32>) -> bool {
+    own.is_some_and(|level| level <= MEDIUM)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,6 +911,15 @@ mod tests {
         assert!(!elevated(Some(MEDIUM)));
         assert!(!elevated(Some(0x1000)), "Low");
         assert!(!elevated(None));
+    }
+
+    #[test]
+    fn an_update_needs_a_level_read_and_not_above_medium() {
+        assert!(update_allowed(Some(MEDIUM)));
+        assert!(update_allowed(Some(0x1000)), "Low");
+        assert!(!update_allowed(Some(0x3000)), "High: run as administrator");
+        assert!(!update_allowed(Some(0x4000)), "System");
+        assert!(!update_allowed(None), "unread: refused, unlike `elevated`");
     }
 
     #[test]

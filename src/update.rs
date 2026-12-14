@@ -215,7 +215,7 @@ pub enum Refusal {
     DidNotStart(String),
     /// As `Failure`, but the old version is still `wingspan.old.exe` and must restart to go back.
     NotBack(Failure),
-    /// wingspan runs as administrator: the new exe would start elevated from a folder others write.
+    /// Run as administrator, or its level unread: the new exe could start elevated.
     Elevated,
 }
 
@@ -713,7 +713,7 @@ mod glue {
         if *version <= running {
             return Err(Refusal::NotNewer);
         }
-        if crate::desktops::runs_elevated() {
+        if !crate::desktops::may_update() {
             return Err(Refusal::Elevated);
         }
         let signature = http::download(&download_url(base, version, SIG_NAME), MAX_SIG_BYTES)?;
