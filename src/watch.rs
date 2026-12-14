@@ -1219,7 +1219,7 @@ fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
     });
 }
 
-/// Forgets a gone untracked window; an enter restarts the reorder timer, none tracked stops it.
+/// Forgets a gone untracked window; an enter or a leave restarts the reorder timer.
 fn record(pending: Pending, outcome: Outcome) {
     let Pending {
         key,
@@ -1234,7 +1234,8 @@ fn record(pending: Pending, outcome: Outcome) {
         postponed,
     } = outcome;
     let frames = frames_after(hwnd, known.frames, &now, tracked.is_some());
-    let timer_unneeded = STATE.with_borrow_mut(|s| {
+    let left = known.tracked.is_some() && tracked.is_none();
+    let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
             s.enters += 1;
             s.passes = 0;
@@ -1267,14 +1268,17 @@ fn record(pending: Pending, outcome: Outcome) {
                 },
             );
         }
-        s.timer_set && !s.windows.values().any(|w| w.tracked.is_some())
+        (s.timer_set, s.windows.values().any(|w| w.tracked.is_some()))
     });
     if entered {
         // Counted from the last enter: restarted on every one.
         start_reorder_timer();
         desktops::watch_after_enter();
-    } else if timer_unneeded {
+    } else if timer_set && !any_tracked {
         stop_reorder_timer();
+    } else if timer_set && left {
+        // Explorer crashed on a move 3 ms after a leave removed a desktop: a whole delay again.
+        start_reorder_timer();
     }
 }
 
