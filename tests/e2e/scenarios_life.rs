@@ -174,11 +174,21 @@ fn start_shell() -> Result<ShellBack, String> {
 /// No handle inherited: the shell outlives the driver, and would keep its output file locked.
 fn spawn_shell() -> Result<(), String> {
     use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
     use windows::Win32::System::Threading::{
         CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::core::{PCWSTR, PWSTR};
     let mut command: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+    let mut windows = [0u16; 261];
+    // SAFETY: the buffer's length goes with it; the answer is NUL-terminated when it fits.
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut windows)) } as usize;
+    // Run in the Windows folder, as at sign-in: else it keeps the driver's working folder in use.
+    let folder = if (1..windows.len()).contains(&len) {
+        PCWSTR(windows.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -194,7 +204,7 @@ fn spawn_shell() -> Result<(), String> {
             false,
             PROCESS_CREATION_FLAGS(0),
             None,
-            PCWSTR::null(),
+            folder,
             &startup,
             &mut started,
         )
