@@ -704,8 +704,12 @@ mod driver {
             *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner) = animation;
             println!("e2e: animation = {animation:?} for scenarios with the driver's settings");
         }
-        // What an earlier run left; a file still in use stays, harmlessly.
-        let _ = fs::remove_dir_all(scratch());
+        // What an earlier run left; a file still in use stays, and the run says so.
+        if let Err(e) = fs::remove_dir_all(scratch())
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            println!("e2e: {} not emptied: {e}", scratch().display());
+        }
         if let Some((what, hold)) = options.show {
             let outcome = guarded(|| {
                 reset();
