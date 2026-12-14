@@ -149,13 +149,7 @@ impl std::fmt::Display for ShellBack {
 fn start_shell() -> Result<ShellBack, String> {
     let started = Instant::now();
     if shell_pid().is_none() {
-        // No console handles handed on: the shell outlives the driver.
-        Command::new("explorer.exe")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("start explorer.exe: {e}"))?;
+        spawn_shell()?;
     }
     wait_for(SHELL_TIMEOUT, shell_back)?;
     let at = Instant::now();
@@ -165,6 +159,40 @@ fn start_shell() -> Result<ShellBack, String> {
         back: at.duration_since(started),
         settled,
     })
+}
+
+/// No handle inherited: the shell outlives the driver, and would keep its output file locked.
+fn spawn_shell() -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+    let mut command: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut started = PROCESS_INFORMATION::default();
+    // SAFETY: a writable NUL-terminated command line; both handles it returns are closed here.
+    unsafe {
+        CreateProcessW(
+            PCWSTR::null(),
+            PWSTR(command.as_mut_ptr()),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut started,
+        )
+        .map_err(|e| format!("start explorer.exe: {e}"))?;
+        let _ = CloseHandle(started.hThread);
+        let _ = CloseHandle(started.hProcess);
+    }
+    Ok(())
 }
 
 /// A busy guest's Explorer answers slowly long after its taskbar is back: 30 quick answers needed.
