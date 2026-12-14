@@ -1147,6 +1147,14 @@ mod driver {
         wingspan::settings::render(&defaults())
     }
 
+    /// [`defaults`] with `animation = off`, for a scenario built on the instant switch.
+    pub fn instant_settings() -> String {
+        wingspan::settings::render(&Settings {
+            animation: Animation::Off,
+            ..defaults()
+        })
+    }
+
     /// Given as `WINGSPAN_UPDATE_URL` to the wingspans the scenario starts ([`set_update_url`]).
     static UPDATE_URL: Mutex<Option<String>> = Mutex::new(None);
 
