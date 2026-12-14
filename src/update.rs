@@ -215,6 +215,8 @@ pub enum Refusal {
     DidNotStart(String),
     /// As `Failure`, but the old version is still `wingspan.old.exe` and must restart to go back.
     NotBack(Failure),
+    /// wingspan runs as administrator: the new exe would start elevated from a folder others write.
+    Elevated,
 }
 
 impl Refusal {
@@ -237,6 +239,7 @@ impl Refusal {
             Refusal::NotPlaced(_) => "not-placed",
             Refusal::DidNotStart(_) => "did-not-start",
             Refusal::NotBack(_) => "not-back",
+            Refusal::Elevated => "elevated",
         }
     }
 
@@ -277,6 +280,10 @@ impl Refusal {
                 "{} The version before is not back in its place yet.",
                 failure.refusal().sentence()
             ),
+            Refusal::Elevated => {
+                "Updates are installed only while wingspan runs without administrator rights."
+                    .to_owned()
+            }
         }
     }
 
@@ -298,6 +305,9 @@ pub fn refused_text(refusal: &Refusal, version: &Version, running: &str) -> Stri
     };
     match failed {
         Some(why) => format!("Could not download v{version}: {why}. You still have v{running}."),
+        None if *refusal == Refusal::Elevated => format!(
+            "To update to v{version}, run wingspan without administrator rights. You still have v{running}."
+        ),
         None => format!(
             "wingspan v{version} was refused. {} You still have v{running}.",
             refusal.sentence()
@@ -702,6 +712,9 @@ mod glue {
         }
         if *version <= running {
             return Err(Refusal::NotNewer);
+        }
+        if crate::desktops::runs_elevated() {
+            return Err(Refusal::Elevated);
         }
         let signature = http::download(&download_url(base, version, SIG_NAME), MAX_SIG_BYTES)?;
         let signature = String::from_utf8(signature).map_err(|_| Refusal::BadSignature)?;
@@ -1428,6 +1441,7 @@ mod tests {
             Refusal::NotPlaced("rename: access denied".to_owned()),
             Refusal::DidNotStart("it ended with exit code 3".to_owned()),
             Refusal::NotBack(Failure::Late),
+            Refusal::Elevated,
         ];
         let mut codes: Vec<&str> = all.iter().map(Refusal::code).collect();
         for refusal in &all {
@@ -1546,6 +1560,11 @@ mod tests {
                 "{refusal:?}: {told:?}"
             );
         }
+        // Nothing was refused: it was not downloaded.
+        assert_eq!(
+            refused_text(&Refusal::Elevated, &nine, running),
+            "To update to v9.9.9, run wingspan without administrator rights. You still have v0.1.0-rc.1."
+        );
     }
 
     #[test]

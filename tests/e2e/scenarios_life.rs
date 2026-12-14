@@ -516,24 +516,9 @@ const ELEVATED_CMD: &str = r"C:\ws\elevated.cmd";
 const ELEVATED_TASK: &str = "ws-elevated";
 const ELEVATED_TITLE: &str = "Elevated";
 
-/// Windows would let wingspan move it; wingspan leaves it alone on purpose, as if excluded.
-pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    if let Some(old) = find_test_window(ELEVATED_TITLE) {
-        return Err(format!(
-            "set-up: an Elevated window from an earlier run is still open ({old:?})"
-        ));
-    }
-    let e2e = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
-    fs::write(
-        ELEVATED_CMD,
-        format!(
-            "start \"\" \"{}\" --window {ELEVATED_TITLE} --maximize-after-ms 3000 --self-activate\r\n",
-            e2e.display()
-        ),
-    )
-    .map_err(|e| format!("write {ELEVATED_CMD}: {e}"))?;
+/// Runs `lines` (cmd, `\r\n` after each) as administrator in the desktop session; does not wait.
+pub fn run_elevated(lines: &str) -> Result<(), String> {
+    fs::write(ELEVATED_CMD, lines).map_err(|e| format!("write {ELEVATED_CMD}: {e}"))?;
     let run = Command::new("schtasks")
         .args(["/run", "/tn", ELEVATED_TASK])
         .stdin(Stdio::null())
@@ -545,6 +530,23 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
         run.success(),
         "set-up: schtasks /run /tn {ELEVATED_TASK}: {run} (the VM harness must provide the task)"
     );
+    Ok(())
+}
+
+/// Windows would let wingspan move it; wingspan leaves it alone on purpose, as if excluded.
+pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    if let Some(old) = find_test_window(ELEVATED_TITLE) {
+        return Err(format!(
+            "set-up: an Elevated window from an earlier run is still open ({old:?})"
+        ));
+    }
+    let e2e = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+    run_elevated(&format!(
+        "start \"\" \"{}\" --window {ELEVATED_TITLE} --maximize-after-ms 3000 --self-activate\r\n",
+        e2e.display()
+    ))?;
     let hwnd = wait_for(READY_TIMEOUT, || {
         find_test_window(ELEVATED_TITLE).ok_or_else(|| "no Elevated window".to_owned())
     })
