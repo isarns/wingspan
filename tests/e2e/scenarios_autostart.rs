@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETSTATE, FindWindowExW, GA_ROOT, GetAncestor, GetCursorPos, GetDlgItem, GetWindowRect,
-    GetWindowTextW, IDCANCEL, IDNO, IDYES, IsWindow, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, WM_COMMAND, WM_NULL, WindowFromPoint,
+    BM_GETSTATE, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetDlgItem,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IDCANCEL, IDNO, IDYES, IsWindow,
+    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, WM_COMMAND,
+    WM_NULL, WS_EX_TOPMOST, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::autostart::{
@@ -189,8 +190,17 @@ fn button(dialog: HWND, id: i32) -> Option<HWND> {
     unsafe { GetDlgItem(dialog, id) }.ok()
 }
 
-/// Titled `wingspan`, saying [`QUESTION`], with only a `Yes` and a `No` button.
+/// Titled `wingspan`, topmost, saying [`QUESTION`], with only a `Yes` and a `No` button.
 fn question_is_plain(dialog: HWND) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(dialog, GWL_EXSTYLE) } as u32;
+        ensure!(
+            style & WS_EX_TOPMOST.0 != 0,
+            "the question is not topmost (extended style {style:#x})"
+        );
+        Ok(())
+    })?;
     let title = window_text(dialog);
     ensure!(title == QUESTION_TITLE, "the question is titled {title:?}");
     let said = question_text(dialog);
