@@ -1,11 +1,16 @@
 //! Scenarios for rules 4 to 6, windows that open maximized, and the settings file.
 
 use std::fs;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::GUID;
-use wingspan::decide::OPEN_GRACE;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
+};
+use windows::core::{GUID, w};
+use wingspan::decide::{OPEN_GRACE, STORE_FRAME_CLASS, app_label};
 use wingspan::settings::RELOAD_EVERY;
 use wingspan::watch::RESTORE_SETTLE;
 
@@ -690,6 +695,115 @@ pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
     app.write_settings("exclude =\n")?;
     still_enters(&s, &x).map_err(|e| format!("no longer excluded: {e}"))?;
     note(line);
+    finish(&s)
+}
+
+/// The Settings app's frame, if one is shown.
+fn settings_frame() -> Option<HWND> {
+    // SAFETY: plain query with static strings.
+    let frame = unsafe { FindWindowW(w!("ApplicationFrameWindow"), w!("Settings")) }.ok()?;
+    // SAFETY: plain query.
+    unsafe { IsWindowVisible(frame) }.as_bool().then_some(frame)
+}
+
+/// Closes the Settings app when dropped, whatever the scenario's outcome.
+struct SettingsClosed;
+
+impl Drop for SettingsClosed {
+    fn drop(&mut self) {
+        if let Some(frame) = settings_frame() {
+            // SAFETY: posting to a window that exists; no pointers.
+            let _ = unsafe { PostMessageW(frame, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            // SAFETY: plain query.
+            wait_until(TIMEOUT, || !unsafe { IsWindow(frame) }.as_bool());
+        }
+    }
+}
+
+unsafe extern "system" fn collect_pid(child: HWND, pids: LPARAM) -> BOOL {
+    // SAFETY: `hosted_exe` passes its `Vec<u32>`, alive during the call.
+    unsafe { &mut *(pids.0 as *mut Vec<u32>) }.push(window_pid(child));
+    TRUE
+}
+
+/// The exe of the app a Store frame hosts: its child window from another process.
+fn hosted_exe(frame: HWND) -> Option<String> {
+    let mut pids: Vec<u32> = Vec::new();
+    // SAFETY: `pids` outlives the call, which runs `collect_pid` on this thread only.
+    let _ = unsafe { EnumChildWindows(frame, Some(collect_pid), LPARAM(&raw mut pids as isize)) };
+    let owner = window_pid(frame);
+    let app = pids.into_iter().find(|&pid| pid != 0 && pid != owner)?;
+    Some(exe_path(app)).filter(|path| !path.is_empty())
+}
+
+/// Named after the app, not `ApplicationFrameHost.exe`; excluded by the app's exe, not the host's.
+pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    // One left open earlier goes first; this one goes at the end.
+    drop(SettingsClosed);
+    let _closed = SettingsClosed;
+    Command::new("cmd")
+        .args(["/d", "/c", "start", "", "ms-settings:"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("set-up: start Settings: {e}"))?;
+    let frame = wait_for(TIMEOUT * 3, || {
+        settings_frame().ok_or_else(|| "set-up: no Settings window".to_owned())
+    })?;
+    let hosted = wait_for(TIMEOUT, || {
+        hosted_exe(frame).ok_or_else(|| "set-up: the Settings frame hosts no app".to_owned())
+    })?;
+    let description = wingspan::desktops::version_string(&hosted, "FileDescription");
+    let name = app_label(description.as_deref(), Some(&hosted));
+    let exe = wingspan::settings::file_name(&hosted).to_owned();
+    ensure!(
+        exe != "ApplicationFrameHost.exe",
+        "set-up: the hosted app is {hosted}"
+    );
+    let x = TestWindow::adopt(frame, "Settings", &name);
+    if x.is_maximized() {
+        restore_by_api(&x);
+    }
+    // Past the opening grace, so a maximize counts as by hand.
+    thread::sleep(OPEN_GRACE + OPEN_WAIT);
+    ensure!(
+        foreground() == frame,
+        "set-up: Settings is not in the foreground (foreground: {})",
+        foreground_text()
+    );
+    maximize_by_api(&x);
+    entered(&x, s.home, &s.desktops).map_err(|e| format!("{STORE_FRAME_CLASS}: {e}"))?;
+    let enter = logged("enter", &log_id(&x)).pop().unwrap_or_default();
+    restore_by_api(&x);
+    back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("restored: {e}"))?;
+
+    app.write_settings(&format!(
+        "exclude = ApplicationFrameHost.exe, {}\n",
+        exe.to_uppercase()
+    ))?;
+    maximize_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || x.is_maximized()),
+        "set-up: Settings did not maximize"
+    );
+    left_alone(&s, &x, 1).map_err(|e| format!("{exe} excluded: {e}"))?;
+    restore_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || !x.is_maximized()),
+        "Settings did not restore"
+    );
+
+    app.write_settings("exclude = ApplicationFrameHost.exe\n")?;
+    thread::sleep(OPEN_WAIT);
+    maximize_by_api(&x);
+    entered(&x, s.home, &s.desktops).map_err(|e| format!("only the host excluded: {e}"))?;
+    restore_by_api(&x);
+    back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("restored again: {e}"))?;
+    note(format!("{exe} ({hosted}): {enter}"));
+    app.quit();
     finish(&s)
 }
 

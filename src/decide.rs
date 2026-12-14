@@ -214,6 +214,17 @@ pub fn shell_starting(code: i32) -> bool {
     matches!(code as u32, E_NOTIMPL | RPC_E_DISCONNECTED)
 }
 
+/// The window class of a Store app's frame, which `ApplicationFrameHost.exe` owns.
+pub const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+/// The process a window shows: a Store app's frame shows its child from another process, if any.
+pub fn app_process(class: &str, owner: u32, children: &[u32]) -> Option<u32> {
+    if class != STORE_FRAME_CLASS {
+        return Some(owner);
+    }
+    children.iter().copied().find(|&child| child != owner)
+}
+
 pub fn app_label(description: Option<&str>, exe_path: Option<&str>) -> String {
     if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
         return description.to_owned();
@@ -732,6 +743,16 @@ mod tests {
             assert_eq!(now, moved(&order, &plan), "{order:?}");
             assert_eq!(passes, plan.len(), "{order:?}");
         }
+    }
+
+    #[test]
+    fn a_store_frame_shows_the_app_it_hosts() {
+        assert_eq!(app_process("Notepad", 7, &[]), Some(7));
+        assert_eq!(app_process("Notepad", 7, &[9]), Some(7));
+        assert_eq!(app_process(STORE_FRAME_CLASS, 7, &[7, 9, 7]), Some(9));
+        // Not in its frame yet (or suspended): said later.
+        assert_eq!(app_process(STORE_FRAME_CLASS, 7, &[7, 7]), None);
+        assert_eq!(app_process(STORE_FRAME_CLASS, 7, &[]), None);
     }
 
     #[test]

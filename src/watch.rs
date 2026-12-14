@@ -1093,13 +1093,17 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 fn handle(hwnd: HWND, seen: Seen) {
     let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
-    let Some(known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
+    let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
             let first = WindowState::first_sight(hwnd, Some(seen.first));
             STATE.with_borrow_mut(|s| s.windows.insert(key, first));
         }
         return;
     };
+    if known.exe.is_none() && !destroyed {
+        // A Store app's frame names its app once the app is in it.
+        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    }
 
     let mut now = read(hwnd, destroyed);
     if now.maximized && !known.was_maximized {
