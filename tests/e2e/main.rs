@@ -682,8 +682,10 @@ mod driver {
             *ANIMATION.lock().unwrap_or_else(PoisonError::into_inner) = animation;
             println!("e2e: animation = {animation:?} for scenarios with the driver's settings");
         }
-        // What an earlier run left; a file still in use stays, harmlessly.
-        let _ = fs::remove_dir_all(scratch());
+        if let Err(e) = empty_scratch() {
+            println!("e2e: {e}");
+            return 1;
+        }
         if let Some((what, hold)) = options.show {
             let outcome = guarded(|| {
                 reset();
@@ -748,6 +750,45 @@ mod driver {
         }
         println!("e2e: {passed} passed, {failed} failed");
         failed as i32
+    }
+
+    /// An earlier run's folders would mix with this run's: the error names each file still in use.
+    fn empty_scratch() -> Result<(), String> {
+        let folder = scratch();
+        let mut error = None;
+        // A file only just let go of (an exe Windows still scans) can go a moment later.
+        let emptied = wait_until(TIMEOUT, || match fs::remove_dir_all(&folder) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                error = Some(e);
+                false
+            }
+            _ => true,
+        });
+        if emptied {
+            return Ok(());
+        }
+        let mut in_use = Vec::new();
+        delete_files(&folder, &mut in_use);
+        Err(format!(
+            "cannot empty the scratch folder {}: {}; files in use: [{}]",
+            folder.display(),
+            error.map_or_else(String::new, |e| e.to_string()),
+            in_use.join(", ")
+        ))
+    }
+
+    /// Deletes every file under `folder`; adds each one that stays, with why, to `left`.
+    fn delete_files(folder: &Path, left: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.is_dir() {
+                delete_files(&path, left);
+            } else if let Err(e) = fs::remove_file(&path) {
+                left.push(format!("{} ({e})", path.display()));
+            }
+        }
     }
 
     /// Also checks a log [`App::launch_here`] replaced in the same folders.
