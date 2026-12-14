@@ -11,11 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE, WM_COMMAND};
 use wingspan::settings::Settings;
 use wingspan::tray::{CMD_CHECK_NOW, CMD_START_AT_LOGIN, CMD_UPDATE};
 use wingspan::update::{
-    Failure, MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
+    Failure, MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, Version,
+    failed_text, refused_text,
 };
 
 use crate::checks::*;
@@ -781,6 +782,19 @@ fn line_starting(start: &str, timeout: Duration) -> Result<String, String> {
     })
 }
 
+/// The swap took its second-name path: two renames would leave a moment without `wingspan.exe`.
+fn single_step_swap(lines: &[String]) -> Result<(), String> {
+    let fallback: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("two renames instead"))
+        .collect();
+    ensure!(
+        fallback.is_empty(),
+        "the swap fell back to two renames: {fallback:?}"
+    );
+    Ok(())
+}
+
 /// Follows the hand-over to the version at `exe`; the old exe goes within [`OLD_GONE_WITHIN`].
 fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
     let before = count(&format!("wingspan {version} started"));
@@ -800,6 +814,7 @@ fn update_to(app: &mut App, version: &str, exe: &Path) -> Result<u32, String> {
         "the wingspan that ended did not say it saw the new version ready ({ready:?}): {:?}",
         log_lines()
     );
+    single_step_swap(&log_lines())?;
     let folder = exe.parent().ok_or("the exe has no folder")?;
     let names = SwapNames::of("wingspan.exe");
     let old = folder.join(&names.old);
@@ -1692,6 +1707,182 @@ pub fn power_loss_repair(ctx: &Ctx) -> Result<(), String> {
         .collect();
     ensure!(said.is_empty(), "started again: {said:?}");
     app.quit();
+    finish(&s)
+}
+
+/// Which fixture's bytes `path` holds, if any.
+fn whose(fx: &Fixtures, path: &Path) -> String {
+    match fs::read(path) {
+        Err(_) => "nothing (no such file)".to_owned(),
+        Ok(bytes) => ["wingspan.exe", "newer.exe"]
+            .into_iter()
+            .find(|name| bytes == *fx.read(name))
+            .map_or_else(
+                || format!("{} other bytes", bytes.len()),
+                |name| format!("{name}'s bytes"),
+            ),
+    }
+}
+
+/// Killed as soon as the version before has its second name, right where two renames left a gap.
+pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
+    let Offered {
+        fx,
+        server: _server,
+        app,
+        s,
+        folder,
+    } = offered_newer(ctx, |_, _| {})?;
+    let w = TestWindow::open("e2e kill mid-swap");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    let old = folder.file(&SwapNames::of("wingspan.exe").old);
+    command(&app, CMD_UPDATE)?;
+    let end = Instant::now() + patient(INSTALL_TIMEOUT);
+    // No sleep between looks: the kill must land within the swap.
+    while !old.exists() && Instant::now() < end {
+        thread::yield_now();
+    }
+    let seen = old.exists();
+    app.terminate();
+    // A new version started meanwhile is killed too: one more kill mid-swap.
+    let started = handed_over_pids();
+    for &pid in &started {
+        end_process(pid, Duration::ZERO);
+        wait_until(TIMEOUT, || !process_alive(pid));
+    }
+    let (at_kill, lines) = (folder.listing(), log_lines());
+    ensure!(
+        seen,
+        "set-up: no {} within {:?}; log: {lines:?}",
+        SwapNames::of("wingspan.exe").old,
+        patient(INSTALL_TIMEOUT)
+    );
+    single_step_swap(&lines)?;
+    let holds = whose(&fx, &folder.exe());
+    ensure!(
+        holds == "wingspan.exe's bytes" || holds == "newer.exe's bytes",
+        "after the kill wingspan.exe holds {holds}; folder {at_kill:?}; log tail {:?}",
+        &lines[lines.len().saturating_sub(4)..]
+    );
+    let mut again = App::launch_here(&folder.exe(), &[]);
+    again.ready();
+    wait_for(TIMEOUT, || {
+        let left = folder.listing();
+        ensure!(
+            left.len() == 1 && left[0].0 == "wingspan.exe",
+            "the app's folder holds {left:?} after the start, want only wingspan.exe"
+        );
+        Ok(())
+    })?;
+    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+        .map_err(|e| format!("after the next start: {e}"))?;
+    still_enters(&s, &w).map_err(|e| format!("after the next start: {e}"))?;
+    again.quit();
+    note(format!(
+        "folder at the kill {at_kill:?}; wingspan.exe held {holds} and started; new versions started before the kill: {}; last line {:?}",
+        started.len(),
+        lines.last().cloned().unwrap_or_default()
+    ));
+    finish(&s)
+}
+
+/// The wingspan run as administrator; asked to quit, as only an elevated copy of the driver can.
+struct Elevated(u32);
+
+impl Drop for Elevated {
+    fn drop(&mut self) {
+        if process_alive(self.0)
+            && let Ok(e2e) = std::env::current_exe()
+            && run_elevated(&format!("\"{}\" --post close\r\n", e2e.display())).is_ok()
+        {
+            wait_until(TIMEOUT, || !process_alive(self.0));
+        }
+    }
+}
+
+/// Run as administrator, wingspan offers the update but never downloads it.
+pub fn elevated_wingspan_does_not_update(ctx: &Ctx) -> Result<(), String> {
+    let fx = Fixtures::of(ctx)?;
+    let server = Server::start(fx.plan(Latest::Tag(NEWER)));
+    let s = Start::now();
+    let settings = fresh_folders(Some(&wingspan::settings::render(&checking())));
+    let folder = AppFolder::new(&fx);
+    let before = folder.listing();
+    let (appdata, local, log) = (
+        settings
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("no APPDATA")?,
+        app_local().ok_or("no LOCALAPPDATA")?,
+        app_log().ok_or("no log")?,
+    );
+    let temp = log.parent().ok_or("no TEMP")?;
+    let e2e = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+    run_elevated(&format!(
+        "set APPDATA={}\r\nset LOCALAPPDATA={}\r\nset TEMP={}\r\nset TMP={}\r\nset WINGSPAN_UPDATE_URL={}\r\nstart \"\" \"{}\"\r\n",
+        appdata.display(),
+        local.display(),
+        temp.display(),
+        temp.display(),
+        server.base(),
+        folder.exe().display()
+    ))?;
+    let window = wait_for(READY_TIMEOUT, || {
+        ensure!(
+            log_lines().iter().any(|l| l.starts_with("ready:")),
+            "no ready line; log: {:?}",
+            log_tail(4)
+        );
+        app_window().ok_or_else(|| "no wingspan window".to_owned())
+    })
+    .map_err(|e| format!("set-up: the elevated start: {e}"))?;
+    let _elevated = Elevated(window_pid(window));
+    // SAFETY: posting to wingspan's window; Windows refuses it from a non-elevated program.
+    let posted = unsafe {
+        PostMessageW(
+            window,
+            WM_COMMAND,
+            WPARAM(usize::from(CMD_CHECK_NOW)),
+            LPARAM(0),
+        )
+    };
+    ensure!(
+        posted.is_err(),
+        "set-up: wingspan takes commands from the driver: it is not elevated"
+    );
+    let found = outcome(1)?;
+    ensure!(
+        found == format!("update: v{NEWER} is available"),
+        "set-up: the check found {found:?}"
+    );
+    run_elevated(&format!("\"{}\" --post {CMD_UPDATE}\r\n", e2e.display()))?;
+    let got = verdict(1)?;
+    let want = format!(
+        "update: refused v{NEWER} ({}): {}",
+        Refusal::Elevated.code(),
+        Refusal::Elevated.sentence()
+    );
+    ensure!(got == want, "download outcome {got:?}, want {want:?}");
+    let newer = Version::parse(NEWER).ok_or("NEWER is no version")?;
+    logs(&notified(&refused_text(
+        &Refusal::Elevated,
+        &newer,
+        APP_VERSION,
+    )))?;
+    let paths = server.paths();
+    ensure!(
+        !paths
+            .iter()
+            .any(|p| p.contains("/download/") || p.starts_with("/cdn/")),
+        "something was downloaded: {paths:?}"
+    );
+    ensure!(
+        folder.listing() == before,
+        "the app's folder changed: {:?}, was {before:?}",
+        folder.listing()
+    );
+    note(got);
     finish(&s)
 }
 

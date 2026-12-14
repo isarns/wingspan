@@ -38,7 +38,7 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 ## How it behaves
 
 - **Maximize by hand:** the window gets a new desktop, named after the app, and you go there. Windows makes a new desktop at the right end of the row; wingspan moves it next to the desktop you came from about a second later. You only see that in Task View.
-- **Restore:** the window goes back to its old desktop at its old size, you go back with it, and its desktop is removed. This happens about a tenth of a second after the click, so an app that restores its window just before it goes fullscreen, or maximizes it again, keeps its desktop.
+- **Restore:** the window goes back to its old desktop at its old size, you go back with it if you were on its desktop, and its desktop is removed. This happens about a tenth of a second after the click, so an app that restores its window just before it goes fullscreen, or maximizes it again, keeps its desktop.
 - **Close, or hide to the tray:** its desktop is removed. If you were looking at it, you go back to where the window came from.
 - **Minimize, or fullscreen:** nothing happens. The window keeps its desktop.
 - **Several windows:** each gets its own desktop. Restore them in any order.
@@ -106,6 +106,7 @@ exclude =
 - One `key = value` per line. Keys, and the words `true`, `false`, `off`, `mac` and `slide`, ignore letter case.
 - `#` starts a comment at the start of a line or after a space or tab, so `exclude = c#.exe` lists `c#.exe`.
 - A line wingspan cannot read is skipped, and a key with a bad value keeps its default. The log says which line.
+- Start at login follows the file only when a line wingspan can read says `start_at_login = true` or `false`. A missing or bad value, or a file with text that is not UTF-8 or UTF-16, leaves start at login as it is. The file may be UTF-8 or UTF-16 (as Notepad saves either).
 - With no settings file, wingspan uses the defaults (and asks the first-run question).
 
 ## Mac-like setup
@@ -125,15 +126,15 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **What it sends:** an ordinary HTTPS request with the user agent `wingspan/<version>`. No cookies, and nothing about you or your PC. GitHub sees the request as it sees any web request. Windows' proxy settings apply.
 - **When a newer version is out:** one notification, `wingspan vX.Y.Z is available`, and the menu item **Update to vX.Y.Z…**. Nothing is downloaded yet.
 - **When you click it:** wingspan downloads that release's `wingspan.exe.minisig` and `wingspan.exe` into memory, from GitHub (which hands downloads on to `*.githubusercontent.com`; no other host is followed). It checks that the [minisign](https://jedisct1.github.io/minisign/) signature was made with the project's key, which is built into wingspan from [`keys/release.pub`](keys/release.pub), and that the signed comment names exactly that version and file. A download that fails any check is refused: nothing is installed, and a notification says why.
-- **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, sends every window back as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`).
+- **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, sends every window back as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, or is not ready within a minute, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`), and it does not update itself while it runs as administrator.
 - **Turn it off:** untick **Check for updates automatically**, or set `check_for_updates = false`.
 - If GitHub shows no release (none published yet, or the repository is not public), **Check for updates now** says `No wingspan releases found.`
 
-If the project's signing key were ever lost or leaked, new releases would be signed with a new key, and the versions you have would refuse them (`It is not signed with wingspan's key.`). Updates would stop, and you would download the new version by hand.
+If the project's signing key were ever lost, new releases would be signed with a new key, and the versions you have would refuse them (`It is not signed with wingspan's key.`). Updates would stop, and you would download the new version by hand. If the key ever leaked, the versions you have would still trust it, so install the new version by hand as soon as it is announced.
 
 If the power goes off in the middle of an update, you may find `wingspan.old.exe` next to `wingspan.exe`. You need not do anything: the next start deletes it. If `wingspan.exe` is missing, start `wingspan.old.exe` once; it renames itself back to `wingspan.exe`.
 
-Each release holds `wingspan.exe`, `wingspan.exe.minisig` and `wingspan.exe.sha256`. To check a download yourself, compare `certutil -hashfile wingspan.exe SHA256` with `wingspan.exe.sha256`, or verify the signature with [minisign](https://jedisct1.github.io/minisign/):
+Each release holds `wingspan.exe`, `wingspan.exe.minisig` and `wingspan.exe.sha256`. To check a download yourself, compare `certutil -hashfile wingspan.exe SHA256` with `wingspan.exe.sha256`: that shows the download is whole. To know it is genuine, verify the signature with [minisign](https://jedisct1.github.io/minisign/) and the project's key:
 
 ```sh
 minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wingspan.exe -x wingspan.exe.minisig

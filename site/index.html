@@ -26,8 +26,7 @@
   </header>
 
   <main>
-    <!-- No autoplay: the still is what everyone sees first, and the video
-         plays, pauses and stops with the browser's own controls. -->
+    <!-- No autoplay: everyone sees the still first; the browser's own controls play the video. -->
     <figure class="demo">
       <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="720" controls loop muted playsinline preload="none">
         <p>This browser cannot play the video. <a href="media/demo-still.png">Here is a still from it</a>.</p>
@@ -39,7 +38,7 @@
       <h2 id="behaves">How it behaves</h2>
       <ul>
         <li><strong>Maximize by hand</strong> (the button, a double-click on the title bar, <kbd class="keys"><kbd>Win</kbd>+<kbd>↑</kbd></kbd>, or a drag to the top of the screen): the window gets a new desktop, named after the app, next to the one you were on, and you go there.</li>
-        <li><strong>Restore:</strong> the window goes back to its old desktop at its old size, you go back with it, and its desktop is removed.</li>
+        <li><strong>Restore:</strong> the window goes back to its old desktop at its old size, you go back with it if you were on its desktop, and its desktop is removed.</li>
         <li><strong>Close, or hide to the tray:</strong> its desktop is removed. If you were looking at it, you go back to where the window came from.</li>
         <li><strong>Minimize, or fullscreen:</strong> nothing happens. The window keeps its desktop.</li>
         <li><strong>Left alone:</strong> a window that opens already maximized, windows of programs running as administrator, and apps you exclude.</li>

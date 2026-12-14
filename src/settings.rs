@@ -1,7 +1,7 @@
 //! The settings file (PRD section 6); `#` comments only at line start or after blanks (`c#.exe`).
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -54,14 +54,13 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Ignores ASCII case and spaces around the names.
+    /// Ignores letter case and spaces around the names (see [`same_name`]).
     pub fn is_excluded(&self, exe_file_name: &str) -> bool {
-        let name = exe_file_name.trim();
-        !name.is_empty()
+        !exe_file_name.trim().is_empty()
             && self
                 .exclude
                 .iter()
-                .any(|entry| entry.trim().eq_ignore_ascii_case(name))
+                .any(|entry| same_name(entry, exe_file_name))
     }
 
     /// For the log: `enabled=true animation=off exclude=2`.
@@ -73,6 +72,17 @@ impl Settings {
             self.exclude.len()
         )
     }
+}
+
+/// Ignoring spaces around them and the case of any letter, as `autostart::same_path` does.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let lower = |name: &str| {
+        name.trim()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    lower(a) == lower(b)
 }
 
 /// wingspan's own exe: never offered for exclusion.
@@ -87,16 +97,12 @@ pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, boo
     let add = |name: &str, menu: &mut Vec<(String, bool)>| {
         let name = name.trim();
         if name.is_empty()
-            || name.eq_ignore_ascii_case(OWN_EXE)
-            || menu
-                .iter()
-                .any(|(listed, _)| listed.eq_ignore_ascii_case(name))
+            || same_name(name, OWN_EXE)
+            || menu.iter().any(|(listed, _)| same_name(listed, name))
         {
             return;
         }
-        let ticked = excluded
-            .iter()
-            .any(|entry| entry.trim().eq_ignore_ascii_case(name));
+        let ticked = excluded.iter().any(|entry| same_name(entry, name));
         menu.push((name.to_owned(), ticked));
     };
     for name in recent {
@@ -115,9 +121,7 @@ pub fn excluded_menu(recent: &[String], excluded: &[String]) -> Vec<(String, boo
 pub fn toggle_excluded(settings: &mut Settings, exe: &str) {
     let exe = exe.trim();
     let before = settings.exclude.len();
-    settings
-        .exclude
-        .retain(|entry| !entry.trim().eq_ignore_ascii_case(exe));
+    settings.exclude.retain(|entry| !same_name(entry, exe));
     if settings.exclude.len() == before && !exe.is_empty() {
         settings.exclude.push(exe.to_owned());
     }
@@ -128,7 +132,7 @@ pub fn push_recent(recent: &mut Vec<String>, exe: &str) {
     if exe.is_empty() {
         return;
     }
-    recent.retain(|seen| !seen.eq_ignore_ascii_case(exe));
+    recent.retain(|seen| !same_name(seen, exe));
     recent.insert(0, exe.to_owned());
     recent.truncate(RECENT_MAX);
 }
@@ -140,8 +144,15 @@ pub fn file_name(path: &str) -> &str {
 
 /// The settings, and one human-readable warning per skipped line.
 pub fn parse(text: &str) -> (Settings, Vec<String>) {
+    let (settings, warnings, _) = parse_said(text);
+    (settings, warnings)
+}
+
+/// As [`parse`], and whether a line wingspan could read set `start_at_login` (not its default).
+pub fn parse_said(text: &str) -> (Settings, Vec<String>, bool) {
     let mut settings = Settings::default();
     let mut warnings = Vec::new();
+    let mut said = false;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     for (index, raw) in text.lines().enumerate() {
         let number = index + 1;
@@ -172,7 +183,10 @@ pub fn parse(text: &str) -> (Settings, Vec<String>) {
                 None => warnings.push(bad("mac, slide or off")),
             },
             "start_at_login" => match boolean(value) {
-                Some(on) => settings.start_at_login = on,
+                Some(on) => {
+                    settings.start_at_login = on;
+                    said = true;
+                }
                 None => warnings.push(bad("true or false")),
             },
             "check_for_updates" => match boolean(value) {
@@ -191,7 +205,7 @@ pub fn parse(text: &str) -> (Settings, Vec<String>) {
             _ => warnings.push(format!("line {number}: unknown key {key:?}; ignored")),
         }
     }
-    (settings, warnings)
+    (settings, warnings, said)
 }
 
 /// The line up to its comment: a `#` at its start or after a space or tab.
@@ -256,19 +270,24 @@ pub fn path_under(appdata: &Path) -> PathBuf {
     appdata.join("wingspan").join("settings.ini")
 }
 
-/// The defaults when there is no file (none is created); warnings and read errors are logged.
-pub fn load() -> Settings {
-    let (_, settings, warnings) = Reload::start(path());
-    for warning in warnings {
-        log!("settings: {warning}");
-    }
-    settings
+/// Read quietly (the reload logs the warnings); `None` unless it counts (see [`login_ignored`]).
+pub fn file_start_at_login() -> Option<bool> {
+    let (text, clean) = decode(&fs::read(path()).ok()?);
+    let (settings, _, said) = parse_said(&text);
+    login_ignored(clean, said)
+        .is_none()
+        .then_some(settings.start_at_login)
 }
 
-/// Read quietly (the reload logs the warnings); `None` with no file or an unreadable one.
-pub fn file_start_at_login() -> Option<bool> {
-    let bytes = fs::read(path()).ok()?;
-    Some(parse(&String::from_utf8_lossy(&bytes)).0.start_at_login)
+/// Why the file's `start_at_login` is not followed, if it is not: unclean text, or no good line.
+pub fn login_ignored(clean: bool, said: bool) -> Option<&'static str> {
+    if !clean {
+        Some("the settings file is not clean UTF-8 or UTF-16 text")
+    } else if !said {
+        Some("the settings file does not say on or off in a line wingspan can read")
+    } else {
+        None
+    }
 }
 
 /// Writes a temporary file and renames it over, so no reader ever sees half of it.
@@ -285,19 +304,55 @@ fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
     let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
     temp_name.push(".tmp");
     let temp = path.with_file_name(temp_name);
-    fs::write(&temp, render(settings))
-        .map_err(|e| format!("save settings: write {}: {e}", temp.display()))?;
+    // On disk before the rename: power lost after it must not leave an empty file behind.
+    fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(render(settings).as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            format!("save settings: write {}: {e}", temp.display())
+        })?;
     fs::rename(&temp, path).map_err(|e| {
         let _ = fs::remove_file(&temp);
         format!("save settings: replace {}: {e}", path.display())
     })
 }
 
-/// Empty when there is no file; non-UTF-8 bytes are replaced, so they spoil only their own line.
-fn read_text(path: &Path) -> io::Result<String> {
+/// UTF-8, or UTF-16 after its byte order mark; unclean (false) if a byte was replaced, or a NUL.
+pub fn decode(bytes: &[u8]) -> (String, bool) {
+    let (text, whole) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => (text.to_owned(), true),
+            Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
+        },
+    };
+    let clean = whole && !text.contains('\0');
+    (text, clean)
+}
+
+fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    let mut whole = odd.is_empty();
+    let text = char::decode_utf16(pairs.iter().map(|&pair| unit(pair)))
+        .map(|c| {
+            c.unwrap_or_else(|_| {
+                whole = false;
+                char::REPLACEMENT_CHARACTER
+            })
+        })
+        .collect();
+    (text, whole)
+}
+
+/// Empty (and clean) when there is no file; replaced bytes spoil only their own line.
+fn read_text(path: &Path) -> io::Result<(String, bool)> {
     match fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(bytes) => Ok(decode(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((String::new(), true)),
         Err(e) => Err(e),
     }
 }
@@ -369,6 +424,8 @@ pub struct Reload {
     settle: Settle<Stamp>,
     /// The content the settings in force came from, or that wingspan last wrote.
     text: String,
+    /// See [`Reload::ignored`].
+    ignored: Option<&'static str>,
     settings: Settings,
 }
 
@@ -377,8 +434,8 @@ impl Reload {
     pub fn start(path: PathBuf) -> (Reload, Settings, Vec<String>) {
         // The stamp comes first, so a change made during the read is seen at the next look.
         let stamp = stamp(&path);
-        let (settle, text) = match read_text(&path) {
-            Ok(text) => (Settle::new(stamp), text),
+        let (settle, (text, clean)) = match read_text(&path) {
+            Ok(read) => (Settle::new(stamp), read),
             Err(e) => {
                 log!(
                     "settings: cannot read {}: {e}; using the defaults until it can be read",
@@ -387,14 +444,15 @@ impl Reload {
                 // As if there were no file: it is read once two looks find it unchanged.
                 let mut settle = Settle::new(None);
                 settle.failed(stamp);
-                (settle, String::new())
+                (settle, (String::new(), true))
             }
         };
-        let (settings, warnings) = parse(&text);
+        let (settings, warnings, said) = parse_said(&text);
         let reload = Reload {
             path,
             settle,
             text,
+            ignored: login_ignored(clean, said),
             settings: settings.clone(),
         };
         (reload, settings, warnings)
@@ -411,8 +469,8 @@ impl Reload {
             log!("settings reload skipped: the file is gone; keeping the settings in force");
             return None;
         }
-        let text = match read_text(&self.path) {
-            Ok(text) => text,
+        let (text, clean) = match read_text(&self.path) {
+            Ok(read) => read,
             Err(e) => {
                 if self.settle.failed(now) {
                     log!(
@@ -427,8 +485,9 @@ impl Reload {
             log!("settings reload skipped: the file is empty; keeping the settings in force");
             return None;
         }
-        let (settings, warnings) = parse(&text);
+        let (settings, warnings, said) = parse_said(&text);
         self.text = text;
+        self.ignored = login_ignored(clean, said);
         self.settings = settings.clone();
         if warnings.is_empty() {
             log!("settings reloaded: no warnings");
@@ -448,6 +507,11 @@ impl Reload {
         self.settle.read.is_some()
     }
 
+    /// Why the file in force does not drive start at login (see [`login_ignored`]).
+    pub fn ignored(&self) -> Option<&'static str> {
+        self.ignored
+    }
+
     /// A hand edit not yet taken, read now so a change made in wingspan goes on top of it.
     pub fn take_pending(&mut self) -> Option<Settings> {
         self.settle.hurry(stamp(&self.path));
@@ -459,6 +523,7 @@ impl Reload {
         self.settings = settings.clone();
         save_to(&self.path, settings)?;
         self.text = render(settings);
+        self.ignored = None;
         self.settle.done(stamp(&self.path));
         Ok(())
     }
@@ -474,9 +539,12 @@ thread_local! {
 
 /// Every settings read from the file comes here, so a hand edit of `start_at_login` moves `Run`.
 #[cfg(windows)]
-fn apply_from_file(settings: &Settings) {
+fn apply_from_file(settings: &Settings, ignored: Option<&str>) {
     crate::watch::set_settings(settings);
-    crate::autostart::follow_file(settings.start_at_login);
+    match ignored {
+        None => crate::autostart::follow_file(settings.start_at_login),
+        Some(why) => log!("start at login: {why}; left as it is"),
+    }
 }
 
 /// `window`'s procedure must pass `WM_TIMER` for [`RELOAD_TIMER`] on to [`on_timer`].
@@ -489,7 +557,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     for warning in warnings {
         log!("settings: {warning}");
     }
-    let from_file = reload.read_a_file();
+    let (from_file, ignored) = (reload.read_a_file(), reload.ignored());
     RELOAD.set(Some(reload));
     let ms = RELOAD_EVERY.as_millis() as u32;
     // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
@@ -500,7 +568,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
         );
     }
     if from_file {
-        apply_from_file(&settings);
+        apply_from_file(&settings, ignored);
     } else {
         crate::watch::set_settings(&settings);
     }
@@ -508,21 +576,26 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
 
 #[cfg(windows)]
 pub fn on_timer() {
-    let changed = RELOAD.with_borrow_mut(|reload| reload.as_mut().and_then(Reload::poll));
-    if let Some(settings) = changed {
-        apply_from_file(&settings);
+    let changed = RELOAD.with_borrow_mut(|reload| {
+        let reload = reload.as_mut()?;
+        reload.poll().map(|settings| (settings, reload.ignored()))
+    });
+    if let Some((settings, ignored)) = changed {
+        apply_from_file(&settings, ignored);
     }
 }
 
 /// A timerless reload before [`start_reload`]; the caller applies `made` once the borrow ends.
 #[cfg(windows)]
-fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) {
+fn with_reload<T>(
+    with: impl FnOnce(&mut Reload) -> T,
+) -> (T, Option<(Settings, Option<&'static str>)>) {
     RELOAD.with_borrow_mut(|slot| {
         let mut made = None;
         let reload = slot.get_or_insert_with(|| {
             let (reload, settings, _) = Reload::start(path());
             if reload.read_a_file() {
-                made = Some(settings);
+                made = Some((settings, reload.ignored()));
             }
             reload
         });
@@ -533,8 +606,8 @@ fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) 
 #[cfg(windows)]
 pub fn in_force() -> Settings {
     let (settings, made) = with_reload(|reload| reload.settings().clone());
-    if let Some(made) = made {
-        apply_from_file(&made);
+    if let Some((made, ignored)) = made {
+        apply_from_file(&made, ignored);
     }
     settings
 }
@@ -542,20 +615,30 @@ pub fn in_force() -> Settings {
 /// Takes a pending hand edit first (see [`Reload::take_pending`]), then applies and saves `change`.
 #[cfg(windows)]
 pub fn change(change: impl FnOnce(&mut Settings)) {
-    let ((settings, edited), made) = with_reload(|reload| {
+    let ((settings, edited, ignored), made) = with_reload(|reload| {
         let edited = reload.take_pending().is_some();
         let mut settings = reload.settings().clone();
+        let ignored = reload.ignored();
+        if ignored.is_some() {
+            // The file did not say: it is written again with start at login as it is.
+            settings.start_at_login = crate::autostart::is_enabled();
+        }
         change(&mut settings);
-        (settings, edited)
+        (settings, edited, ignored)
     });
     if edited || made.is_some() {
-        apply_from_file(&settings);
+        apply_from_file(&settings, ignored);
     } else {
         crate::watch::set_settings(&settings);
     }
     match with_reload(|reload| reload.save(&settings)).0 {
         Ok(()) => log!("settings saved: {}", settings.describe()),
-        Err(e) => log!("settings not saved: {e}; the change applies until wingspan quits"),
+        Err(e) => {
+            log!("settings not saved: {e}; the change applies until wingspan quits");
+            crate::tray::notify(
+                "Could not save the settings file, so this change lasts only until wingspan quits.",
+            );
+        }
     }
 }
 
@@ -764,6 +847,12 @@ mod tests {
             assert!(!settings.is_excluded(name), "{name:?}");
         }
         assert!(!Settings::default().is_excluded("game.exe"));
+        // Any letter, as Windows matches file names.
+        let (settings, _) = parse("exclude = ärger.exe, ΣΟΦΙΑ.EXE\n");
+        for name in ["Ärger.exe", "ÄRGER.EXE", "σοφια.exe"] {
+            assert!(settings.is_excluded(name), "{name:?}");
+        }
+        assert!(!settings.is_excluded("arger.exe"));
     }
 
     #[test]
@@ -883,6 +972,9 @@ mod tests {
         let mut empty = Settings::default();
         toggle_excluded(&mut empty, "x.exe");
         assert_eq!(empty.exclude, ["x.exe"]);
+        toggle_excluded(&mut empty, "Ärger.exe");
+        toggle_excluded(&mut empty, "ÄRGER.EXE");
+        assert_eq!(empty.exclude, ["x.exe"]);
     }
 
     #[test]
@@ -900,6 +992,61 @@ mod tests {
         assert_eq!(recent[RECENT_MAX - 1], "app10.exe");
         push_recent(&mut recent, "");
         assert_eq!(recent[0], "app19.exe", "an empty name is not an app");
+        push_recent(&mut recent, "Ärger.exe");
+        push_recent(&mut recent, "ärger.EXE");
+        assert_eq!(recent[..2], ["ärger.EXE", "app19.exe"]);
+    }
+
+    #[test]
+    fn same_name_ignores_any_letter_case() {
+        assert!(same_name("Ärger.exe", " ärger.EXE "));
+        assert!(same_name("WINGSPAN.exe", OWN_EXE));
+        assert!(!same_name("ärger.exe", "arger.exe"));
+        let menu = excluded_menu(&names(&["Ärger.exe", "ärger.exe"]), &names(&["ÄRGER.EXE"]));
+        assert_eq!(menu, [("Ärger.exe".to_owned(), true)]);
+    }
+
+    fn utf16(text: &str, mark: [u8; 2], unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
+        mark.into_iter()
+            .chain(text.encode_utf16().flat_map(unit))
+            .collect()
+    }
+
+    #[test]
+    fn utf16_after_its_byte_order_mark_is_read() {
+        let text = render(&changed());
+        for bytes in [
+            utf16(&text, [0xFF, 0xFE], u16::to_le_bytes),
+            utf16(&text, [0xFE, 0xFF], u16::to_be_bytes),
+            text.as_bytes().to_vec(),
+            [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+        ] {
+            let (decoded, clean) = decode(&bytes);
+            assert!(clean, "{bytes:?}");
+            assert_eq!(parse(&decoded), (changed(), Vec::new()), "{bytes:?}");
+        }
+        assert_eq!(decode(&[]), (String::new(), true));
+        assert_eq!(decode(&[0xFF, 0xFE]), (String::new(), true));
+    }
+
+    #[test]
+    fn text_that_does_not_decode_is_unclean() {
+        let line = "start_at_login = true\n";
+        // UTF-16 without its mark: NULs.
+        let no_mark: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // A byte in another code page: its line is spoilt, the others still read.
+        let (text, clean) = decode(b"exclude = \xC4rger.exe\nstart_at_login = true\n");
+        assert!(!clean);
+        assert!(parse(&text).0.start_at_login);
+        for bytes in [
+            no_mark,
+            b"enabled = true\0\n".to_vec(),
+            // An odd UTF-16 length, then a lone surrogate.
+            vec![0xFF, 0xFE, b'a', 0, b'b'],
+            vec![0xFF, 0xFE, 0x00, 0xD8],
+        ] {
+            assert!(!decode(&bytes).1, "{bytes:?}");
+        }
     }
 
     #[test]
@@ -1013,6 +1160,99 @@ mod tests {
         let (reload, settings, _) = Reload::start(path.clone());
         assert!(reload.read_a_file());
         assert_eq!(settings, changed());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_readable_line_says_start_at_login() {
+        let said = |text: &str| parse_said(text).2;
+        assert!(said("start_at_login = false\n"));
+        assert!(
+            said("start_at_login = TRUE\nanimation = fade\n"),
+            "another bad line"
+        );
+        assert!(
+            said("start_at_login = yes\nstart_at_login = true\n"),
+            "a later good line"
+        );
+        for text in [
+            "",
+            "\u{FEFF}",
+            "enabled = true\nexclude = a.exe\n",
+            "start_at_login = yes\n",
+            "start_at_login = tr\u{FFFD}ue\n",
+            "start_at_login\n",
+            "# start_at_login = true\n",
+            "\0s\0t\0a\0r\0t\0_\0a\0t\0_\0l\0o\0g\0i\0n\0 \0=\0 \0t\0r\0u\0e\0",
+        ] {
+            assert!(!said(text), "{text:?}");
+            assert!(!parse(text).0.start_at_login, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_log_names_why_start_at_login_is_left() {
+        assert_eq!(login_ignored(true, true), None);
+        for said in [true, false] {
+            assert_eq!(
+                login_ignored(false, said),
+                Some("the settings file is not clean UTF-8 or UTF-16 text"),
+                "a good line in unclean text is still left"
+            );
+        }
+        assert_eq!(
+            login_ignored(true, false),
+            Some("the settings file does not say on or off in a line wingspan can read")
+        );
+    }
+
+    #[test]
+    fn a_reload_knows_whether_its_text_says_start_at_login() {
+        let folder = scratch("says");
+        let path = path_under(&folder);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = "start_at_login = true\n";
+        let (reload, _, _) = Reload::start(path.clone());
+        assert!(reload.ignored().is_some(), "no file");
+        fs::write(&path, "").unwrap();
+        let (reload, _, _) = Reload::start(path.clone());
+        assert_eq!(
+            reload.ignored(),
+            login_ignored(true, false),
+            "an empty file"
+        );
+        assert!(reload.read_a_file());
+        fs::write(
+            &path,
+            line.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let (mut reload, settings, _) = Reload::start(path.clone());
+        assert!(reload.read_a_file());
+        assert_eq!(
+            reload.ignored(),
+            login_ignored(false, false),
+            "UTF-16 without its mark"
+        );
+        assert!(!settings.start_at_login);
+        reload.save(&changed()).unwrap();
+        assert_eq!(reload.ignored(), None, "wingspan's own text");
+        fs::write(&path, utf16(line, [0xFF, 0xFE], u16::to_le_bytes)).unwrap();
+        reload.take_pending().unwrap();
+        assert_eq!(reload.ignored(), None);
+        assert!(reload.settings().start_at_login);
+        fs::write(&path, b"start_at_login = false\nenabled = true\xFF\n").unwrap();
+        reload.take_pending().unwrap();
+        assert_eq!(
+            reload.ignored(),
+            login_ignored(false, true),
+            "a replaced byte anywhere"
+        );
+        fs::write(&path, "enabled = false\nstart_at_login = yes\n").unwrap();
+        reload.take_pending().unwrap();
+        assert_eq!(reload.ignored(), login_ignored(true, false), "a bad value");
         fs::remove_dir_all(&folder).unwrap();
     }
 

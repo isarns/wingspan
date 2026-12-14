@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, TRUE};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -22,7 +22,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LEFT, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+};
 use windows::core::{GUID, HSTRING, PWSTR};
 
 use crate::decide;
@@ -240,27 +242,31 @@ pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
     }
 }
 
-/// A failed move ends the pass (later moves assumed it), not retried; the windows stay tracked.
-pub fn reorder(pairs: &[Pair]) {
+/// The plan's first move only (Explorer has crashed after quick moves); true if more are planned.
+pub fn reorder(pairs: &[Pair]) -> bool {
     let order = match all_desktops() {
         Ok(order) => order,
         Err(e) => {
             log!("reorder failed: {e}");
-            return;
+            return false;
         }
     };
     let pairs: Vec<(GUID, GUID)> = pairs.iter().map(|p| (p.home, p.own)).collect();
-    for (own, to) in decide::reorder_moves(&order, &pairs) {
-        let started = Instant::now();
-        if let Err(e) = winvd::move_desktop(own, to) {
-            log!("reorder failed own={own:?} to={to}: {e:?}");
-            return;
-        }
-        log!(
-            "reorder own={own:?} to={to} ms={}",
-            started.elapsed().as_millis()
-        );
+    let moves = decide::reorder_moves(&order, &pairs);
+    let Some(&(own, to)) = moves.first() else {
+        return false;
+    };
+    let started = Instant::now();
+    if let Err(e) = winvd::move_desktop(own, to) {
+        // Not retried; the windows stay tracked.
+        log!("reorder failed own={own:?} to={to}: {e:?}");
+        return false;
     }
+    log!(
+        "reorder own={own:?} to={to} ms={}",
+        started.elapsed().as_millis()
+    );
+    moves.len() > 1
 }
 
 /// The desktop on screen.
@@ -540,33 +546,93 @@ pub fn api_ok() -> Result<u32, String> {
     winvd::get_desktop_count().map_err(|e| format!("{e:?}"))
 }
 
+/// A Store app's frame with no app in it yet goes by its title.
 pub fn app_name(hwnd: HWND) -> String {
     let path = exe_path(hwnd);
+    if path.is_none()
+        && class_name(hwnd) == decide::STORE_FRAME_CLASS
+        && let Some(title) = title(hwnd)
+    {
+        return title;
+    }
     let description = path.as_deref().and_then(file_description);
     decide::app_label(description.as_deref(), path.as_deref())
 }
 
-/// `None` if Windows does not let wingspan look into the process (an elevated one does say).
+fn class_name(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: plain query into a buffer that outlives it.
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    String::from_utf16_lossy(buffer.get(..len.max(0) as usize).unwrap_or_default())
+}
+
+fn title(hwnd: HWND) -> Option<String> {
+    let mut buffer = [0u16; 512];
+    // SAFETY: plain query into a buffer that outlives it.
+    let len = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    let title = String::from_utf16_lossy(buffer.get(..len.max(0) as usize).unwrap_or_default());
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    // SAFETY: plain query; `pid` outlives the call.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+/// See [`decide::app_process`]; children are only listed for a Store app's frame.
+fn app_pid(hwnd: HWND) -> Option<u32> {
+    let owner = window_pid(hwnd)?;
+    let class = class_name(hwnd);
+    let mut children: Vec<u32> = Vec::new();
+    if class == decide::STORE_FRAME_CLASS {
+        // SAFETY: `children` outlives the call, which runs `child_pid` on this thread only.
+        unsafe {
+            let _ = EnumChildWindows(hwnd, Some(child_pid), LPARAM(&raw mut children as isize));
+        }
+    }
+    decide::app_process(&class, owner, &children)
+}
+
+unsafe extern "system" fn child_pid(child: HWND, pids: LPARAM) -> BOOL {
+    // SAFETY: `app_pid` passes its `Vec<u32>`, alive and unborrowed during the call.
+    let pids = unsafe { &mut *(pids.0 as *mut Vec<u32>) };
+    pids.extend(window_pid(child));
+    TRUE
+}
+
+/// `None` if Windows does not let wingspan look into the process, or a Store frame has no app yet.
 pub fn exe_file_name(hwnd: HWND) -> Option<String> {
     exe_path(hwnd).map(|path| settings::file_name(&path).to_owned())
 }
 
-/// Its integrity level against wingspan's own, which is read once (see [`decide::above`]).
+/// Its integrity level against wingspan's own (see [`decide::above`]).
 pub fn runs_above(hwnd: HWND) -> Option<decide::Above> {
+    decide::above(own_level(), owner_level(hwnd))
+}
+
+/// wingspan itself runs as administrator (see [`decide::elevated`]); from any thread.
+pub fn runs_elevated() -> bool {
+    decide::elevated(own_level())
+}
+
+/// See [`decide::update_allowed`]; from any thread.
+pub fn may_update() -> bool {
+    decide::update_allowed(own_level())
+}
+
+/// Read once.
+fn own_level() -> Option<u32> {
     static OWN: OnceLock<Option<u32>> = OnceLock::new();
     // SAFETY: the pseudo handle of this process; it needs no closing.
-    let own = *OWN.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }));
-    decide::above(own, owner_level(hwnd))
+    *OWN.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }))
 }
 
 /// `None` if opening the process or token is denied (measured: non-elevated reads elevated ones).
 fn owner_level(hwnd: HWND) -> Option<u32> {
-    let mut pid = 0;
-    // SAFETY: plain query; `pid` outlives the call.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == 0 {
-        return None;
-    }
+    let pid = window_pid(hwnd)?;
     // SAFETY: the handle is closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let level = integrity_level(process);
@@ -604,13 +670,9 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
     }
 }
 
+/// Of the app it shows (see [`app_pid`]).
 fn exe_path(hwnd: HWND) -> Option<String> {
-    let mut pid = 0;
-    // SAFETY: plain query; `pid` outlives the call.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == 0 {
-        return None;
-    }
+    let pid = app_pid(hwnd)?;
     // SAFETY: the handle is closed below on every path.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buffer = vec![0u16; 32_768];
