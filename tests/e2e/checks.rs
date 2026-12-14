@@ -234,11 +234,14 @@ const SWITCH_ASKS: u32 = 3;
 /// How long one of the driver's switches may take to land before it asks again.
 const SWITCH_LANDS: Duration = Duration::from_secs(1);
 
+/// wingspan logs a switch of its own once it arrives: up to 500 ms after it asked.
+const SWITCH_LOGGED: Duration = Duration::from_millis(500);
+
 /// The driver's own switch to `desktop` (never wingspan's); waits until it is on screen.
 pub fn go_to(desktop: GUID) {
     let since = log_lines().len();
-    for ask in 1..=SWITCH_ASKS {
-        // Only Explorer's dropping it is retried: a switch of wingspan's meanwhile fails at once.
+    // Only a switch Explorer dropped is asked for again: one of wingspan's meanwhile fails.
+    let no_wingspan_switch = || {
         if let Some(line) = log_lines()
             .get(since..)
             .and_then(|new| new.iter().find(|l| l.starts_with("switch ")).cloned())
@@ -248,6 +251,11 @@ pub fn go_to(desktop: GUID) {
                 desktop.data1
             );
         }
+    };
+    for ask in 1..=SWITCH_ASKS {
+        if ask > 1 {
+            no_wingspan_switch();
+        }
         winvd::switch_desktop(desktop).unwrap_or_else(|e| panic!("switch desktop: {e:?}"));
         let wait = if ask == SWITCH_ASKS {
             TIMEOUT
@@ -256,6 +264,8 @@ pub fn go_to(desktop: GUID) {
         };
         if wait_until(wait, || current() == desktop) {
             if ask > 1 {
+                thread::sleep(patient(SWITCH_LOGGED));
+                no_wingspan_switch();
                 note(format!(
                     "switch desktop: {:08X} on screen after ask {ask}",
                     desktop.data1
