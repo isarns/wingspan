@@ -11,10 +11,15 @@ pub use self::windows_glue::*;
 #[cfg(windows)]
 mod windows_glue {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW, WM_APP, WM_CLOSE,
+        EnumThreadWindows, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, IDYES, IsWindowVisible,
+        KillTimer, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, WM_APP, WM_CLOSE,
+        WS_EX_TOPMOST,
     };
     use windows::core::HSTRING;
 
@@ -41,6 +46,8 @@ mod windows_glue {
         let asked = std::thread::Builder::new()
             .name("first-run".to_owned())
             .spawn(move || {
+                // SAFETY: a thread timer; the box's modal loop runs `on_tick` on this thread.
+                let timer = unsafe { SetTimer(HWND::default(), 0, 50, Some(on_tick)) };
                 // SAFETY: plain calls; the strings outlive them; an ownerless box on this thread.
                 let answer = unsafe {
                     MessageBoxW(
@@ -50,6 +57,8 @@ mod windows_glue {
                         MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST,
                     )
                 };
+                // SAFETY: the timer set above, stopped once.
+                let _ = unsafe { KillTimer(HWND::default(), timer) };
                 if answer.0 == 0 {
                     log!(
                         "first run: the question cannot be shown: {}; it comes again at the next start",
@@ -71,6 +80,41 @@ mod windows_glue {
         if let Err(e) = asked {
             log!("first run: cannot ask: no thread: {e}; it comes again at the next start");
         }
+    }
+
+    /// MB_TOPMOST alone left the question under the window in front (measured): set it here.
+    unsafe extern "system" fn on_tick(_: HWND, _: u32, _: usize, _: u32) {
+        // SAFETY: plain call; `topmost` runs on this thread.
+        let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(topmost), LPARAM(0)) };
+    }
+
+    /// The log says once that the box was not topmost by itself.
+    static TOLD: AtomicBool = AtomicBool::new(false);
+
+    /// The asking thread has only the box.
+    unsafe extern "system" fn topmost(window: HWND, _: LPARAM) -> BOOL {
+        // SAFETY: plain queries and a z-order change of this thread's own window.
+        unsafe {
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            if IsWindowVisible(window).as_bool() && style & WS_EX_TOPMOST.0 == 0 {
+                let set = SetWindowPos(
+                    window,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if !TOLD.swap(true, Ordering::Relaxed) {
+                    match set {
+                        Ok(()) => log!("first run: the question was not topmost; now it is"),
+                        Err(e) => log!("first run: the question is not topmost and cannot be: {e}"),
+                    }
+                }
+            }
+        }
+        TRUE
     }
 
     /// Start at login on (yes) or off if a `Run` value exists (no); the file is written at once.
