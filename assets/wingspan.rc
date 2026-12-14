@@ -3,6 +3,10 @@
 
 // The first icon group: Explorer shows it for the exe, and tray.rs loads it (icon 1).
 1 ICON WINGSPAN_ICON
+// The tray's state pictures, loaded by these ids.
+2 ICON WINGSPAN_ICON_PAUSED
+3 ICON WINGSPAN_ICON_PROBLEM
+4 ICON WINGSPAN_ICON_UPDATE
 
 // RT_MANIFEST (24), CREATEPROCESS_MANIFEST_RESOURCE_ID (1).
 1 24 WINGSPAN_MANIFEST

@@ -7,7 +7,14 @@ use std::path::Path;
 const SCRIPT: &str = "assets/wingspan.rc";
 
 fn main() {
-    for input in [SCRIPT, "assets/wingspan.ico", "assets/wingspan.manifest"] {
+    for input in [
+        SCRIPT,
+        "assets/wingspan.ico",
+        "assets/wingspan-paused.ico",
+        "assets/wingspan-problem.ico",
+        "assets/wingspan-update.ico",
+        "assets/wingspan.manifest",
+    ] {
         println!("cargo:rerun-if-changed={input}");
     }
     println!("cargo:rerun-if-env-changed=WINGSPAN_TEST_VERSION");
@@ -73,12 +80,18 @@ fn write_header(version: &str) {
         "#define WINGSPAN_VERSION {},{},{},0\n\
          #define WINGSPAN_VERSION_TEXT \"{}\"\n\
          #define WINGSPAN_ICON {}\n\
+         #define WINGSPAN_ICON_PAUSED {}\n\
+         #define WINGSPAN_ICON_PROBLEM {}\n\
+         #define WINGSPAN_ICON_UPDATE {}\n\
          #define WINGSPAN_MANIFEST {}\n",
         major,
         minor,
         patch,
         version,
         quoted("wingspan.ico"),
+        quoted("wingspan-paused.ico"),
+        quoted("wingspan-problem.ico"),
+        quoted("wingspan-update.ico"),
         quoted("wingspan.manifest"),
     );
     let out = Path::new(&var("OUT_DIR")).join("wingspan-resources.h");
