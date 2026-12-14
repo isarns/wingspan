@@ -271,6 +271,11 @@ pub fn above(own: Option<u32>, other: Option<u32>) -> Option<Above> {
     }
 }
 
+/// Run as administrator: above [`MEDIUM`]; an unreadable own level counts as [`MEDIUM`], as above.
+pub fn elevated(own: Option<u32>) -> bool {
+    own.unwrap_or(MEDIUM) > MEDIUM
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +897,15 @@ mod tests {
                 "own {own:#x} other {other:#x}"
             );
         }
+    }
+
+    #[test]
+    fn elevated_is_above_medium() {
+        assert!(elevated(Some(0x3000)), "High: run as administrator");
+        assert!(elevated(Some(0x4000)), "System");
+        assert!(!elevated(Some(MEDIUM)));
+        assert!(!elevated(Some(0x1000)), "Low");
+        assert!(!elevated(None));
     }
 
     #[test]

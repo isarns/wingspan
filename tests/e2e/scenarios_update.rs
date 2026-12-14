@@ -11,11 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE, WM_COMMAND};
 use wingspan::settings::Settings;
 use wingspan::tray::{CMD_CHECK_NOW, CMD_START_AT_LOGIN, CMD_UPDATE};
 use wingspan::update::{
-    Failure, MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, failed_text,
+    Failure, MAX_EXE_BYTES, MAX_REDIRECTS, Refusal, SwapNames, TEST_BUILD_LINE, Version,
+    failed_text, refused_text,
 };
 
 use crate::checks::*;
@@ -1768,6 +1769,105 @@ pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
         started.len(),
         lines.last().cloned().unwrap_or_default()
     ));
+    finish(&s)
+}
+
+/// The wingspan run as administrator; asked to quit, as only an elevated copy of the driver can.
+struct Elevated(u32);
+
+impl Drop for Elevated {
+    fn drop(&mut self) {
+        if process_alive(self.0)
+            && let Ok(e2e) = std::env::current_exe()
+            && run_elevated(&format!("\"{}\" --post close\r\n", e2e.display())).is_ok()
+        {
+            wait_until(TIMEOUT, || !process_alive(self.0));
+        }
+    }
+}
+
+/// Run as administrator, wingspan offers the update but never downloads it.
+pub fn elevated_wingspan_does_not_update(ctx: &Ctx) -> Result<(), String> {
+    let fx = Fixtures::of(ctx)?;
+    let server = Server::start(fx.plan(Latest::Tag(NEWER)));
+    let s = Start::now();
+    let settings = fresh_folders(Some(&wingspan::settings::render(&checking())));
+    let folder = AppFolder::new(&fx);
+    let before = folder.listing();
+    let (appdata, local, log) = (
+        settings
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("no APPDATA")?,
+        app_local().ok_or("no LOCALAPPDATA")?,
+        app_log().ok_or("no log")?,
+    );
+    let temp = log.parent().ok_or("no TEMP")?;
+    let e2e = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+    run_elevated(&format!(
+        "set APPDATA={}\r\nset LOCALAPPDATA={}\r\nset TEMP={}\r\nset TMP={}\r\nset WINGSPAN_UPDATE_URL={}\r\nstart \"\" \"{}\"\r\n",
+        appdata.display(),
+        local.display(),
+        temp.display(),
+        temp.display(),
+        server.base(),
+        folder.exe().display()
+    ))?;
+    let window = wait_for(READY_TIMEOUT, || {
+        ensure!(
+            log_lines().iter().any(|l| l.starts_with("ready:")),
+            "no ready line; log: {:?}",
+            log_tail(4)
+        );
+        app_window().ok_or_else(|| "no wingspan window".to_owned())
+    })
+    .map_err(|e| format!("set-up: the elevated start: {e}"))?;
+    let _elevated = Elevated(window_pid(window));
+    // SAFETY: posting to wingspan's window; Windows refuses it from a non-elevated program.
+    let posted = unsafe {
+        PostMessageW(
+            window,
+            WM_COMMAND,
+            WPARAM(usize::from(CMD_CHECK_NOW)),
+            LPARAM(0),
+        )
+    };
+    ensure!(
+        posted.is_err(),
+        "set-up: wingspan takes commands from the driver: it is not elevated"
+    );
+    let found = outcome(1)?;
+    ensure!(
+        found == format!("update: v{NEWER} is available"),
+        "set-up: the check found {found:?}"
+    );
+    run_elevated(&format!("\"{}\" --post {CMD_UPDATE}\r\n", e2e.display()))?;
+    let got = verdict(1)?;
+    let want = format!(
+        "update: refused v{NEWER} ({}): {}",
+        Refusal::Elevated.code(),
+        Refusal::Elevated.sentence()
+    );
+    ensure!(got == want, "download outcome {got:?}, want {want:?}");
+    let newer = Version::parse(NEWER).ok_or("NEWER is no version")?;
+    logs(&notified(&refused_text(
+        &Refusal::Elevated,
+        &newer,
+        APP_VERSION,
+    )))?;
+    let paths = server.paths();
+    ensure!(
+        !paths
+            .iter()
+            .any(|p| p.contains("/download/") || p.starts_with("/cdn/")),
+        "something was downloaded: {paths:?}"
+    );
+    ensure!(
+        folder.listing() == before,
+        "the app's folder changed: {:?}, was {before:?}",
+        folder.listing()
+    );
+    note(got);
     finish(&s)
 }
 

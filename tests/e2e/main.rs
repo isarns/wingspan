@@ -68,7 +68,9 @@ mod driver {
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, PostMessageW, WM_CLOSE, WM_COMMAND,
+    };
     use windows::core::{PCWSTR, w};
     use wingspan::settings::{Animation, Settings};
 
@@ -407,6 +409,10 @@ mod driver {
         ),
         ("power_loss_repair", power_loss_repair),
         ("kill_mid_swap_leaves_an_exe", kill_mid_swap_leaves_an_exe),
+        (
+            "elevated_wingspan_does_not_update",
+            elevated_wingspan_does_not_update,
+        ),
         ("second_update_after_first", second_update_after_first),
         ("planted_dll_is_ignored", planted_dll_is_ignored),
         ("bad_signature_is_refused", bad_signature_is_refused),
@@ -434,6 +440,8 @@ mod driver {
         task_view: Option<Duration>,
         window: Option<String>,
         helper: HelperFlags,
+        /// `--post close|<command id>`: WM_CLOSE or WM_COMMAND to the wingspan that runs.
+        post: Option<String>,
         list: bool,
         repeat: Option<u32>,
         poll: Option<Duration>,
@@ -492,6 +500,7 @@ mod driver {
                     options.task_view = Some(Duration::from_secs(secs));
                 }
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
+                "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
                 "--self-activate" => options.helper.self_activate = true,
@@ -614,6 +623,9 @@ mod driver {
         };
         if let Some(title) = &options.window {
             return host_window(title, &options.helper);
+        }
+        if let Some(what) = &options.post {
+            return post_to_wingspan(what);
         }
         if options.list {
             for (name, _) in SCENARIOS {
@@ -1009,6 +1021,32 @@ mod driver {
                     WaitForSingleObject(process, millis);
                 }
                 let _ = CloseHandle(process);
+            }
+        }
+    }
+
+    /// For a wingspan run as administrator: only a copy of the driver run so can post to it.
+    fn post_to_wingspan(what: &str) -> i32 {
+        let (message, id) = match what {
+            "close" => (WM_CLOSE, 0),
+            id => match id.parse::<u16>() {
+                Ok(id) => (WM_COMMAND, id),
+                Err(_) => {
+                    println!("e2e: --post needs close or a command id, not {what:?}");
+                    return 1;
+                }
+            },
+        };
+        let Some(window) = app_window() else {
+            println!("e2e: --post: no wingspan runs");
+            return 1;
+        };
+        // SAFETY: posting to wingspan's window; no pointers.
+        match unsafe { PostMessageW(window, message, WPARAM(usize::from(id)), LPARAM(0)) } {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("e2e: --post {what}: {e}");
+                1
             }
         }
     }

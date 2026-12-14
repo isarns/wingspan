@@ -608,12 +608,21 @@ pub fn exe_file_name(hwnd: HWND) -> Option<String> {
     exe_path(hwnd).map(|path| settings::file_name(&path).to_owned())
 }
 
-/// Its integrity level against wingspan's own, which is read once (see [`decide::above`]).
+/// Its integrity level against wingspan's own (see [`decide::above`]).
 pub fn runs_above(hwnd: HWND) -> Option<decide::Above> {
+    decide::above(own_level(), owner_level(hwnd))
+}
+
+/// wingspan itself runs as administrator (see [`decide::elevated`]); from any thread.
+pub fn runs_elevated() -> bool {
+    decide::elevated(own_level())
+}
+
+/// Read once.
+fn own_level() -> Option<u32> {
     static OWN: OnceLock<Option<u32>> = OnceLock::new();
     // SAFETY: the pseudo handle of this process; it needs no closing.
-    let own = *OWN.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }));
-    decide::above(own, owner_level(hwnd))
+    *OWN.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }))
 }
 
 /// `None` if opening the process or token is denied (measured: non-elevated reads elevated ones).
