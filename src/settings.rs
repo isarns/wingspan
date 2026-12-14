@@ -260,10 +260,10 @@ pub fn path_under(appdata: &Path) -> PathBuf {
     appdata.join("wingspan").join("settings.ini")
 }
 
-/// Read quietly (the reload logs the warnings); `None` with no file or an unreadable one.
+/// Read quietly (the reload logs the warnings); `None` with no file, an unreadable or unclean one.
 pub fn file_start_at_login() -> Option<bool> {
-    let bytes = fs::read(path()).ok()?;
-    Some(parse(&String::from_utf8_lossy(&bytes)).0.start_at_login)
+    let (text, clean) = decode(&fs::read(path()).ok()?);
+    clean.then(|| parse(&text).0.start_at_login)
 }
 
 /// Writes a temporary file and renames it over, so no reader ever sees half of it.
@@ -288,11 +288,39 @@ fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
     })
 }
 
-/// Empty when there is no file; non-UTF-8 bytes are replaced, so they spoil only their own line.
-fn read_text(path: &Path) -> io::Result<String> {
+/// UTF-8, or UTF-16 after its byte order mark; unclean (false) if a byte was replaced, or a NUL.
+pub fn decode(bytes: &[u8]) -> (String, bool) {
+    let (text, whole) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => (text.to_owned(), true),
+            Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
+        },
+    };
+    let clean = whole && !text.contains('\0');
+    (text, clean)
+}
+
+fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    let mut whole = odd.is_empty();
+    let text = char::decode_utf16(pairs.iter().map(|&pair| unit(pair)))
+        .map(|c| {
+            c.unwrap_or_else(|_| {
+                whole = false;
+                char::REPLACEMENT_CHARACTER
+            })
+        })
+        .collect();
+    (text, whole)
+}
+
+/// Empty (and clean) when there is no file; replaced bytes spoil only their own line.
+fn read_text(path: &Path) -> io::Result<(String, bool)> {
     match fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(bytes) => Ok(decode(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((String::new(), true)),
         Err(e) => Err(e),
     }
 }
@@ -364,6 +392,8 @@ pub struct Reload {
     settle: Settle<Stamp>,
     /// The content the settings in force came from, or that wingspan last wrote.
     text: String,
+    /// `text` decoded cleanly (see [`decode`]): only then does its `start_at_login` count.
+    clean: bool,
     settings: Settings,
 }
 
@@ -372,8 +402,8 @@ impl Reload {
     pub fn start(path: PathBuf) -> (Reload, Settings, Vec<String>) {
         // The stamp comes first, so a change made during the read is seen at the next look.
         let stamp = stamp(&path);
-        let (settle, text) = match read_text(&path) {
-            Ok(text) => (Settle::new(stamp), text),
+        let (settle, (text, clean)) = match read_text(&path) {
+            Ok(read) => (Settle::new(stamp), read),
             Err(e) => {
                 log!(
                     "settings: cannot read {}: {e}; using the defaults until it can be read",
@@ -382,7 +412,7 @@ impl Reload {
                 // As if there were no file: it is read once two looks find it unchanged.
                 let mut settle = Settle::new(None);
                 settle.failed(stamp);
-                (settle, String::new())
+                (settle, (String::new(), true))
             }
         };
         let (settings, warnings) = parse(&text);
@@ -390,6 +420,7 @@ impl Reload {
             path,
             settle,
             text,
+            clean,
             settings: settings.clone(),
         };
         (reload, settings, warnings)
@@ -406,8 +437,8 @@ impl Reload {
             log!("settings reload skipped: the file is gone; keeping the settings in force");
             return None;
         }
-        let text = match read_text(&self.path) {
-            Ok(text) => text,
+        let (text, clean) = match read_text(&self.path) {
+            Ok(read) => read,
             Err(e) => {
                 if self.settle.failed(now) {
                     log!(
@@ -424,6 +455,7 @@ impl Reload {
         }
         let (settings, warnings) = parse(&text);
         self.text = text;
+        self.clean = clean;
         self.settings = settings.clone();
         if warnings.is_empty() {
             log!("settings reloaded: no warnings");
@@ -443,6 +475,11 @@ impl Reload {
         self.settle.read.is_some()
     }
 
+    /// The settings in force came from text that decoded cleanly, or wingspan wrote it.
+    pub fn clean(&self) -> bool {
+        self.clean
+    }
+
     /// A hand edit not yet taken, read now so a change made in wingspan goes on top of it.
     pub fn take_pending(&mut self) -> Option<Settings> {
         self.settle.hurry(stamp(&self.path));
@@ -454,6 +491,7 @@ impl Reload {
         self.settings = settings.clone();
         save_to(&self.path, settings)?;
         self.text = render(settings);
+        self.clean = true;
         self.settle.done(stamp(&self.path));
         Ok(())
     }
@@ -469,9 +507,13 @@ thread_local! {
 
 /// Every settings read from the file comes here, so a hand edit of `start_at_login` moves `Run`.
 #[cfg(windows)]
-fn apply_from_file(settings: &Settings) {
+fn apply_from_file(settings: &Settings, clean: bool) {
     crate::watch::set_settings(settings);
-    crate::autostart::follow_file(settings.start_at_login);
+    if clean {
+        crate::autostart::follow_file(settings.start_at_login);
+    } else {
+        log!("settings: the file is not clean UTF-8 or UTF-16 text; start at login stays as it is");
+    }
 }
 
 /// `window`'s procedure must pass `WM_TIMER` for [`RELOAD_TIMER`] on to [`on_timer`].
@@ -484,7 +526,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
     for warning in warnings {
         log!("settings: {warning}");
     }
-    let from_file = reload.read_a_file();
+    let (from_file, clean) = (reload.read_a_file(), reload.clean());
     RELOAD.set(Some(reload));
     let ms = RELOAD_EVERY.as_millis() as u32;
     // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
@@ -495,7 +537,7 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
         );
     }
     if from_file {
-        apply_from_file(&settings);
+        apply_from_file(&settings, clean);
     } else {
         crate::watch::set_settings(&settings);
     }
@@ -503,21 +545,24 @@ pub fn start_reload(window: windows::Win32::Foundation::HWND) {
 
 #[cfg(windows)]
 pub fn on_timer() {
-    let changed = RELOAD.with_borrow_mut(|reload| reload.as_mut().and_then(Reload::poll));
-    if let Some(settings) = changed {
-        apply_from_file(&settings);
+    let changed = RELOAD.with_borrow_mut(|reload| {
+        let reload = reload.as_mut()?;
+        reload.poll().map(|settings| (settings, reload.clean()))
+    });
+    if let Some((settings, clean)) = changed {
+        apply_from_file(&settings, clean);
     }
 }
 
 /// A timerless reload before [`start_reload`]; the caller applies `made` once the borrow ends.
 #[cfg(windows)]
-fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) {
+fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<(Settings, bool)>) {
     RELOAD.with_borrow_mut(|slot| {
         let mut made = None;
         let reload = slot.get_or_insert_with(|| {
             let (reload, settings, _) = Reload::start(path());
             if reload.read_a_file() {
-                made = Some(settings);
+                made = Some((settings, reload.clean()));
             }
             reload
         });
@@ -528,8 +573,8 @@ fn with_reload<T>(with: impl FnOnce(&mut Reload) -> T) -> (T, Option<Settings>) 
 #[cfg(windows)]
 pub fn in_force() -> Settings {
     let (settings, made) = with_reload(|reload| reload.settings().clone());
-    if let Some(made) = made {
-        apply_from_file(&made);
+    if let Some((made, clean)) = made {
+        apply_from_file(&made, clean);
     }
     settings
 }
@@ -537,14 +582,19 @@ pub fn in_force() -> Settings {
 /// Takes a pending hand edit first (see [`Reload::take_pending`]), then applies and saves `change`.
 #[cfg(windows)]
 pub fn change(change: impl FnOnce(&mut Settings)) {
-    let ((settings, edited), made) = with_reload(|reload| {
+    let ((settings, edited, clean), made) = with_reload(|reload| {
         let edited = reload.take_pending().is_some();
         let mut settings = reload.settings().clone();
+        let clean = reload.clean();
+        if !clean {
+            // The file could not say: it is written again with start at login as it is.
+            settings.start_at_login = crate::autostart::is_enabled();
+        }
         change(&mut settings);
-        (settings, edited)
+        (settings, edited, clean)
     });
     if edited || made.is_some() {
-        apply_from_file(&settings);
+        apply_from_file(&settings, clean);
     } else {
         crate::watch::set_settings(&settings);
     }
@@ -918,6 +968,49 @@ mod tests {
         assert_eq!(menu, [("Ärger.exe".to_owned(), true)]);
     }
 
+    fn utf16(text: &str, mark: [u8; 2], unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
+        mark.into_iter()
+            .chain(text.encode_utf16().flat_map(unit))
+            .collect()
+    }
+
+    #[test]
+    fn utf16_after_its_byte_order_mark_is_read() {
+        let text = render(&changed());
+        for bytes in [
+            utf16(&text, [0xFF, 0xFE], u16::to_le_bytes),
+            utf16(&text, [0xFE, 0xFF], u16::to_be_bytes),
+            text.as_bytes().to_vec(),
+            [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+        ] {
+            let (decoded, clean) = decode(&bytes);
+            assert!(clean, "{bytes:?}");
+            assert_eq!(parse(&decoded), (changed(), Vec::new()), "{bytes:?}");
+        }
+        assert_eq!(decode(&[]), (String::new(), true));
+        assert_eq!(decode(&[0xFF, 0xFE]), (String::new(), true));
+    }
+
+    #[test]
+    fn text_that_does_not_decode_is_unclean() {
+        let line = "start_at_login = true\n";
+        // UTF-16 without its mark: NULs.
+        let no_mark: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // A byte in another code page: its line is spoilt, the others still read.
+        let (text, clean) = decode(b"exclude = \xC4rger.exe\nstart_at_login = true\n");
+        assert!(!clean);
+        assert!(parse(&text).0.start_at_login);
+        for bytes in [
+            no_mark,
+            b"enabled = true\0\n".to_vec(),
+            // An odd UTF-16 length, then a lone surrogate.
+            vec![0xFF, 0xFE, b'a', 0, b'b'],
+            vec![0xFF, 0xFE, 0x00, 0xD8],
+        ] {
+            assert!(!decode(&bytes).1, "{bytes:?}");
+        }
+    }
+
     #[test]
     fn file_name_is_the_last_part_of_a_path() {
         assert_eq!(file_name(r"C:\Program Files\My App\app.exe"), "app.exe");
@@ -1029,6 +1122,34 @@ mod tests {
         let (reload, settings, _) = Reload::start(path.clone());
         assert!(reload.read_a_file());
         assert_eq!(settings, changed());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_reload_knows_whether_its_text_was_clean() {
+        let folder = scratch("clean");
+        let path = path_under(&folder);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = "start_at_login = true\n";
+        fs::write(
+            &path,
+            line.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let (mut reload, settings, _) = Reload::start(path.clone());
+        assert!(reload.read_a_file() && !reload.clean());
+        assert!(!settings.start_at_login);
+        reload.save(&changed()).unwrap();
+        assert!(reload.clean(), "wingspan's own text");
+        fs::write(&path, utf16(line, [0xFF, 0xFE], u16::to_le_bytes)).unwrap();
+        reload.take_pending().unwrap();
+        assert!(reload.clean());
+        assert!(reload.settings().start_at_login);
+        fs::write(&path, b"enabled = true\xFF\n").unwrap();
+        reload.take_pending().unwrap();
+        assert!(!reload.clean());
         fs::remove_dir_all(&folder).unwrap();
     }
 

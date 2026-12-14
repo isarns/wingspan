@@ -610,6 +610,65 @@ pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
+/// A file wingspan cannot read cleanly leaves start at login alone; UTF-16 after its mark is read.
+pub fn settings_encoding_and_start_at_login(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let installed = installed()?;
+    let file = app.settings_file().to_owned();
+    app.write_settings(&wingspan::settings::render(&with(|x| {
+        x.start_at_login = true;
+    })))?;
+    let value = wanted(&installed);
+    run_value_is(Some(&value)).map_err(|e| format!("set-up: {e}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || installed.exists()),
+        "set-up: no installed copy"
+    );
+    let reloaded = |bytes: &[u8]| -> Result<String, String> {
+        let before = lines_starting("settings reloaded").len();
+        fs::write(&file, bytes).map_err(|e| format!("write the settings file: {e}"))?;
+        wait_for(RELOAD_TIMEOUT, || {
+            lines_starting("settings reloaded")
+                .get(before)
+                .cloned()
+                .ok_or_else(|| "no new `settings reloaded` line".to_owned())
+        })
+    };
+    let off = wingspan::settings::render(&with(|x| x.start_at_login = false));
+
+    // It says off, but a comment holds a byte of another code page.
+    reloaded(&[b"# \xC4rger\n".as_slice(), off.as_bytes()].concat())?;
+    logs("settings: the file is not clean UTF-8 or UTF-16 text; start at login stays as it is")?;
+    holds(OBSERVE, || {
+        let now = autostart::registered();
+        ensure!(
+            now.as_deref() == Some(value.as_str()),
+            "the Run value is {now:?}, want {value:?}"
+        );
+        ensure!(installed.exists(), "the installed copy is gone");
+        Ok(())
+    })
+    .map_err(|e| format!("a file not cleanly read: {e}"))?;
+
+    // As Notepad saves "UTF-16 LE".
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(off.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let line = reloaded(&utf16)?;
+    run_value_is(None).map_err(|e| format!("UTF-16: {e}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || !installed.exists()),
+        "UTF-16: the installed copy is still there"
+    );
+    logs("start at login: the settings file says off; the Run value is removed")?;
+    note(line);
+    app.quit();
+    finish(&s)
+}
+
 pub fn autostart_points_at_installed_copy(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
