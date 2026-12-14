@@ -1100,25 +1100,33 @@ pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
         )
     }
     .map_err(|e| format!("load {path} as data: {e}"))?;
-    let group = resource(module, RT_GROUP_ICON);
-    let manifest = resource(module, RT_MANIFEST);
+    // The logo (1) and the tray's paused, problem and update pictures (2 to 4).
+    let groups: Vec<_> = (1..=4)
+        .map(|id| (id, resource(module, RT_GROUP_ICON, id)))
+        .collect();
+    let manifest = resource(module, RT_MANIFEST, 1);
     // SAFETY: the module loaded above; nothing points into it any more.
     let _ = unsafe { FreeLibrary(module) };
-    let group = group.map_err(|e| format!("icon group 1: {e}"))?;
-    // GRPICONDIR: reserved, type, count; then 14 bytes per size: width (0 means 256), height.
-    let sizes: Vec<(u32, u32)> = group
-        .get(6..)
-        .unwrap_or_default()
-        .as_chunks::<14>()
-        .0
-        .iter()
-        .map(|entry| {
-            let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
-            (side(entry[0]), side(entry[1]))
-        })
-        .collect();
     let want: Vec<(u32, u32)> = [16, 20, 24, 32, 48, 256].map(|n| (n, n)).to_vec();
-    ensure!(sizes == want, "icon sizes {sizes:?}, want {want:?}");
+    for (id, group) in groups {
+        let group = group.map_err(|e| format!("icon group {id}: {e}"))?;
+        // GRPICONDIR: reserved, type, count; then 14 bytes per size: width (0 means 256), height.
+        let sizes: Vec<(u32, u32)> = group
+            .get(6..)
+            .unwrap_or_default()
+            .as_chunks::<14>()
+            .0
+            .iter()
+            .map(|entry| {
+                let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+                (side(entry[0]), side(entry[1]))
+            })
+            .collect();
+        ensure!(
+            sizes == want,
+            "icon group {id}: sizes {sizes:?}, want {want:?}"
+        );
+    }
     let manifest =
         String::from_utf8_lossy(&manifest.map_err(|e| format!("manifest: {e}"))?).into_owned();
     for want in [
@@ -1145,19 +1153,23 @@ pub fn exe_has_icon_and_version(ctx: &Ctx) -> Result<(), String> {
     let dpi = lines_starting("dpi:");
     ensure!(dpi.is_empty(), "wingspan complained about DPI: {dpi:?}");
     note(format!(
-        "version {version}; icon sizes {:?}",
-        sizes.iter().map(|&(side, _)| side).collect::<Vec<_>>()
+        "version {version}; icon groups 1 to 4, each sized {:?}",
+        want.iter().map(|&(side, _)| side).collect::<Vec<_>>()
     ));
     app.quit();
     finish(&s)
 }
 
-/// Resource 1 of `kind` in `module`, copied out.
-fn resource(module: HMODULE, kind: PCWSTR) -> Result<Vec<u8>, String> {
+/// Resource `id` of `kind` in `module`, copied out.
+fn resource(module: HMODULE, kind: PCWSTR, id: u16) -> Result<Vec<u8>, String> {
     // SAFETY: `module` is loaded; the resource's bytes are copied before it is freed.
     unsafe {
-        // Resource 1 as an integer name.
-        let found = FindResourceW(module, PCWSTR(std::ptr::without_provenance(1)), kind);
+        // The id as an integer name.
+        let found = FindResourceW(
+            module,
+            PCWSTR(std::ptr::without_provenance(usize::from(id))),
+            kind,
+        );
         ensure!(!found.is_invalid(), "not found");
         let size = SizeofResource(module, found) as usize;
         let loaded = LoadResource(module, found).map_err(|e| format!("load: {e}"))?;

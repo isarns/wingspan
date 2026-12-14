@@ -65,16 +65,26 @@ tasks:
     vars:
       STATES: ['', -paused, -problem, -update]
       SIZES: [16, 20, 24, 32, 48, 256]
+      # The 16-unit grid lands on part pixels at these sizes, so each state has its own drawing for them.
+      OWN_SIZES: [20, 24]
+    sources:
+      - assets/icon*.svg
+    generates:
+      - assets/wingspan*.ico
     cmds:
       - rm -rf .task/icon && mkdir -p .task/icon
-      # Each size from its own drawing icon<state>-<size>.svg when there is one, else from icon<state>.svg; never scaled down.
+      # OWN_SIZES from icon<state>-<size>.svg, the other sizes from icon<state>.svg; never scaled down.
       - for:
           matrix:
             STATE: { ref: .STATES }
             SIZE: { ref: .SIZES }
         cmd: |
-          src=assets/icon{{.ITEM.STATE}}-{{.ITEM.SIZE}}.svg
-          [ -f "$src" ] || src=assets/icon{{.ITEM.STATE}}.svg
+          case " {{join " " .OWN_SIZES}} " in
+            *" {{.ITEM.SIZE}} "*)
+              src=assets/icon{{.ITEM.STATE}}-{{.ITEM.SIZE}}.svg
+              [ -f "$src" ] || { echo "task icon: $src is missing: {{.ITEM.SIZE}} px needs its own drawing" >&2; exit 1; } ;;
+            *) src=assets/icon{{.ITEM.STATE}}.svg ;;
+          esac
           sips -s format png -z {{.ITEM.SIZE}} {{.ITEM.SIZE}} "$src" --out .task/icon/{{.ITEM.SIZE}}{{.ITEM.STATE}}.png > /dev/null
       - for: { var: STATES, as: STATE }
         cmd: >-
