@@ -7,6 +7,7 @@ pub mod desktops;
 #[cfg(windows)]
 pub mod http;
 pub mod log;
+pub mod look;
 pub mod motion;
 pub mod settings;
 pub mod switches;
