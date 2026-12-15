@@ -153,7 +153,7 @@ The flyout, on left click, runs the same commands:
 ## 7. Updates
 
 - **Checking** is on by default and can be turned off. It happens at start and about once a day, and contacts only this project's GitHub Releases over HTTPS. Nothing about the user or the machine is sent.
-- **When a newer version exists:** one tray notification, and the "Update to vX.Y.Z…" menu item appears. Nothing is downloaded yet.
+- **When a newer version exists:** one tray notification, a green dot on the tray icon, the flyout's "Update to X.Y.Z" button and the "Update to vX.Y.Z…" menu item appear. Nothing is downloaded yet.
 - **Only when the user clicks it:** download, **verify the signature against a public key built into wingspan**, swap the exe, restart. If verification fails, refuse, keep the current version, and say so.
 - **Keep the previous exe** until the new one has started successfully, and roll back if it does not.
 - **Release side:** the release workflow signs the exe with the project's signing key and also publishes a SHA-256 and a build provenance attestation. The signing key is created once by the owner and stored as a protected secret. The builder picks the smallest sound signature scheme.
