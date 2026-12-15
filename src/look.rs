@@ -348,7 +348,7 @@ pub fn palette(dark: bool) -> Palette {
             border: 0x3F3F3F,
             row: 0x323232,
             text: 0xFFFFFF,
-            secondary: 0x8C8C8C,
+            secondary: 0xABABAB,
             accent: 0x4CA2F0,
             on_accent: 0x04111F,
             switch_off: 0x9A9A9A,
@@ -361,7 +361,7 @@ pub fn palette(dark: bool) -> Palette {
             border: 0xE3E3E3,
             row: 0xFBFBFB,
             text: 0x1B1B1B,
-            secondary: 0x8A8A8A,
+            secondary: 0x6B6B6B,
             accent: 0x0F6CBD,
             on_accent: 0xFFFFFF,
             switch_off: 0x8A8A8A,
@@ -501,6 +501,50 @@ mod tests {
             ),
             (0x2C2C2C, 0x4CA2F0, 0x04111F)
         );
+    }
+
+    /// WCAG 2 contrast ratio of two 0xRRGGBB colours.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |c: u32| {
+            let channel = |shift: u32| {
+                let v = f64::from((c >> shift) & 0xFF) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn palettes_are_readable() {
+        assert_eq!(
+            (palette(false).secondary, palette(true).secondary),
+            (0x6B6B6B, 0xABABAB)
+        );
+        for dark in [false, true] {
+            let p = palette(dark);
+            for (fg, bg, least) in [
+                (p.text, p.panel, 4.5),
+                (p.text, p.row, 4.5),
+                (p.secondary, p.panel, 4.5),
+                (p.secondary, p.row, 4.5),
+                (p.on_accent, p.accent, 4.5),
+                (p.problem_text, p.problem_fill, 4.5),
+                (p.switch_off, p.panel, 3.0),
+                (p.switch_off, p.row, 3.0),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= least,
+                    "dark={dark} {fg:06X} on {bg:06X}: {ratio:.2}"
+                );
+            }
+        }
     }
 
     #[test]
