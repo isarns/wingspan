@@ -1,4 +1,4 @@
-//! The settings flyout on a left click (spec 5.3): a popup drawn with Direct2D, acting through `tray::run`.
+//! The settings flyout a left click on the icon opens: a popup drawn with Direct2D, acting through `tray::run`.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -28,7 +28,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Gdi::{
@@ -44,31 +45,30 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetForegroundWindow, GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassW, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassW,
+    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::look::{self, Area, Key, Login, Palette, Panel, Spot, Step, Target};
+use crate::look::{self, Action, Area, Key, Login, Palette, Panel, Spot, Step, Target};
 use crate::settings::{self, Animation};
-use crate::tray::{
-    self, CMD_ANIM_MAC, CMD_ANIM_OFF, CMD_ANIM_SLIDE, CMD_CHECK_NOW, CMD_CHECK_UPDATES_AUTO,
-    CMD_ENABLED, CMD_OPEN_LOG, CMD_QUIT, CMD_START_AT_LOGIN, CMD_UPDATE,
-};
+use crate::tray;
 use crate::{autostart, log, update};
 
 /// Its window class; the driver finds the flyout by it.
 pub const CLASS: &str = "wingspan flyout";
 
-/// A call this soon after it opened, or closed on losing activation, is the same click again.
+/// A click this soon after it opened, or after a click closed it, is the same double click.
 const GRACE: Duration = Duration::from_millis(300);
 
 /// While open it looks again at what it shows: hand edits, start at login, updates, the theme.
 const REBUILD_EVERY_MS: u32 = 250;
 const REBUILD_TIMER: usize = 1;
+/// When the grace after opening ends: closes it if it lost the foreground meanwhile and did not get it back.
+const SETTLE_TIMER: usize = 2;
 
 /// What it opens above, in device-independent pixels of its monitor.
 #[derive(Debug, Clone, Copy)]
@@ -112,8 +112,9 @@ struct Graphics {
 
 thread_local! {
     static FLYOUT: RefCell<Option<Flyout>> = const { RefCell::new(None) };
-    /// When it last opened, or last closed on losing activation (see [`GRACE`]).
-    static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// When it last opened, and when a click last closed it (see [`GRACE`]).
+    static OPENED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -126,16 +127,37 @@ pub fn is_open() -> bool {
     FLYOUT.with(|cell| cell.try_borrow().map_or(true, |f| f.is_some()))
 }
 
-/// Opens it, or closes it when open; on failure logs `tray: no flyout: <why>` (the menu opens).
+/// What is left of the grace after `at`.
+fn grace_left(at: Option<Instant>) -> Option<Duration> {
+    at.and_then(|at| GRACE.checked_sub(at.elapsed()))
+        .filter(|left| !left.is_zero())
+}
+
+/// Opens it, or closes it when open; a double click opens it once. On failure logs `tray: no flyout: <why>`.
 pub fn toggle(owner: HWND, icon: Option<RECT>, click: POINT) -> Result<(), String> {
-    if LAST.get().is_some_and(|at| at.elapsed() < GRACE) {
+    if is_open() {
+        if grace_left(OPENED.get()).is_some() {
+            again();
+        } else {
+            close_as(Closing::Clicked);
+        }
         return Ok(());
     }
-    if is_open() {
-        close();
+    if grace_left(CLOSED.get()).is_some() {
         return Ok(());
     }
     open(owner, icon, click).inspect_err(|why| log!("tray: no flyout: {why}"))
+}
+
+/// A double click's second click, which may have taken the foreground: the flyout takes it back.
+pub fn again() {
+    if grace_left(OPENED.get()).is_none() {
+        return;
+    }
+    if let Some(window) = with(|f| f.window) {
+        // SAFETY: our own window; Explorer gives this process the foreground with each click.
+        let _ = unsafe { SetForegroundWindow(window) };
+    }
 }
 
 pub fn close() {
@@ -144,6 +166,8 @@ pub fn close() {
 
 enum Closing {
     Asked,
+    /// A click on the icon.
+    Clicked,
     /// A click elsewhere, which may be the click on the icon that would toggle it.
     Deactivated,
     /// Its window goes already, with its owner.
@@ -154,12 +178,13 @@ fn close_as(how: Closing) {
     let Some(flyout) = store(None) else {
         return;
     };
-    if let Closing::Deactivated = how {
-        LAST.set(Some(Instant::now()));
+    if let Closing::Clicked | Closing::Deactivated = how {
+        CLOSED.set(Some(Instant::now()));
     }
-    // SAFETY: the flyout's own window and timer, on this thread; nothing refers to them any more.
+    // SAFETY: the flyout's own window and timers, on this thread; nothing refers to them any more.
     unsafe {
         let _ = KillTimer(flyout.window, REBUILD_TIMER);
+        let _ = KillTimer(flyout.window, SETTLE_TIMER);
         if !matches!(how, Closing::Destroyed) {
             let _ = DestroyWindow(flyout.window);
         }
@@ -242,13 +267,15 @@ fn open(owner: HWND, icon: Option<RECT>, click: POINT) -> Result<(), String> {
         popup: false,
         leave_tracked: false,
     }));
-    // SAFETY: our own window, on its thread; Explorer gave this process the foreground for the click.
+    OPENED.set(Some(Instant::now()));
+    // Hidden from the screen until its first frame is drawn.
+    cloak(window, true);
+    // SAFETY: our own window, on its thread.
     unsafe {
         if SetTimer(window, REBUILD_TIMER, REBUILD_EVERY_MS, None) == 0 {
             log!("tray: flyout: no timer; it shows changes made elsewhere only when opened again");
         }
-        let _ = ShowWindow(window, SW_SHOW);
-        let _ = SetForegroundWindow(window);
+        let _ = ShowWindow(window, SW_SHOWNA);
     }
     if let Err(e) = render() {
         store(None);
@@ -256,7 +283,9 @@ fn open(owner: HWND, icon: Option<RECT>, click: POINT) -> Result<(), String> {
         let _ = unsafe { DestroyWindow(window) };
         return Err(format!("draw: {e}"));
     }
-    LAST.set(Some(Instant::now()));
+    cloak(window, false);
+    // SAFETY: our own window; Explorer gave this process the foreground for the click.
+    let _ = unsafe { SetForegroundWindow(window) };
     log!("tray: flyout shown");
     Ok(())
 }
@@ -450,6 +479,19 @@ fn placed(anchor: &Anchor, whole: Area) -> RECT {
         right: left + px(whole.w).ceil() as i32,
         bottom: top + px(whole.h).ceil() as i32,
     }
+}
+
+fn cloak(window: HWND, on: bool) {
+    let value = BOOL::from(on);
+    // SAFETY: our window; the value outlives the call. Without it the first frame may show blank.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_CLOAK,
+            (&raw const value).cast(),
+            size_of_val(&value) as u32,
+        )
+    };
 }
 
 /// DWM's border, drawn where Windows rounds the corners, in the panel border's colour.
@@ -716,7 +758,7 @@ fn draw(s: &Scene) -> windows::core::Result<()> {
     }
 }
 
-/// The 16-unit logo of spec 5.1 at `at`; the gaps are painted in the panel's colour.
+/// The logo's three layers on a 16-unit grid at `at`; the gaps between them are painted in the panel's colour.
 fn logo(pen: &Pen, at: Area, panel: u32, front: &ID2D1LinearGradientBrush) {
     let k = at.w / 16.0;
     let part = |x: f32, y: f32, w: f32, h: f32| area(at.x + x * k, at.y + y * k, w * k, h * k);
@@ -998,54 +1040,29 @@ fn rebuild() {
     invalidate(window);
 }
 
-fn command_for(animation: Animation) -> u16 {
-    match animation {
-        Animation::Mac => CMD_ANIM_MAC,
-        Animation::Slide => CMD_ANIM_SLIDE,
-        Animation::Off => CMD_ANIM_OFF,
-    }
-}
-
-/// A click or a key on `target`: switches and the picker stay open, the rest close it first.
+/// A click or a key on `target`, as `look::action` decides.
 fn act(target: Target) {
-    let Some((owner, panel, row)) = with(|f| {
+    let Some((owner, action, row)) = with(|f| {
         let row = f.spots.iter().find(|s| s.target == target).map(|s| s.area);
-        (f.owner, f.panel.clone(), row)
+        (f.owner, look::action(&f.panel, target), row)
     }) else {
         return;
     };
-    let stays = match target {
-        Target::Enabled => Some(CMD_ENABLED),
-        Target::Animation(animation) if animation != panel.animation => {
-            Some(command_for(animation))
+    match action {
+        Action::Stay(command) => {
+            tray::run(owner, command, None);
+            rebuild();
         }
-        Target::Animation(_) => None,
-        Target::StartAtLogin if panel.login != Login::Changing => Some(CMD_START_AT_LOGIN),
-        Target::StartAtLogin => None,
-        Target::CheckForUpdates => Some(CMD_CHECK_UPDATES_AUTO),
-        Target::Excluded => {
+        Action::Close(command) => {
+            close();
+            tray::run(owner, command, None);
+        }
+        Action::Popup => {
             if let Some(row) = row {
                 excluded(row);
             }
-            None
         }
-        Target::Update | Target::CheckNow | Target::OpenLog | Target::Quit => {
-            let command = match target {
-                // Greyed while it installs: nothing to do.
-                Target::Update if !matches!(panel.offer, Some((_, false))) => return,
-                Target::Update => CMD_UPDATE,
-                Target::CheckNow => CMD_CHECK_NOW,
-                Target::OpenLog => CMD_OPEN_LOG,
-                _ => CMD_QUIT,
-            };
-            close();
-            tray::run(owner, command, None);
-            return;
-        }
-    };
-    if let Some(command) = stays {
-        tray::run(owner, command, None);
-        rebuild();
+        Action::Nothing => {}
     }
 }
 
@@ -1190,6 +1207,17 @@ extern "system" fn proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             rebuild();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == SETTLE_TIMER => {
+            // SAFETY: our own window's one-shot timer; plain query.
+            let away = unsafe {
+                let _ = KillTimer(window, SETTLE_TIMER);
+                GetForegroundWindow() != window
+            };
+            if away && with(|f| f.popup || f.window != window) == Some(false) {
+                close_as(Closing::Deactivated);
+            }
+            LRESULT(0)
+        }
         // `ImmersiveColorSet` among them: the theme changed.
         WM_SETTINGCHANGE => {
             rebuild();
@@ -1198,8 +1226,14 @@ extern "system" fn proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_ACTIVATE => {
             let keep = with(|f| f.popup || f.window != window);
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && keep == Some(false) {
-                close_as(Closing::Deactivated);
-                return LRESULT(0);
+                // Perhaps a double click's second click: decided when the grace ends.
+                let settle = grace_left(OPENED.get()).map(|left| left.as_millis() as u32 + 1);
+                // SAFETY: our own window; a timer without a callback.
+                if settle.is_none_or(|ms| unsafe { SetTimer(window, SETTLE_TIMER, ms, None) } == 0)
+                {
+                    close_as(Closing::Deactivated);
+                    return LRESULT(0);
+                }
             }
             // SAFETY: default handling (it gives the window the keyboard focus).
             unsafe { DefWindowProcW(window, msg, wparam, lparam) }
