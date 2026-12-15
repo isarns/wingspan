@@ -2,6 +2,22 @@
 
 use crate::settings::Animation;
 
+// The menu's commands (`WM_COMMAND`'s `wParam`); the flyout runs them too, the driver posts them.
+pub const CMD_ENABLED: u16 = 100;
+pub const CMD_ANIM_MAC: u16 = 101;
+pub const CMD_ANIM_SLIDE: u16 = 102;
+pub const CMD_ANIM_OFF: u16 = 103;
+pub const CMD_START_AT_LOGIN: u16 = 104;
+pub const CMD_CHECK_UPDATES_AUTO: u16 = 105;
+pub const CMD_EDIT_EXCLUDED: u16 = 106;
+pub const CMD_OPEN_LOG: u16 = 107;
+pub const CMD_QUIT: u16 = 108;
+pub const CMD_CHECK_NOW: u16 = 109;
+/// `Update to vX.Y.Z…`: does something only while a version is offered.
+pub const CMD_UPDATE: u16 = 110;
+/// Plus n: toggles the n-th (from 0) `Excluded apps` app (see `settings::excluded_menu`).
+pub const CMD_EXCLUDE_FIRST: u16 = 200;
+
 /// What the tooltip says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
@@ -317,6 +333,38 @@ pub fn stops(panel: &Panel) -> Vec<Target> {
             Target::Quit,
         ])
         .collect()
+}
+
+/// What a click or a key on a part of the flyout does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Runs the menu's command; the flyout stays open.
+    Stay(u16),
+    /// Closes the flyout, then runs the menu's command.
+    Close(u16),
+    /// Opens the Excluded apps popup.
+    Popup,
+    Nothing,
+}
+
+/// Switches and the picker stay open, the footer and Update close; a greyed or picked part does nothing.
+pub fn action(panel: &Panel, target: Target) -> Action {
+    match target {
+        Target::Enabled => Action::Stay(CMD_ENABLED),
+        Target::Animation(picked) if picked == panel.animation => Action::Nothing,
+        Target::Animation(Animation::Mac) => Action::Stay(CMD_ANIM_MAC),
+        Target::Animation(Animation::Slide) => Action::Stay(CMD_ANIM_SLIDE),
+        Target::Animation(Animation::Off) => Action::Stay(CMD_ANIM_OFF),
+        Target::Excluded => Action::Popup,
+        Target::StartAtLogin if panel.login == Login::Changing => Action::Nothing,
+        Target::StartAtLogin => Action::Stay(CMD_START_AT_LOGIN),
+        Target::CheckForUpdates => Action::Stay(CMD_CHECK_UPDATES_AUTO),
+        Target::Update if matches!(panel.offer, Some((_, false))) => Action::Close(CMD_UPDATE),
+        Target::Update => Action::Nothing,
+        Target::CheckNow => Action::Close(CMD_CHECK_NOW),
+        Target::OpenLog => Action::Close(CMD_OPEN_LOG),
+        Target::Quit => Action::Close(CMD_QUIT),
+    }
 }
 
 /// Where `focus` is among `stops` now; the picker is the picker whatever it shows, a gone stop the first.
@@ -782,6 +830,50 @@ mod tests {
         // The Update button went: the first stop.
         assert_eq!(focus_index(&without, Update), 0);
         assert_eq!(focus_index(&[], Quit), 0);
+    }
+
+    #[test]
+    fn actions_run_the_menus_commands() {
+        let p = panel();
+        assert_eq!(action(&p, Enabled), Action::Stay(CMD_ENABLED));
+        assert_eq!(action(&p, Animation(Mac)), Action::Stay(CMD_ANIM_MAC));
+        assert_eq!(action(&p, Animation(Slide)), Action::Stay(CMD_ANIM_SLIDE));
+        assert_eq!(
+            action(&p, Animation(Off)),
+            Action::Nothing,
+            "already picked"
+        );
+        let mac = Panel {
+            animation: Mac,
+            ..panel()
+        };
+        assert_eq!(action(&mac, Animation(Off)), Action::Stay(CMD_ANIM_OFF));
+        assert_eq!(action(&mac, Animation(Mac)), Action::Nothing);
+        assert_eq!(action(&p, Excluded), Action::Popup);
+        assert_eq!(action(&p, StartAtLogin), Action::Stay(CMD_START_AT_LOGIN));
+        let pending = Panel {
+            login: Login::Changing,
+            ..panel()
+        };
+        assert_eq!(action(&pending, StartAtLogin), Action::Nothing);
+        assert_eq!(
+            action(&p, CheckForUpdates),
+            Action::Stay(CMD_CHECK_UPDATES_AUTO)
+        );
+        assert_eq!(action(&p, CheckNow), Action::Close(CMD_CHECK_NOW));
+        assert_eq!(action(&p, OpenLog), Action::Close(CMD_OPEN_LOG));
+        assert_eq!(action(&p, Quit), Action::Close(CMD_QUIT));
+        assert_eq!(action(&p, Update), Action::Nothing, "nothing offered");
+        let offered = Panel {
+            offer: Some(("0.1.1".into(), false)),
+            ..panel()
+        };
+        assert_eq!(action(&offered, Update), Action::Close(CMD_UPDATE));
+        let updating = Panel {
+            offer: Some(("0.1.1".into(), true)),
+            ..panel()
+        };
+        assert_eq!(action(&updating, Update), Action::Nothing);
     }
 
     #[test]

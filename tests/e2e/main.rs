@@ -284,8 +284,14 @@ mod driver {
         ("flyout_opens_and_esc_closes", flyout_opens_and_esc_closes),
         ("flyout_keys_reach_commands", flyout_keys_reach_commands),
         ("flyout_clicks_reach_commands", flyout_clicks_reach_commands),
+        (
+            "flyout_keys_reach_updates_and_log",
+            flyout_keys_reach_updates_and_log,
+        ),
         ("flyout_click_toggles", flyout_click_toggles),
+        ("flyout_real_double_click", flyout_real_double_click),
         ("flyout_quit_runs_rule_8", flyout_quit_runs_rule_8),
+        ("flyout_open_at_quit", flyout_open_at_quit),
         ("right_click_still_opens_menu", right_click_still_opens_menu),
         (
             "tray_returns_after_explorer_restart",
