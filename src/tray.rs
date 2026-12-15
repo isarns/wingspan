@@ -1,4 +1,4 @@
-//! Tray icon and menu, the whole settings UI (PRD section 6); a failed call is logged and skipped.
+//! The tray icon and its menu (PRD section 6); a left click opens `flyout`. A failed call is logged and skipped.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SPI_GETHIGHCONTRAST,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetMenuDefaultItem,
     SetTimer, SystemParametersInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
@@ -46,21 +46,11 @@ pub const WM_TRAY: u32 = WM_APP + 1;
 
 pub const ICON_ID: u32 = 1;
 
-// The menu's commands (`WM_COMMAND`'s `wParam`); the driver posts them to drive the menu.
-pub const CMD_ENABLED: u16 = 100;
-pub const CMD_ANIM_MAC: u16 = 101;
-pub const CMD_ANIM_SLIDE: u16 = 102;
-pub const CMD_ANIM_OFF: u16 = 103;
-pub const CMD_START_AT_LOGIN: u16 = 104;
-pub const CMD_CHECK_UPDATES_AUTO: u16 = 105;
-pub const CMD_EDIT_EXCLUDED: u16 = 106;
-pub const CMD_OPEN_LOG: u16 = 107;
-pub const CMD_QUIT: u16 = 108;
-pub const CMD_CHECK_NOW: u16 = 109;
-/// `Update to vX.Y.Z…`: does something only while a version is offered.
-pub const CMD_UPDATE: u16 = 110;
-/// Plus n: toggles the n-th (from 0) `Excluded apps` app (see `settings::excluded_menu`).
-pub const CMD_EXCLUDE_FIRST: u16 = 200;
+pub use crate::look::{
+    CMD_ANIM_MAC, CMD_ANIM_OFF, CMD_ANIM_SLIDE, CMD_CHECK_NOW, CMD_CHECK_UPDATES_AUTO,
+    CMD_EDIT_EXCLUDED, CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_LOG, CMD_QUIT, CMD_START_AT_LOGIN,
+    CMD_UPDATE,
+};
 
 /// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings 2, the updater 6.
 pub const RETRY_TIMER: usize = 4;
@@ -70,7 +60,8 @@ pub const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// About a minute's worth; after that only `TaskbarCreated` brings the icon back.
 pub const RETRIES: u32 = 12;
 
-/// uxtheme's `SetPreferredAppMode` (export 135) values; neither has a published name.
+/// uxtheme's `SetPreferredAppMode` (export 135) values; none has a published name.
+const APP_MODE_DEFAULT: i32 = 0;
 const FORCE_DARK: i32 = 2;
 const FORCE_LIGHT: i32 = 3;
 
@@ -490,6 +481,7 @@ fn clicked(window: HWND, wparam: WPARAM, lparam: LPARAM) {
             NIN_SELECT => true,
             WM_CONTEXTMENU => false,
             _ if event == NIN_SELECT | NINF_KEY => false,
+            WM_LBUTTONDBLCLK => return flyout::again(),
             _ => return,
         };
         // The screen point, x in the low word, y in the high one.
@@ -502,6 +494,7 @@ fn clicked(window: HWND, wparam: WPARAM, lparam: LPARAM) {
         let left = match event {
             WM_LBUTTONUP => true,
             WM_RBUTTONUP => false,
+            WM_LBUTTONDBLCLK => return flyout::again(),
             _ => return,
         };
         let mut cursor = POINT::default();
@@ -677,12 +670,14 @@ fn find_menu_theming() -> Result<MenuTheming, String> {
     })
 }
 
-/// Dark or light menus as Windows mode is now; called right before each menu shows.
+/// Dark or light menus as Windows mode is now, High Contrast's own colours; right before each menu shows.
 fn apply_menu_theme() {
     let Some((set_mode, flush)) = menu_theming() else {
         return;
     };
-    let mode = if windows_is_dark() {
+    let mode = if high_contrast() {
+        APP_MODE_DEFAULT
+    } else if windows_is_dark() {
         FORCE_DARK
     } else {
         FORCE_LIGHT

@@ -2287,7 +2287,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// For a screenshot (`--hold-update-menu <secs>`): the update menu open for `hold`, then undone.
+/// For a screenshot (`--hold-update-flyout <secs>`): the flyout offering the update for `hold`.
 pub fn hold_update_flyout(ctx: &Ctx, hold: Duration) -> Result<(), String> {
     let Offered {
         server: _server,
@@ -2303,6 +2303,7 @@ pub fn hold_update_flyout(ctx: &Ctx, hold: Duration) -> Result<(), String> {
     finish(&s)
 }
 
+/// For a screenshot (`--hold-update-menu <secs>`): the update menu open for `hold`, then undone.
 pub fn hold_update_menu(ctx: &Ctx, hold: Duration) -> Result<(), String> {
     let Offered {
         server: _server,

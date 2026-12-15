@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,8 +21,8 @@ use windows::Win32::System::LibraryLoader::{
     LoadResource, LockResource, SizeofResource,
 };
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW,
-    RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW, HIGHCONTRASTW_FLAGS};
@@ -44,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPIF_SENDCHANGE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_ACTION, SendMessageW,
     SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::look::{Login, Panel, Target, layout};
 use wingspan::settings::{Animation, RELOAD_EVERY, Settings, parse};
 use wingspan::tray::{
@@ -1258,8 +1259,12 @@ pub fn flyout_click_toggles(ctx: &Ctx) -> Result<(), String> {
     let pid = app.pid();
     let icon = wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     open_flyout(&app)?;
+    logs("tray: flyout shown")?;
     thread::sleep(Duration::from_millis(500));
     // No `ready_for_click`: its window would take the foreground and close the flyout first.
+    post_icon(&app, middle(&icon), NIN_SELECT)?;
+    // A double click on the open flyout: its second click, well inside 300 ms of the first.
+    thread::sleep(Duration::from_millis(60));
     post_icon(&app, middle(&icon), NIN_SELECT)?;
     flyout_closes(&app, "a second click on the icon")?;
     thread::sleep(Duration::from_millis(500));
@@ -1287,6 +1292,231 @@ pub fn flyout_click_toggles(ctx: &Ctx) -> Result<(), String> {
     );
     chord(&[VK_ESCAPE]);
     flyout_closes(&app, "Esc")?;
+    app.quit();
+    finish(&s)
+}
+
+/// Checking on at first, so Space on Check for updates turns it off; no update is offered.
+pub fn flyout_keys_reach_updates_and_log(ctx: &Ctx) -> Result<(), String> {
+    let start = with(|x| {
+        x.animation = Animation::Off;
+        x.check_for_updates = true;
+    });
+    let app = App::start_with(&ctx.app, Some(&wingspan::settings::render(&start)));
+    let s = Start::now();
+    let pid = app.pid();
+    close_editors("wingspan.log");
+    wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    let flyout = open_flyout(&app)?;
+    // On, the picker, Excluded apps, Start at login: Check for updates is the fifth stop.
+    for _ in 0..4 {
+        chord(&[VK_TAB]);
+    }
+    chord(&[VK_SPACE]);
+    logs("menu: check_for_updates=false").map_err(|e| format!("Space: {e}"))?;
+    ensure!(
+        flyouts_shown(pid) == [flyout],
+        "the flyout closed after Check for updates"
+    );
+    file_says(
+        &app,
+        &Settings {
+            check_for_updates: false,
+            ..start
+        },
+    )?;
+    // Check now, then Open log.
+    chord(&[VK_TAB]);
+    chord(&[VK_TAB]);
+    chord(&[VK_RETURN]);
+    flyout_closes(&app, "Open log")?;
+    let editor = editor_shows("wingspan.log")?;
+    let log = app_log().ok_or("no log")?;
+    logs(&format!("menu: opened {}", log.display()))?;
+    note(format!("wingspan.log in {editor}"));
+    app.quit();
+    finish(&s)
+}
+
+/// wingspan quits with the flyout open: the flyout goes with its window, logged once.
+pub fn flyout_open_at_quit(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let pid = app.pid();
+    wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    open_flyout(&app)?;
+    let took = app.quit();
+    ensure!(!process_alive(pid), "process {pid} still exists");
+    ensure!(flyouts(pid).is_empty(), "a flyout window remains");
+    ensure!(
+        count("tray: flyout closed") == 1,
+        "want one `tray: flyout closed` line: {:?}",
+        log_lines()
+    );
+    ensure!(
+        log_lines().last().map(String::as_str) == Some("quit"),
+        "last log line {:?}, want \"quit\"",
+        log_lines().last()
+    );
+    note(format!("ended {} ms after WM_CLOSE", took.as_millis()));
+    finish(&s)
+}
+
+const ICON_SETTINGS: &str = r"Control Panel\NotifyIconSettings";
+
+/// The `NotifyIconSettings` subkey Explorer keeps for the icon of `exe`.
+fn icon_settings(exe: &Path) -> Option<String> {
+    let want = exe.to_string_lossy();
+    let mut key = HKEY::default();
+    // SAFETY: plain calls; the key opened here is closed below; buffers outlive their calls.
+    unsafe {
+        let opened = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(ICON_SETTINGS),
+            0,
+            KEY_READ,
+            &mut key,
+        );
+        if opened.is_err() {
+            return None;
+        }
+        let mut found = None;
+        for index in 0.. {
+            let mut name = [0u16; 64];
+            let mut len = name.len() as u32;
+            let listed = RegEnumKeyExW(
+                key,
+                index,
+                PWSTR(name.as_mut_ptr()),
+                &mut len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            );
+            if listed.is_err() {
+                break;
+            }
+            let name = String::from_utf16_lossy(&name[..len as usize]);
+            let mut path = [0u16; 520];
+            let mut size = size_of_val(&path) as u32;
+            let read = RegGetValueW(
+                key,
+                &HSTRING::from(name.as_str()),
+                w!("ExecutablePath"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(path.as_mut_ptr().cast()),
+                Some(&mut size),
+            );
+            let path = String::from_utf16_lossy(&path[..(size as usize / 2).saturating_sub(1)]);
+            if read.is_ok() && path.eq_ignore_ascii_case(&want) {
+                found = Some(name);
+                break;
+            }
+        }
+        let _ = RegCloseKey(key);
+        found
+    }
+}
+
+/// Sets `IsPromoted` (shown on the taskbar, not among the hidden icons) of the icon settings `name`.
+fn set_promoted(name: &str, value: Option<u32>) -> Result<(), String> {
+    let key = HSTRING::from(format!(r"{ICON_SETTINGS}\{name}"));
+    // SAFETY: the data outlives the call.
+    let done = unsafe {
+        match value {
+            Some(value) => RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                &key,
+                w!("IsPromoted"),
+                REG_DWORD.0,
+                Some((&raw const value).cast()),
+                size_of::<u32>() as u32,
+            ),
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, w!("IsPromoted")),
+        }
+    };
+    done.ok()
+        .map_err(|e| format!("set IsPromoted of {name} to {value:?}: {e}"))
+}
+
+fn promoted(name: &str) -> Option<u32> {
+    let key = HSTRING::from(format!(r"{ICON_SETTINGS}\{name}"));
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: `value` holds `size` bytes; both outlive the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            w!("IsPromoted"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok().then_some(value)
+}
+
+/// Puts the icon back where the user had it.
+struct PromotedBack(String, Option<u32>);
+
+impl Drop for PromotedBack {
+    fn drop(&mut self) {
+        let _ = set_promoted(&self.0, self.1);
+    }
+}
+
+/// Real clicks on the icon, shown on the taskbar for this: a double click opens one flyout that stays.
+pub fn flyout_real_double_click(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let pid = app.pid();
+    let window = app.window()?;
+    let before = wait_for(TIMEOUT, || icon_rect(window))?;
+    let settings = wait_for(TIMEOUT, || {
+        icon_settings(&ctx.app).ok_or_else(|| "Explorer keeps no settings for the icon".to_owned())
+    })?;
+    let _back = PromotedBack(settings.clone(), promoted(&settings));
+    set_promoted(&settings, Some(1))?;
+    // Explorer moves it out of the hidden icons once the pointer comes by (measured, VM); it says
+    // the same place before and after: next to the hidden icons' button, where that button was.
+    move_to(middle(&before));
+    thread::sleep(Duration::from_secs(2));
+    let icon = icon_rect(window)?;
+    let at = middle(&icon);
+    double_click_at(at);
+    let flyout =
+        flyout_shows(&app).map_err(|e| format!("{e} (is the icon on the taskbar? at {icon:?})"))?;
+    thread::sleep(Duration::from_millis(500));
+    let all = flyouts(pid);
+    ensure!(
+        all == [(flyout, true)] && foreground() == flyout,
+        "500 ms after a double click: flyouts {all:?}, foreground {}",
+        foreground_text()
+    );
+    ensure!(
+        count("tray: flyout shown") == 1 && count("tray: flyout closed") == 0,
+        "a double click opened or closed it more than once: {:?}",
+        log_lines()
+    );
+    // One click on the icon closes it, for good.
+    click_at(at);
+    flyout_closes(&app, "a click on the icon")?;
+    thread::sleep(Duration::from_millis(500));
+    ensure!(
+        flyouts(pid).is_empty(),
+        "the flyout opened again after the click that closed it"
+    );
+    move_to(POINT {
+        x: at.x - 300,
+        y: at.y - 300,
+    });
+    note(format!(
+        "double-clicked the icon on the taskbar at ({}, {})-({}, {})",
+        icon.left, icon.top, icon.right, icon.bottom
+    ));
     app.quit();
     finish(&s)
 }
@@ -1883,21 +2113,31 @@ struct ContrastBack(HIGHCONTRASTW_FLAGS);
 
 impl Drop for ContrastBack {
     fn drop(&mut self) {
-        let _ = high_contrast(SPI_SETHIGHCONTRAST, self.0);
+        let _ = high_contrast(SPI_SETHIGHCONTRAST, self.0, None);
     }
 }
 
-/// Gets (the flags given are ignored) or sets High Contrast's flags.
+/// Gets (the flags given are ignored) or sets High Contrast's flags, and with `scheme` its colours.
 fn high_contrast(
     action: SYSTEM_PARAMETERS_INFO_ACTION,
     flags: HIGHCONTRASTW_FLAGS,
+    scheme: Option<&str>,
 ) -> Result<HIGHCONTRASTW_FLAGS, String> {
+    let mut name: Vec<u16> = scheme
+        .unwrap_or_default()
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         dwFlags: flags,
-        ..Default::default()
+        lpszDefaultScheme: if scheme.is_some() {
+            PWSTR(name.as_mut_ptr())
+        } else {
+            PWSTR::null()
+        },
     };
-    // SAFETY: `contrast` holds `cbSize` bytes and outlives the call.
+    // SAFETY: `contrast` holds `cbSize` bytes; it and `name` outlive the call.
     unsafe {
         SystemParametersInfoW(
             action,
@@ -1910,12 +2150,83 @@ fn high_contrast(
     Ok(contrast.dwFlags)
 }
 
+const CONTRAST_KEY: PCWSTR = w!("Control Panel\\Accessibility\\HighContrast");
+/// Windows writes all three when High Contrast goes on or off.
+const CONTRAST_NAMES: [&str; 3] = [
+    "High Contrast Scheme",
+    "Previous High Contrast Scheme MUI Value",
+    "Previous High Contrast Scheme MUI Ptr",
+];
+
+fn contrast_name(value: &str) -> Option<Vec<u16>> {
+    let mut buffer = [0u16; 260];
+    let mut size = size_of_val(&buffer) as u32;
+    // SAFETY: `buffer` holds `size` bytes; both outlive the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            CONTRAST_KEY,
+            &HSTRING::from(value),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok()
+        .then(|| buffer[..(size as usize / 2).min(buffer.len())].to_vec())
+}
+
+fn set_contrast_name(value: &str, name: &[u16]) {
+    // SAFETY: the data outlives the call.
+    let _ = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            CONTRAST_KEY,
+            &HSTRING::from(value),
+            REG_SZ.0,
+            Some(name.as_ptr().cast()),
+            (name.len() * 2) as u32,
+        )
+    };
+}
+
+/// Puts the contrast theme's names back as they were.
+struct NamesBack(Vec<(&'static str, Vec<u16>)>);
+
+impl NamesBack {
+    fn save() -> NamesBack {
+        NamesBack(
+            CONTRAST_NAMES
+                .iter()
+                .filter_map(|&value| Some((value, contrast_name(value)?)))
+                .collect(),
+        )
+    }
+}
+
+impl Drop for NamesBack {
+    fn drop(&mut self) {
+        for (value, name) in &self.0 {
+            set_contrast_name(value, name);
+        }
+    }
+}
+
+/// With Windows dark, in a light contrast theme: the menu takes the contrast colours, not dark mode's.
 fn high_contrast_click(app: &App, hold: Duration) -> Result<(), String> {
-    let before = high_contrast(SPI_GETHIGHCONTRAST, HIGHCONTRASTW_FLAGS(0))?;
-    let _back = ContrastBack(HIGHCONTRASTW_FLAGS(before.0 & !HCF_HIGHCONTRASTON.0));
+    let _theme = ThemeBack(windows_light());
+    set_windows_light(Some(0))?;
+    let names = NamesBack::save();
+    // The light contrast theme, so a dark menu would show.
+    let white: Vec<u16> = "High Contrast White".encode_utf16().chain([0]).collect();
+    set_contrast_name(CONTRAST_NAMES[0], &white);
+    let before = high_contrast(SPI_GETHIGHCONTRAST, HIGHCONTRASTW_FLAGS(0), None)?;
+    let back = ContrastBack(HIGHCONTRASTW_FLAGS(before.0 & !HCF_HIGHCONTRASTON.0));
     high_contrast(
         SPI_SETHIGHCONTRAST,
         HIGHCONTRASTW_FLAGS(before.0 | HCF_HIGHCONTRASTON.0),
+        Some("High Contrast White"),
     )?;
     // Windows takes a moment to repaint everything in its contrast colours.
     thread::sleep(Duration::from_secs(5));
@@ -1929,11 +2240,24 @@ fn high_contrast_click(app: &App, hold: Duration) -> Result<(), String> {
     });
     drop(focus);
     let flyout = flyouts(app.pid());
-    println!("e2e: High Contrast on, left click: menu {menu:?}, flyouts {flyout:?}; holding");
+    let colour = menu.as_ref().ok().and_then(|&m| background(m).ok());
+    println!(
+        "e2e: High Contrast on, Windows dark, left click: menu {menu:?} background {}, flyouts {flyout:?}; holding",
+        colour.map_or_else(|| "?".to_owned(), |c| format!("#{c:06X}"))
+    );
     thread::sleep(hold);
     close_menu(app)?;
+    drop(back);
+    // Windows writes the names again while it leaves High Contrast: put them back after it.
+    thread::sleep(Duration::from_secs(8));
+    drop(names);
     menu?;
     ensure!(flyout.is_empty(), "a flyout shows with High Contrast on");
+    // Dark mode's menu background (Task 4's dark menu); the contrast theme's is its own.
+    ensure!(
+        colour != Some(0x2B2B2B),
+        "the menu is in dark mode's colours with High Contrast on"
+    );
     Ok(())
 }
 
