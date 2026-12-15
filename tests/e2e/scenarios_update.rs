@@ -629,23 +629,40 @@ fn notifications_are(want: &[String]) -> Result<(), String> {
     })
 }
 
-/// The tray menu's item texts, read from the open menu (closed again).
+/// The tray menu's item texts, read from the open menu (closed again); `Updates ›` items follow it.
 fn menu_texts(app: &App) -> Result<Vec<String>, String> {
-    let menu = open_menu(app)?;
-    let shown = shown_menu(menu).map(|(_, items)| items);
-    close_menu(app)?;
-    Ok(shown?.into_iter().map(|item| item.text).collect())
-}
-
-/// The `Update to v…` item: its text and whether it is greyed out (`None`: no such item).
-fn update_item(app: &App) -> Result<Option<(String, bool)>, String> {
     let menu = open_menu(app)?;
     let shown = shown_menu(menu).map(|(_, items)| items);
     close_menu(app)?;
     Ok(shown?
         .into_iter()
+        .flat_map(|item| {
+            let sub: Vec<String> = if item.text == "Updates" {
+                item.sub
+                    .iter()
+                    .map(|i| format!("Updates › {}", i.text))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            std::iter::once(item.text).chain(sub)
+        })
+        .collect())
+}
+
+/// The bold `Update to v…` item: its text and whether it is greyed out (`None`: no such item).
+fn update_item(app: &App) -> Result<Option<(String, bool)>, String> {
+    let menu = open_menu(app)?;
+    let shown = shown_menu(menu).map(|(_, items)| items);
+    close_menu(app)?;
+    let Some(item) = shown?
+        .into_iter()
         .find(|item| item.text.starts_with("Update to v"))
-        .map(|item| (item.text, item.grayed)))
+    else {
+        return Ok(None);
+    };
+    ensure!(item.bold, "the menu's {:?} is not bold", item.text);
+    Ok(Some((item.text, item.grayed)))
 }
 
 /// The menu in PRD section 6's order, with `Update to v<offered>…` when a version is offered.
@@ -657,9 +674,11 @@ fn want_menu(offered: Option<&str>) -> Vec<String> {
         "Enabled",
         "Animation",
         "Excluded apps",
+        "",
         "Start at login",
-        "Check for updates automatically",
-        "Check for updates now",
+        "Updates",
+        "Updates › Check automatically",
+        "Updates › Check now",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -667,7 +686,7 @@ fn want_menu(offered: Option<&str>) -> Vec<String> {
     if let Some(version) = offered {
         want.push(format!("Update to v{version}…"));
     }
-    want.extend(["", "Open log", "Quit"].map(str::to_owned));
+    want.extend(["", "Open log", "Quit wingspan"].map(str::to_owned));
     want
 }
 

@@ -86,7 +86,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded] | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -265,6 +265,7 @@ mod driver {
         ),
         ("quit_while_idle_is_clean", quit_while_idle_is_clean),
         ("tray_icon_is_registered", tray_icon_is_registered),
+        ("keyboard_select_opens_menu", keyboard_select_opens_menu),
         (
             "menu_open_engine_keeps_working",
             menu_open_engine_keeps_working,
@@ -542,10 +543,10 @@ mod driver {
                     options.show = Some((what, Duration::from_secs(secs)));
                 }
                 "--submenu" => {
-                    let name = value(&mut args, "--submenu", "animation or excluded")?;
-                    if !matches!(name.as_str(), "animation" | "excluded") {
+                    let name = value(&mut args, "--submenu", "animation, excluded or updates")?;
+                    if !matches!(name.as_str(), "animation" | "excluded" | "updates") {
                         return Err(format!(
-                            "--submenu needs animation or excluded, not {name:?}"
+                            "--submenu needs animation, excluded or updates, not {name:?}"
                         ));
                     }
                     options.submenu = Some(name);

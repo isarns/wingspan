@@ -2,15 +2,19 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    HINSTANCE, HWND, LPARAM, POINT, SetLastError, WIN32_ERROR, WPARAM,
+    HANDLE, HINSTANCE, HWND, LPARAM, POINT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -22,11 +26,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, KillTimer,
     LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SW_SHOWNORMAL,
-    SetForegroundWindow, SetTimer, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
 pub use crate::look::TrayState;
 
@@ -63,6 +67,10 @@ pub const RETRY_EVERY: Duration = Duration::from_secs(5);
 
 /// About a minute's worth; after that only `TaskbarCreated` brings the icon back.
 pub const RETRIES: u32 = 12;
+
+/// uxtheme's `SetPreferredAppMode` (export 135) values; neither has a published name.
+const FORCE_DARK: i32 = 2;
+const FORCE_LIGHT: i32 = 3;
 
 #[derive(Default)]
 struct Tray {
@@ -498,18 +506,34 @@ fn open_menu(window: HWND, at: POINT) {
     let settings = settings::in_force();
     let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
     let offer = (update::offered(), update::updating());
-    let menu = match build_menu(&settings, &apps, autostart::is_enabled(), offer) {
-        Ok(menu) => menu,
-        Err(e) => {
-            log!("tray: no menu: {e}");
-            return;
-        }
-    };
+    match build_menu(&settings, &apps, autostart::is_enabled(), offer) {
+        Ok(menu) => show_menu(window, menu, at, &apps),
+        Err(e) => log!("tray: no menu: {e}"),
+    }
+}
+
+/// The `Excluded apps` submenu alone, as a popup at `at`; its pick runs through [`run`].
+#[expect(dead_code, reason = "the flyout opens it")]
+pub(crate) fn open_excluded(window: HWND, at: POINT) {
+    if TRAY.with_borrow(|t| t.menu_open) {
+        return;
+    }
+    let settings = settings::in_force();
+    let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
+    match filled(|menu| fill_excluded(menu, &apps)) {
+        Ok(menu) => show_menu(window, menu, at, &apps),
+        Err(e) => log!("tray: no Excluded apps menu: {e}"),
+    }
+}
+
+/// Shows `menu` at `at` and destroys it; `apps` is the `Excluded apps` list it shows.
+fn show_menu(window: HWND, menu: HMENU, at: POINT, apps: &[(String, bool)]) {
     TRAY.with_borrow_mut(|t| t.menu_open = true);
     // SAFETY: plain calls on our own window and menu.
     let (chosen, failed) = unsafe {
         // So a click elsewhere closes it; the clicked icon's program may take the foreground.
         let _ = SetForegroundWindow(window);
+        apply_menu_theme();
         // As Microsoft's sample, not held to the work area: a point on the taskbar is outside it.
         let side = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
             TPM_RIGHTALIGN
@@ -536,7 +560,88 @@ fn open_menu(window: HWND, at: POINT) {
     if let Ok(id) = u16::try_from(chosen.0)
         && id != 0
     {
-        run(window, id, Some(&apps));
+        run(window, id, Some(apps));
+    }
+}
+
+/// Windows mode, which the taskbar follows: `SystemUsesLightTheme` 0; missing or unreadable is light.
+pub(crate) fn windows_is_dark() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: `value` holds `size` bytes; both outlive the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && value == 0
+}
+
+/// uxtheme's unnamed `SetPreferredAppMode` (export 135) and `FlushMenuThemes` (export 136).
+type MenuTheming = (
+    unsafe extern "system" fn(i32) -> i32,
+    unsafe extern "system" fn(),
+);
+
+/// Looked up once; when missing, logged once and menus stay light.
+fn menu_theming() -> Option<MenuTheming> {
+    static FOUND: OnceLock<Option<MenuTheming>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        find_menu_theming()
+            .inspect_err(|why| log!("tray: no dark menus: {why}"))
+            .ok()
+    })
+}
+
+fn find_menu_theming() -> Result<MenuTheming, String> {
+    type Found = unsafe extern "system" fn() -> isize;
+    // SAFETY: a system DLL from System32 only; never freed, so its exports stay valid.
+    let module = unsafe {
+        LoadLibraryExW(
+            w!("uxtheme.dll"),
+            HANDLE::default(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .map_err(|e| format!("uxtheme.dll: {e}"))?;
+    let export = |ordinal: usize| -> Result<Found, String> {
+        // SAFETY: an ordinal in place of a name, as GetProcAddress takes it.
+        let found = unsafe { GetProcAddress(module, PCSTR(std::ptr::without_provenance(ordinal))) };
+        found.ok_or_else(|| {
+            let why = windows::core::Error::from_win32();
+            format!("uxtheme.dll has no export {ordinal}: {why}")
+        })
+    };
+    let (set_mode, flush) = (export(135)?, export(136)?);
+    // SAFETY: Windows 10 1903 and later export these two by these numbers with these signatures.
+    Ok(unsafe {
+        (
+            std::mem::transmute::<Found, unsafe extern "system" fn(i32) -> i32>(set_mode),
+            std::mem::transmute::<Found, unsafe extern "system" fn()>(flush),
+        )
+    })
+}
+
+/// Dark or light menus as Windows mode is now; called right before each menu shows.
+fn apply_menu_theme() {
+    let Some((set_mode, flush)) = menu_theming() else {
+        return;
+    };
+    let mode = if windows_is_dark() {
+        FORCE_DARK
+    } else {
+        FORCE_LIGHT
+    };
+    // SAFETY: the two exports as found, with a mode they take.
+    unsafe {
+        set_mode(mode);
+        flush();
     }
 }
 
@@ -550,101 +655,120 @@ pub fn label() -> String {
     format!("wingspan v{}{test}", update::VERSION)
 }
 
-/// `Update to vX.Y.Z…` only for an `offered` version, greyed out while `updating`.
+/// PRD section 6's menu; `Update to vX.Y.Z…` only for an `offered` version, greyed while `updating`.
 fn build_menu(
     settings: &Settings,
     apps: &[(String, bool)],
     start_at_login: bool,
     (offered, updating): (Option<Version>, bool),
 ) -> windows::core::Result<HMENU> {
-    // SAFETY: plain calls; each menu made here is destroyed with `menu` (an unattached one alone).
-    unsafe {
-        let menu = CreatePopupMenu()?;
-        let filled = (|| {
-            let item = |menu: HMENU, id: u16, text: &str, ticked: bool| {
-                let tick = if ticked { MF_CHECKED } else { MF_STRING };
-                AppendMenuW(
-                    menu,
-                    MF_STRING | tick,
-                    usize::from(id),
-                    &HSTRING::from(text),
-                )
-            };
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(label()))?;
-            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-            item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
-
-            let animation = CreatePopupMenu()?;
-            AppendMenuW(menu, MF_POPUP, animation.0 as usize, w!("Animation")).inspect_err(
-                |_| {
-                    let _ = DestroyMenu(animation);
-                },
-            )?;
-            item(animation, CMD_ANIM_MAC, "Mac-style", false)?;
-            item(animation, CMD_ANIM_SLIDE, "Windows slide", false)?;
-            item(animation, CMD_ANIM_OFF, "Off", false)?;
-            let chosen = match settings.animation {
-                Animation::Mac => CMD_ANIM_MAC,
-                Animation::Slide => CMD_ANIM_SLIDE,
-                Animation::Off => CMD_ANIM_OFF,
-            };
+    filled(|menu| {
+        // SAFETY: a plain call; the text outlives it.
+        unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(label())) }?;
+        separator(menu)?;
+        item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
+        let animation = submenu(menu, w!("Animation"))?;
+        item(animation, CMD_ANIM_MAC, "Mac-style", false)?;
+        item(animation, CMD_ANIM_SLIDE, "Windows slide", false)?;
+        item(animation, CMD_ANIM_OFF, "Off", false)?;
+        let chosen = match settings.animation {
+            Animation::Mac => CMD_ANIM_MAC,
+            Animation::Slide => CMD_ANIM_SLIDE,
+            Animation::Off => CMD_ANIM_OFF,
+        };
+        // SAFETY: a plain call on a menu made here.
+        unsafe {
             CheckMenuRadioItem(
                 animation,
                 u32::from(CMD_ANIM_MAC),
                 u32::from(CMD_ANIM_OFF),
                 u32::from(chosen),
                 MF_BYCOMMAND.0,
-            )?;
-
-            let excluded = CreatePopupMenu()?;
-            AppendMenuW(menu, MF_POPUP, excluded.0 as usize, w!("Excluded apps")).inspect_err(
-                |_| {
-                    let _ = DestroyMenu(excluded);
-                },
-            )?;
-            if apps.is_empty() {
-                AppendMenuW(excluded, MF_STRING | MF_GRAYED, 0, w!("No apps seen yet"))?;
-            }
-            for (id, (exe, ticked)) in (CMD_EXCLUDE_FIRST..=u16::MAX).zip(apps) {
-                // `&` would underline the next letter.
-                item(excluded, id, &exe.replace('&', "&&"), *ticked)?;
-            }
-            AppendMenuW(excluded, MF_SEPARATOR, 0, PCWSTR::null())?;
-            item(excluded, CMD_EDIT_EXCLUDED, "Edit list…", false)?;
-
-            item(menu, CMD_START_AT_LOGIN, "Start at login", start_at_login)?;
-            item(
-                menu,
-                CMD_CHECK_UPDATES_AUTO,
-                "Check for updates automatically",
-                settings.check_for_updates,
-            )?;
-            item(menu, CMD_CHECK_NOW, "Check for updates now", false)?;
-            if let Some(version) = offered {
-                let grey = if updating { MF_GRAYED } else { MF_STRING };
-                AppendMenuW(
-                    menu,
-                    MF_STRING | grey,
-                    usize::from(CMD_UPDATE),
-                    &HSTRING::from(format!("Update to v{version}…")),
-                )?;
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-            item(menu, CMD_OPEN_LOG, "Open log", false)?;
-            item(menu, CMD_QUIT, "Quit", false)
-        })();
-        match filled {
-            Ok(()) => Ok(menu),
-            Err(e) => {
-                let _ = DestroyMenu(menu);
-                Err(e)
+            )
+        }?;
+        fill_excluded(submenu(menu, w!("Excluded apps"))?, apps)?;
+        separator(menu)?;
+        item(menu, CMD_START_AT_LOGIN, "Start at login", start_at_login)?;
+        let updates = submenu(menu, w!("Updates"))?;
+        item(
+            updates,
+            CMD_CHECK_UPDATES_AUTO,
+            "Check automatically",
+            settings.check_for_updates,
+        )?;
+        item(updates, CMD_CHECK_NOW, "Check now", false)?;
+        if let Some(version) = offered {
+            let grey = if updating { MF_GRAYED } else { MF_STRING };
+            let text = HSTRING::from(format!("Update to v{version}…"));
+            // SAFETY: plain calls; the text outlives them. The default item is drawn bold.
+            unsafe {
+                AppendMenuW(menu, MF_STRING | grey, usize::from(CMD_UPDATE), &text)?;
+                SetMenuDefaultItem(menu, u32::from(CMD_UPDATE), 0)?;
             }
         }
+        separator(menu)?;
+        item(menu, CMD_OPEN_LOG, "Open log", false)?;
+        item(menu, CMD_QUIT, "Quit wingspan", false)
+    })
+}
+
+/// The recent apps, ticked when excluded, then `Edit list…`.
+fn fill_excluded(menu: HMENU, apps: &[(String, bool)]) -> windows::core::Result<()> {
+    if apps.is_empty() {
+        // SAFETY: a plain call.
+        unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("No apps seen yet")) }?;
+    }
+    for (id, (exe, ticked)) in (CMD_EXCLUDE_FIRST..=u16::MAX).zip(apps) {
+        // `&` would underline the next letter.
+        item(menu, id, &exe.replace('&', "&&"), *ticked)?;
+    }
+    separator(menu)?;
+    item(menu, CMD_EDIT_EXCLUDED, "Edit list…", false)
+}
+
+/// A new popup menu as `fill` leaves it; destroyed with its submenus if that fails.
+fn filled(fill: impl FnOnce(HMENU) -> windows::core::Result<()>) -> windows::core::Result<HMENU> {
+    // SAFETY: a plain call.
+    let menu = unsafe { CreatePopupMenu() }?;
+    fill(menu).inspect_err(|_| {
+        // SAFETY: the menu made above, shown nowhere.
+        let _ = unsafe { DestroyMenu(menu) };
+    })?;
+    Ok(menu)
+}
+
+/// A new submenu under `text`; once attached it goes with `menu`, else it is destroyed here.
+fn submenu(menu: HMENU, text: PCWSTR) -> windows::core::Result<HMENU> {
+    // SAFETY: plain calls on menus made here; `text` is static.
+    unsafe {
+        let sub = CreatePopupMenu()?;
+        AppendMenuW(menu, MF_POPUP, sub.0 as usize, text).inspect_err(|_| {
+            let _ = DestroyMenu(sub);
+        })?;
+        Ok(sub)
     }
 }
 
+fn item(menu: HMENU, id: u16, text: &str, ticked: bool) -> windows::core::Result<()> {
+    let tick = if ticked { MF_CHECKED } else { MF_STRING };
+    // SAFETY: a plain call; the text outlives it.
+    unsafe {
+        AppendMenuW(
+            menu,
+            MF_STRING | tick,
+            usize::from(id),
+            &HSTRING::from(text),
+        )
+    }
+}
+
+fn separator(menu: HMENU) -> windows::core::Result<()> {
+    // SAFETY: a plain call.
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
+}
+
 /// `shown` is the `Excluded apps` list the menu showed (`None`: the list as it would show now).
-fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bool {
+pub(crate) fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bool {
     match id {
         CMD_ENABLED => settings::change(|s| {
             s.enabled = !s.enabled;

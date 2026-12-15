@@ -24,13 +24,16 @@ use windows::Win32::UI::HiDpi::{
     GetDpiAwarenessContextForProcess,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSE_EVENT_FLAGS, VK_ESCAPE, VK_RETURN, VK_UP};
-use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
+use windows::Win32::UI::Shell::{
+    NIN_SELECT, NINF_KEY, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetCursorPos,
-    GetMenuItemCount, GetMenuItemRect, GetMenuState, GetMenuStringW, GetSubMenu, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MF_BYPOSITION, MF_CHECKED, MF_GRAYED,
-    MF_HILITE, MN_GETHMENU, PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE,
-    SendMessageW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
+    GetMenuItemCount, GetMenuItemInfoW, GetMenuItemRect, GetMenuState, GetMenuStringW, GetSubMenu,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MENUITEMINFOW,
+    MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MFS_DEFAULT, MIIM_STATE, MN_GETHMENU,
+    PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE, SendMessageW, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::settings::{Animation, RELOAD_EVERY, Settings, parse};
@@ -140,7 +143,7 @@ pub fn middle(rect: &RECT) -> POINT {
 
 /// As Explorer does for a right click: hand wingspan the foreground (after an empty input), post.
 pub fn open_menu(app: &App) -> Result<HWND, String> {
-    open_menu_at(app).map(|(menu, _, _)| menu)
+    open_menu_at(app, WM_CONTEXTMENU).map(|(menu, _, _)| menu)
 }
 
 /// A toast left up (the VM never gives the input dismissing it) can hold the foreground, eat Esc.
@@ -179,8 +182,8 @@ fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
     (placed, first.filter(|_| first != placed))
 }
 
-/// [`open_menu`], plus the point the message gave and where the menu first showed if it moved.
-fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
+/// [`open_menu`] by the icon's `event`, plus the point it gave and where the menu first showed if it moved.
+fn open_menu_at(app: &App, event: u32) -> Result<(HWND, POINT, Option<RECT>), String> {
     let window = app.window()?;
     let focus = foreground_for_the_menu();
     let at = icon_rect(window)
@@ -196,7 +199,7 @@ fn open_menu_at(app: &App) -> Result<(HWND, POINT, Option<RECT>), String> {
     unsafe { AllowSetForegroundWindow(app.pid()) }
         .map_err(|e| format!("let wingspan take the foreground: {e}"))?;
     let point = ((at.y as u16 as usize) << 16) | at.x as u16 as usize;
-    let event = ((ICON_ID as isize) << 16) | WM_CONTEXTMENU as isize;
+    let event = ((ICON_ID as isize) << 16) | event as isize;
     // SAFETY: posting to wingspan's window; no pointers.
     unsafe { PostMessageW(window, WM_TRAY, WPARAM(point), LPARAM(event)) }
         .map_err(|e| format!("post the icon's message: {e}"))?;
@@ -282,24 +285,34 @@ pub struct Item {
     pub text: String,
     pub ticked: bool,
     pub grayed: bool,
+    /// The menu's default item, drawn bold (`MFS_DEFAULT`).
+    pub bold: bool,
     /// The items of its submenu.
     pub sub: Vec<Item>,
 }
 
 /// The items of `menu` (of any process).
 fn items(menu: HMENU) -> Vec<Item> {
-    // SAFETY: plain queries on a menu handle; a stale one just answers 0.
+    // SAFETY: plain queries on a menu handle; a stale one just answers 0; `info` outlives its call.
     unsafe {
         (0..GetMenuItemCount(menu).max(0) as u32)
             .map(|at| {
                 let mut text = [0u16; 256];
                 let len = GetMenuStringW(menu, at, Some(&mut text), MF_BYPOSITION);
                 let state = GetMenuState(menu, at, MF_BYPOSITION);
+                let mut info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_STATE,
+                    ..Default::default()
+                };
+                let bold = GetMenuItemInfoW(menu, at, true, &mut info).is_ok()
+                    && info.fState.contains(MFS_DEFAULT);
                 let sub = GetSubMenu(menu, at as i32);
                 Item {
                     text: String::from_utf16_lossy(&text[..len.max(0) as usize]),
                     ticked: state & MF_CHECKED.0 != 0,
                     grayed: state & MF_GRAYED.0 != 0,
+                    bold,
                     sub: if sub.is_invalid() {
                         Vec::new()
                     } else {
@@ -331,25 +344,34 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
                 "Enabled",
                 "Animation",
                 "Excluded apps",
+                "",
                 "Start at login",
-                "Check for updates automatically",
-                "Check for updates now",
+                "Updates",
                 "",
                 "Open log",
-                "Quit",
+                "Quit wingspan",
             ],
         "menu items {texts:?}"
     );
     ensure!(menu[0].grayed, "the version label can be picked");
-    let ticks: Vec<bool> = [2, 5, 6].iter().map(|&at| menu[at].ticked).collect();
-    let want = [
-        settings.enabled,
-        settings.start_at_login,
-        settings.check_for_updates,
-    ];
+    let ticks: Vec<bool> = [2, 6].iter().map(|&at| menu[at].ticked).collect();
+    let want = [settings.enabled, settings.start_at_login];
     ensure!(
         ticks == want,
-        "ticks of Enabled, Start at login, Check for updates: {ticks:?}, want {want:?}"
+        "ticks of Enabled, Start at login: {ticks:?}, want {want:?}"
+    );
+    let updates: Vec<(&str, bool)> = menu[7]
+        .sub
+        .iter()
+        .map(|i| (i.text.as_str(), i.ticked))
+        .collect();
+    let want = [
+        ("Check automatically", settings.check_for_updates),
+        ("Check now", false),
+    ];
+    ensure!(
+        updates == want,
+        "Updates submenu {updates:?}, want {want:?}"
     );
     let animation: Vec<(&str, bool)> = menu[3]
         .sub
@@ -459,7 +481,7 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
     );
     logs("tray: installed")?;
     let rect = wait_for(TIMEOUT, || icon_rect(window))?;
-    let (menu, at, moved_from) = open_menu_at(&app)?;
+    let (menu, at, moved_from) = open_menu_at(&app, WM_CONTEXTMENU)?;
     let menu_window = describe(menu);
     if let Some(first) = moved_from {
         note(format!(
@@ -476,6 +498,11 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
         count("tray: installed") == 1,
         "want one `tray: installed` line: {:?}",
         log_lines()
+    );
+    let no_dark = lines_starting("tray: no dark menus");
+    ensure!(
+        no_dark.is_empty(),
+        "menus cannot follow dark mode: {no_dark:?}"
     );
     let id = format!("hwnd={:#x}", window.0 as usize);
     let about: Vec<String> = log_lines()
@@ -500,6 +527,21 @@ pub fn tray_icon_is_registered(ctx: &Ctx) -> Result<(), String> {
         at.x,
         at.y
     ));
+    app.quit();
+    finish(&s)
+}
+
+/// Enter or Space on the icon (`NIN_KEYSELECT`) opens the whole menu, never anything else.
+pub fn keyboard_select_opens_menu(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let window = app.window()?;
+    logs("tray: installed")?;
+    wait_for(TIMEOUT, || icon_rect(window))?;
+    let (menu, _, _) = open_menu_at(&app, NIN_SELECT | NINF_KEY)?;
+    let shown = shown_menu(menu).and_then(|(_, items)| menu_shows(&items, &defaults()));
+    close_menu(&app)?;
+    shown?;
     app.quit();
     finish(&s)
 }
@@ -897,8 +939,8 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     );
     let (handle, shown) = shown_menu(menu)?;
     ensure!(
-        shown.last().is_some_and(|i| i.text == "Quit"),
-        "the menu does not end with Quit: {shown:?}"
+        shown.last().is_some_and(|i| i.text == "Quit wingspan"),
+        "the menu does not end with Quit wingspan: {shown:?}"
     );
     let quit = (shown.len() - 1) as u32;
     chord(&[VK_UP]);
@@ -1210,10 +1252,10 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
         Show::Menu => {
             let menu = open_menu(&app)?;
             if let Some(name) = submenu {
-                let text = if name == "animation" {
-                    "Animation"
-                } else {
-                    "Excluded apps"
+                let text = match name {
+                    "animation" => "Animation",
+                    "updates" => "Updates",
+                    _ => "Excluded apps",
                 };
                 let (handle, shown) = shown_menu(menu)?;
                 let at = shown
