@@ -1366,7 +1366,10 @@ const ICON_SETTINGS: &str = r"Control Panel\NotifyIconSettings";
 
 /// The `NotifyIconSettings` subkey Explorer keeps for the icon of `exe`.
 fn icon_settings(exe: &Path) -> Option<String> {
-    let want = exe.to_string_lossy();
+    let want = std::path::absolute(exe)
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
     let mut key = HKEY::default();
     // SAFETY: plain calls; the key opened here is closed below; buffers outlive their calls.
     unsafe {
@@ -1409,8 +1412,11 @@ fn icon_settings(exe: &Path) -> Option<String> {
                 Some(path.as_mut_ptr().cast()),
                 Some(&mut size),
             );
-            let path = String::from_utf16_lossy(&path[..(size as usize / 2).saturating_sub(1)]);
-            if read.is_ok() && path.eq_ignore_ascii_case(&want) {
+            if read.is_err() {
+                continue;
+            }
+            let len = (size as usize / 2).saturating_sub(1).min(path.len());
+            if String::from_utf16_lossy(&path[..len]).eq_ignore_ascii_case(&want) {
                 found = Some(name);
                 break;
             }
@@ -1480,8 +1486,7 @@ pub fn flyout_real_double_click(ctx: &Ctx) -> Result<(), String> {
     })?;
     let _back = PromotedBack(settings.clone(), promoted(&settings));
     set_promoted(&settings, Some(1))?;
-    // Explorer moves it out of the hidden icons once the pointer comes by (measured, VM); it says
-    // the same place before and after: next to the hidden icons' button, where that button was.
+    // Explorer moves the icon onto the taskbar once the pointer passes over the tray.
     move_to(middle(&before));
     thread::sleep(Duration::from_secs(2));
     let icon = icon_rect(window)?;
@@ -2108,12 +2113,23 @@ fn theme_switch(app: &App, hold: Duration) -> Result<(), String> {
     Ok(())
 }
 
-/// Puts High Contrast's flags (its hotkey's too) back as they were.
-struct ContrastBack(HIGHCONTRASTW_FLAGS);
+/// Leaves High Contrast with the flags it had (its hotkey's too), then puts the theme names back.
+struct ContrastBack {
+    flags: HIGHCONTRASTW_FLAGS,
+    names: Vec<(&'static str, Vec<u16>)>,
+    /// High Contrast was turned on: leave it, and wait for Windows to write its names first.
+    on: bool,
+}
 
 impl Drop for ContrastBack {
     fn drop(&mut self) {
-        let _ = high_contrast(SPI_SETHIGHCONTRAST, self.0, None);
+        if self.on {
+            let _ = high_contrast(SPI_SETHIGHCONTRAST, self.flags, None);
+            thread::sleep(Duration::from_secs(8));
+        }
+        for (value, name) in &self.names {
+            set_contrast_name(value, name);
+        }
     }
 }
 
@@ -2191,38 +2207,23 @@ fn set_contrast_name(value: &str, name: &[u16]) {
     };
 }
 
-/// Puts the contrast theme's names back as they were.
-struct NamesBack(Vec<(&'static str, Vec<u16>)>);
-
-impl NamesBack {
-    fn save() -> NamesBack {
-        NamesBack(
-            CONTRAST_NAMES
-                .iter()
-                .filter_map(|&value| Some((value, contrast_name(value)?)))
-                .collect(),
-        )
-    }
-}
-
-impl Drop for NamesBack {
-    fn drop(&mut self) {
-        for (value, name) in &self.0 {
-            set_contrast_name(value, name);
-        }
-    }
-}
-
 /// With Windows dark, in a light contrast theme: the menu takes the contrast colours, not dark mode's.
 fn high_contrast_click(app: &App, hold: Duration) -> Result<(), String> {
     let _theme = ThemeBack(windows_light());
     set_windows_light(Some(0))?;
-    let names = NamesBack::save();
+    let before = high_contrast(SPI_GETHIGHCONTRAST, HIGHCONTRASTW_FLAGS(0), None)?;
+    let mut back = ContrastBack {
+        flags: HIGHCONTRASTW_FLAGS(before.0 & !HCF_HIGHCONTRASTON.0),
+        names: CONTRAST_NAMES
+            .iter()
+            .filter_map(|&value| Some((value, contrast_name(value)?)))
+            .collect(),
+        on: false,
+    };
     // The light contrast theme, so a dark menu would show.
     let white: Vec<u16> = "High Contrast White".encode_utf16().chain([0]).collect();
     set_contrast_name(CONTRAST_NAMES[0], &white);
-    let before = high_contrast(SPI_GETHIGHCONTRAST, HIGHCONTRASTW_FLAGS(0), None)?;
-    let back = ContrastBack(HIGHCONTRASTW_FLAGS(before.0 & !HCF_HIGHCONTRASTON.0));
+    back.on = true;
     high_contrast(
         SPI_SETHIGHCONTRAST,
         HIGHCONTRASTW_FLAGS(before.0 | HCF_HIGHCONTRASTON.0),
@@ -2248,14 +2249,12 @@ fn high_contrast_click(app: &App, hold: Duration) -> Result<(), String> {
     thread::sleep(hold);
     close_menu(app)?;
     drop(back);
-    // Windows writes the names again while it leaves High Contrast: put them back after it.
-    thread::sleep(Duration::from_secs(8));
-    drop(names);
     menu?;
     ensure!(flyout.is_empty(), "a flyout shows with High Contrast on");
-    // Dark mode's menu background (Task 4's dark menu); the contrast theme's is its own.
+    let colour = colour.ok_or("the menu's background could not be read")?;
+    // #2B2B2B: the menu as `SetPreferredAppMode` forces it dark (see `theme_switch`).
     ensure!(
-        colour != Some(0x2B2B2B),
+        colour != 0x2B2B2B,
         "the menu is in dark mode's colours with High Contrast on"
     );
     Ok(())

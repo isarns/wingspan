@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn palettes_match_spec() {
+    fn palettes_have_the_chosen_colours() {
         assert_eq!(
             (palette(false).panel, palette(false).accent),
             (0xF9F9F9, 0x0F6CBD)
