@@ -112,24 +112,41 @@ Notes:
 
 ## 6. Tray, settings, exclusions, start at login
 
-**Settings live in the tray menu. There is no separate settings window.**
+**Settings live in the tray: a flyout on left click, and the same settings in a menu on right click or from the keyboard.**
 
-| Tray item | What it does |
+The menu, on right click or when the icon is picked with the keyboard:
+
+| Menu item | What it does |
 |---|---|
 | wingspan vX.Y.Z | Label only |
 | Enabled | Tick to run, untick to pause |
 | Animation ▸ | Mac-style / Windows slide / Off |
 | Excluded apps ▸ | Apps wingspan has seen recently, tick to exclude. Plus "Edit list…" |
 | Start at login | Tick or untick |
-| Check for updates automatically | Tick or untick |
-| Check for updates now | |
-| Update to vX.Y.Z… | Shown only when a newer version exists |
+| Updates ▸ | Check automatically (tick or untick) / Check now |
+| Update to vX.Y.Z… | Shown only when a newer version exists. Bold; greyed while it installs |
 | Open log | |
-| Quit | Rule 8 |
+| Quit wingspan | Rule 8 |
 
-- **Storage:** one small, human-readable file under `%APPDATA%\wingspan\`. Changes from the menu apply at once. Hand edits are picked up without a restart.
+The flyout, on left click, runs the same commands:
+
+| Flyout part | What it does |
+|---|---|
+| Header | Logo, name, version. An "Update to X.Y.Z" button only when a newer version exists, greyed while it installs |
+| On | Switch: the menu's Enabled |
+| Animation | Mac-style / Slide / Off, side by side |
+| Excluded apps | Shows how many apps are excluded; opens the menu's Excluded apps list |
+| Start at login, Check for updates | Switches. Start at login shows a pending switch while its change runs |
+| Check now · Open log · Quit | As in the menu |
+
+- Switches and the animation choice apply at once and the flyout stays open. The buttons close it, and so do `Esc` and a click elsewhere. Keyboard: `Tab` and `Shift+Tab` move, `Space` or `Enter` acts, `←` and `→` pick the animation.
+- While desktops are unavailable, a line under the header says so.
+- The flyout and the menu follow Windows mode (the taskbar's light or dark). The dark menu needs an undocumented uxtheme call; without it the menu stays light.
+- With High Contrast on, or if the flyout cannot be made, a left click opens the menu.
+- **Tray icon:** the logo, in four pictures. The first that applies wins: **problem** (an amber badge) while wingspan sits idle (section 4, hidden API unreachable), **paused** (greys) while Enabled is unticked, **update** (a green dot) while a newer version is offered, else **working** (the logo).
+- **Storage:** one small, human-readable file under `%APPDATA%\wingspan\`. Changes from the tray apply at once. Hand edits are picked up without a restart.
 - **Exclusions** match the program's file name (for example `game.exe`), ignoring case. An excluded app's windows are never given their own desktop.
-- **Start at login:** asked once, on first run, with a plain yes/no. After that it is the tray tick. When it is on, wingspan runs from a stable per-user folder (it copies itself there first) and is registered under the current user's `Run` registry key. No administrator rights.
+- **Start at login:** asked once, on first run, with a plain yes/no. After that it is set from the tray. When it is on, wingspan runs from a stable per-user folder (it copies itself there first) and is registered under the current user's `Run` registry key. No administrator rights.
 - **One copy only:** named mutex; a second launch exits quietly.
 - **Log:** `%TEMP%\wingspan.log`, cleared on each start.
 

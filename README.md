@@ -12,7 +12,7 @@ Maximize a window on Windows 11 and it gets its own virtual desktop, right next 
 - A window you maximize by hand (the button, a double-click on the title bar, `Win+↑`, or a drag to the top of the screen) moves to a new desktop of its own, and you go with it.
 - Restore it and it goes back to the desktop it came from. Close it, or hide it to the tray, and you go back there if you were on its desktop. Its desktop is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
-- Settings live in the tray menu and in one small text file. Menu changes apply at once; hand edits within a few seconds.
+- Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
 ## Install
@@ -54,26 +54,47 @@ What does not give a window its own desktop:
 - Windows of programs running as administrator. wingspan skips them on purpose.
 - Apps on the exclusion list, and every window while wingspan is paused. Windows that already have their own desktop still go back when restored.
 
-**Quit** in the tray menu sends every window back to its desktop (still maximized) and removes wingspan's desktops. If wingspan crashes or is killed, or Windows shuts down, nothing is cleaned up then: the next start removes the desktops left over, and Windows moves their windows to the desktop next to them. wingspan carries on when Explorer restarts.
+**Quit** in the tray sends every window back to its desktop (still maximized) and removes wingspan's desktops. If wingspan crashes or is killed, or Windows shuts down, nothing is cleaned up then: the next start removes the desktops left over, and Windows moves their windows to the desktop next to them. wingspan carries on when Explorer restarts.
 
-## The tray menu
+## The tray
 
-Click the wingspan icon, with either button, to open the menu.
+Click the wingspan icon for its settings panel. Right-click it, or pick it with the keyboard, for a menu with the same settings.
 
-<img src="docs/media/tray-menu.png" width="450" alt="The wingspan tray menu with its Animation submenu open: Mac-style, Windows slide, and Off, which is chosen.">
+<img src="docs/media/tray-flyout.png" width="484" alt="The wingspan settings panel above a dark taskbar: version 0.1.0-rc.5, On, Animation set to Off, Excluded apps with 1 app, Start at login off, Check for updates on, then Check now, Open log and Quit.">
+
+- **On** is the menu's **Enabled**. **Animation** picks **Mac-style**, **Slide** or **Off**. **Excluded apps** shows how many apps are excluded; click it for the list.
+- Switches and **Animation** apply at once and the panel stays open. **Check now**, **Open log** and **Quit** do what the menu items do, and close it.
+- When a newer version is out, an **Update to X.Y.Z** button shows next to the version.
+- `Esc` or a click elsewhere closes it. `Tab` moves between its parts, `Space` or `Enter` acts, and `←` and `→` change the animation when it has the focus.
+- With High Contrast on, a click opens the menu instead.
+
+<img src="docs/media/tray-menu.png" width="448" alt="The wingspan tray menu over a dark taskbar, with its Updates submenu open: Check automatically, which is ticked, and Check now.">
 
 | Item | What it does |
 |---|---|
 | `wingspan vX.Y.Z` | The version. A label only. |
-| **Enabled** | Ticked: wingspan works. Unticked: paused (the icon's tooltip says `wingspan (paused)`). |
+| **Enabled** | Ticked: wingspan works. Unticked: paused (the icon turns grey and its tooltip says `wingspan (paused)`). |
 | **Animation** ▸ **Mac-style** / **Windows slide** / **Off** | How you go to and from a window's desktop. See [Animation](#animation). |
 | **Excluded apps** ▸ | The apps you used most recently (up to ten) and every excluded app. Tick one to exclude it. **Edit list…** opens the settings file. |
 | **Start at login** | Start wingspan when you sign in. |
-| **Check for updates automatically** | See [Updates and privacy](#updates-and-privacy). |
-| **Check for updates now** | Checks at once and says what it found. |
+| **Updates** ▸ **Check automatically** | See [Updates and privacy](#updates-and-privacy). |
+| **Updates** ▸ **Check now** | Checks at once and says what it found. |
 | **Update to vX.Y.Z…** | Shown only when a newer version is out. Downloads, checks and installs it. |
 | **Open log** | Opens the log in your editor. |
-| **Quit** | Sends every window back, removes wingspan's desktops, and exits. |
+| **Quit wingspan** | Sends every window back, removes wingspan's desktops, and exits. |
+
+The panel and the menu are dark when the taskbar is (Windows mode, under Settings → Personalization → Colors).
+
+The icon shows how wingspan is doing:
+
+| Icon | Means |
+|---|---|
+| <img src="assets/icon.svg" width="20" height="20" alt="The logo"> | wingspan works. |
+| <img src="assets/icon-paused.svg" width="20" height="20" alt="The logo in grey"> | Paused. |
+| <img src="assets/icon-update.svg" width="20" height="20" alt="The logo with a green dot"> | A newer version is out. |
+| <img src="assets/icon-problem.svg" width="20" height="20" alt="The logo with an amber badge"> | Virtual desktops unavailable (see [Troubleshooting](#troubleshooting)). |
+
+If more than one applies, the amber badge shows first, then grey, then the green dot.
 
 ### Animation
 
@@ -121,14 +142,14 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 
 ## Updates and privacy
 
-- **When:** 30 seconds after wingspan starts and then once a day while it runs, if **Check for updates automatically** is ticked (`check_for_updates = true`, the default). And whenever you pick **Check for updates now**, whatever that setting says.
+- **When:** 30 seconds after wingspan starts and then once a day while it runs, if **Check for updates** is on in the panel (**Updates** ▸ **Check automatically** in the menu, `check_for_updates = true`, the default). And whenever you pick **Check now**, whatever that setting says.
 - **What it contacts:** `https://github.com/isarns/wingspan/releases/latest` only. GitHub answers with a redirect that names the latest release; wingspan reads it and does not follow it. Pre-releases are never offered.
 - **What it sends:** an ordinary HTTPS request with the user agent `wingspan/<version>`. No cookies, and nothing about you or your PC. GitHub sees the request as it sees any web request. Windows' proxy settings apply.
 - **When a newer version is out:** one notification, `wingspan vX.Y.Z is available`, and the menu item **Update to vX.Y.Z…**. Nothing is downloaded yet.
 - **When you click it:** wingspan downloads that release's `wingspan.exe.minisig` and `wingspan.exe` into memory, from GitHub (which hands downloads on to `*.githubusercontent.com`; no other host is followed). It checks that the [minisign](https://jedisct1.github.io/minisign/) signature was made with the project's key, which is built into wingspan from [`keys/release.pub`](keys/release.pub), and that the signed comment names exactly that version and file. A download that fails any check is refused: nothing is installed, and a notification says why.
 - **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, sends every window back as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, or is not ready within a minute, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`), and it does not update itself while it runs as administrator.
-- **Turn it off:** untick **Check for updates automatically**, or set `check_for_updates = false`.
-- If GitHub shows no release (none published yet, or the repository is not public), **Check for updates now** says `No wingspan releases found.`
+- **Turn it off:** turn off **Check for updates** in the panel, untick **Updates** ▸ **Check automatically** in the menu, or set `check_for_updates = false`.
+- If GitHub shows no release (none published yet, or the repository is not public), **Check now** says `No wingspan releases found.`
 
 If the project's signing key were ever lost, new releases would be signed with a new key, and the versions you have would refuse them (`It is not signed with wingspan's key.`). Updates would stop, and you would download the new version by hand. If the key ever leaked, the versions you have would still trust it, so install the new version by hand as soon as it is announced.
 
@@ -149,12 +170,13 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - Restarting wingspan after a crash sends the windows that had their own desktop to a neighbouring desktop. They stay maximized.
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.
 - With **Windows slide**, if Windows handles wingspan's keys more than a second late, wingspan has already switched instantly, and the late keys move you one desktop further.
+- The tray menu turns dark through an undocumented part of Windows. If a Windows update removes it, the menu stays light.
 
 ## Troubleshooting
 
 - **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did.
-- **The tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach Windows' virtual desktops when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
-- **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check for updates now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan usually undoes it and the window stays where it is, still maximized.
+- **The icon has an amber badge, and its tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach Windows' virtual desktops when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
+- **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan usually undoes it and the window stays where it is, still maximized.
 - **Desktops left over after a crash:** start wingspan again; it removes them.
 - **A window does not get its own desktop:** see [what does not give a window its own desktop](#how-it-behaves). The log names a window that maximized itself while opening (`opened maximized`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). The other cases leave no line.
 
