@@ -137,10 +137,63 @@ const PROBLEM: f32 = 32.0;
 const PICKER: f32 = 72.0;
 const SEGMENT_TOP: f32 = 36.0;
 const SEGMENT_H: f32 = 26.0;
+/// The header's text column, right of the 28 px logo.
+const TEXT_X: f32 = 54.0;
+/// Room for **wingspan** in 14 px semibold.
+const NAME_W: f32 = 68.0;
+/// The Update button never covers the name.
+const UPDATE_MIN_X: f32 = TEXT_X + NAME_W + 4.0;
+const UPDATE_RIGHT: f32 = WIDTH - 16.0;
 
 /// The Update button's text.
 pub fn update_label(version: &str) -> String {
     format!("Update to {version}")
+}
+
+/// The Excluded apps row's caption.
+pub fn apps_caption(count: usize) -> String {
+    if count == 1 {
+        "1 app".to_owned()
+    } else {
+        format!("{count} apps")
+    }
+}
+
+/// Where the header draws its logo and its two lines of text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Header {
+    pub logo: Area,
+    pub name: Area,
+    /// Ends before the Update button; longer text is cut.
+    pub version: Area,
+}
+
+pub fn header(panel: &Panel) -> Header {
+    let (_, spots) = layout(panel);
+    let right = spots
+        .iter()
+        .find(|s| s.target == Target::Update)
+        .map_or(UPDATE_RIGHT, |s| s.area.x - 8.0);
+    Header {
+        logo: Area {
+            x: 16.0,
+            y: 15.0,
+            w: 28.0,
+            h: 28.0,
+        },
+        name: Area {
+            x: TEXT_X,
+            y: 12.0,
+            w: NAME_W,
+            h: 19.0,
+        },
+        version: Area {
+            x: TEXT_X,
+            y: 31.0,
+            w: (right - TEXT_X).max(0.0),
+            h: 15.0,
+        },
+    }
 }
 
 fn row(y: f32, h: f32) -> Area {
@@ -166,8 +219,10 @@ pub fn layout(panel: &Panel) -> (Area, Vec<Spot>) {
     let mut add = |target, area| spots.push(Spot { target, area });
     if let Some((version, _)) = &panel.offer {
         // Text width estimated at 5.5 px a character of 11 px Segoe UI, plus padding.
-        let w = (20.0 + 5.5 * update_label(version).chars().count() as f32).ceil();
-        let x = WIDTH - 16.0 - w;
+        let w = (20.0 + 5.5 * update_label(version).chars().count() as f32)
+            .ceil()
+            .min(UPDATE_RIGHT - UPDATE_MIN_X);
+        let x = UPDATE_RIGHT - w;
         add(
             Target::Update,
             Area {
@@ -262,6 +317,16 @@ pub fn stops(panel: &Panel) -> Vec<Target> {
             Target::Quit,
         ])
         .collect()
+}
+
+/// Where `focus` is among `stops` now; the picker is the picker whatever it shows, a gone stop the first.
+pub fn focus_index(stops: &[Target], focus: Target) -> usize {
+    stops
+        .iter()
+        .position(|&stop| {
+            stop == focus || matches!((stop, focus), (Target::Animation(_), Target::Animation(_)))
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,6 +719,76 @@ mod tests {
                 assert_eq!(foot, inside(footer, s.area), "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn hit_misses_the_gap_between_rows() {
+        let p = panel();
+        let (_, s) = layout(&p);
+        let on = s[0].area;
+        let card = picker(&p);
+        let gap_y = (on.y + on.h + card.y) / 2.0;
+        assert!(on.y + on.h < gap_y && gap_y < card.y);
+        assert_eq!(hit(&s, on.x + on.w / 2.0, gap_y), None);
+        // Inside the card, above the segments: its label, which does nothing.
+        assert_eq!(hit(&s, card.x + 20.0, card.y + 10.0), None);
+    }
+
+    #[test]
+    fn a_long_offer_keeps_the_update_button_on_the_panel_and_off_the_name() {
+        let (whole, s) = layout(&Panel {
+            offer: Some(("1.0.0-a-very-long-prerelease-name.123456789".into(), false)),
+            ..panel()
+        });
+        let update = s[0];
+        assert_eq!(update.target, Update);
+        let h = header(&Panel {
+            offer: Some(("1.0.0-a-very-long-prerelease-name.123456789".into(), false)),
+            ..panel()
+        });
+        assert!(update.area.x >= h.name.x + h.name.w, "{update:?} {h:?}");
+        assert!(update.area.w > 0.0 && update.area.x + update.area.w <= whole.w - 16.0);
+    }
+
+    #[test]
+    fn header_cuts_the_version_before_the_update_button() {
+        let plain = header(&panel());
+        let offered = Panel {
+            offer: Some(("0.1.1".into(), false)),
+            ..panel()
+        };
+        let (_, s) = layout(&offered);
+        let cut = header(&offered);
+        assert_eq!(plain.logo, cut.logo);
+        assert!(plain.version.w > cut.version.w);
+        assert!(cut.version.x + cut.version.w <= s[0].area.x);
+        assert!(cut.name.x >= plain.logo.x + plain.logo.w);
+        assert!(plain.version.y >= plain.name.y + plain.name.h);
+        assert!(plain.version.y + plain.version.h <= HEADER);
+    }
+
+    #[test]
+    fn focus_is_found_again_by_target() {
+        let offered = Panel {
+            offer: Some(("0.1.1".into(), false)),
+            ..panel()
+        };
+        let with = stops(&offered);
+        let without = stops(&panel());
+        assert_eq!(focus_index(&with, Excluded), 3);
+        assert_eq!(focus_index(&without, Excluded), 2);
+        // The picker moved on: still the picker.
+        assert_eq!(focus_index(&without, Animation(Mac)), 1);
+        // The Update button went: the first stop.
+        assert_eq!(focus_index(&without, Update), 0);
+        assert_eq!(focus_index(&[], Quit), 0);
+    }
+
+    #[test]
+    fn apps_caption_counts() {
+        assert_eq!(apps_caption(0), "0 apps");
+        assert_eq!(apps_caption(1), "1 app");
+        assert_eq!(apps_caption(12), "12 apps");
     }
 
     #[test]

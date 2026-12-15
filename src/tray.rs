@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    HANDLE, HINSTANCE, HWND, LPARAM, POINT, SetLastError, WIN32_ERROR, WPARAM,
+    HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -15,20 +15,22 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuRadioItem, CreatePopupMenu, DestroyIcon,
     DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, KillTimer,
     LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SW_SHOWNORMAL,
-    SetForegroundWindow, SetMenuDefaultItem, SetTimer, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SPI_GETHIGHCONTRAST,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetMenuDefaultItem,
+    SetTimer, SystemParametersInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_TIMER,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
@@ -37,7 +39,7 @@ pub use crate::look::TrayState;
 use crate::look::{self, Picture};
 use crate::settings::{self, Animation, Settings};
 use crate::update::{self, Version};
-use crate::{autostart, log, watch};
+use crate::{autostart, flyout, log, watch};
 
 /// Icon callback: low word of `lParam` is the event (`NOTIFYICON_VERSION_4`), `wParam` the point.
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -181,6 +183,7 @@ fn on_retry_timer() {
 
 /// For the end: wingspan quits, or the session ends.
 pub fn remove() {
+    flyout::close();
     stop_retry();
     let (window, installed, picture) =
         TRAY.with_borrow_mut(|t| (t.window, std::mem::take(&mut t.installed), t.picture.take()));
@@ -258,6 +261,11 @@ pub fn refresh_picture() {
     if loaded.exact {
         log!("tray: icon {}", want.word());
     }
+}
+
+/// Desktops unavailable: the flyout says so under its header.
+pub(crate) fn problem() -> bool {
+    TRAY.with_borrow(|t| t.state == Some(TrayState::Unavailable))
 }
 
 /// For the state (none set yet: `Running`) and whether an update is offered.
@@ -473,36 +481,78 @@ fn copy_text(field: &mut [u16], text: &str) {
     }
 }
 
-/// A left or right click (or Enter on it) opens the menu where it happened.
+/// A left click opens the flyout (the menu if it cannot); a right click or the keyboard the menu.
 fn clicked(window: HWND, wparam: WPARAM, lparam: LPARAM) {
     let event = (lparam.0 & 0xFFFF) as u32;
     let version_4 = TRAY.with_borrow(|t| t.version_4);
-    let at = if version_4 {
-        if !matches!(event, WM_CONTEXTMENU | NIN_SELECT) && event != (NIN_SELECT | NINF_KEY) {
-            return;
-        }
+    let (at, left) = if version_4 {
+        let left = match event {
+            NIN_SELECT => true,
+            WM_CONTEXTMENU => false,
+            _ if event == NIN_SELECT | NINF_KEY => false,
+            _ => return,
+        };
         // The screen point, x in the low word, y in the high one.
-        POINT {
+        let at = POINT {
             x: (wparam.0 & 0xFFFF) as u16 as i16 as i32,
             y: ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
-        }
+        };
+        (at, left)
     } else {
-        if !matches!(event, WM_LBUTTONUP | WM_RBUTTONUP) {
-            return;
-        }
+        let left = match event {
+            WM_LBUTTONUP => true,
+            WM_RBUTTONUP => false,
+            _ => return,
+        };
         let mut cursor = POINT::default();
         // SAFETY: `cursor` outlives the call.
         let _ = unsafe { GetCursorPos(&mut cursor) };
-        cursor
+        (cursor, left)
     };
+    if left
+        && look::left_click_opens_flyout(high_contrast())
+        && flyout::toggle(window, icon_rect(window), at).is_ok()
+    {
+        return;
+    }
     open_menu(window, at);
 }
 
-/// Runs the picked command, if any; one menu at a time.
+/// Where Explorer shows the icon, if it says.
+fn icon_rect(window: HWND) -> Option<RECT> {
+    let icon = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: window,
+        uID: ICON_ID,
+        ..Default::default()
+    };
+    // SAFETY: `icon` outlives the call.
+    unsafe { Shell_NotifyIconGetRect(&icon) }.ok()
+}
+
+fn high_contrast() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `contrast` holds `cbSize` bytes and outlives the call.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some((&raw mut contrast).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_ok() && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0
+}
+
+/// Runs the picked command, if any; one menu at a time, and it closes the flyout.
 fn open_menu(window: HWND, at: POINT) {
     if TRAY.with_borrow(|t| t.menu_open) {
         return;
     }
+    flyout::close();
     let settings = settings::in_force();
     let apps = settings::excluded_menu(&watch::recent_apps(), &settings.exclude);
     let offer = (update::offered(), update::updating());
@@ -513,7 +563,6 @@ fn open_menu(window: HWND, at: POINT) {
 }
 
 /// The `Excluded apps` submenu alone, as a popup at `at`; its pick runs through [`run`].
-#[expect(dead_code, reason = "the flyout opens it")]
 pub(crate) fn open_excluded(window: HWND, at: POINT) {
     if TRAY.with_borrow(|t| t.menu_open) {
         return;
