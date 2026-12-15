@@ -50,6 +50,10 @@ tasks:
       - Cargo.lock
       - rust-toolchain.toml
       - .cargo/config.toml
+      - build.rs
+      - assets/wingspan.rc
+      - assets/*.ico
+      - assets/wingspan.manifest
     generates:
       - target/{{.TARGET}}/release/wingspan.exe
     cmd: cargo build --release --target {{.TARGET}} --locked
@@ -70,7 +74,10 @@ tasks:
     sources:
       - assets/icon*.svg
     generates:
-      - assets/wingspan*.ico
+      - assets/wingspan.ico
+      - assets/wingspan-paused.ico
+      - assets/wingspan-problem.ico
+      - assets/wingspan-update.ico
     cmds:
       - rm -rf .task/icon && mkdir -p .task/icon
       # OWN_SIZES from icon<state>-<size>.svg, the other sizes from icon<state>.svg; never scaled down.
