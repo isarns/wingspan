@@ -17,6 +17,11 @@ impl OneAtATime {
     pub fn take(&'static self) -> Option<Turn> {
         (!self.0.swap(true, Ordering::AcqRel)).then_some(Turn(&self.0))
     }
+
+    /// A change has the turn now.
+    pub fn taken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl Default for OneAtATime {
@@ -92,6 +97,11 @@ mod windows_glue {
         if file_differs(want) {
             in_background(want, Request::File);
         }
+    }
+
+    /// True while a change of start at login runs in the background.
+    pub fn changing() -> bool {
+        CHANGE.taken()
     }
 
     /// Flips start at login in the background; the settings file then follows.
@@ -171,10 +181,13 @@ mod tests {
     #[test]
     fn one_change_at_a_time() {
         static CHANGE: OneAtATime = OneAtATime::new();
+        assert!(!CHANGE.taken(), "nothing taken yet");
         let turn = CHANGE.take();
         assert!(turn.is_some(), "no change runs yet");
+        assert!(CHANGE.taken(), "a change runs");
         assert!(CHANGE.take().is_none(), "one runs");
         drop(turn);
+        assert!(!CHANGE.taken(), "its turn ended");
         let next = CHANGE.take();
         assert!(next.is_some(), "the one before is done");
     }

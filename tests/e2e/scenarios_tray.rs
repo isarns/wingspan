@@ -12,18 +12,26 @@ use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    ReleaseDC,
 };
 use windows::Win32::System::LibraryLoader::{
     FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
     LoadResource, LockResource, SizeofResource,
 };
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
+};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW, HIGHCONTRASTW_FLAGS};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     GetDpiAwarenessContextForProcess,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSE_EVENT_FLAGS, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOUSE_EVENT_FLAGS, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::Shell::{
     NIN_SELECT, NINF_KEY, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
 };
@@ -32,10 +40,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuItemCount, GetMenuItemInfoW, GetMenuItemRect, GetMenuState, GetMenuStringW, GetSubMenu,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MENUITEMINFOW,
     MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MFS_DEFAULT, MIIM_STATE, MN_GETHMENU,
-    PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SW_SHOWNOACTIVATE, SendMessageW, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
+    PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST,
+    SPIF_SENDCHANGE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_ACTION, SendMessageW,
+    SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
+use wingspan::look::{Login, Panel, Target, layout};
 use wingspan::settings::{Animation, RELOAD_EVERY, Settings, parse};
 use wingspan::tray::{
     CMD_ANIM_MAC, CMD_ANIM_OFF, CMD_ANIM_SLIDE, CMD_CHECK_UPDATES_AUTO, CMD_EDIT_EXCLUDED,
@@ -45,6 +55,7 @@ use wingspan::tray::{
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_autostart::RunValueCleanup;
 use crate::scenarios_core::*;
 use crate::scenarios_life::*;
 use crate::scenarios_rules::*;
@@ -56,6 +67,9 @@ const OTHER_EXE: &str = "Other App.exe";
 
 /// The packaged Notepad starts slowly under emulation.
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Windows may scan the new installed copy first (13 s once, in the VM).
+const LOGIN_CHANGE: Duration = Duration::from_secs(30);
 
 /// How long the icon may take to come back once Explorer has settled after a restart.
 const ICON_BACK: Duration = Duration::from_secs(30);
@@ -182,8 +196,8 @@ fn menu_settles(menu: HWND) -> (Option<RECT>, Option<RECT>) {
     (placed, first.filter(|_| first != placed))
 }
 
-/// [`open_menu`] by the icon's `event`, plus the point it gave and where the menu first showed if it moved.
-fn open_menu_at(app: &App, event: u32) -> Result<(HWND, POINT, Option<RECT>), String> {
+/// Hands wingspan the foreground as Explorer does for a click; returns the icon's middle (or the cursor).
+fn ready_for_click(app: &App) -> Result<(POINT, Option<TestWindow>), String> {
     let window = app.window()?;
     let focus = foreground_for_the_menu();
     let at = icon_rect(window)
@@ -198,11 +212,23 @@ fn open_menu_at(app: &App, event: u32) -> Result<(HWND, POINT, Option<RECT>), St
     // SAFETY: plain call.
     unsafe { AllowSetForegroundWindow(app.pid()) }
         .map_err(|e| format!("let wingspan take the foreground: {e}"))?;
+    Ok((at, focus))
+}
+
+/// The icon's message with `event` at `at`, as Explorer posts it.
+fn post_icon(app: &App, at: POINT, event: u32) -> Result<(), String> {
+    let window = app.window()?;
     let point = ((at.y as u16 as usize) << 16) | at.x as u16 as usize;
     let event = ((ICON_ID as isize) << 16) | event as isize;
     // SAFETY: posting to wingspan's window; no pointers.
     unsafe { PostMessageW(window, WM_TRAY, WPARAM(point), LPARAM(event)) }
-        .map_err(|e| format!("post the icon's message: {e}"))?;
+        .map_err(|e| format!("post the icon's message: {e}"))
+}
+
+/// [`open_menu`] by the icon's `event`, plus the point it gave and where the menu first showed if it moved.
+fn open_menu_at(app: &App, event: u32) -> Result<(HWND, POINT, Option<RECT>), String> {
+    let (at, focus) = ready_for_click(app)?;
+    post_icon(app, at, event)?;
     let menu = wait_for(TIMEOUT, || {
         menus_shown(app.pid())
             .first()
@@ -982,6 +1008,364 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Process `pid`'s flyout windows, shown or not, and whether each is visible.
+fn flyouts(pid: u32) -> Vec<(HWND, bool)> {
+    let class = HSTRING::from(wingspan::flyout::CLASS);
+    let mut found = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain queries; `class` outlives them.
+    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), after, &class, PCWSTR::null()) } {
+        if window_pid(next) == pid {
+            // SAFETY: plain query.
+            found.push((next, unsafe { IsWindowVisible(next) }.as_bool()));
+        }
+        after = next;
+    }
+    found
+}
+
+fn flyouts_shown(pid: u32) -> Vec<HWND> {
+    flyouts(pid)
+        .into_iter()
+        .filter_map(|(window, shown)| shown.then_some(window))
+        .collect()
+}
+
+/// A left click on the icon (`NIN_SELECT`); the flyout must take the foreground, where keys go.
+pub fn open_flyout(app: &App) -> Result<HWND, String> {
+    let (at, focus) = ready_for_click(app)?;
+    post_icon(app, at, NIN_SELECT)?;
+    let flyout = flyout_shows(app);
+    drop(focus);
+    flyout
+}
+
+fn flyout_shows(app: &App) -> Result<HWND, String> {
+    let flyout = wait_for(TIMEOUT, || {
+        flyouts_shown(app.pid())
+            .first()
+            .copied()
+            .ok_or_else(|| "the flyout does not show".to_owned())
+    })?;
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == flyout),
+        "the flyout does not have the foreground (foreground: {})",
+        foreground_text()
+    );
+    Ok(flyout)
+}
+
+/// Its window is gone, not just hidden.
+fn flyout_closes(app: &App, how: &str) -> Result<(), String> {
+    ensure!(
+        wait_until(TIMEOUT, || flyouts(app.pid()).is_empty()),
+        "{how} does not close the flyout"
+    );
+    Ok(())
+}
+
+fn window_rect(window: HWND) -> Result<RECT, String> {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    unsafe { GetWindowRect(window, &mut rect) }.map_err(|e| format!("where the window is: {e}"))?;
+    Ok(rect)
+}
+
+fn work_area(at: POINT) -> Result<RECT, String> {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `monitor` outlives them.
+    let found = unsafe {
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+    };
+    ensure!(found, "no monitor at {at:?}");
+    Ok(monitor.rcWork)
+}
+
+/// The middle of `target` on screen, where `look::layout` puts it in the flyout `flyout`.
+fn flyout_point(flyout: HWND, target: Target) -> Result<POINT, String> {
+    // Only an offer or a problem moves things; neither is there in these scenarios.
+    let panel = Panel {
+        version: String::new(),
+        offer: None,
+        problem: false,
+        enabled: true,
+        animation: Animation::Off,
+        excluded: 0,
+        login: Login::Off,
+        check_for_updates: false,
+    };
+    let (whole, spots) = layout(&panel);
+    let spot = spots
+        .iter()
+        .find(|s| s.target == target)
+        .ok_or_else(|| format!("no {target:?} in the flyout"))?;
+    let rect = window_rect(flyout)?;
+    let scale = (rect.right - rect.left) as f32 / whole.w;
+    Ok(POINT {
+        x: rect.left + ((spot.area.x + spot.area.w / 2.0) * scale).round() as i32,
+        y: rect.top + ((spot.area.y + spot.area.h / 2.0) * scale).round() as i32,
+    })
+}
+
+pub fn flyout_opens_and_esc_closes(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let window = app.window()?;
+    logs("tray: installed")?;
+    let icon = wait_for(TIMEOUT, || icon_rect(window))?;
+    let flyout = open_flyout(&app)?;
+    logs("tray: flyout shown")?;
+    let rect = window_rect(flyout)?;
+    let work = work_area(middle(&icon))?;
+    ensure!(
+        rect.left >= work.left
+            && rect.top >= work.top
+            && rect.right <= work.right
+            && rect.bottom <= work.bottom,
+        "the flyout at {:?} is not inside the work area {:?}",
+        (rect.left, rect.top, rect.right, rect.bottom),
+        (work.left, work.top, work.right, work.bottom)
+    );
+    chord(&[VK_ESCAPE]);
+    flyout_closes(&app, "Esc")?;
+    logs("tray: flyout closed")?;
+    // A click elsewhere closes it too.
+    open_flyout(&app)?;
+    let w = TestWindow::open("e2e flyout elsewhere");
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    flyout_closes(&app, "a click on another window")?;
+    ensure!(
+        count("tray: flyout shown") == 2 && count("tray: flyout closed") == 2,
+        "want two `tray: flyout shown` and two `tray: flyout closed` lines: {:?}",
+        log_lines()
+    );
+    note(format!(
+        "icon at ({}, {})-({}, {}); flyout at ({}, {})-({}, {}); work area to ({}, {})",
+        icon.left,
+        icon.top,
+        icon.right,
+        icon.bottom,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        work.right,
+        work.bottom
+    ));
+    app.quit();
+    finish(&s)
+}
+
+/// No update is offered: focus starts on the On switch.
+pub fn flyout_keys_reach_commands(ctx: &Ctx) -> Result<(), String> {
+    let start = with(|x| x.animation = Animation::Off);
+    let app = App::start_with(&ctx.app, Some(&wingspan::settings::render(&start)));
+    let s = Start::now();
+    let pid = app.pid();
+    wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    let flyout = open_flyout(&app)?;
+    chord(&[VK_SPACE]);
+    logs("menu: enabled=false").map_err(|e| format!("Space: {e}"))?;
+    chord(&[VK_TAB]);
+    chord(&[VK_LEFT]);
+    logs("menu: animation=slide").map_err(|e| format!("Tab, Left: {e}"))?;
+    ensure!(
+        flyouts_shown(pid) == [flyout],
+        "the flyout closed after a switch or the picker"
+    );
+    chord(&[VK_ESCAPE]);
+    flyout_closes(&app, "Esc")?;
+    file_says(
+        &app,
+        &Settings {
+            enabled: false,
+            animation: Animation::Slide,
+            ..start
+        },
+    )?;
+    app.quit();
+    finish(&s)
+}
+
+/// Clicks on a switch and the picker act and keep it open; Excluded apps opens its popup over it.
+pub fn flyout_clicks_reach_commands(ctx: &Ctx) -> Result<(), String> {
+    let start = with(|x| x.animation = Animation::Off);
+    let app = App::start_with(&ctx.app, Some(&wingspan::settings::render(&start)));
+    let s = Start::now();
+    let pid = app.pid();
+    wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    let flyout = open_flyout(&app)?;
+    for (target, line) in [
+        (Target::Enabled, "menu: enabled=false"),
+        (Target::Animation(Animation::Slide), "menu: animation=slide"),
+    ] {
+        click_at(flyout_point(flyout, target)?);
+        logs(line).map_err(|e| format!("a click on {target:?}: {e}"))?;
+        ensure!(
+            flyouts_shown(pid) == [flyout],
+            "the flyout closed after a click on {target:?}"
+        );
+    }
+    file_says(
+        &app,
+        &Settings {
+            enabled: false,
+            animation: Animation::Slide,
+            ..start
+        },
+    )?;
+    click_at(flyout_point(flyout, Target::Excluded)?);
+    let popup = wait_for(TIMEOUT, || {
+        menus_shown(pid)
+            .first()
+            .copied()
+            .ok_or_else(|| "a click on Excluded apps opens no popup".to_owned())
+    })?;
+    let (_, items) = shown_menu(popup)?;
+    ensure!(
+        items.last().is_some_and(|i| i.text == "Edit list…"),
+        "the popup is not Excluded apps: {items:?}"
+    );
+    ensure!(
+        flyouts_shown(pid) == [flyout],
+        "the flyout closed when Excluded apps opened"
+    );
+    chord(&[VK_ESCAPE]);
+    ensure!(
+        wait_until(TIMEOUT, || menus_shown(pid).is_empty()),
+        "Esc does not close Excluded apps"
+    );
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == flyout),
+        "the flyout does not get the foreground back after Excluded apps (foreground: {})",
+        foreground_text()
+    );
+    chord(&[VK_ESCAPE]);
+    flyout_closes(&app, "Esc after Excluded apps")?;
+    app.quit();
+    finish(&s)
+}
+
+/// A click on the icon closes an open flyout; a double click opens one, once.
+pub fn flyout_click_toggles(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let pid = app.pid();
+    let icon = wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    open_flyout(&app)?;
+    thread::sleep(Duration::from_millis(500));
+    // No `ready_for_click`: its window would take the foreground and close the flyout first.
+    post_icon(&app, middle(&icon), NIN_SELECT)?;
+    flyout_closes(&app, "a second click on the icon")?;
+    thread::sleep(Duration::from_millis(500));
+    ensure!(
+        flyouts(pid).is_empty(),
+        "the flyout opened again after the click that closed it"
+    );
+    let (at, focus) = ready_for_click(&app)?;
+    post_icon(&app, at, NIN_SELECT)?;
+    thread::sleep(Duration::from_millis(30));
+    post_icon(&app, at, NIN_SELECT)?;
+    let flyout = flyout_shows(&app);
+    drop(focus);
+    let flyout = flyout?;
+    thread::sleep(Duration::from_millis(500));
+    let all = flyouts(pid);
+    ensure!(
+        all == [(flyout, true)],
+        "after a double click: flyouts {all:?}, want one shown"
+    );
+    ensure!(
+        count("tray: flyout shown") == 2 && count("tray: flyout closed") == 1,
+        "want two `tray: flyout shown` lines and one `tray: flyout closed`: {:?}",
+        log_lines()
+    );
+    chord(&[VK_ESCAPE]);
+    flyout_closes(&app, "Esc")?;
+    app.quit();
+    finish(&s)
+}
+
+pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e flyout quit");
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops)?;
+    wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    open_flyout(&app)?;
+    let pid = app.pid();
+    chord(&[VK_SHIFT, VK_TAB]);
+    chord(&[VK_RETURN]);
+    let took = app
+        .ends_within(quit_within())
+        .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
+    ensure!(!process_alive(pid), "process {pid} still exists");
+    settles(|| {
+        all_home_maximized(&s, &[("the window", &w)])?;
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window is not focused (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after Quit: {e}"))?;
+    let line = one_leave(
+        &w,
+        &format!("leave {} reason=quit visible=true", log_id(&w)),
+    )?;
+    let lines = log_lines();
+    let closed = lines.iter().position(|l| l == "tray: flyout closed");
+    let quit = lines.iter().position(|l| l == "quit");
+    ensure!(
+        closed.is_some() && closed < quit,
+        "no `tray: flyout closed` before `quit`: {lines:?}"
+    );
+    ensure!(
+        lines.last().map(String::as_str) == Some("quit"),
+        "last log line {:?}, want \"quit\"",
+        lines.last()
+    );
+    note(format!("ended {} ms after Enter; {line}", took.as_millis()));
+    finish(&s)
+}
+
+/// A right click opens the menu, and closes a flyout that is open.
+pub fn right_click_still_opens_menu(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let pid = app.pid();
+    let icon = wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    open_menu(&app)?;
+    let alone = holds(Duration::from_millis(500), || {
+        ensure!(flyouts(pid).is_empty(), "a flyout shows with the menu");
+        Ok(())
+    });
+    close_menu(&app)?;
+    alone?;
+    open_flyout(&app)?;
+    // wingspan has the foreground already; `ready_for_click` would take it and close the flyout.
+    post_icon(&app, middle(&icon), WM_CONTEXTMENU)?;
+    let menu = wait_for(TIMEOUT, || {
+        menus_shown(pid)
+            .first()
+            .copied()
+            .ok_or_else(|| "the menu does not show over the flyout".to_owned())
+    });
+    let gone = flyout_closes(&app, "the menu");
+    close_menu(&app)?;
+    menu?;
+    gone?;
+    app.quit();
+    finish(&s)
+}
+
 /// A second `tray: installed` line, and Explorer knows where the icon is.
 fn icon_back(window: HWND) -> Result<(), String> {
     ensure!(
@@ -1231,12 +1615,31 @@ pub enum Show {
     ExeIcon,
     /// The update test build's menu offering `Update to v9.9.9…` (needs `--fixtures`).
     UpdateMenu,
+    /// The flyout, after pressing what is given.
+    Flyout(Option<Press>),
+    /// The update test build's flyout offering `Update to 9.9.9` (needs `--fixtures`).
+    UpdateFlyout,
+    /// One wingspan while Windows goes dark, then light, then dark: the menu twice, the flyout once.
+    ThemeSwitch,
+    /// High Contrast on: a left click opens the menu.
+    HighContrast,
+}
+
+/// What [`Show::Flyout`] presses before it holds.
+#[derive(Debug, Clone, Copy)]
+pub enum Press {
+    /// Its Excluded apps row: the popup over the flyout.
+    Excluded,
+    /// Its Start at login switch, which waits while the change is made (writes the real `Run` value).
+    StartAtLogin,
 }
 
 /// For screenshots: holds `what` on screen for `hold`; `submenu` opens that submenu by clicking it.
 pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Result<(), String> {
-    if let Show::UpdateMenu = what {
-        return crate::scenarios_update::hold_update_menu(ctx, hold);
+    match what {
+        Show::UpdateMenu => return crate::scenarios_update::hold_update_menu(ctx, hold),
+        Show::UpdateFlyout => return crate::scenarios_update::hold_update_flyout(ctx, hold),
+        _ => {}
     }
     let exe = renamed_driver(OTHER_EXE);
     let app = App::start_with(&ctx.app, Some("exclude = game.exe\n"));
@@ -1314,7 +1717,31 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
                 chord(&[VK_ESCAPE]);
             }
         }
-        Show::UpdateMenu => {}
+        Show::ThemeSwitch => theme_switch(&app, hold)?,
+        Show::HighContrast => high_contrast_click(&app, hold)?,
+        Show::Flyout(press) => {
+            let _cleanup = matches!(press, Some(Press::StartAtLogin)).then_some(RunValueCleanup);
+            let flyout = open_flyout(&app)?;
+            match press {
+                Some(Press::Excluded) => click_at(flyout_point(flyout, Target::Excluded)?),
+                Some(Press::StartAtLogin) => {
+                    click_at(flyout_point(flyout, Target::StartAtLogin)?);
+                }
+                None => {}
+            }
+            println!("e2e: holding the flyout for {} s", hold.as_secs());
+            thread::sleep(hold);
+            close_flyout(&app)?;
+            if let Some(Press::StartAtLogin) = press {
+                // Off again once the change is made, as `menu_toggles_start_at_login` leaves it.
+                let on = wait_until(LOGIN_CHANGE, || count("menu: start_at_login=true") > 0);
+                ensure!(on, "start at login did not turn on");
+                command(&app, wingspan::tray::CMD_START_AT_LOGIN)?;
+                let off = wait_until(LOGIN_CHANGE, || count("menu: start_at_login=false") > 0);
+                ensure!(off, "start at login did not turn off again");
+            }
+        }
+        Show::UpdateMenu | Show::UpdateFlyout => {}
         Show::ExeIcon => {
             let before = folder_windows();
             Command::new("explorer.exe")
@@ -1338,6 +1765,188 @@ pub fn show(ctx: &Ctx, what: Show, hold: Duration, submenu: Option<&str>) -> Res
     }
     app.quit();
     finish(&s)
+}
+
+const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+const SYSTEM_LIGHT: PCWSTR = w!("SystemUsesLightTheme");
+
+/// Windows mode as the registry says; `None` when the value is missing.
+fn windows_light() -> Option<u32> {
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: `value` holds `size` bytes; both outlive the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PERSONALIZE,
+            SYSTEM_LIGHT,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok().then_some(value)
+}
+
+fn set_windows_light(value: Option<u32>) -> Result<(), String> {
+    // SAFETY: the data outlives the call.
+    let done = unsafe {
+        match value {
+            Some(value) => RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                PERSONALIZE,
+                SYSTEM_LIGHT,
+                REG_DWORD.0,
+                Some((&raw const value).cast()),
+                size_of::<u32>() as u32,
+            ),
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, PERSONALIZE, SYSTEM_LIGHT),
+        }
+    };
+    done.ok()
+        .map_err(|e| format!("set SystemUsesLightTheme to {value:?}: {e}"))
+}
+
+/// Puts Windows mode back as it was.
+struct ThemeBack(Option<u32>);
+
+impl Drop for ThemeBack {
+    fn drop(&mut self) {
+        let _ = set_windows_light(self.0);
+    }
+}
+
+/// The colour on screen at `at`, as 0xRRGGBB.
+fn pixel(at: POINT) -> u32 {
+    // SAFETY: the screen's device context, released at once.
+    let colour = unsafe {
+        let dc = GetDC(HWND::default());
+        let colour = GetPixel(dc, at.x, at.y);
+        ReleaseDC(HWND::default(), dc);
+        colour.0
+    };
+    ((colour & 0xFF) << 16) | (colour & 0xFF00) | ((colour >> 16) & 0xFF)
+}
+
+fn looks_dark(rgb: u32) -> bool {
+    let channel = |shift: u32| (rgb >> shift) & 0xFF;
+    channel(16) + channel(8) + channel(0) < 3 * 128
+}
+
+/// Inside the window's 1 px edge, away from any item.
+fn background(window: HWND) -> Result<u32, String> {
+    let rect = window_rect(window)?;
+    Ok(pixel(POINT {
+        x: rect.left + 4,
+        y: rect.top + 4,
+    }))
+}
+
+fn theme_switch(app: &App, hold: Duration) -> Result<(), String> {
+    let _back = ThemeBack(windows_light());
+    for (light, word) in [(0, "dark"), (1, "light")] {
+        set_windows_light(Some(light))?;
+        let menu = open_menu(app)?;
+        let colour = background(menu)?;
+        println!("e2e: the menu, Windows {word}: background #{colour:06X}; holding");
+        thread::sleep(hold);
+        close_menu(app)?;
+        ensure!(
+            looks_dark(colour) == (light == 0),
+            "the menu is not {word} with Windows {word}: #{colour:06X}"
+        );
+    }
+    let flyout = open_flyout(app)?;
+    let colour = background(flyout)?;
+    println!("e2e: the flyout, Windows light: background #{colour:06X}; holding");
+    ensure!(
+        !looks_dark(colour),
+        "the flyout is not light: #{colour:06X}"
+    );
+    thread::sleep(hold);
+    set_windows_light(Some(0))?;
+    let switched = Instant::now();
+    let dark = wait_until(TIMEOUT, || background(flyout).is_ok_and(looks_dark));
+    let colour = background(flyout)?;
+    println!(
+        "e2e: the flyout, Windows dark: background #{colour:06X} after {} ms; holding",
+        switched.elapsed().as_millis()
+    );
+    thread::sleep(hold);
+    close_flyout(app)?;
+    ensure!(dark, "the flyout did not turn dark: #{colour:06X}");
+    Ok(())
+}
+
+/// Puts High Contrast's flags (its hotkey's too) back as they were.
+struct ContrastBack(HIGHCONTRASTW_FLAGS);
+
+impl Drop for ContrastBack {
+    fn drop(&mut self) {
+        let _ = high_contrast(SPI_SETHIGHCONTRAST, self.0);
+    }
+}
+
+/// Gets (the flags given are ignored) or sets High Contrast's flags.
+fn high_contrast(
+    action: SYSTEM_PARAMETERS_INFO_ACTION,
+    flags: HIGHCONTRASTW_FLAGS,
+) -> Result<HIGHCONTRASTW_FLAGS, String> {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        dwFlags: flags,
+        ..Default::default()
+    };
+    // SAFETY: `contrast` holds `cbSize` bytes and outlives the call.
+    unsafe {
+        SystemParametersInfoW(
+            action,
+            contrast.cbSize,
+            Some((&raw mut contrast).cast()),
+            SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|e| format!("High Contrast flags {:#x}: {e}", flags.0))?;
+    Ok(contrast.dwFlags)
+}
+
+fn high_contrast_click(app: &App, hold: Duration) -> Result<(), String> {
+    let before = high_contrast(SPI_GETHIGHCONTRAST, HIGHCONTRASTW_FLAGS(0))?;
+    let _back = ContrastBack(HIGHCONTRASTW_FLAGS(before.0 & !HCF_HIGHCONTRASTON.0));
+    high_contrast(
+        SPI_SETHIGHCONTRAST,
+        HIGHCONTRASTW_FLAGS(before.0 | HCF_HIGHCONTRASTON.0),
+    )?;
+    // Windows takes a moment to repaint everything in its contrast colours.
+    thread::sleep(Duration::from_secs(5));
+    let (at, focus) = ready_for_click(app)?;
+    post_icon(app, at, NIN_SELECT)?;
+    let menu = wait_for(TIMEOUT, || {
+        menus_shown(app.pid())
+            .first()
+            .copied()
+            .ok_or_else(|| "a left click with High Contrast on shows no menu".to_owned())
+    });
+    drop(focus);
+    let flyout = flyouts(app.pid());
+    println!("e2e: High Contrast on, left click: menu {menu:?}, flyouts {flyout:?}; holding");
+    thread::sleep(hold);
+    close_menu(app)?;
+    menu?;
+    ensure!(flyout.is_empty(), "a flyout shows with High Contrast on");
+    Ok(())
+}
+
+/// Esc until no popup and no flyout of wingspan's shows.
+pub fn close_flyout(app: &App) -> Result<(), String> {
+    for _ in 0..3 {
+        if flyouts(app.pid()).is_empty() && menus_shown(app.pid()).is_empty() {
+            return Ok(());
+        }
+        chord(&[VK_ESCAPE]);
+        thread::sleep(Duration::from_millis(300));
+    }
+    flyout_closes(app, "Esc")
 }
 
 /// File Explorer's folder windows.

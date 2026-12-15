@@ -2288,6 +2288,21 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// For a screenshot (`--hold-update-menu <secs>`): the update menu open for `hold`, then undone.
+pub fn hold_update_flyout(ctx: &Ctx, hold: Duration) -> Result<(), String> {
+    let Offered {
+        server: _server,
+        app,
+        s,
+        ..
+    } = offered_newer(ctx, |_, _| {})?;
+    open_flyout(&app)?;
+    println!("e2e: holding the flyout for {} s", hold.as_secs());
+    thread::sleep(hold);
+    close_flyout(&app)?;
+    app.quit();
+    finish(&s)
+}
+
 pub fn hold_update_menu(ctx: &Ctx, hold: Duration) -> Result<(), String> {
     let Offered {
         server: _server,

@@ -20,9 +20,16 @@ minisign-verify = "0.3"
 winvd = { git = "https://github.com/Ciantic/VirtualDesktopAccessor", rev = "ceb648849dcc5760a7f4ed223308ffe3de0b51c6" }
 # Win32 calls; must stay on the version winvd uses so HWND and GUID are the same types.
 windows = { version = "0.58", features = [
+    # Matrix3x2 in Direct2D's brush properties (the flyout).
+    "Foundation_Numerics",
     "Win32_Foundation",
     # The overlay's live thumbnails and frame bounds; the driver's Start-menu check.
     "Win32_Graphics_Dwm",
+    # The tray's flyout: drawn with Direct2D, its text with DirectWrite.
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     # Updates: HTTPS through WinHTTP (no HTTP or TLS crate).
     "Win32_Networking_WinHttp",

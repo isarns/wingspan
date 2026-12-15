@@ -86,7 +86,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -281,6 +281,12 @@ mod driver {
         ),
         ("menu_quit_runs_rule_8", menu_quit_runs_rule_8),
         ("menu_quit_from_open_menu", menu_quit_from_open_menu),
+        ("flyout_opens_and_esc_closes", flyout_opens_and_esc_closes),
+        ("flyout_keys_reach_commands", flyout_keys_reach_commands),
+        ("flyout_clicks_reach_commands", flyout_clicks_reach_commands),
+        ("flyout_click_toggles", flyout_click_toggles),
+        ("flyout_quit_runs_rule_8", flyout_quit_runs_rule_8),
+        ("right_click_still_opens_menu", right_click_still_opens_menu),
         (
             "tray_returns_after_explorer_restart",
             tray_returns_after_explorer_restart,
@@ -460,10 +466,12 @@ mod driver {
         fresh_explorer: bool,
         /// `--patience`: how many times longer to wait for outcomes.
         patience: Option<u32>,
-        /// `--hold-menu`, `--hover-icon` or `--show-exe`.
+        /// `--hold-menu`, `--hold-flyout`, `--hover-icon` or `--show-exe`.
         show: Option<(Show, Duration)>,
         /// `--submenu`, with `--hold-menu`.
         submenu: Option<String>,
+        /// `--press`, with `--hold-flyout`.
+        press: Option<Press>,
         /// `--attach`: what to do with the wingspan that runs already.
         attach: Option<Attach>,
         fixtures: Option<PathBuf>,
@@ -529,11 +537,22 @@ mod driver {
                 }
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
-                flag @ ("--hold-menu" | "--hover-icon" | "--show-exe" | "--hold-update-menu") => {
+                flag @ ("--hold-menu"
+                | "--hold-flyout"
+                | "--hover-icon"
+                | "--show-exe"
+                | "--hold-update-menu"
+                | "--hold-update-flyout"
+                | "--theme-switch"
+                | "--high-contrast") => {
                     let what = match flag {
                         "--hold-menu" => Show::Menu,
+                        "--hold-flyout" => Show::Flyout(None),
                         "--hover-icon" => Show::Tooltip,
                         "--hold-update-menu" => Show::UpdateMenu,
+                        "--hold-update-flyout" => Show::UpdateFlyout,
+                        "--theme-switch" => Show::ThemeSwitch,
+                        "--high-contrast" => Show::HighContrast,
                         _ => Show::ExeIcon,
                     };
                     let secs = value(&mut args, flag, "seconds")?;
@@ -550,6 +569,18 @@ mod driver {
                         ));
                     }
                     options.submenu = Some(name);
+                }
+                "--press" => {
+                    let name = value(&mut args, "--press", "excluded or start-at-login")?;
+                    options.press = Some(match name.as_str() {
+                        "excluded" => Press::Excluded,
+                        "start-at-login" => Press::StartAtLogin,
+                        _ => {
+                            return Err(format!(
+                                "--press needs excluded or start-at-login, not {name:?}"
+                            ));
+                        }
+                    });
                 }
                 "--attach" => {
                     let action = value(
@@ -719,6 +750,10 @@ mod driver {
             return 1;
         }
         if let Some((what, hold)) = options.show {
+            let what = match what {
+                Show::Flyout(_) => Show::Flyout(options.press),
+                other => other,
+            };
             let outcome = guarded(|| {
                 reset();
                 show(&ctx, what, hold, options.submenu.as_deref())
