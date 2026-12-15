@@ -104,7 +104,7 @@ If more than one applies, the amber badge shows first, then grey, then the green
 
 ## Settings file
 
-`%APPDATA%\wingspan\settings.ini`. The tray menu writes it, and you can edit it by hand. wingspan reads it again once it has stopped changing, within about 4 seconds of your last save. No restart needed.
+`%APPDATA%\wingspan\settings.ini`. The tray writes it, and you can edit it by hand. wingspan reads it again once it has stopped changing, within about 4 seconds of your last save. No restart needed.
 
 ```ini
 # wingspan settings. You may edit this file by hand.
@@ -145,7 +145,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **When:** 30 seconds after wingspan starts and then once a day while it runs, if **Check for updates** is on in the panel (**Updates** ▸ **Check automatically** in the menu, `check_for_updates = true`, the default). And whenever you pick **Check now**, whatever that setting says.
 - **What it contacts:** `https://github.com/isarns/wingspan/releases/latest` only. GitHub answers with a redirect that names the latest release; wingspan reads it and does not follow it. Pre-releases are never offered.
 - **What it sends:** an ordinary HTTPS request with the user agent `wingspan/<version>`. No cookies, and nothing about you or your PC. GitHub sees the request as it sees any web request. Windows' proxy settings apply.
-- **When a newer version is out:** one notification, `wingspan vX.Y.Z is available`, and the menu item **Update to vX.Y.Z…**. Nothing is downloaded yet.
+- **When a newer version is out:** one notification, `wingspan vX.Y.Z is available`, a green dot on the tray icon, the panel's **Update to X.Y.Z** button and the menu item **Update to vX.Y.Z…**. Nothing is downloaded yet.
 - **When you click it:** wingspan downloads that release's `wingspan.exe.minisig` and `wingspan.exe` into memory, from GitHub (which hands downloads on to `*.githubusercontent.com`; no other host is followed). It checks that the [minisign](https://jedisct1.github.io/minisign/) signature was made with the project's key, which is built into wingspan from [`keys/release.pub`](keys/release.pub), and that the signed comment names exactly that version and file. A download that fails any check is refused: nothing is installed, and a notification says why.
 - **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, sends every window back as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, or is not ready within a minute, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`), and it does not update itself while it runs as administrator.
 - **Turn it off:** turn off **Check for updates** in the panel, untick **Updates** ▸ **Check automatically** in the menu, or set `check_for_updates = false`.
