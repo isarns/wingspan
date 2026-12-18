@@ -21,12 +21,27 @@ pub struct Facts {
     /// Covers its whole monitor with no title bar (see [`is_fullscreen`]).
     pub fullscreen: bool,
     pub foreground: bool,
+    /// First seen less than [`OPEN_GRACE`] ago: the app restoring its own maximize.
+    pub opening: bool,
+    /// What maximized it ([`trigger_for`]).
+    pub trigger: Trigger,
+    /// wingspan filled it less than [`FILL_SETTLE`] ago.
+    pub just_filled: bool,
+}
+
+/// What a maximize asks for: its own desktop (the button, `Win+Up`, an app) or a Fill gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    FullScreen,
+    Fill,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Rule 1 (Maximize): give the window its own desktop, go there, start tracking.
     Enter,
+    /// Fill: make it a normal window covering its monitor's work area; it stays on its desktop.
+    Fill,
     /// Rules 2 and 3: go home (after a close, only if on its desktop), remove its desktop, untrack.
     Leave,
     /// Rule 6 (Reality disagrees): its desktop is gone or it was moved off it; just stop tracking.
@@ -34,7 +49,7 @@ pub enum Action {
     Nothing,
 }
 
-/// First match wins; pausing or excluding stops only rule 1: tracked windows still follow 2 to 6.
+/// First match wins; pausing or excluding stops only Enter and Fill: tracked windows follow 2 to 6.
 pub fn decide(facts: Facts) -> Action {
     let Facts {
         enabled,
@@ -47,19 +62,28 @@ pub fn decide(facts: Facts) -> Action {
         minimized,
         fullscreen,
         foreground,
+        opening,
+        trigger,
+        just_filled,
     } = facts;
 
     if !tracked {
         // Fullscreen is out of scope (PRD section 3), even when Windows also reports it maximized.
-        let by_hand = enabled
+        let base = enabled
             && !excluded
             && !gone
-            && foreground
             && maximized
             && !minimized
             && !fullscreen
             && !was_maximized;
-        return if by_hand {
+        return if !base {
+            Action::Nothing
+        } else if opening && !just_filled {
+            // Switches nothing, so even in the background.
+            Action::Fill
+        } else if foreground && trigger == Trigger::Fill {
+            Action::Fill
+        } else if foreground && !just_filled {
             Action::Enter
         } else {
             Action::Nothing
@@ -108,7 +132,31 @@ pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool
     window == monitor && !has_caption
 }
 
-/// A maximize this soon after first sight is the app restoring state ("By hand only"): recorded.
+/// Where Fill puts a window, and the frame to remember for the next Fill.
+pub fn fill_rect(
+    before: Option<Bounds>,
+    work: Bounds,
+    remembered: Option<Bounds>,
+) -> (Bounds, Option<Bounds>) {
+    if before == Some(work) {
+        // Already filled: back to the frame it had, as a double-click does on the Mac.
+        (remembered.unwrap_or(work), None)
+    } else {
+        (work, before.or(remembered))
+    }
+}
+
+/// `target` is a visible frame; a window rect adds invisible borders (`window` minus `frame`).
+pub fn frame_to_window(target: Bounds, window: Bounds, frame: Bounds) -> Bounds {
+    Bounds {
+        left: target.left + window.left - frame.left,
+        top: target.top + window.top - frame.top,
+        right: target.right + window.right - frame.right,
+        bottom: target.bottom + window.bottom - frame.bottom,
+    }
+}
+
+/// A maximize this soon after first sight is the app restoring state ("By hand only"): filled.
 pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 
 /// Measured between event times ([`ticks_ago`]), not handling times: events wait while animating.
@@ -120,6 +168,58 @@ pub fn opening(since_first_seen: Duration) -> bool {
 pub fn opening_at(first_seen: Instant, happened: Instant) -> Option<Duration> {
     let since = happened.saturating_duration_since(first_seen);
     opening(since).then_some(since)
+}
+
+/// A maximize this soon after wingspan filled the window is the app fighting the Fill: left alone.
+pub const FILL_SETTLE: Duration = Duration::from_millis(1000);
+
+/// A maximize this soon after a Fill gesture on the same window is that gesture's.
+pub const GESTURE_FRESH: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    TitleDoubleClick,
+    DragToTop,
+}
+
+/// A left-button press as the mouse hook sees it: tick time, screen point, root window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Click {
+    pub at_ms: u32,
+    pub x: i32,
+    pub y: i32,
+    pub window: isize,
+}
+
+/// Windows' rule: same window, in time, inside a `width` by `height` box centred on `first`.
+pub fn is_double_click(
+    first: Click,
+    second: Click,
+    limit_ms: u32,
+    width: i32,
+    height: i32,
+) -> bool {
+    let near = |a: i32, b: i32, size: i32| i64::from(a.abs_diff(b)) <= i64::from(size / 2);
+    first.window == second.window
+        && second.at_ms.wrapping_sub(first.at_ms) <= limit_ms
+        && near(first.x, second.x, width)
+        && near(first.y, second.y, height)
+}
+
+/// Fill only for a gesture on this window at most [`GESTURE_FRESH`] before it maximized.
+pub fn trigger_for(
+    last: Option<(Gesture, isize, Instant)>,
+    window: isize,
+    maximized_at: Instant,
+) -> Trigger {
+    match last {
+        Some((_, on, at))
+            if on == window && maximized_at.saturating_duration_since(at) <= GESTURE_FRESH =>
+        {
+            Trigger::Fill
+        }
+        _ => Trigger::FullScreen,
+    }
 }
 
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
@@ -318,6 +418,9 @@ mod tests {
         minimized: false,
         fullscreen: false,
         foreground: true,
+        opening: false,
+        trigger: Trigger::FullScreen,
+        just_filled: false,
     };
     const TRACKED: Facts = Facts {
         tracked: true,
@@ -348,7 +451,7 @@ mod tests {
             Facts {
                 was_maximized: true,
                 ..MAXIMIZE
-            }, // opened already maximized
+            }, // already maximized when last seen (re-shown)
             Facts {
                 maximized: false,
                 ..MAXIMIZE
@@ -373,6 +476,253 @@ mod tests {
         ] {
             assert_eq!(decide(f), Action::Nothing, "{f:?}");
         }
+    }
+
+    #[test]
+    fn untracked_maximize_by_trigger() {
+        assert_eq!(decide(MAXIMIZE), Action::Enter); // trigger FullScreen
+        assert_eq!(
+            decide(Facts {
+                trigger: Trigger::Fill,
+                ..MAXIMIZE
+            }),
+            Action::Fill
+        );
+        assert_eq!(
+            decide(Facts {
+                opening: true,
+                ..MAXIMIZE
+            }),
+            Action::Fill
+        );
+        // Opening fills even in the background: it switches nothing.
+        assert_eq!(
+            decide(Facts {
+                opening: true,
+                foreground: false,
+                ..MAXIMIZE
+            }),
+            Action::Fill
+        );
+        assert_eq!(
+            decide(Facts {
+                trigger: Trigger::Fill,
+                foreground: false,
+                ..MAXIMIZE
+            }),
+            Action::Nothing
+        );
+    }
+
+    #[test]
+    fn fill_is_blocked_by() {
+        for f in [
+            Facts {
+                enabled: false,
+                opening: true,
+                ..MAXIMIZE
+            },
+            Facts {
+                excluded: true,
+                trigger: Trigger::Fill,
+                ..MAXIMIZE
+            },
+            Facts {
+                fullscreen: true,
+                opening: true,
+                ..MAXIMIZE
+            },
+            Facts {
+                minimized: true,
+                opening: true,
+                ..MAXIMIZE
+            },
+            Facts {
+                was_maximized: true,
+                opening: true,
+                ..MAXIMIZE
+            },
+            Facts {
+                gone: true,
+                opening: true,
+                ..MAXIMIZE
+            },
+        ] {
+            assert_eq!(decide(f), Action::Nothing, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn refill_is_not_entered() {
+        // The app maximized it again right after the Fill: left alone, never its own desktop.
+        assert_eq!(
+            decide(Facts {
+                just_filled: true,
+                ..MAXIMIZE
+            }),
+            Action::Nothing
+        );
+        assert_eq!(
+            decide(Facts {
+                just_filled: true,
+                opening: true,
+                ..MAXIMIZE
+            }),
+            Action::Nothing
+        );
+        // A fresh Fill gesture still fills (double-click on a filled window toggles back).
+        assert_eq!(
+            decide(Facts {
+                just_filled: true,
+                trigger: Trigger::Fill,
+                ..MAXIMIZE
+            }),
+            Action::Fill
+        );
+    }
+
+    #[test]
+    fn tracked_windows_ignore_fill_facts() {
+        assert_eq!(
+            decide(Facts {
+                trigger: Trigger::Fill,
+                opening: true,
+                ..TRACKED
+            }),
+            Action::Nothing
+        );
+        assert_eq!(
+            decide(Facts {
+                maximized: false,
+                trigger: Trigger::Fill,
+                ..TRACKED
+            }),
+            Action::Leave
+        );
+    }
+
+    #[test]
+    fn double_click_needs_same_window_time_and_place() {
+        let a = Click {
+            at_ms: 1000,
+            x: 100,
+            y: 10,
+            window: 7,
+        };
+        assert!(is_double_click(
+            a,
+            Click {
+                at_ms: 1400,
+                x: 102,
+                y: 11,
+                ..a
+            },
+            500,
+            4,
+            4
+        ));
+        assert!(!is_double_click(a, Click { at_ms: 1501, ..a }, 500, 4, 4)); // too late
+        assert!(!is_double_click(a, Click { x: 103, ..a }, 500, 4, 4)); // outside half the width
+        assert!(!is_double_click(a, Click { window: 8, ..a }, 500, 4, 4));
+        // Across the tick wrap.
+        let w = Click {
+            at_ms: u32::MAX - 100,
+            ..a
+        };
+        assert!(is_double_click(w, Click { at_ms: 200, ..w }, 500, 4, 4));
+    }
+
+    #[test]
+    fn trigger_needs_a_fresh_gesture_on_that_window() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(trigger_for(None, 7, t), Trigger::FullScreen);
+        assert_eq!(
+            trigger_for(Some((Gesture::TitleDoubleClick, 7, t)), 7, t + ms(500)),
+            Trigger::Fill
+        );
+        assert_eq!(
+            trigger_for(Some((Gesture::DragToTop, 7, t)), 7, t + ms(501)),
+            Trigger::FullScreen
+        );
+        assert_eq!(
+            trigger_for(Some((Gesture::DragToTop, 8, t)), 7, t + ms(10)),
+            Trigger::FullScreen
+        );
+        // Event stamped a tick before the gesture's own time still counts.
+        assert_eq!(
+            trigger_for(Some((Gesture::TitleDoubleClick, 7, t + ms(16))), 7, t),
+            Trigger::Fill
+        );
+    }
+
+    #[test]
+    fn fill_rect_fills_then_toggles_back() {
+        let work = Bounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let small = Bounds {
+            left: 200,
+            top: 100,
+            right: 1000,
+            bottom: 700,
+        };
+        assert_eq!(fill_rect(Some(small), work, None), (work, Some(small)));
+        assert_eq!(fill_rect(Some(work), work, Some(small)), (small, None));
+        assert_eq!(fill_rect(Some(work), work, None), (work, None));
+        assert_eq!(fill_rect(None, work, Some(small)), (work, Some(small))); // opened maximized
+    }
+
+    #[test]
+    fn fill_target_uses_window_monitor() {
+        // Second monitor right of the first, taskbar only on the first.
+        let work2 = Bounds {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let before = Bounds {
+            left: 2000,
+            top: 50,
+            right: 2600,
+            bottom: 600,
+        };
+        assert_eq!(fill_rect(Some(before), work2, None).0, work2);
+    }
+
+    #[test]
+    fn frame_to_window_adds_invisible_borders() {
+        let window = Bounds {
+            left: 93,
+            top: 100,
+            right: 1007,
+            bottom: 707,
+        };
+        let frame = Bounds {
+            left: 100,
+            top: 100,
+            right: 1000,
+            bottom: 700,
+        };
+        let target = Bounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert_eq!(
+            frame_to_window(target, window, frame),
+            Bounds {
+                left: -7,
+                top: 0,
+                right: 1927,
+                bottom: 1039
+            }
+        );
     }
 
     #[test]
@@ -964,7 +1314,7 @@ mod tests {
 
     #[test]
     fn invariants_hold_for_every_input() {
-        for bits in 0u16..1024 {
+        for bits in 0u16..(1 << 13) {
             let b = |i: u16| bits & (1 << i) != 0;
             let f = Facts {
                 enabled: b(0),
@@ -977,18 +1327,35 @@ mod tests {
                 minimized: b(7),
                 fullscreen: b(8),
                 foreground: b(9),
+                opening: b(10),
+                trigger: if b(11) {
+                    Trigger::Fill
+                } else {
+                    Trigger::FullScreen
+                },
+                just_filled: b(12),
             };
+            let maximize = !f.tracked
+                && f.enabled
+                && !f.excluded
+                && f.maximized
+                && !f.minimized
+                && !f.fullscreen
+                && !f.was_maximized
+                && !f.gone;
             match decide(f) {
                 Action::Enter => assert!(
-                    !f.tracked
-                        && f.enabled
-                        && !f.excluded
+                    maximize
                         && f.foreground
-                        && f.maximized
-                        && !f.minimized
-                        && !f.fullscreen
-                        && !f.was_maximized
-                        && !f.gone,
+                        && f.trigger == Trigger::FullScreen
+                        && !f.opening
+                        && !f.just_filled,
+                    "{f:?}"
+                ),
+                Action::Fill => assert!(
+                    maximize
+                        && ((f.opening && !f.just_filled)
+                            || (f.foreground && f.trigger == Trigger::Fill)),
                     "{f:?}"
                 ),
                 Action::Leave | Action::Forget => assert!(f.tracked, "{f:?}"),

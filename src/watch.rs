@@ -28,8 +28,8 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Bounds, Facts, decide, is_fullscreen, may_request_focus, opening_at, ticks_ago,
-    was_maximized_after,
+    Above, Action, Bounds, Facts, Trigger, decide, is_fullscreen, may_request_focus, opening_at,
+    ticks_ago, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::log;
@@ -1307,6 +1307,9 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
         minimized: now.minimized,
         fullscreen: now.fullscreen,
         foreground: now.foreground,
+        opening: false,
+        trigger: Trigger::FullScreen,
+        just_filled: false,
     }
 }
 
