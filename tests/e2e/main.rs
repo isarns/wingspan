@@ -106,12 +106,14 @@ mod driver {
         ("driver_controls_windows", driver_controls_windows),
         ("maximize_by_api_enters", maximize_by_api_enters),
         ("maximize_by_win_up", maximize_by_win_up),
-        (
-            "maximize_by_title_double_click",
-            maximize_by_title_double_click,
-        ),
+        ("fill_by_title_double_click", fill_by_title_double_click),
         ("maximize_by_button_click", maximize_by_button_click),
-        ("maximize_by_drag_to_top", maximize_by_drag_to_top),
+        ("fill_by_drag_to_top", fill_by_drag_to_top),
+        ("fill_toggles_back", fill_toggles_back),
+        ("filled_then_button_enters", filled_then_button_enters),
+        ("fill_fight_is_left_alone", fill_fight_is_left_alone),
+        ("fill_paused_is_stock", fill_paused_is_stock),
+        ("hook_failure_falls_back", hook_failure_falls_back),
         ("restore_returns_home", restore_returns_home),
         ("restore_by_win_down", restore_by_win_down),
         (
@@ -541,6 +543,15 @@ mod driver {
                         }
                     }
                 }
+                "--remaximize-ms" => {
+                    let ms = value(&mut args, "--remaximize-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => options.helper.remaximize = Some(Duration::from_millis(ms)),
+                        Err(_) => {
+                            return Err(format!("--remaximize-ms needs milliseconds, not {ms:?}"));
+                        }
+                    }
+                }
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"
@@ -917,6 +928,7 @@ mod driver {
         // From here on the log is that of the wingspan this scenario starts.
         *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
         set_update_url(None);
+        set_no_fill_hook(false);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1262,6 +1274,14 @@ mod driver {
         *UPDATE_URL.lock().unwrap_or_else(PoisonError::into_inner) = url;
     }
 
+    /// Gives `WINGSPAN_TEST_NO_FILL_HOOK=1` to the wingspans the scenario starts ([`set_no_fill_hook`]).
+    static NO_FILL_HOOK: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan starts as if its mouse hook could not be set.
+    pub fn set_no_fill_hook(on: bool) {
+        NO_FILL_HOOK.store(on, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1291,6 +1311,11 @@ mod driver {
             Some(url) => command.env("WINGSPAN_UPDATE_URL", url),
             None => command.env_remove("WINGSPAN_UPDATE_URL"),
         };
+        if NO_FILL_HOOK.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_FILL_HOOK", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_FILL_HOOK");
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

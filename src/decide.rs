@@ -146,6 +146,18 @@ pub fn fill_rect(
     }
 }
 
+/// Every edge within a pixel: DPI rounding, so a measured frame this close to the work area is filled.
+pub fn within_a_pixel(a: Bounds, b: Bounds) -> bool {
+    [
+        (a.left, b.left),
+        (a.top, b.top),
+        (a.right, b.right),
+        (a.bottom, b.bottom),
+    ]
+    .iter()
+    .all(|&(x, y)| x.abs_diff(y) <= 1)
+}
+
 /// `target` is a visible frame; a window rect adds invisible borders (`window` minus `frame`).
 pub fn frame_to_window(target: Bounds, window: Bounds, frame: Bounds) -> Bounds {
     Bounds {
@@ -154,6 +166,39 @@ pub fn frame_to_window(target: Bounds, window: Bounds, frame: Bounds) -> Bounds 
         right: target.right + window.right - frame.right,
         bottom: target.bottom + window.bottom - frame.bottom,
     }
+}
+
+/// Window rect framing `target`: borders from a `measured` (window, frame), else a standard frame's.
+pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i32) -> Bounds {
+    // `border` on every side but the caption's.
+    let standard = (
+        Bounds {
+            left: -border,
+            top: 0,
+            right: border,
+            bottom: border,
+        },
+        Bounds {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+    );
+    // A pair from two places (its normal place from before a drag, its frame after) is no border.
+    let (window, frame) = measured
+        .filter(|(window, frame)| {
+            [
+                frame.left - window.left,
+                frame.top - window.top,
+                window.right - frame.right,
+                window.bottom - frame.bottom,
+            ]
+            .iter()
+            .all(|edge| (0..=2 * border).contains(edge))
+        })
+        .unwrap_or(standard);
+    frame_to_window(target, window, frame)
 }
 
 /// A maximize this soon after first sight is the app restoring state ("By hand only"): filled.
@@ -623,6 +668,7 @@ mod tests {
         ));
         assert!(!is_double_click(a, Click { at_ms: 1501, ..a }, 500, 4, 4)); // too late
         assert!(!is_double_click(a, Click { x: 103, ..a }, 500, 4, 4)); // outside half the width
+        assert!(!is_double_click(a, Click { y: 13, ..a }, 500, 4, 4)); // outside half the height
         assert!(!is_double_click(a, Click { window: 8, ..a }, 500, 4, 4));
         // Across the tick wrap.
         let w = Click {
@@ -674,6 +720,70 @@ mod tests {
         assert_eq!(fill_rect(Some(work), work, Some(small)), (small, None));
         assert_eq!(fill_rect(Some(work), work, None), (work, None));
         assert_eq!(fill_rect(None, work, Some(small)), (work, Some(small))); // opened maximized
+    }
+
+    #[test]
+    fn window_for_measures_borders_at_one_place() {
+        let target = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 720,
+        };
+        let window = Bounds {
+            left: 160,
+            top: 120,
+            right: 800,
+            bottom: 540,
+        };
+        let frame = Bounds {
+            left: 167,
+            top: 120,
+            right: 793,
+            bottom: 533,
+        };
+        let exact = Bounds {
+            left: -7,
+            top: 0,
+            right: 1031,
+            bottom: 727,
+        };
+        assert_eq!(window_for(target, Some((window, frame)), 8), exact);
+        // Dragged: its normal place is from before the drag, its frame from after.
+        let dragged = Bounds {
+            left: frame.left - 214,
+            top: frame.top - 137,
+            right: frame.right - 214,
+            bottom: frame.bottom - 137,
+        };
+        let standard = Bounds {
+            left: -8,
+            top: 0,
+            right: 1032,
+            bottom: 728,
+        };
+        assert_eq!(window_for(target, Some((window, dragged)), 8), standard);
+        assert_eq!(window_for(target, None, 8), standard);
+    }
+
+    #[test]
+    fn within_a_pixel_on_every_edge() {
+        let work = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 728,
+        };
+        let off = |left, top, right, bottom| Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(within_a_pixel(work, work));
+        assert!(within_a_pixel(off(-1, 1, 1023, 729), work));
+        assert!(!within_a_pixel(off(0, 0, 1024, 730), work));
+        assert!(!within_a_pixel(off(-2, 0, 1024, 728), work));
     }
 
     #[test]

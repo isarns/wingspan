@@ -1,9 +1,9 @@
-//! The scenarios for rules 1 to 3 with the default settings.
+//! The scenarios for rules 1 to 3, and Fill, with the default settings.
 
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE};
 use windows::core::GUID;
@@ -247,14 +247,45 @@ pub fn maximize_by_win_up(ctx: &Ctx) -> Result<(), String> {
     round_trip(ctx, "e2e win up", TestWindow::win_up, restore_by_api, true)
 }
 
-pub fn maximize_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    round_trip(
-        ctx,
-        "e2e title double click",
-        TestWindow::double_click_title,
-        restore_by_api,
-        true,
-    )
+/// Each edge within a pixel (DPI rounding).
+fn near(a: RECT, b: RECT) -> bool {
+    [
+        (a.left, b.left),
+        (a.top, b.top),
+        (a.right, b.right),
+        (a.bottom, b.bottom),
+    ]
+    .iter()
+    .all(|(x, y)| x.abs_diff(*y) <= 1)
+}
+
+/// A normal window whose frame is its work area, on home, no desktop added, filled once.
+fn filled(s: &Start, w: &TestWindow) -> Result<(), String> {
+    let id = log_id(w);
+    settles(|| {
+        ensure!(!w.is_maximized(), "the window is maximized");
+        let (frame, work) = (w.frame(), w.work_area());
+        ensure!(
+            near(frame, work),
+            "the window's frame is {frame:?}, want its work area {work:?}"
+        );
+        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        at_start(s)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        let fills = logged("fill", &id);
+        ensure!(fills.len() == 1, "fill lines {fills:?}, want one");
+        Ok(())
+    })
+}
+
+pub fn fill_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e fill double click");
+    w.double_click_title();
+    filled(&s, &w)?;
+    finish(&s)
 }
 
 pub fn maximize_by_button_click(ctx: &Ctx) -> Result<(), String> {
@@ -267,15 +298,144 @@ pub fn maximize_by_button_click(ctx: &Ctx) -> Result<(), String> {
     )
 }
 
-/// Dragging moves the window, so it does not come back to its old place.
-pub fn maximize_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
-    round_trip(
-        ctx,
-        "e2e drag",
-        TestWindow::drag_to_top,
-        restore_by_api,
-        false,
-    )
+pub fn fill_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e fill drag");
+    w.drag_to_top();
+    filled(&s, &w)?;
+    finish(&s)
+}
+
+/// A double-click on a filled window puts back the frame it had, as on a Mac.
+pub fn fill_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e fill toggles");
+    let before = w.frame();
+    w.double_click_title();
+    filled(&s, &w).map_err(|e| format!("after the first double-click: {e}"))?;
+    w.double_click_title();
+    let id = log_id(&w);
+    settles(|| {
+        ensure!(!w.is_maximized(), "the window is maximized");
+        let frame = w.frame();
+        ensure!(
+            near(frame, before),
+            "the window's frame is {frame:?}, want {before:?} as before the fill"
+        );
+        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        at_start(&s)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("after the second double-click: {e}"))?;
+    finish(&s)
+}
+
+/// The maximize button still gives a filled window its own desktop; restored, it is filled again.
+pub fn filled_then_button_enters(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e filled then button");
+    w.double_click_title();
+    // Held for OBSERVE, past FILL_SETTLE: a maximize sooner would count as the app fighting.
+    filled(&s, &w)?;
+    let rect = w.rect();
+    w.click_maximize_button();
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, Some(rect))
+        .map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// An app that maximizes again right after the Fill stays maximized on home: no desktop, no loop.
+pub fn fill_fight_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = set_up_tries(&s, || {
+        let w = TestWindow::open_helper(
+            "e2e fill fight",
+            &Helper {
+                flags: &["--remaximize-ms", "200"],
+                ..Helper::default()
+            },
+        );
+        w.double_click_title();
+        if wait_until(TIMEOUT, || w.remaximized()) {
+            return Ok(Ok(w));
+        }
+        let id = log_id(&w);
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered the window: {enters:?}");
+        let fills = logged("fill", &id);
+        ensure!(
+            !fills.is_empty(),
+            "wingspan did not fill the window (maximized: {})",
+            w.is_maximized()
+        );
+        drop(w);
+        Ok(Err(format!(
+            "wingspan filled the window more than 200 ms after its maximize, so it did not fight: {fills:?}"
+        )))
+    })?;
+    let id = log_id(&w);
+    settles(|| {
+        ensure!(w.is_maximized(), "the window is not maximized");
+        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        at_start(&s)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        let fills = logged("fill", &id);
+        ensure!(fills.len() == 1, "fill lines {fills:?}, want one");
+        Ok(())
+    })?;
+    finish(&s)
+}
+
+/// Paused, a double-click on the title bar maximizes as Windows does, nothing more.
+pub fn fill_paused_is_stock(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start_with(&ctx.app, Some("enabled = false\n"));
+    let s = Start::now();
+    let w = TestWindow::open("e2e fill paused");
+    w.double_click_title();
+    let id = log_id(&w);
+    settles(|| {
+        ensure!(w.is_maximized(), "the window is not maximized");
+        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        at_start(&s)?;
+        let acted: Vec<String> = ["enter", "fill"]
+            .iter()
+            .flat_map(|verb| logged(verb, &id))
+            .collect();
+        ensure!(acted.is_empty(), "wingspan acted: {acted:?}");
+        Ok(())
+    })?;
+    finish(&s)
+}
+
+/// Without its mouse hook wingspan cannot tell a Fill gesture: every maximize is full screen.
+pub fn hook_failure_falls_back(ctx: &Ctx) -> Result<(), String> {
+    set_no_fill_hook(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let lines = log_lines();
+    ensure!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("fill: hook unavailable")),
+        "no `fill: hook unavailable` line: {lines:?}"
+    );
+    let w = TestWindow::open("e2e no fill hook");
+    let rect = w.rect();
+    w.double_click_title();
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the double-click: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, Some(rect))
+        .map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
 }
 
 pub fn restore_returns_home(ctx: &Ctx) -> Result<(), String> {
@@ -929,7 +1089,7 @@ pub fn mouse_moving_while_entering(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e mouse moving");
     let around = w.client_middle();
-    w.double_click_title();
+    w.click_maximize_button();
     let mouse = MovingMouse::start(around);
     let entered = entered(&w, s.home, &s.desktops);
     drop(mouse);

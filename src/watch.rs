@@ -28,10 +28,11 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Bounds, Facts, Trigger, decide, is_fullscreen, may_request_focus, opening_at,
-    ticks_ago, was_maximized_after,
+    Above, Action, Bounds, FILL_SETTLE, Facts, decide, is_fullscreen, may_request_focus,
+    opening_at, ticks_ago, trigger_for, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
+use crate::fill;
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
@@ -56,6 +57,10 @@ struct WindowState {
     /// When its first sight's event happened ([`opening_at`]); `None`: unknown, opening over.
     first_seen: Option<Instant>,
     frames: Frames,
+    /// Its frame before wingspan filled it, for a Fill on the filled window to put back.
+    filled: Option<Rect>,
+    /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
+    filled_at: Option<Instant>,
 }
 
 impl WindowState {
@@ -79,6 +84,8 @@ impl WindowState {
                 restored,
                 maximized: None,
             },
+            filled: None,
+            filled_at: None,
         }
     }
 }
@@ -1114,43 +1121,43 @@ fn handle(hwnd: HWND, seen: Seen) {
         .first_seen
         .filter(|_| known.tracked.is_none())
         .and_then(|first| opening_at(first, seen.first));
-    let mut action = if let Some(since_seen) = opening_since {
-        // Still opening ("By hand only"): the app restores its remembered maximize; recorded.
-        if now.maximized && !known.was_maximized && !now.gone {
-            log!(
-                "opened maximized hwnd={key:#x} ms={}",
-                since_seen.as_millis()
-            );
-        }
-        Action::Nothing
-    } else {
-        let facts = facts(hwnd, &known, &now);
-        let action = decide(facts);
-        if let Some(above) = known.above
-            && !above_logged
-            && decide(Facts {
-                excluded: listed(&known),
-                ..facts
-            }) == Action::Enter
-        {
-            // Entered but for `above`: logged the first time only.
-            log!(
-                "skip hwnd={key:#x} app={} reason={}",
-                desktops::app_name(hwnd),
-                above.word()
-            );
-            above_logged = true;
-        }
-        action
-    };
+    if let Some(since_seen) = opening_since
+        && now.maximized
+        && !known.was_maximized
+        && !now.gone
+    {
+        // Still opening: the app restores its remembered maximize; filled, never entered.
+        log!(
+            "opened maximized hwnd={key:#x} ms={}",
+            since_seen.as_millis()
+        );
+    }
+    let opening = opening_since.is_some();
+    let found = facts(hwnd, &known, &now, opening, seen.first);
+    let mut action = decide(found);
+    if let Some(above) = known.above
+        && !above_logged
+        && decide(Facts {
+            excluded: listed(&known),
+            ..found
+        }) == Action::Enter
+    {
+        // Entered but for `above`: logged the first time only.
+        log!(
+            "skip hwnd={key:#x} app={} reason={}",
+            desktops::app_name(hwnd),
+            above.word()
+        );
+        above_logged = true;
+    }
     if action == Action::Leave && !now.gone {
         // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
         thread::sleep(RESTORE_SETTLE);
         now = read(hwnd, destroyed);
-        action = decide(facts(hwnd, &known, &now));
+        action = decide(facts(hwnd, &known, &now, opening, seen.first));
     }
     let tracked = known.tracked;
-    let pending = Pending {
+    let mut pending = Pending {
         key,
         known,
         now,
@@ -1164,6 +1171,14 @@ fn handle(hwnd: HWND, seen: Seen) {
             }
             Begun::Over(pair) => Outcome::entered(pair),
         },
+        (Action::Fill, tracked) => {
+            fill_window(hwnd, &mut pending);
+            Outcome {
+                tracked,
+                entered: false,
+                postponed: false,
+            }
+        }
         (Action::Leave, Some(pair)) => {
             let gone = pending.now.gone;
             let why = if gone { Why::Gone } else { Why::Restore };
@@ -1182,13 +1197,35 @@ fn handle(hwnd: HWND, seen: Seen) {
                 postponed: false,
             }
         }
-        (_, tracked) => Outcome {
+        (Action::Nothing | Action::Enter | Action::Leave | Action::Forget, tracked) => Outcome {
             tracked,
             entered: false,
             postponed: false,
         },
     };
     record(pending, outcome);
+}
+
+/// Recorded as it is then (filled, or maximized again by its app); a failure leaves it maximized.
+fn fill_window(hwnd: HWND, pending: &mut Pending) {
+    let key = hwnd.0 as isize;
+    let known = &mut pending.known;
+    match fill::apply(hwnd, known.frames.restored, known.filled) {
+        Ok(remember) => {
+            known.filled = remember;
+            known.filled_at = Some(Instant::now());
+            pending.now = read(hwnd, false);
+            let to = anim::frame_bounds(hwnd).map_or_else(
+                || "unknown".to_owned(),
+                |r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom),
+            );
+            log!(
+                "fill hwnd={key:#x} app={} to={to}",
+                desktops::app_name(hwnd)
+            );
+        }
+        Err(e) => log!("fill failed hwnd={key:#x}: {e}"),
+    }
 }
 
 /// What an animated action needs to be under way, before it has a window to record.
@@ -1265,6 +1302,8 @@ fn record(pending: Pending, outcome: Outcome) {
                     above_logged,
                     first_seen: known.first_seen,
                     frames,
+                    filled: known.filled,
+                    filled_at: known.filled_at,
                 },
             );
         }
@@ -1291,9 +1330,12 @@ fn listed(known: &WindowState) -> bool {
     })
 }
 
-/// A window whose program runs above wingspan counts as excluded.
-fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
+/// A window whose program runs above wingspan counts as excluded; `happened`: the turn's first event.
+fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: Instant) -> Facts {
     let enabled = STATE.with_borrow(|s| s.settings.enabled);
+    // A gesture its last Fill answered is spent: the app maximizing again right after is no gesture.
+    let gesture =
+        fill::last_gesture().filter(|&(_, _, at)| known.filled_at.is_none_or(|filled| at > filled));
     Facts {
         enabled,
         excluded: listed(known) || known.above.is_some(),
@@ -1307,9 +1349,11 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now) -> Facts {
         minimized: now.minimized,
         fullscreen: now.fullscreen,
         foreground: now.foreground,
-        opening: false,
-        trigger: Trigger::FullScreen,
-        just_filled: false,
+        opening,
+        trigger: trigger_for(gesture, hwnd.0 as isize, happened),
+        just_filled: known
+            .filled_at
+            .is_some_and(|filled| happened.saturating_duration_since(filled) < FILL_SETTLE),
     }
 }
 

@@ -17,7 +17,7 @@ fn run() -> u32 {
         GetThreadDpiAwarenessContext,
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
-    use wingspan::{log, tray, update, watch};
+    use wingspan::{fill, log, tray, update, watch};
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
@@ -91,6 +91,7 @@ fn run() -> u32 {
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
         autostart::set_window(window);
+        fill::start();
         watch::start(window, login);
         tray::install(window);
         update::start(window);
@@ -106,6 +107,7 @@ fn run() -> u32 {
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
     watch::stop();
+    fill::stop();
     // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
         if let Some(busy) = update::holds_start_at_login() {
