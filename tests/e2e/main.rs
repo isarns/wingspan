@@ -1105,6 +1105,30 @@ mod driver {
             "titlebar_key_move_cancel_shows_caption",
             titlebar_key_move_cancel_shows_caption,
         ),
+        (
+            "titlebar_quit_uncovers_captions",
+            titlebar_quit_uncovers_captions,
+        ),
+        (
+            "titlebar_kill_then_restart_uncovers",
+            titlebar_kill_then_restart_uncovers,
+        ),
+        (
+            "titlebar_minimized_kill_then_restart_uncovers",
+            titlebar_minimized_kill_then_restart_uncovers,
+        ),
+        (
+            "titlebar_busy_app_quit_does_not_wait",
+            titlebar_busy_app_quit_does_not_wait,
+        ),
+        (
+            "titlebar_maximized_then_restored_shows_caption",
+            titlebar_maximized_then_restored_shows_caption,
+        ),
+        (
+            "titlebar_screen_above_uncovers",
+            titlebar_screen_above_uncovers,
+        ),
     ];
 
     /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).

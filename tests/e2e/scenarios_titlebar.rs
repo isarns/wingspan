@@ -1,5 +1,6 @@
 //! M11: a full-screen window's system title bar hidden above its screen, through the test hand-over.
 
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::RECT;
@@ -16,6 +17,8 @@ use wingspan::decide::FIGHT_TRIES;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_core::{maximize_by_api, restore_by_api};
+use crate::scenarios_life::QUIT_WITHIN;
 use crate::windows::*;
 
 /// The screen left of the primary one, found by its position (its device name changes).
@@ -419,5 +422,224 @@ pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
     chord(&[VK_ESCAPE]);
     let_go?;
     settles(|| caption_on_screen(&w))?;
+    finish(&s)
+}
+
+/// The primary screen in the VM.
+const PRIMARY_SCREEN: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 1024,
+    bottom: 768,
+};
+
+/// How long [`titlebar_busy_app_quit_does_not_wait`]'s app stays busy.
+const BUSY_FOR: Duration = Duration::from_secs(4);
+
+/// `titlebar.journal`, beside the app's `settings.ini`.
+fn journal_of(app: &App) -> PathBuf {
+    app.settings_file().with_file_name("titlebar.journal")
+}
+
+/// Exactly at `want`.
+fn at(w: &TestWindow, want: RECT) -> Result<(), String> {
+    let now = w.rect();
+    ensure!(now == want, "the window is at {now:?}, want {want:?}");
+    Ok(())
+}
+
+fn no_journal(journal: &Path) -> Result<(), String> {
+    ensure!(
+        !journal.exists(),
+        "the journal {} is still there",
+        journal.display()
+    );
+    Ok(())
+}
+
+/// Quit puts every caption back on screen and removes the journal; a closed window was let go already.
+pub fn titlebar_quit_uncovers_captions(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    let w = TestWindow::open("e2e titlebar quit open");
+    let before = w.rect();
+    hide_caption(&w)?;
+    let mut closed = TestWindow::open("e2e titlebar quit closed");
+    hide_caption(&closed)?;
+    ensure!(
+        journal.is_file(),
+        "set-up: no journal at {} with two captions hidden",
+        journal.display()
+    );
+    closed.close();
+    wait_for(TIMEOUT, || caption_line(&closed, "letgo", "reason=gone"))?;
+    app.quit();
+    settles(|| {
+        at(&w, before)?;
+        caption_on_screen(&w)
+    })
+    .map_err(|e| format!("after the quit: {e}"))?;
+    no_journal(&journal)?;
+    caption_line(&w, "uncover", "reason=quit")?;
+    let quit = caption_lines(&closed, "uncover")
+        .into_iter()
+        .filter(|l| has(l, "reason=quit"))
+        .collect::<Vec<_>>();
+    ensure!(
+        quit.is_empty(),
+        "the closed window was put back at the quit: {quit:?}"
+    );
+    finish(&s)
+}
+
+/// After a crash the next start puts the window back to its rect from before and removes the journal.
+pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    let w = TestWindow::open("e2e titlebar kill");
+    let before = w.rect();
+    let height = hide_caption(&w)?;
+    app.kill();
+    // Nothing puts it back without wingspan: there is something to recover.
+    holds(OBSERVE, || hidden(&w, height)).map_err(|e| format!("set-up, after the kill: {e}"))?;
+    ensure!(
+        journal.is_file(),
+        "set-up: no journal at {} after the kill",
+        journal.display()
+    );
+    let _app = App::start_again(&ctx.app);
+    settles(|| {
+        at(&w, before)?;
+        caption_on_screen(&w)
+    })
+    .map_err(|e| format!("after the restart: {e}"))?;
+    let recovered = caption_lines(&w, "recover");
+    ensure!(
+        recovered.len() == 1,
+        "want one `caption recover` line: {recovered:?}"
+    );
+    no_journal(&journal)?;
+    finish(&s)
+}
+
+/// Review Focus 5: minimized while hidden, then killed; a restore after the next start shows the caption.
+pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    let w = TestWindow::open("e2e titlebar minimized kill");
+    let before = w.rect();
+    hide_caption(&w)?;
+    w.minimize();
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_minimized(), "the window did not minimize");
+        Ok(())
+    })
+    .map_err(|e| format!("set-up: {e}"))?;
+    app.kill();
+    let _app = App::start_again(&ctx.app);
+    // Through its placement: it stays minimized until the user restores it.
+    let _ = wait_until(TIMEOUT, || !caption_lines(&w, "recover").is_empty());
+    ensure!(
+        w.is_minimized(),
+        "the minimized window was restored at the start"
+    );
+    w.restore();
+    settles(|| {
+        ensure!(!w.is_minimized(), "the window did not restore");
+        at(&w, before)?;
+        caption_on_screen(&w)
+    })
+    .map_err(|e| format!("after the restore: {e}"))?;
+    no_journal(&journal)?;
+    finish(&s)
+}
+
+/// Review Focus 3: a hung app holds up no quit; its caption comes back once it wakes.
+pub fn titlebar_busy_app_quit_does_not_wait(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar busy quit");
+    let before = w.rect();
+    hide_caption(&w)?;
+    w.freeze(BUSY_FOR);
+    let took = app.quit();
+    ensure!(
+        took < QUIT_WITHIN,
+        "quit took {} ms with the app busy, want under {} ms",
+        took.as_millis(),
+        QUIT_WITHIN.as_millis()
+    );
+    ensure!(
+        w.frozen(),
+        "set-up: the app woke before the quit was over ({} ms)",
+        took.as_millis()
+    );
+    let lines = log_lines();
+    ensure!(
+        lines.last().map(String::as_str) == Some("quit"),
+        "last log line {:?}, want \"quit\"",
+        lines.last()
+    );
+    wait_for(BUSY_FOR + TIMEOUT, || {
+        at(&w, before)?;
+        caption_on_screen(&w)
+    })
+    .map_err(|e| format!("once the app woke: {e}"))?;
+    caption_line(&w, "uncover", "reason=quit")?;
+    finish(&s)
+}
+
+/// Maximized while hidden: its restore rect is the caption-visible one, so the restore shows the caption.
+pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar maximized");
+    hide_caption(&w)?;
+    maximize_by_api(&w);
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    settles(|| caption_on_screen(&w)).map_err(|e| format!("after the restore: {e}"))?;
+    caption_line(&w, "uncover", "reason=maximized")?;
+    finish(&s)
+}
+
+/// A screen now above: the caption would show there, so it comes back, and a new hide is refused.
+pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar screen above");
+    let monitor = w.monitor();
+    ensure!(
+        monitor == PRIMARY_SCREEN,
+        "set-up: the window's screen is {monitor:?}, want the primary one at {PRIMARY_SCREEN:?}"
+    );
+    hide_caption(&w)?;
+    let above = ScreenAbove::arrange()?;
+    wait_for(TIMEOUT, || {
+        caption_line(&w, "uncover", "reason=display")?;
+        let top = w.frame().top;
+        ensure!(top >= 0, "the frame's top is at {top}, above the screen");
+        Ok(())
+    })
+    .map_err(|e| format!("with a screen above: {e}"))?;
+    post_titlebar_test(w.hwnd(), true);
+    wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=screen-near"))
+        .map_err(|e| format!("a second hide with a screen above: {e}"))?;
+    drop(above);
+    let left = screens();
+    ensure!(
+        left.iter().any(|s| !s.primary && s.rect == LEFT_SCREEN),
+        "the other screen is not back at {LEFT_SCREEN:?}: {left:?}"
+    );
     finish(&s)
 }

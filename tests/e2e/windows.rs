@@ -9,19 +9,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
-    WPARAM,
+    BOOL, COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT,
+    TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
     DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
-    EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC,
-    HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
-    MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient,
+    BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
+    ChangeDisplaySettingsExW, ClientToScreen, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+    DM_POSITION, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayMonitors,
+    EnumDisplaySettingsW, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ReleaseDC, ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -58,20 +60,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
     ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
-    SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
-    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO,
+    MONITORINFOF_PRIMARY, MSG, NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -1453,6 +1455,26 @@ impl TestWindow {
         unsafe { GetPropW(self.hwnd, SENT_HIT_TESTS_PROP) }.0 as usize
     }
 
+    /// Its thread sleeps for `for_`, as a hung app; returns once it does.
+    pub fn freeze(&self, for_: Duration) {
+        let ms = usize::try_from(for_.as_millis()).unwrap_or(usize::MAX);
+        // SAFETY: posting to a window of this test.
+        unsafe { PostMessageW(self.hwnd, FREEZE, WPARAM(ms), LPARAM(0)) }
+            .unwrap_or_else(|e| panic!("freeze {:?}: {e}", self.title));
+        if !wait_until(TIMEOUT, || self.frozen()) {
+            panic!(
+                "freeze {:?}: its thread did not take the message",
+                self.title
+            );
+        }
+    }
+
+    /// Its thread still sleeps in [`TestWindow::freeze`].
+    pub fn frozen(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, FROZEN_PROP) }.0.is_null()
+    }
+
     /// A `--remaximize-ms` helper says it maximized its window again.
     pub fn remaximized(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -1672,6 +1694,159 @@ pub fn overview_windows(class: PCWSTR) -> Vec<(HWND, RECT)> {
         after = next;
     }
     found
+}
+
+/// A screen as `EnumDisplayMonitors` lists it.
+#[derive(Debug, Clone)]
+pub struct Screen {
+    /// `\\.\DISPLAYn`; it changes when a screen is attached again, so screens are found by place.
+    pub device: String,
+    pub rect: RECT,
+    pub primary: bool,
+}
+
+/// Every screen, in `EnumDisplayMonitors`' order.
+pub fn screens() -> Vec<Screen> {
+    let mut found: Vec<Screen> = Vec::new();
+    // SAFETY: `found` outlives the call, which runs `add_screen` on this thread only.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(add_screen),
+            LPARAM(&raw mut found as isize),
+        );
+    }
+    found
+}
+
+unsafe extern "system" fn add_screen(
+    monitor: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    found: LPARAM,
+) -> BOOL {
+    // SAFETY: `screens` passes its `Vec<Screen>`, alive and unborrowed during the call.
+    let found = unsafe { &mut *(found.0 as *mut Vec<Screen>) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: plain query into a MONITORINFOEXW, whose size says so, that outlives it.
+    if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        let name = &info.szDevice;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        found.push(Screen {
+            device: String::from_utf16_lossy(&name[..len]),
+            rect: info.monitorInfo.rcMonitor,
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        });
+    }
+    TRUE
+}
+
+/// Where the screen that is not primary sits in the VM: left of the primary one.
+pub const OTHER_SCREEN_AT: POINT = POINT { x: -1024, y: 0 };
+
+/// The screen that is not primary, moved above the primary one at (0,-768); back at [`OTHER_SCREEN_AT`] on drop.
+pub struct ScreenAbove {
+    device: String,
+    width: i32,
+    height: i32,
+}
+
+impl ScreenAbove {
+    /// As `m8spike arrange`; returns once `EnumDisplayMonitors` shows the screen above.
+    pub fn arrange() -> Result<ScreenAbove, String> {
+        let others: Vec<Screen> = screens().into_iter().filter(|s| !s.primary).collect();
+        let [other] = &others[..] else {
+            return Err(format!(
+                "set-up: want one screen besides the primary one, found {others:?}"
+            ));
+        };
+        let r = other.rect;
+        ensure!(
+            r.left == OTHER_SCREEN_AT.x && r.top == OTHER_SCREEN_AT.y,
+            "set-up: the other screen {} is at {r:?}, want it at ({}, {})",
+            other.device,
+            OTHER_SCREEN_AT.x,
+            OTHER_SCREEN_AT.y
+        );
+        let height = r.bottom - r.top;
+        let above = ScreenAbove {
+            device: other.device.clone(),
+            width: r.right - r.left,
+            height,
+        };
+        move_screen(&above.device, 0, -height)?;
+        wait_for(TIMEOUT, || above.shown_at(POINT { x: 0, y: -height }))?;
+        Ok(above)
+    }
+
+    /// The screen is listed at `at`, with its size.
+    fn shown_at(&self, at: POINT) -> Result<(), String> {
+        let want = RECT {
+            left: at.x,
+            top: at.y,
+            right: at.x + self.width,
+            bottom: at.y + self.height,
+        };
+        let now = screens();
+        ensure!(
+            now.iter()
+                .any(|s| s.device == self.device && s.rect == want),
+            "{} is not at {want:?}: {now:?}",
+            self.device
+        );
+        Ok(())
+    }
+}
+
+impl Drop for ScreenAbove {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        let back = move_screen(&self.device, OTHER_SCREEN_AT.x, OTHER_SCREEN_AT.y)
+            .and_then(|()| wait_for(TIMEOUT, || self.shown_at(OTHER_SCREEN_AT)));
+        if let Err(e) = back {
+            note(format!("put the screen back: {e}"));
+        }
+    }
+}
+
+/// `EnumDisplaySettingsW`, `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY | CDS_NORESET`, then one apply.
+fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
+    let name = HSTRING::from(device);
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: plain calls; `name` and `mode` outlive them.
+    unsafe {
+        ensure!(
+            EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool(),
+            "{device}: no current settings"
+        );
+        mode.dmFields = DM_POSITION;
+        mode.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
+        let staged = ChangeDisplaySettingsExW(
+            &name,
+            Some(&mode),
+            HWND::default(),
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            None,
+        );
+        ensure!(
+            staged == DISP_CHANGE_SUCCESSFUL,
+            "{device} to ({x}, {y}): ChangeDisplaySettingsExW gave {}",
+            staged.0
+        );
+        let applied =
+            ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None);
+        ensure!(
+            applied == DISP_CHANGE_SUCCESSFUL,
+            "{device} to ({x}, {y}): applying gave {}",
+            applied.0
+        );
+    }
+    Ok(())
 }
 
 /// For a helper window whose program has another name; made once per run under the scratch folder.
@@ -1897,6 +2072,8 @@ static REMAXIMIZE_MS: AtomicU64 = AtomicU64::new(0);
 static REMAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// Where a `--remaximize-ms` helper says it maximized again (non-zero: it did).
 const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
+/// Set while a test window's thread sleeps in [`TestWindow::freeze`].
+const FROZEN_PROP: PCWSTR = w!("e2e-frozen");
 /// Where a window of [`TestWindow::open_busy_after_maximize`] says it is busy no longer.
 const AWAKE_PROP: PCWSTR = w!("e2e-awake");
 /// How many left-button presses a test window's client area had.
@@ -1960,6 +2137,8 @@ const TAKE_FOREGROUND: u32 = WM_APP + 5;
 const RESIZED_PAUSE: Duration = Duration::from_millis(30);
 /// Posted by a `--keep-on-screen` helper to itself: its top back at its screen's top.
 const PUT_ON_SCREEN: u32 = WM_APP + 6;
+/// Posted: the window's thread sleeps `wParam` ms ([`TestWindow::freeze`]).
+const FREEZE: u32 = WM_APP + 5;
 
 /// What [`TestWindow::shrink_and_cover`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]
@@ -3014,6 +3193,7 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, UNDONE_PROP);
             let _ = RemovePropW(hwnd, KEYS_PROP);
             let _ = RemovePropW(hwnd, COLOUR_PROP);
+            let _ = RemovePropW(hwnd, FROZEN_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -3111,6 +3291,15 @@ extern "system" fn test_window_proc(
     {
         // SAFETY: posting to this thread's own window, as an app laying itself out after a move.
         let _ = unsafe { PostMessageW(hwnd, PUT_ON_SCREEN, WPARAM(0), LPARAM(0)) };
+    }
+    if msg == FREEZE {
+        // SAFETY: a property of this thread's own window; a flag (non-null), no handle.
+        let _ = unsafe { SetPropW(hwnd, FROZEN_PROP, HANDLE(std::ptr::dangling_mut())) };
+        // Nothing of this thread runs meanwhile: no message, no posted move.
+        thread::sleep(Duration::from_millis(wparam.0 as u64));
+        // SAFETY: as above.
+        let _ = unsafe { RemovePropW(hwnd, FROZEN_PROP) };
+        return LRESULT(0);
     }
     if msg == PUT_ON_SCREEN {
         if let Some((rect, screen)) = rect_and_screen(hwnd)
