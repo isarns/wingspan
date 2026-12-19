@@ -4,6 +4,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE};
 use windows::core::GUID;
@@ -259,15 +262,15 @@ fn near(a: RECT, b: RECT) -> bool {
     .all(|(x, y)| x.abs_diff(*y) <= 1)
 }
 
-/// A normal window whose frame is its work area, on home, no desktop added, filled once.
-fn filled(s: &Start, w: &TestWindow) -> Result<(), String> {
+/// A normal window whose frame is `work`, on home, no desktop added, filled once.
+fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");
-        let (frame, work) = (w.frame(), w.work_area());
+        let frame = w.frame();
         ensure!(
             near(frame, work),
-            "the window's frame is {frame:?}, want its work area {work:?}"
+            "the window's frame is {frame:?}, want the work area {work:?}"
         );
         ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
         at_start(s)?;
@@ -279,12 +282,55 @@ fn filled(s: &Start, w: &TestWindow) -> Result<(), String> {
     })
 }
 
+/// A filled window put back by a second Fill: its frame `before` again, on home, never entered.
+fn unfilled(s: &Start, w: &TestWindow, before: RECT) -> Result<(), String> {
+    let id = log_id(w);
+    settles(|| {
+        ensure!(!w.is_maximized(), "the window is maximized");
+        let frame = w.frame();
+        ensure!(
+            near(frame, before),
+            "the window's frame is {frame:?}, want {before:?} as before the fill"
+        );
+        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        at_start(s)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        Ok(())
+    })
+}
+
+/// The work area of a screen left of the primary (negative x), if there is one.
+fn left_screen() -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `info` outlives them.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: -512, y: 384 }, MONITOR_DEFAULTTONULL);
+        (!monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool())
+            .then_some(info.rcWork)
+    }
+}
+
+/// A test window moved onto the left screen; `None` with one screen.
+fn open_on_left_screen(title: &str) -> Option<(TestWindow, RECT)> {
+    let Some(work) = left_screen() else {
+        note("skipped: no screen left of the primary");
+        return None;
+    };
+    let w = TestWindow::open(title);
+    w.place(work.left + 160, work.top + 120, 640, 420);
+    Some((w, work))
+}
+
 pub fn fill_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e fill double click");
     w.double_click_title();
-    filled(&s, &w)?;
+    filled(&s, &w, w.work_area())?;
     finish(&s)
 }
 
@@ -303,7 +349,7 @@ pub fn fill_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e fill drag");
     w.drag_to_top();
-    filled(&s, &w)?;
+    filled(&s, &w, w.work_area())?;
     finish(&s)
 }
 
@@ -314,23 +360,35 @@ pub fn fill_toggles_back(ctx: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e fill toggles");
     let before = w.frame();
     w.double_click_title();
-    filled(&s, &w).map_err(|e| format!("after the first double-click: {e}"))?;
+    filled(&s, &w, w.work_area()).map_err(|e| format!("after the first double-click: {e}"))?;
     w.double_click_title();
-    let id = log_id(&w);
-    settles(|| {
-        ensure!(!w.is_maximized(), "the window is maximized");
-        let frame = w.frame();
-        ensure!(
-            near(frame, before),
-            "the window's frame is {frame:?}, want {before:?} as before the fill"
-        );
-        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
-        at_start(&s)?;
-        let enters = logged("enter", &id);
-        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
-        Ok(())
-    })
-    .map_err(|e| format!("after the second double-click: {e}"))?;
+    unfilled(&s, &w, before).map_err(|e| format!("after the second double-click: {e}"))?;
+    finish(&s)
+}
+
+/// At negative x, where workspace and screen coordinates could be mixed up.
+pub fn fill_on_left_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let Some((w, work)) = open_on_left_screen("e2e fill left screen") else {
+        return Ok(());
+    };
+    let before = w.frame();
+    w.double_click_title();
+    filled(&s, &w, work).map_err(|e| format!("after the first double-click: {e}"))?;
+    w.double_click_title();
+    unfilled(&s, &w, before).map_err(|e| format!("after the second double-click: {e}"))?;
+    finish(&s)
+}
+
+pub fn fill_by_drag_to_top_on_left_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let Some((w, work)) = open_on_left_screen("e2e fill drag left screen") else {
+        return Ok(());
+    };
+    w.drag_to_top();
+    filled(&s, &w, work)?;
     finish(&s)
 }
 
@@ -341,7 +399,7 @@ pub fn filled_then_button_enters(ctx: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e filled then button");
     w.double_click_title();
     // Held for OBSERVE, past FILL_SETTLE: a maximize sooner would count as the app fighting.
-    filled(&s, &w)?;
+    filled(&s, &w, w.work_area())?;
     let rect = w.rect();
     w.click_maximize_button();
     entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;

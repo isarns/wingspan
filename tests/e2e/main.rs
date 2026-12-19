@@ -110,6 +110,11 @@ mod driver {
         ("maximize_by_button_click", maximize_by_button_click),
         ("fill_by_drag_to_top", fill_by_drag_to_top),
         ("fill_toggles_back", fill_toggles_back),
+        ("fill_on_left_screen", fill_on_left_screen),
+        (
+            "fill_by_drag_to_top_on_left_screen",
+            fill_by_drag_to_top_on_left_screen,
+        ),
         ("filled_then_button_enters", filled_then_button_enters),
         ("fill_fight_is_left_alone", fill_fight_is_left_alone),
         ("fill_paused_is_stock", fill_paused_is_stock),
