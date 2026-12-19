@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
@@ -315,7 +315,10 @@ fn run(sent: Sender<Result<u32, String>>) {
             }
             WM_SET_AGAIN => {
                 let why = AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0]);
-                hook = set_again(hook, why, &mut tries).0;
+                let (new, ok) = set_again(hook, why, &mut tries);
+                hook = new;
+                // Failed: armed again, so each check after the pointer moves tries once more.
+                rearm(&mut armed, true, ok);
             }
             _ => {}
         }
@@ -686,14 +689,16 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     }
     let window = press.window;
     // SAFETY: plain queries.
-    let (zoomed, thread) = unsafe {
+    let (zoomed, enabled, thread) = unsafe {
         (
             IsZoomed(window).as_bool(),
+            IsWindowEnabled(window).as_bool(),
             GetWindowThreadProcessId(window, None),
         )
     };
     let looping = move_loop(thread).map(|on| on == Some(window));
-    if !may_drag_away(press.caption, zoomed, looping) {
+    // Not taken: still filled, it stays armed (a modal dialog's owner, a held press).
+    if !may_drag_away(press.caption, zoomed, enabled, looping) {
         return;
     }
     let mut rect = RECT::default();
@@ -716,8 +721,7 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     let Some((frame, to)) = rects else {
         return;
     };
-    // Before the move loop starts, which keeps the press point and moves the new size (V2c).
-    // SAFETY: plain call; posted to the window's thread, so the hook never waits on the app.
+    // SAFETY: plain call, posted to the window's thread (never waits); lands before its move loop (V2c).
     let placed = unsafe {
         SetWindowPos(
             window,

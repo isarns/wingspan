@@ -460,20 +460,24 @@ fn arm_filled() {
     for (key, known) in filled {
         let hwnd = HWND(key as *mut _);
         let now = read_known(hwnd, false, &known);
-        arm_if_filled(
-            hwnd,
-            known.filled_now,
-            &now,
-            frame_now(hwnd, &now),
-            known.filled,
-        );
+        arm_if_filled(hwnd, &known, known.filled_now, &now, frame_now(hwnd, &now));
     }
 }
 
-/// The hook may drag it away while it is filled, normal and shown, and wingspan is on (M7.1-R1).
-fn arm_if_filled(hwnd: HWND, filled: bool, now: &Now, frame: Option<Rect>, back: Option<Back>) {
+/// The hook may drag it away while filled, not excluded, normal and shown, and wingspan is on.
+fn arm_if_filled(hwnd: HWND, known: &WindowState, filled: bool, now: &Now, frame: Option<Rect>) {
     let enabled = STATE.with_borrow(|s| s.settings.enabled);
-    match arm_with(filled, now.maximized, frame.is_some(), enabled, back) {
+    // Excluded since its Fill, or elevated (the hook's resize would be refused): stock Windows.
+    let excluded = listed(known) || known.above.is_some();
+    let back = known.filled;
+    match arm_with(
+        filled,
+        excluded,
+        now.maximized,
+        frame.is_some(),
+        enabled,
+        back,
+    ) {
         Some(back) => fill::arm(hwnd, back),
         None => fill::disarm(hwnd),
     }
@@ -1695,7 +1699,7 @@ fn record(pending: Pending, outcome: Outcome) {
     let frame = frame_now(hwnd, &now);
     let frames = frames_after(known.frames, &now, frame, tracked.is_some());
     let filled_now = still_filled(&known, &now, frame);
-    arm_if_filled(hwnd, filled_now, &now, frame, known.filled);
+    arm_if_filled(hwnd, &known, filled_now, &now, frame);
     let left = known.tracked.is_some() && tracked.is_none();
     let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {

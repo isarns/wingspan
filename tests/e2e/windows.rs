@@ -1732,8 +1732,7 @@ extern "system" fn test_window_proc(
             WM_NCLBUTTONDBLCLK
                 if wparam.0 == HTCAPTION as usize && CAPTIONLESS.load(Ordering::Relaxed) =>
             {
-                // Not left to DefWindowProc, which may want `WS_CAPTION`: the app does it itself.
-                // SAFETY: calls on this thread's own window.
+                // SAFETY: calls on this thread's own window; not DefWindowProc's, which may want `WS_CAPTION`.
                 unsafe {
                     let zoomed = IsZoomed(hwnd).as_bool();
                     let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });

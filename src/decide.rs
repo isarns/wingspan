@@ -387,15 +387,16 @@ pub struct Armed {
     pub work: Bounds,
 }
 
-/// The hook arms a window filled, normal and shown, with a size to give back, while wingspan is on.
+/// The hook arms a window filled, not excluded, normal and shown, with a size back, while on.
 pub fn arm_with(
     filled: bool,
+    excluded: bool,
     maximized: bool,
     shown: bool,
     enabled: bool,
     back: Option<Back>,
 ) -> Option<Back> {
-    back.filter(|_| filled && !maximized && shown && enabled)
+    back.filter(|_| filled && !excluded && !maximized && shown && enabled)
 }
 
 /// Moved past half the drag size (`SM_CXDRAG`, `SM_CYDRAG`) from the press: a drag, not a click.
@@ -409,10 +410,15 @@ pub fn drag_in_time(pressed_ms: u32, moved_ms: u32, wait: u32) -> bool {
     moved_ms.wrapping_sub(pressed_ms) <= wait
 }
 
-/// A caption press (`caption` answered so), not maximized, its thread not yet in its move loop.
-pub fn may_drag_away(caption: Option<bool>, zoomed: bool, looping: Option<bool>) -> bool {
+/// A caption press, not maximized, enabled (Windows moves it), its thread not yet in its move loop.
+pub fn may_drag_away(
+    caption: Option<bool>,
+    zoomed: bool,
+    enabled: bool,
+    looping: Option<bool>,
+) -> bool {
     // A loop running already (a held press) puts the full size back at its next move (C21).
-    caption == Some(true) && !zoomed && looping == Some(false)
+    caption == Some(true) && !zoomed && enabled && looping == Some(false)
 }
 
 /// The frame and window rect for a drag from `press` (M7.1-R1); `None`: leave the window as it is.
@@ -608,7 +614,7 @@ pub const HIT_LIFE: Duration = Duration::from_secs(1);
 pub enum Hit {
     Caption,
     Other,
-    /// No answer: the send failed, or the window is hung or gone (dropped after [`HIT_LIFE`]).
+    /// No answer: the send failed (a hung or gone window's ticket is dropped after [`HIT_LIFE`]).
     Missing,
 }
 
@@ -982,15 +988,17 @@ mod tests {
 
     #[test]
     fn may_drag_away_only_a_caption_press_before_the_move_loop() {
-        assert!(may_drag_away(Some(true), false, Some(false)));
+        assert!(may_drag_away(Some(true), false, true, Some(false)));
         // Not yet answered, or not the caption: unknown means nothing (C2).
-        assert!(!may_drag_away(None, false, Some(false)));
-        assert!(!may_drag_away(Some(false), false, Some(false)));
+        assert!(!may_drag_away(None, false, true, Some(false)));
+        assert!(!may_drag_away(Some(false), false, true, Some(false)));
         // Maximized meanwhile: Windows' own drag gives it back.
-        assert!(!may_drag_away(Some(true), true, Some(false)));
+        assert!(!may_drag_away(Some(true), true, true, Some(false)));
+        // Disabled by its modal dialog: Windows will not move it, so it would shrink in place.
+        assert!(!may_drag_away(Some(true), false, false, Some(false)));
         // A held press: the loop runs already and would undo the resize (C21).
-        assert!(!may_drag_away(Some(true), false, Some(true)));
-        assert!(!may_drag_away(Some(true), false, None));
+        assert!(!may_drag_away(Some(true), false, true, Some(true)));
+        assert!(!may_drag_away(Some(true), false, true, None));
     }
 
     /// A plain window filled to a 1024 × 720 work area: 7 px borders left, right and bottom.
@@ -1077,17 +1085,19 @@ mod tests {
     #[test]
     fn arm_with_needs_a_filled_normal_shown_window_and_its_size() {
         let back = Some(Back::Frame(rect(160, 120, 786, 533)));
-        assert_eq!(arm_with(true, false, true, true, back), back);
+        assert_eq!(arm_with(true, false, false, true, true, back), back);
         // Not filled (moved, put back, never filled by wingspan).
-        assert_eq!(arm_with(false, false, true, true, back), None);
+        assert_eq!(arm_with(false, false, false, true, true, back), None);
+        // Excluded since its Fill, or its program runs above wingspan (elevated): stock Windows.
+        assert_eq!(arm_with(true, true, false, true, true, back), None);
         // Maximized: Windows' own drag gives it back.
-        assert_eq!(arm_with(true, true, true, true, back), None);
+        assert_eq!(arm_with(true, false, true, true, true, back), None);
         // Minimized, hidden, gone, or DWM does not say where it is.
-        assert_eq!(arm_with(true, false, false, true, back), None);
+        assert_eq!(arm_with(true, false, false, false, true, back), None);
         // Paused: stock Windows.
-        assert_eq!(arm_with(true, false, true, false, back), None);
+        assert_eq!(arm_with(true, false, false, true, false, back), None);
         // No size to give back (filled at start with no normal place of its own).
-        assert_eq!(arm_with(true, false, true, true, None), None);
+        assert_eq!(arm_with(true, false, false, true, true, None), None);
     }
 
     #[test]
@@ -1425,7 +1435,7 @@ mod tests {
     #[test]
     fn a_child_with_no_caption_waits_for_the_root() {
         for child in [Hit::Other, Hit::Missing] {
-            // Missing (hung, gone or the send failed) behaves as Other.
+            // Missing (the send failed) behaves as Other.
             assert_eq!(resolve(hits(Some(child), None), false), None, "{child:?}");
             assert_eq!(
                 resolve(hits(Some(child), Some(Hit::Caption)), false),
