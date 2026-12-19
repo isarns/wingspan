@@ -42,8 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MENUITEMINFOW,
     MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MFS_DEFAULT, MIIM_STATE, MN_GETHMENU,
     PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST,
-    SPIF_SENDCHANGE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_ACTION, SendMessageW,
-    SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
+    SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_ACTION, SendMessageW, SystemParametersInfoW, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::look::{Login, Panel, Target, layout};
@@ -60,7 +60,6 @@ use crate::scenarios_autostart::RunValueCleanup;
 use crate::scenarios_core::*;
 use crate::scenarios_life::*;
 use crate::scenarios_rules::*;
-use crate::scenarios_switches::*;
 use crate::windows::*;
 
 /// The driver copy whose window the menu scenarios exclude.
@@ -579,37 +578,36 @@ pub fn menu_open_engine_keeps_working(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e menu open");
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     open_menu(&app)?;
     holds(OBSERVE, || {
         ensure!(
-            current() == own,
-            "opening the menu moved the user off the window's own desktop"
+            !is_cloaked(w.hwnd()) && covers(w.frame(), w.monitor()),
+            "opening the menu took the window off its full-screen space"
         );
         Ok(())
     })?;
-    w.show(SW_SHOWNOACTIVATE);
+    // Smaller without taking the focus: it ends full screen where it is.
+    let monitor = w.monitor();
+    w.place(monitor.left + 100, monitor.top + 80, 800, 600);
     ensure!(
         !menus_shown(app.pid()).is_empty(),
-        "set-up: the menu closed before the restore"
+        "set-up: the menu closed before the window shrank"
     );
     let id = log_id(&w);
     wait_for(TIMEOUT, || {
-        ensure!(!logged("leave", &id).is_empty(), "no leave line for {id}");
+        left_by(&id, "moved")?;
         at_start(&s)?;
-        ensure!(
-            desktop_of(w.hwnd()) == Some(s.home),
-            "the window is not on home"
-        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         ensure!(!w.is_maximized(), "the window is maximized");
         Ok(())
     })
-    .map_err(|e| format!("restored while the menu is open: {e}"))?;
+    .map_err(|e| format!("shrunk while the menu is open: {e}"))?;
     let still_open = !menus_shown(app.pid()).is_empty();
     close_menu(&app)?;
     note(format!(
         "{}; the menu {} open after it",
-        logged("leave", &id).join("; "),
+        leave_lines(&id).join("; "),
         if still_open { "stayed" } else { "did not stay" }
     ));
     app.quit();
@@ -649,21 +647,17 @@ pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Only home exists, so the slide reaches the own desktop; the reload never reads the menu's saves.
+/// Each choice is saved and taken; the reload never reads the menu's saves (the slide is Task 7's).
 pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
-    ensure!(
-        s.desktops == [s.home],
-        "set-up: {} desktops, want only home",
-        s.desktops.len()
-    );
+    let dev = primary_screen().device;
     let w = TestWindow::open("e2e menu animation");
     let mut notes = Vec::new();
-    for (id, animation, path) in [
-        (CMD_ANIM_SLIDE, Animation::Slide, "slide"),
-        (CMD_ANIM_MAC, Animation::Mac, "instant"),
-        (CMD_ANIM_OFF, Animation::Off, "instant"),
+    for (id, animation) in [
+        (CMD_ANIM_SLIDE, Animation::Slide),
+        (CMD_ANIM_MAC, Animation::Mac),
+        (CMD_ANIM_OFF, Animation::Off),
     ] {
         command(&app, id)?;
         file_says(&app, &with(|set| set.animation = animation))?;
@@ -671,19 +665,17 @@ pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
         if foreground() != w.hwnd() {
             w.activate();
         }
+        let old = w.frame();
         maximize_by_api(&w);
-        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{animation:?}: {e}"))?;
-        let line = switched_by(own, path).map_err(|e| format!("{animation:?}: {e}"))?;
+        full_screen(&w).map_err(|e| format!("{animation:?}: {e}"))?;
+        let shown = shown_lines(&dev).pop().unwrap_or_default();
         notes.push(format!(
-            "{animation:?}: entered {} ms after the command, {}",
+            "{animation:?}: entered {} ms after the command, how={}",
             picked.elapsed().as_millis(),
-            took(&line)
+            field(&shown, "how").unwrap_or("?")
         ));
-        if path == "slide" {
-            thread::sleep(SLIDE_PLAYS);
-        }
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("{animation:?}: {e}"))?;
+        leave_by_api(&w);
+        left_full_screen(&w, old).map_err(|e| format!("{animation:?}: {e}"))?;
     }
     thread::sleep(2 * RELOAD_EVERY + Duration::from_millis(500));
     let saved = lines_starting("settings saved");
@@ -766,11 +758,6 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let checking = wingspan::settings::render(&with(|x| x.check_for_updates = true));
     let app = App::start_with(&ctx.app, Some(&checking));
     let s = Start::now();
-    ensure!(
-        s.desktops == [s.home],
-        "set-up: {} desktops, want only home",
-        s.desktops.len()
-    );
     let mut x = TestWindow::open_helper(
         "e2e survive",
         &Helper {
@@ -841,12 +828,11 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     // Out of the way of the next window, which must take the foreground.
     x.close();
     let w = TestWindow::open("e2e survive other");
+    let old = w.frame();
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("another app: {e}"))?;
-    switched_by(own, "slide").map_err(|e| format!("another app: {e}"))?;
-    thread::sleep(SLIDE_PLAYS);
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("another app: {e}"))?;
+    full_screen(&w).map_err(|e| format!("another app: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("another app: {e}"))?;
     finish(&s)
 }
 
@@ -920,8 +906,9 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e menu quit");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let pid = app.pid();
     command(&app, CMD_QUIT)?;
     let took = app
@@ -929,7 +916,7 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("the window", &w)])?;
+        shown_maximized(&s, &[("the window", &w, old)])?;
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
@@ -938,10 +925,7 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after Quit: {e}"))?;
-    let line = one_leave(
-        &w,
-        &format!("leave {} reason=quit visible=true", log_id(&w)),
-    )?;
+    let line = show_all_line("quit")?;
     ensure!(
         log_lines().last().map(String::as_str) == Some("quit"),
         "last log line {:?}, want \"quit\"",
@@ -955,8 +939,9 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e menu quit keys");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let window = app.window()?;
     let menu = open_menu(&app)?;
     ensure!(
@@ -987,7 +972,7 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
         .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("the window", &w)])?;
+        shown_maximized(&s, &[("the window", &w, old)])?;
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
@@ -996,10 +981,7 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after Quit: {e}"))?;
-    let line = one_leave(
-        &w,
-        &format!("leave {} reason=quit visible=true", log_id(&w)),
-    )?;
+    let line = show_all_line("quit")?;
     ensure!(
         log_lines().last().map(String::as_str) == Some("quit"),
         "last log line {:?}, want \"quit\"",
@@ -1530,8 +1512,9 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e flyout quit");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     open_flyout(&app)?;
     let pid = app.pid();
@@ -1542,7 +1525,7 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("the window", &w)])?;
+        shown_maximized(&s, &[("the window", &w, old)])?;
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
@@ -1551,10 +1534,7 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after Quit: {e}"))?;
-    let line = one_leave(
-        &w,
-        &format!("leave {} reason=quit visible=true", log_id(&w)),
-    )?;
+    let line = show_all_line("quit")?;
     let lines = log_lines();
     let closed = lines.iter().position(|l| l == "tray: flyout closed");
     let quit = lines.iter().position(|l| l == "quit");

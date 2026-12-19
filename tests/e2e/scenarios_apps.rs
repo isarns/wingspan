@@ -248,7 +248,7 @@ fn spot_noted(app: &RealApp, w: &TestWindow, when: &str) -> Result<POINT, String
     Ok(at)
 }
 
-/// Filled by this gesture: its frame the work area, one more `fill` line than `fills`, no desktop added.
+/// Filled by this gesture: its frame the work area, one more `fill` line than `fills`, no space added.
 fn filled_again(s: &Start, w: &TestWindow, fills: usize) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
@@ -260,7 +260,7 @@ fn filled_again(s: &Start, w: &TestWindow, fills: usize) -> Result<(), String> {
             near(frame, work),
             "the window's frame is {frame:?}, want the work area {work:?}"
         );
-        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         at_start(s)?;
         let enters = logged("enter", &id);
         ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
@@ -291,14 +291,12 @@ fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp, full_screen: bool) -> R
     if full_screen {
         // Past the double-click time, and the middle of the second button from the right.
         thread::sleep(Duration::from_millis(600));
-        let frame = w.frame();
-        click_at(POINT {
-            x: frame.right - 69,
-            y: frame.top + 15,
-        });
-        entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("restored: {e}"))?;
+        let old = w.frame();
+        click_maximize_spot(&w);
+        crate::checks::full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+        thread::sleep(Duration::from_millis(600));
+        click_maximize_spot(&w);
+        left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
     }
     note(format!(
         "{}: {:?}",
@@ -312,8 +310,38 @@ fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp, full_screen: bool) -> R
 }
 
 pub fn fill_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    // Full screen and back (the restore path) is left to M8's new engine.
+    // Full screen and back: `file_explorer_leave_comes_home`.
     fills_by_title_double_click(ctx, &EXPLORER, false)
+}
+
+/// The middle of the second caption button from the right (the app draws its own buttons).
+fn click_maximize_spot(w: &TestWindow) {
+    let frame = w.frame();
+    click_at(POINT {
+        x: frame.right - 69,
+        y: frame.top + 15,
+    });
+}
+
+/// File Explorer goes full screen by its maximize button and comes back home by it, where it was.
+pub fn file_explorer_leave_comes_home(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&EXPLORER)?;
+    let old = w.frame();
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    click_maximize_spot(&w);
+    full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+    thread::sleep(Duration::from_millis(600));
+    click_maximize_spot(&w);
+    let line =
+        left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
+    let listed = journal();
+    ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+    one_desktop()?;
+    note(line);
+    finish(&s)
 }
 
 pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {

@@ -1,8 +1,9 @@
-//! Waiting, the desktops, the app's log, and the checks scenarios share.
+//! Waiting, the desktop, the screens' spaces, the app's log and journal, and shared checks.
 
 use std::fs;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,11 +12,13 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, PostMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_CLOSE,
-    WM_QUIT,
+    EVENT_SYSTEM_FOREGROUND, PostMessageW, PostThreadMessageW, SW_MAXIMIZE, WINEVENT_OUTOFCONTEXT,
+    WM_CLOSE, WM_QUIT,
 };
 use windows::core::GUID;
-use wingspan::decide::{FOCUS_BUDGET, FOCUS_REQUESTS, is_own_desktop_name, own_desktop_name};
+use wingspan::cloak::Shell;
+use wingspan::decide::{FILL_SETTLE, FOCUS_BUDGET, FOCUS_REQUESTS, is_own_desktop_name};
+use wingspan::layout::{Entry, parse_journal};
 
 use crate::driver::*;
 use crate::input::*;
@@ -23,8 +26,6 @@ use crate::windows::*;
 
 /// The x64 exes run emulated on the ARM64 VM: a new exe's first start and first window are slow.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// The late reorder runs a second after the enter.
-pub const REORDER_WAIT: Duration = Duration::from_secs(3);
 /// How long anything else may take before the driver gives up on it.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the driver watches for something that must not happen.
@@ -111,10 +112,18 @@ pub fn holds(
     Ok(())
 }
 
-/// `check` passes within [`TIMEOUT`] and then keeps passing for [`OBSERVE`].
-pub fn settles(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+/// `check` passes within [`TIMEOUT`] and then keeps passing for [`OBSERVE`]; its last value.
+pub fn settles<T>(mut check: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     wait_for(TIMEOUT, &mut check)?;
-    holds(OBSERVE, check)
+    let started = Instant::now();
+    loop {
+        let value =
+            check().map_err(|e| format!("{e} (after {} ms)", started.elapsed().as_millis()))?;
+        if started.elapsed() >= OBSERVE {
+            return Ok(value);
+        }
+        thread::sleep(poll_interval().max(Duration::from_millis(20)));
+    }
 }
 
 /// The log of the wingspan the current scenario started; empty if it started none.
@@ -292,9 +301,11 @@ pub struct Leftovers {
     pub appbar: Option<String>,
     /// What putting back a taskbar a killed driver left hiding took ([`clear_leftover_autohide`]).
     pub taskbar: Option<String>,
+    /// Test windows the shell's cloak still hid, shown again through `wingspan::cloak`.
+    pub cloaked: usize,
 }
 
-/// No appbar, Start menu, wingspan, `Run` value or test windows; only the first desktop, on screen.
+/// No appbar, Start menu, wingspan, `Run` value, journal or test windows; one desktop, on screen.
 pub fn reset() -> Leftovers {
     // First: a later scenario must not see the work area it left.
     let appbar = clear_leftover_appbar();
@@ -330,6 +341,17 @@ pub fn reset() -> Leftovers {
     let run_value = wingspan::autostart::registered();
     if run_value.is_some() {
         wingspan::autostart::remove_run_value().unwrap_or_else(|e| panic!("reset: {e}"));
+    }
+    let cloaked = show_cloaked_test_windows();
+    if let Some(path) = journal_path() {
+        for file in [path.clone(), path.with_file_name("cloaked.txt.tmp")] {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    panic!("reset: delete {}: {e}", file.display())
+                }
+                _ => {}
+            }
+        }
     }
 
     for window in test_windows() {
@@ -367,7 +389,39 @@ pub fn reset() -> Leftovers {
         run_value,
         appbar,
         taskbar,
+        cloaked,
     }
+}
+
+/// Shows each test window on this desktop that the shell's cloak hides; how many there were.
+fn show_cloaked_test_windows() -> usize {
+    let here = current();
+    let cloaked: Vec<HWND> = test_windows()
+        .into_iter()
+        .filter(|&h| hidden_by_shell(h) && desktop_of(h).is_none_or(|d| d == here))
+        .collect();
+    if cloaked.is_empty() {
+        return 0;
+    }
+    // A fresh Explorer answers "class not registered" for a second or two.
+    let mut shell = None;
+    wait_until(TIMEOUT, || {
+        shell = Shell::connect().ok();
+        shell.is_some()
+    });
+    let Some(shell) = shell else {
+        panic!(
+            "reset: {} test windows are cloaked and the shell's cloak does not answer",
+            cloaked.len()
+        );
+    };
+    for &window in &cloaked {
+        let _ = shell.show(window);
+    }
+    if !wait_until(TIMEOUT, || cloaked.iter().all(|&h| !hidden_by_shell(h))) {
+        panic!("reset: test windows stay cloaked after `show`");
+    }
+    cloaked.len()
 }
 
 /// Every foreground change, via an `EVENT_SYSTEM_FOREGROUND` hook on its own thread; one at a time.
@@ -512,17 +566,33 @@ pub fn requests_within_budget(line: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The desktop on screen (home for the windows the scenario opens) and every desktop, in order.
+/// The one Windows desktop, the screens, and the test windows visible on each screen.
 pub struct Start {
-    pub home: GUID,
-    pub desktops: Vec<GUID>,
+    pub desktop: GUID,
+    pub screens: Vec<Screen>,
+    /// Each screen's device name with the test windows visible on it.
+    pub visible: Vec<(String, Vec<HWND>)>,
 }
 
 impl Start {
+    /// A set-up error if the reset left more than one Windows desktop.
     pub fn now() -> Start {
+        let all = desktops();
+        let [desktop] = all[..] else {
+            panic!(
+                "set-up: {} Windows desktops after the reset, want one",
+                all.len()
+            );
+        };
+        let screens = screens();
+        let visible = screens
+            .iter()
+            .map(|screen| (screen.device.clone(), visible_on(screen.rect, None)))
+            .collect();
         Start {
-            home: current(),
-            desktops: desktops(),
+            desktop,
+            screens,
+            visible,
         }
     }
 }
@@ -562,70 +632,327 @@ pub fn set_up_tries_n<T>(
     ))
 }
 
-/// Right of `home`: Windows makes it at the row's end and the late reorder moves it a second later.
-pub fn own_desktop_place(before: &[GUID], home: GUID, own: GUID) -> Vec<GUID> {
-    let mut want = before.to_vec();
-    match want.iter().position(|&d| d == home) {
-        Some(home_at) => want.insert(home_at + 1, own),
-        None => want.push(own),
-    }
-    want
+/// A space's number as wingspan logs it (`space=<n>`).
+pub type SpaceNo = u64;
+
+/// Each edge within a pixel (DPI rounding).
+pub fn near(a: RECT, b: RECT) -> bool {
+    near_by(a, b, 1)
 }
 
-/// A new app-named desktop on screen with `w` maximized and focused, then placed right of home.
-pub fn entered(w: &TestWindow, home: GUID, before: &[GUID]) -> Result<GUID, String> {
-    let name = own_desktop_name(w.app());
-    let own = wait_for(TIMEOUT, || {
-        ensure!(w.is_maximized(), "the window is not maximized");
-        let now = desktops();
-        let new: Vec<GUID> = now
-            .iter()
-            .copied()
-            .filter(|d| !before.contains(d))
-            .collect();
-        let [own] = new[..] else {
-            return Err(format!("{} new desktops, want 1", new.len()));
-        };
-        ensure!(before.contains(&home), "home is gone");
+/// Each edge within `slack` pixels.
+pub fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
+    [
+        (a.left, b.left),
+        (a.top, b.top),
+        (a.right, b.right),
+        (a.bottom, b.bottom),
+    ]
+    .iter()
+    .all(|(x, y)| x.abs_diff(*y) <= slack)
+}
+
+/// Every edge of `frame` at or beyond `screen`'s, within a pixel (M11 may push it past).
+pub fn covers(frame: RECT, screen: RECT) -> bool {
+    frame.left <= screen.left + 1
+        && frame.top <= screen.top + 1
+        && frame.right >= screen.right - 1
+        && frame.bottom >= screen.bottom - 1
+}
+
+/// Width and height of a rectangle.
+pub fn size_of_rect(r: RECT) -> (i32, i32) {
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// The value of `name=` in a log line.
+pub fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    line.split(' ')
+        .find_map(|t| t.strip_prefix(prefix.as_str()))
+}
+
+/// Lines whose first word is `verb` and second the window logged as `id` (no `enter failed`).
+fn lines_about(verb: &str, id: &str) -> Vec<String> {
+    log_lines()
+        .into_iter()
+        .filter(|l| {
+            let mut words = l.split(' ');
+            words.next() == Some(verb) && words.next() == Some(id)
+        })
+        .collect()
+}
+
+/// `enter <id> …` lines.
+pub fn enter_lines(id: &str) -> Vec<String> {
+    lines_about("enter", id)
+}
+
+/// `leave <id> …` lines.
+pub fn leave_lines(id: &str) -> Vec<String> {
+    lines_about("leave", id)
+}
+
+/// The space of the last `enter <id> screen=… space=<n>` line.
+pub fn entered_space(id: &str) -> Result<SpaceNo, String> {
+    let lines = enter_lines(id);
+    lines
+        .last()
+        .and_then(|l| field(l, "space"))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("no `enter {id} screen=… space=<n>` line: {lines:?}"))
+}
+
+/// The last `leave <id> reason=<why>` line.
+pub fn left_by(id: &str, why: &str) -> Result<String, String> {
+    let lines = leave_lines(id);
+    lines
+        .last()
+        .filter(|l| field(l, "reason") == Some(why))
+        .cloned()
+        .ok_or_else(|| format!("no `leave {id} reason={why}` line last: {lines:?}"))
+}
+
+/// `space shown screen=<device> …` lines, oldest first.
+pub fn shown_lines(device: &str) -> Vec<String> {
+    log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("space shown ") && field(l, "screen") == Some(device))
+        .collect()
+}
+
+/// A screen's spaces, left to right, each with whether it is full screen, and the one shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strip {
+    pub spaces: Vec<(SpaceNo, bool)>,
+    pub shown: SpaceNo,
+}
+
+/// `spaces: <device> [<n>n, <n>f, …] shown=<n>`.
+fn parse_strip(line: &str, device: &str) -> Option<Strip> {
+    let rest = line
+        .strip_prefix("spaces: ")?
+        .strip_prefix(device)?
+        .strip_prefix(" [")?;
+    let (list, shown) = rest.split_once("] shown=")?;
+    let spaces = list
+        .split(", ")
+        .filter(|one| !one.is_empty())
+        .map(|one| {
+            let (number, kind) = one.split_at(one.len().checked_sub(1)?);
+            let full = match kind {
+                "n" => false,
+                "f" => true,
+                _ => return None,
+            };
+            Some((number.parse().ok()?, full))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Strip {
+        spaces,
+        shown: shown.trim().parse().ok()?,
+    })
+}
+
+/// What wingspan's last `spaces:` line for the screen `device` says.
+pub fn strip_of(device: &str) -> Option<Strip> {
+    log_lines()
+        .iter()
+        .rev()
+        .find_map(|l| parse_strip(l, device))
+}
+
+/// The screen's strip, waited for until it is `want`.
+pub fn strip_is(device: &str, want: &Strip) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let now = strip_of(device);
         ensure!(
-            desktop_of(w.hwnd()) == Some(own),
-            "the window is not on its own desktop"
+            now.as_ref() == Some(want),
+            "the last `spaces: {device}` line says {now:?}, want {want:?}"
         );
-        ensure!(current() == own, "its own desktop is not on screen");
-        let named = name_of(own);
+        Ok(())
+    })
+}
+
+/// `%LOCALAPPDATA%\wingspan\cloaked.txt` of the scenario's wingspan.
+pub fn journal_path() -> Option<PathBuf> {
+    app_local().map(|local| local.join("wingspan").join("cloaked.txt"))
+}
+
+/// The journal's entries; none if there is no file.
+pub fn journal() -> Vec<Entry> {
+    journal_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| parse_journal(&text))
+        .unwrap_or_default()
+}
+
+/// One Windows desktop, as wingspan must leave it while it runs.
+pub fn one_desktop() -> Result<(), String> {
+    let all = desktops();
+    ensure!(all.len() == 1, "{} Windows desktops, want one", all.len());
+    Ok(())
+}
+
+/// The test windows visible on the screen `screen` (its rectangle), all but `except`.
+pub fn visible_on(screen: RECT, except: Option<HWND>) -> Vec<HWND> {
+    test_windows()
+        .into_iter()
+        .filter(|&h| Some(h) != except && is_window_visible(h))
+        .filter(|&h| screen_of(h).is_some_and(|s| s.rect == screen))
+        .collect()
+}
+
+/// For a message: a window's title and handle.
+pub fn named(window: HWND) -> String {
+    format!("{:?} ({:#x})", window_title(window), window.0 as usize)
+}
+
+/// When [`full_screen`] first saw each window full screen (see [`leave_by_api`]).
+static ENTERED: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
+
+/// Past [`FILL_SETTLE`], so a maximize by a program is not taken for the app fighting the enter.
+const SETTLE_MARGIN: Duration = Duration::from_millis(300);
+
+/// Full screen: normal, framing its screen, shown and focused, its screen's other test windows hidden.
+pub fn full_screen(w: &TestWindow) -> Result<SpaceNo, String> {
+    full_screen_beside(w, &[])
+}
+
+/// [`full_screen`], where `hidden_elsewhere` are on another screen's hidden spaces.
+pub fn full_screen_beside(
+    w: &TestWindow,
+    hidden_elsewhere: &[&TestWindow],
+) -> Result<SpaceNo, String> {
+    let id = log_id(w);
+    let check = || -> Result<SpaceNo, String> {
         ensure!(
-            named == name,
-            "own desktop is named {named:?}, want {name:?}"
+            !w.is_maximized(),
+            "the window is maximized, not full screen"
         );
+        let (frame, screen) = (w.frame(), w.monitor());
+        ensure!(
+            covers(frame, screen),
+            "the window's frame {frame:?} does not cover its screen {screen:?}"
+        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
             foreground_text()
         );
-        Ok(own)
-    })?;
-    let want = own_desktop_place(before, home, own);
-    wait_for(REORDER_WAIT, || {
-        let now = desktops();
-        ensure!(
-            now == want,
-            "desktops {}, want {} (home {:08X})",
-            order(&now),
-            order(&want),
-            home.data1
-        );
-        ensure!(
-            desktop_of(w.hwnd()) == Some(own),
-            "the window left its own desktop"
-        );
-        ensure!(current() == own, "its own desktop left the screen");
-        Ok(())
-    })?;
-    keeps_focus(w)?;
-    Ok(own)
+        one_desktop()?;
+        for other in test_windows() {
+            if other == w.hwnd() || !is_window_visible(other) {
+                continue;
+            }
+            if screen_of(other).is_some_and(|s| s.rect == screen) {
+                ensure!(
+                    hidden_by_shell(other),
+                    "{} on its screen is not cloaked",
+                    named(other)
+                );
+            } else if !hidden_elsewhere.iter().any(|h| h.hwnd() == other) {
+                ensure!(
+                    !is_cloaked(other),
+                    "{} on another screen is cloaked",
+                    named(other)
+                );
+            }
+        }
+        entered_space(&id)
+    };
+    let space = wait_for(TIMEOUT, check)?;
+    ENTERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((w.hwnd().0 as isize, Instant::now()));
+    holds(FOCUS_HOLD, || check().map(|_| ()))
+        .map_err(|e| format!("right after it was full screen: {e}"))?;
+    Ok(space)
 }
 
-/// Nothing (the shell after a switch, or wingspan) takes the focus away right after.
+/// A program maximizing the window; full screen, that leaves once [`FILL_SETTLE`] is past.
+pub fn leave_by_api(w: &TestWindow) {
+    let seen = ENTERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(h, _)| *h == w.hwnd().0 as isize)
+        .map(|&(_, at)| at);
+    if let Some(at) = seen {
+        thread::sleep((FILL_SETTLE + SETTLE_MARGIN).saturating_sub(at.elapsed()));
+    }
+    w.show(SW_MAXIMIZE);
+}
+
+/// Every visible test window on `w`'s screen shown, but `hidden`, which the cloak hides.
+pub fn screen_shown(w: &TestWindow, hidden: &[&TestWindow]) -> Result<(), String> {
+    for other in visible_on(w.monitor(), Some(w.hwnd())) {
+        if hidden.iter().any(|h| h.hwnd() == other) {
+            ensure!(hidden_by_shell(other), "{} is not cloaked", named(other));
+        } else {
+            ensure!(!is_cloaked(other), "{} is still cloaked", named(other));
+        }
+    }
+    Ok(())
+}
+
+/// Left full screen by a toggle: framed at `old` again, shown and focused, its screen's windows shown.
+pub fn left_full_screen(w: &TestWindow, old: RECT) -> Result<String, String> {
+    left_full_screen_except(w, old, &[])
+}
+
+/// [`left_full_screen`], where `still_hidden` stay on a space not shown.
+pub fn left_full_screen_except(
+    w: &TestWindow,
+    old: RECT,
+    still_hidden: &[&TestWindow],
+) -> Result<String, String> {
+    left_toggled(w, Some(old), still_hidden)
+}
+
+/// [`left_full_screen`] wherever the window ends (a scenario that never noted its old frame).
+pub fn left_full_screen_anywhere(w: &TestWindow) -> Result<String, String> {
+    left_toggled(w, None, &[])
+}
+
+fn left_toggled(
+    w: &TestWindow,
+    old: Option<RECT>,
+    still_hidden: &[&TestWindow],
+) -> Result<String, String> {
+    let id = log_id(w);
+    let line = wait_for(TIMEOUT, || {
+        ensure!(!w.is_maximized(), "the window is still maximized");
+        let frame = w.frame();
+        if let Some(old) = old {
+            ensure!(
+                near(frame, old),
+                "the window's frame is {frame:?}, want {old:?} as before full screen"
+            );
+        } else {
+            ensure!(
+                !covers(frame, w.monitor()),
+                "the window's frame {frame:?} still covers its screen"
+            );
+        }
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        screen_shown(w, still_hidden)?;
+        one_desktop()?;
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window is not focused (foreground: {})",
+            foreground_text()
+        );
+        left_by(&id, "toggle")
+    })?;
+    keeps_focus(w)?;
+    Ok(line)
+}
+
+/// Nothing (the shell, or wingspan) takes the focus away right after.
 fn keeps_focus(w: &TestWindow) -> Result<(), String> {
     holds(FOCUS_HOLD, || {
         ensure!(
@@ -637,42 +964,70 @@ fn keeps_focus(w: &TestWindow) -> Result<(), String> {
     })
 }
 
-/// Restored on `home`, home on screen, `w` focused, desktops exactly `want`, at `rect` if given.
-pub fn back_home(
-    w: &TestWindow,
-    home: GUID,
-    want: &[GUID],
-    rect: Option<RECT>,
-) -> Result<(), String> {
-    wait_for(TIMEOUT, || {
-        ensure!(!w.is_maximized(), "the window is still maximized");
-        let now = desktops();
-        ensure!(
-            now == want,
-            "desktops {}, want {}",
-            order(&now),
-            order(want)
-        );
-        ensure!(
-            desktop_of(w.hwnd()) == Some(home),
-            "the window is not on home"
-        );
-        ensure!(current() == home, "home is not on screen");
-        if let Some(rect) = rect {
-            let at = w.rect();
-            ensure!(at == rect, "the window is at {at:?}, want {rect:?}");
-        }
-        ensure!(
-            foreground() == w.hwnd(),
-            "the window is not focused (foreground: {})",
-            foreground_text()
-        );
-        Ok(())
-    })
-    .and_then(|()| keeps_focus(w))
+/// Samples windows' cloak every poll on a thread of its own, from `start` until `stop`.
+pub struct CloakWatch {
+    stop: Arc<AtomicBool>,
+    seen: Option<JoinHandle<Vec<String>>>,
 }
 
-/// The desktops as at the start, none marked, home on screen.
+impl CloakWatch {
+    pub fn start(windows: &[&TestWindow]) -> CloakWatch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let watched: Vec<(isize, String)> = windows
+            .iter()
+            .map(|w| (w.hwnd().0 as isize, w.title().to_owned()))
+            .collect();
+        let stopping = Arc::clone(&stop);
+        let seen = thread::spawn(move || {
+            let started = Instant::now();
+            let mut seen = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                for (raw, title) in &watched {
+                    if hidden_by_shell(HWND(*raw as *mut _)) {
+                        seen.push(format!(
+                            "{title:?} cloaked {} ms in",
+                            started.elapsed().as_millis()
+                        ));
+                    }
+                }
+                thread::sleep(poll_interval());
+            }
+            seen
+        });
+        CloakWatch {
+            stop,
+            seen: Some(seen),
+        }
+    }
+
+    /// An error naming the first times a watched window was seen cloaked.
+    pub fn stop(mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Relaxed);
+        let seen = self
+            .seen
+            .take()
+            .map(|t| t.join().unwrap_or_default())
+            .unwrap_or_default();
+        ensure!(
+            seen.is_empty(),
+            "seen cloaked {} times: {:?}",
+            seen.len(),
+            &seen[..seen.len().min(5)]
+        );
+        Ok(())
+    }
+}
+
+impl Drop for CloakWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.seen.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// As at the start: one desktop, the same screens, no test window cloaked, nothing journaled.
 pub fn finish(s: &Start) -> Result<(), String> {
     wait_for(TIMEOUT, || at_start(s)).map_err(|e| format!("at the end: {e}"))
 }
@@ -680,17 +1035,38 @@ pub fn finish(s: &Start) -> Result<(), String> {
 pub fn at_start(s: &Start) -> Result<(), String> {
     let now = desktops();
     ensure!(
-        now == s.desktops,
-        "desktops {}, want {}",
+        now == [s.desktop],
+        "Windows desktops {}, want only {}",
         order(&now),
-        order(&s.desktops)
+        order(&[s.desktop])
     );
-    let marked = marked();
     ensure!(
-        marked.is_empty(),
-        "{} desktops carry the wingspan marker",
-        marked.len()
+        current() == s.desktop,
+        "the Windows desktop on screen is not the one at the start"
     );
-    ensure!(current() == s.home, "home is not on screen");
+    let cloaked: Vec<String> = test_windows()
+        .into_iter()
+        .filter(|&h| hidden_by_shell(h))
+        .map(named)
+        .collect();
+    ensure!(cloaked.is_empty(), "test windows cloaked: {cloaked:?}");
+    let listed = journal();
+    ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+    let open = test_windows();
+    for (device, windows) in &s.visible {
+        for &window in windows.iter().filter(|w| open.contains(w)) {
+            ensure!(
+                is_window_visible(window) && !is_cloaked(window),
+                "{} on {device} at the start is no longer shown",
+                named(window)
+            );
+        }
+    }
+    let screens = screens();
+    ensure!(
+        screens == s.screens,
+        "screens {screens:?}, want {:?} as at the start",
+        s.screens
+    );
     Ok(())
 }

@@ -50,8 +50,6 @@ mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
-mod scenarios_switches;
-#[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
@@ -90,12 +88,11 @@ mod driver {
     use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
-    use crate::scenarios_switches::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -206,6 +203,10 @@ mod driver {
             "fill_click_with_tiny_move_keeps_it_filled",
             fill_click_with_tiny_move_keeps_it_filled,
         ),
+        (
+            "file_explorer_leave_comes_home",
+            file_explorer_leave_comes_home,
+        ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),
         ("hook_reset_is_retried", hook_reset_is_retried),
@@ -213,15 +214,16 @@ mod driver {
             "unseen_moves_set_the_hook_again_once",
             unseen_moves_set_the_hook_again_once,
         ),
-        ("restore_returns_home", restore_returns_home),
-        ("restore_by_win_down", restore_by_win_down),
-        (
-            "restore_by_title_double_click",
-            restore_by_title_double_click,
-        ),
+        ("leave_by_button_returns_home", leave_by_button_returns_home),
+        ("leave_by_title_double_click", leave_by_title_double_click),
         ("close_returns_home", close_returns_home),
         ("hide_returns_home", hide_returns_home),
-        ("own_desktop_is_right_of_home", own_desktop_is_right_of_home),
+        (
+            "full_screen_space_is_right_of_shown",
+            full_screen_space_is_right_of_shown,
+        ),
+        ("two_screens_switch_alone", two_screens_switch_alone),
+        ("full_screen_on_left_screen", full_screen_on_left_screen),
         (
             "background_maximize_is_ignored",
             background_maximize_is_ignored,
@@ -235,18 +237,10 @@ mod driver {
             "close_during_enter_leaves_nothing",
             close_during_enter_leaves_nothing,
         ),
-        (
-            "own_desktop_removed_during_enter",
-            own_desktop_removed_during_enter,
-        ),
-        (
-            "forget_when_own_desktop_removed",
-            forget_when_own_desktop_removed,
-        ),
         ("two_windows_either_order", two_windows_either_order),
         (
-            "background_restore_does_not_pull_user",
-            background_restore_does_not_pull_user,
+            "background_leave_does_not_pull_user",
+            background_leave_does_not_pull_user,
         ),
         (
             "late_click_is_never_overridden",
@@ -256,63 +250,27 @@ mod driver {
         ("driver_sees_start_menu", driver_sees_start_menu),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
-        ("restore_by_title_drag", restore_by_title_drag),
+        ("drag_ends_full_screen", drag_ends_full_screen),
         (
-            "other_window_on_own_desktop_goes_home",
-            other_window_on_own_desktop_goes_home,
+            "other_window_on_full_screen_space_goes_home",
+            other_window_on_full_screen_space_goes_home,
         ),
-        ("slide_enter_arrives", slide_enter_arrives),
-        ("slide_with_win_held_arrives", slide_with_win_held_arrives),
-        (
-            "slide_with_modifiers_held_arrives",
-            slide_with_modifiers_held_arrives,
-        ),
-        (
-            "slide_leave_during_slide_stays_home",
-            slide_leave_during_slide_stays_home,
-        ),
-        (
-            "slide_falls_back_when_not_adjacent",
-            slide_falls_back_when_not_adjacent,
-        ),
-        (
-            "move_desktop_index_is_the_new_place",
-            move_desktop_index_is_the_new_place,
-        ),
-        (
-            "reorder_is_skipped_after_quick_leave",
-            reorder_is_skipped_after_quick_leave,
-        ),
-        (
-            "late_reorder_places_two_windows",
-            late_reorder_places_two_windows,
-        ),
-        (
-            "late_reorder_moves_one_desktop_a_pass",
-            late_reorder_moves_one_desktop_a_pass,
-        ),
-        (
-            "late_reorder_waits_after_a_leave",
-            late_reorder_waits_after_a_leave,
-        ),
-        (
-            "late_reorder_leaves_placed_desktops_alone",
-            late_reorder_leaves_placed_desktops_alone,
-        ),
-        ("unasked_switch_is_logged", unasked_switch_is_logged),
+        ("new_window_joins_shown_space", new_window_joins_shown_space),
+        ("dialog_follows_owner", dialog_follows_owner),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (
-            "restore_then_maximize_within_settle_stays",
-            restore_then_maximize_within_settle_stays,
+            "transient_resize_keeps_full_screen",
+            transient_resize_keeps_full_screen,
         ),
         (
             "fullscreen_alone_does_not_enter",
             fullscreen_alone_does_not_enter,
         ),
-        ("own_deleted_forgets", own_deleted_forgets),
-        ("moved_off_own_forgets", moved_off_own_forgets),
-        ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
+        (
+            "moved_to_other_screen_ends_full_screen",
+            moved_to_other_screen_ends_full_screen,
+        ),
         ("opens_maximized_fills", opens_maximized_fills),
         (
             "opens_maximized_then_borderless",
@@ -339,6 +297,10 @@ mod driver {
         ("paused_does_not_enter", paused_does_not_enter),
         ("paused_still_leaves", paused_still_leaves),
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
+        (
+            "excluded_window_hides_with_its_space",
+            excluded_window_hides_with_its_space,
+        ),
         ("store_app_is_itself", store_app_is_itself),
         (
             "store_app_opens_maximized_excluded_stays",
@@ -352,27 +314,21 @@ mod driver {
             "settings_torn_write_is_survived",
             settings_torn_write_is_survived,
         ),
-        ("slide_setting_selects_slide", slide_setting_selects_slide),
         ("startup_sweeps_leftovers", startup_sweeps_leftovers),
         (
             "existing_maximized_is_not_entered",
             existing_maximized_is_not_entered,
         ),
-        ("quit_sends_everything_home", quit_sends_everything_home),
-        ("quit_elsewhere_stays_put", quit_elsewhere_stays_put),
-        ("kill_then_restart_cleans", kill_then_restart_cleans),
-        ("session_end_cleans_nothing", session_end_cleans_nothing),
+        ("quit_shows_every_window", quit_shows_every_window),
+        ("quit_from_full_screen_space", quit_from_full_screen_space),
+        (
+            "kill_then_restart_shows_every_window",
+            kill_then_restart_shows_every_window,
+        ),
+        ("journal_written_before_cloak", journal_written_before_cloak),
         (
             "elevated_window_is_left_alone",
             elevated_window_is_left_alone,
-        ),
-        (
-            "explorer_restart_keeps_tracking",
-            explorer_restart_keeps_tracking,
-        ),
-        (
-            "explorer_away_leaves_finish_later",
-            explorer_away_leaves_finish_later,
         ),
         (
             "starts_while_explorer_is_down",
@@ -481,7 +437,7 @@ mod driver {
             thumbnail_failure_goes_instant,
         ),
         ("close_during_animation", close_during_animation),
-        ("restore_during_animation", restore_during_animation),
+        ("leave_during_animation", leave_during_animation),
         (
             "enter_then_leave_back_to_back",
             enter_then_leave_back_to_back,
@@ -545,8 +501,8 @@ mod driver {
             read_only_folder_changes_nothing,
         ),
         (
-            "update_during_tracking_sends_windows_home",
-            update_during_tracking_sends_windows_home,
+            "update_during_full_screen_shows_every_window",
+            update_during_full_screen_shows_every_window,
         ),
         ("power_loss_repair", power_loss_repair),
         ("kill_mid_swap_leaves_an_exe", kill_mid_swap_leaves_an_exe),
@@ -755,6 +711,19 @@ mod driver {
                     }
                 }
                 "--captionless" => options.helper.captionless = true,
+                flag @ ("--resize-after-ms" | "--maximize-again-after-ms") => {
+                    let ms = value(&mut args, flag, "milliseconds")?;
+                    let ms = Duration::from_millis(
+                        ms.parse()
+                            .map_err(|_| format!("{flag} needs milliseconds, not {ms:?}"))?,
+                    );
+                    if flag == "--resize-after-ms" {
+                        options.helper.resize_after = Some(ms);
+                    } else {
+                        options.helper.maximize_again_after = Some(ms);
+                    }
+                }
+                "--no-activate" => options.helper.no_activate = true,
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"
@@ -1171,6 +1140,7 @@ mod driver {
         set_no_fill_hook(false);
         set_fill_hook_lost(false);
         set_fill_hook_fail_sets(0);
+        set_die_after_cloak(None);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1236,6 +1206,12 @@ mod driver {
         }
         if let Some(what) = left.taskbar {
             problems.push(format!("had to put the taskbar back: {what}"));
+        }
+        if left.cloaked > 0 {
+            problems.push(format!(
+                "had to show {} test windows the shell's cloak still hid",
+                left.cloaked
+            ));
         }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));
@@ -1546,6 +1522,14 @@ mod driver {
         FILL_HOOK_FAIL_SETS.store(n, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_DIE_AFTER_CLOAK=<n>` to the wingspans the scenario starts (0: none).
+    static DIE_AFTER_CLOAK: AtomicU32 = AtomicU32::new(0);
+
+    /// Until the scenario ends: wingspan aborts right after its `n`-th hide by the shell's cloak.
+    pub fn set_die_after_cloak(n: Option<u32>) {
+        DIE_AFTER_CLOAK.store(n.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1588,6 +1572,10 @@ mod driver {
         match FILL_HOOK_FAIL_SETS.load(Ordering::Relaxed) {
             0 => command.env_remove("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS"),
             n => command.env("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS", n.to_string()),
+        };
+        match DIE_AFTER_CLOAK.load(Ordering::Relaxed) {
+            0 => command.env_remove("WINGSPAN_TEST_DIE_AFTER_CLOAK"),
+            n => command.env("WINGSPAN_TEST_DIE_AFTER_CLOAK", n.to_string()),
         };
         command
             .stdin(Stdio::null())

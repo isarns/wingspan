@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WindowFromPoint,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::PCWSTR;
 use wingspan::anim::{OVERLAY_CLASS, WATCHDOG};
 use wingspan::decide::OPEN_GRACE;
 use wingspan::motion::DURATION_MS;
@@ -453,11 +453,11 @@ fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
     })
 }
 
-/// Lines in order, overlay up across move and switch (each event once), enters monotonic.
+/// Lines in order, overlay up across the move and the space shown (each event once), enters monotonic.
 fn ran_its_course(
     t: &Told,
     lines: &[String],
-    switch_to: GUID,
+    kind: &str,
     events: &[(u32, isize)],
     overlay: HWND,
     w: HWND,
@@ -487,10 +487,10 @@ fn ran_its_course(
     };
     let switch = lines
         .iter()
-        .position(|l| l.starts_with(&format!("switch to={switch_to:?} ")));
+        .position(|l| l.starts_with("space shown ") && field(l, "kind") == Some(kind));
     ensure!(
         at(&t.shown).is_some() && at(&t.shown) < switch && switch < at(&t.end),
-        "want `anim: shown`, the switch, the last line in that order: {lines:?}"
+        "want `anim: shown`, `space shown … kind={kind}`, the last line in that order: {lines:?}"
     );
     let ours: Vec<(u32, isize)> = events
         .iter()
@@ -502,13 +502,13 @@ fn ran_its_course(
         ours.iter()
             .position(|&(e, h)| e == event && h == window.0 as isize)
     };
+    // The window itself is never cloaked: the spaces it leaves are.
     let up = first(EVENT_OBJECT_SHOW, overlay);
-    let cloaked = first(EVENT_OBJECT_CLOAKED, w);
-    let uncloaked = first(EVENT_OBJECT_UNCLOAKED, w);
     let down = first(EVENT_OBJECT_HIDE, overlay);
+    let cloaked = first(EVENT_OBJECT_CLOAKED, w);
     ensure!(
-        up.is_some() && up < cloaked && cloaked < uncloaked && uncloaked < down,
-        "want the overlay shown, the window cloaked (moved) and uncloaked (the switch), the overlay hidden, in that order: {story}"
+        up.is_some() && up < down && cloaked.is_none(),
+        "want the overlay shown, then hidden, and the window never cloaked: {story}"
     );
     let overlay_events = ours
         .iter()
@@ -521,9 +521,9 @@ fn ran_its_course(
     Ok(format!("{end}; {story}"))
 }
 
-/// The line without its own desktop and focus note (how the focus came, not where it ended).
-fn shape(line: &str, own: GUID) -> String {
-    line.replace(&format!("{own:?}"), "<own>")
+/// The line without its space and focus note (how the focus came, not where it ended).
+fn shape(line: &str, own: SpaceNo) -> String {
+    line.replace(&format!("space={own}"), "space=<own>")
         .split(" focus=")
         .next()
         .unwrap_or_default()
@@ -605,11 +605,11 @@ fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, Str
     let after = &lines[at..];
     let switches: Vec<&String> = after
         .iter()
-        .filter(|l| l.starts_with("switch to="))
+        .filter(|l| l.starts_with("space shown ") && field(l, "kind") == Some("full"))
         .collect();
     ensure!(
         switches.is_empty(),
-        "closed during the grow, yet wingspan switched desktops: {switches:?}"
+        "closed during the grow, yet wingspan showed a full-screen space: {switches:?}"
     );
     ensure!(
         after
@@ -634,7 +634,6 @@ fn shown_since(id: &str, since: usize) -> bool {
 struct Round {
     /// The enter or leave line (see [`shape`]), and the window's frame after it.
     end: (String, RECT),
-    own: GUID,
     /// The animations asked for (none with `animation = off`).
     all: Vec<Told>,
     /// What Windows reported from just before the action to its end.
@@ -674,7 +673,7 @@ fn gave_up_miss(t: &Told) -> String {
     )
 }
 
-/// `w` maximized and restored, with `mac` or not, the enter recorded.
+/// `w` taken full screen and left, with `mac` or not, the enter recorded.
 fn enter_round(
     w: &TestWindow,
     s: &Start,
@@ -682,15 +681,16 @@ fn enter_round(
     restored: RECT,
     mac: bool,
 ) -> Result<Round, String> {
+    let _ = s;
     if foreground() != w.hwnd() {
         w.activate();
     }
     let before = log_lines().len();
     let events = WindowEvents::start();
     maximize_by_api(w);
-    let own = entered(w, s.home, &s.desktops)?;
-    let maximized = w.rect();
-    // Recording stops once the animation is over: the overlay hides two frames after the switch.
+    let own = full_screen(w)?;
+    let full = w.rect();
+    // Recording stops once the animation is over: the overlay hides two frames after the space shows.
     let all = if mac {
         all_over(id, before)?
     } else {
@@ -702,20 +702,18 @@ fn enter_round(
         .iter()
         .find(|l| l.starts_with(&format!("enter {id} ")))
         .ok_or_else(|| format!("no enter line: {lines:?}"))?;
-    let end = (shape(enter, own), maximized);
-    restore_by_api(w);
-    back_home(w, s.home, &s.desktops, Some(restored))
-        .map_err(|e| format!("after the restore: {e}"))?;
+    let end = (shape(enter, own), full);
+    leave_by_api(w);
+    left_full_screen(w, restored).map_err(|e| format!("after the leave: {e}"))?;
     Ok(Round {
         end,
-        own,
         all,
         events,
         lines,
     })
 }
 
-/// `w` maximized and restored, with `mac` or not, the leave recorded.
+/// `w` taken full screen and left, with `mac` or not, the leave recorded.
 fn leave_round(
     w: &TestWindow,
     s: &Start,
@@ -723,16 +721,16 @@ fn leave_round(
     restored: RECT,
     mac: bool,
 ) -> Result<Round, String> {
+    let _ = s;
     if foreground() != w.hwnd() {
         w.activate();
     }
     maximize_by_api(w);
-    let own = entered(w, s.home, &s.desktops)?;
+    let own = full_screen(w)?;
     let before = log_lines().len();
     let events = WindowEvents::start();
-    restore_by_api(w);
-    back_home(w, s.home, &s.desktops, Some(restored))
-        .map_err(|e| format!("after the restore: {e}"))?;
+    leave_by_api(w);
+    left_full_screen(w, restored).map_err(|e| format!("after the leave: {e}"))?;
     let all = if mac {
         all_over(id, before)?
     } else {
@@ -747,7 +745,6 @@ fn leave_round(
     let end = (shape(leave, own), w.rect());
     Ok(Round {
         end,
-        own,
         all,
         events,
         lines,
@@ -760,7 +757,7 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e animated enter");
     let id = log_id(&w);
-    let restored = w.rect();
+    let restored = w.frame();
     ensure!(
         overlay_of(app.pid()).is_none(),
         "off: wingspan has an overlay window"
@@ -775,7 +772,7 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
         if t.gave_up() {
             return Ok(Err(gave_up_miss(t)));
         }
-        let ran = ran_its_course(t, &mac.lines, mac.own, &mac.events, overlay, w.hwnd())
+        let ran = ran_its_course(t, &mac.lines, "full", &mac.events, overlay, w.hwnd())
             .map_err(|e| format!("mac: {e}"))?;
         Ok(Ok((mac, ran)))
     })?;
@@ -796,7 +793,7 @@ pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e animated leave");
     let id = log_id(&w);
-    let restored = w.rect();
+    let restored = w.frame();
     let off = leave_round(&w, &s, &id, restored, false).map_err(|e| format!("off: {e}"))?;
     off.no_animation().map_err(|e| format!("off: {e}"))?;
     app.write_settings(MAC)?;
@@ -807,7 +804,7 @@ pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
         if t.gave_up() {
             return Ok(Err(gave_up_miss(t)));
         }
-        let ran = ran_its_course(t, &mac.lines, s.home, &mac.events, overlay, w.hwnd())
+        let ran = ran_its_course(t, &mac.lines, "normal", &mac.events, overlay, w.hwnd())
             .map_err(|e| format!("mac: {e}"))?;
         Ok(Ok((mac, ran)))
     })?;
@@ -863,10 +860,10 @@ pub fn overlay_is_click_through_and_not_in_alt_tab(ctx: &Ctx) -> Result<(), Stri
         } else {
             missed.push(round);
         }
-        entered(&w, s.home, &s.desktops).map_err(|e| format!("round {round}: {e}"))?;
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, None)
-            .map_err(|e| format!("round {round}, after the restore: {e}"))?;
+        full_screen(&w).map_err(|e| format!("round {round}: {e}"))?;
+        leave_by_api(&w);
+        left_full_screen_anywhere(&w)
+            .map_err(|e| format!("round {round}, after the leave: {e}"))?;
         if caught.is_some() {
             break;
         }
@@ -904,8 +901,9 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     for round in 1..=TRIES {
         let app = App::start_with(&ctx.app, Some(MAC));
         let (pid, overlay) = (app.pid(), overlay(&app)?);
-        if w.is_maximized() {
+        if w.is_maximized() || covers(w.frame(), w.monitor()) {
             restore_by_api(&w);
+            w.place(160, 120, 640, 420);
             ensure!(
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
@@ -948,21 +946,14 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
             "round {round}: a window of the killed wingspan is on screen"
         );
 
-        // A kill between creating and naming leaves an unmarked empty desktop: removed, and said.
-        let unnamed: Vec<_> = desktops()
-            .into_iter()
-            .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
-            .collect();
+        // The next start reads the killed one's journal and shows what it hid.
         let again = App::start_again(&ctx.app);
-        for desktop in &unnamed {
-            note(format!(
-                "round {round}: the kill left an unnamed desktop {:08X}; removed by the driver",
-                desktop.data1
-            ));
-            let _ = winvd::remove_desktop(*desktop, s.home);
-        }
-        wait_for(TIMEOUT, || all_home_filled(&s, &[("the window", &w)]))
-            .map_err(|e| format!("round {round}, after the next start: {e}"))?;
+        wait_for(TIMEOUT, || {
+            at_start(&s)?;
+            ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+            Ok(())
+        })
+        .map_err(|e| format!("round {round}, after the next start: {e}"))?;
         again.quit();
         if landed {
             note(format!(
@@ -996,8 +987,9 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
         round += 1;
         let app = App::start_with(&ctx.app, Some(MAC));
         let (pid, overlay) = (app.pid(), overlay(&app)?);
-        if w.is_maximized() {
+        if w.is_maximized() || covers(w.frame(), w.monitor()) {
             restore_by_api(&w);
+            w.place(160, 120, 640, 420);
             ensure!(
                 wait_until(TIMEOUT, || !w.is_maximized()),
                 "round {round}: set-up: the window did not restore"
@@ -1056,21 +1048,14 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
             "round {round}: a window of the killed wingspan is on screen"
         );
 
-        // A kill between creating and naming leaves an unmarked empty desktop: removed, and said.
-        let unnamed: Vec<_> = desktops()
-            .into_iter()
-            .filter(|d| !s.desktops.contains(d) && !marked().contains(d))
-            .collect();
+        // The next start reads the killed one's journal and shows what it hid.
         let again = App::start_again(&ctx.app);
-        for desktop in &unnamed {
-            note(format!(
-                "round {round}: the kill left an unnamed desktop {:08X}; removed by the driver",
-                desktop.data1
-            ));
-            let _ = winvd::remove_desktop(*desktop, s.home);
-        }
-        wait_for(TIMEOUT, || all_home_filled(&s, &[("the window", &w)]))
-            .map_err(|e| format!("round {round}, after the next start: {e}"))?;
+        wait_for(TIMEOUT, || {
+            at_start(&s)?;
+            ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+            Ok(())
+        })
+        .map_err(|e| format!("round {round}, after the next start: {e}"))?;
         again.quit();
         let last = last.split(" us=").next().unwrap_or_default().to_owned();
         kills.push(format!(
@@ -1208,7 +1193,7 @@ pub fn thumbnail_failure_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A close must land in `EnterMoved` (on the own desktop); six with none is a miss, retried.
+/// A close must land in `EnterMoved` (mid-grow); six with none is a miss, retried.
 pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1267,7 +1252,7 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
     })?;
     note(outcomes.join("; "));
     note(format!(
-        "closed during the grow, on its own desktop, each undone without a switch: {during_grow} of 6"
+        "closed during the grow, each undone with no full-screen space shown: {during_grow} of 6"
     ));
     finish(&s)
 }
@@ -1275,27 +1260,48 @@ pub fn close_during_animation(ctx: &Ctx) -> Result<(), String> {
 /// Many VM grows start at their end, leaving `EnterMoved` no time: 12 rounds miss under 1 in 100.
 const CLOSE_TRIES: u32 = 12;
 
-pub fn restore_during_animation(ctx: &Ctx) -> Result<(), String> {
+/// Back where it was before the maximize, shown, nothing cloaked or journaled.
+fn back_at(s: &Start, w: &TestWindow, old: RECT) -> Result<(), String> {
+    settles(|| {
+        ensure!(!w.is_maximized(), "the window is maximized");
+        let frame = w.frame();
+        ensure!(
+            near(frame, old),
+            "the window's frame is {frame:?}, want {old:?} as before the maximize"
+        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        at_start(s)
+    })
+}
+
+/// The maximize button during the enter: a press always leaves, whatever the enter had done.
+pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
     let mut outcomes = Vec::new();
     let mut aborted = 0;
     for delay in [0, 25, 50, 100, 200, 300] {
-        let w = TestWindow::open(&format!("e2e restore during animation {delay}"));
+        let w = TestWindow::open(&format!("e2e leave during animation {delay}"));
         let id = log_id(&w);
-        let rect = w.rect();
+        let old = w.frame();
         let since = log_lines().len();
         maximize_by_api(&w);
         let seen = shown_since(&id, since);
         thread::sleep(Duration::from_millis(delay));
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, Some(rect))
-            .map_err(|e| format!("restored {delay} ms after the overlay came up: {e}"))?;
-        let all = all_over(&id, since).map_err(|e| format!("restored {delay} ms after: {e}"))?;
+        w.click_maximize_button();
+        back_at(&s, &w, old)
+            .map_err(|e| format!("clicked {delay} ms after the overlay came up: {e}"))?;
+        // Once full screen, the press is a toggle; before that, the enter is undone with no leave.
+        let leaves = leave_lines(&id);
+        ensure!(
+            leaves.iter().all(|l| field(l, "reason") == Some("toggle")),
+            "clicked {delay} ms after: leave lines {leaves:?}, want each `reason=toggle`"
+        );
+        let all = all_over(&id, since).map_err(|e| format!("clicked {delay} ms after: {e}"))?;
         ensure!(
             wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
-            "restored {delay} ms after: the overlay is still up"
+            "clicked {delay} ms after: the overlay is still up"
         );
         if all.iter().any(|t| t.what == "enter" && t.aborted()) {
             aborted += 1;
@@ -1309,7 +1315,7 @@ pub fn restore_during_animation(ctx: &Ctx) -> Result<(), String> {
     note(outcomes.join("; "));
     ensure!(
         aborted > 0,
-        "no restore landed while an enter was under way: {:?}",
+        "no click landed while an enter was under way: {:?}",
         anim_lines()
     );
     finish(&s)
@@ -1321,7 +1327,7 @@ pub fn enter_then_leave_back_to_back(ctx: &Ctx) -> Result<(), String> {
     let overlay = overlay(&app)?;
     let w = TestWindow::open("e2e back to back");
     let id = log_id(&w);
-    let rect = w.rect();
+    let rect = w.frame();
     let since = log_lines().len();
     let events = WindowEvents::start();
     for round in 1..=5 {
@@ -1338,9 +1344,8 @@ pub fn enter_then_leave_back_to_back(ctx: &Ctx) -> Result<(), String> {
                     .is_some_and(|new| new.iter().any(|l| l.starts_with(&asked)))
             });
         }
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, Some(rect))
-            .map_err(|e| format!("round {round}: {e}"))?;
+        w.click_maximize_button();
+        back_at(&s, &w, rect).map_err(|e| format!("round {round}: {e}"))?;
     }
     let all = all_over(&id, since)?;
     ensure!(
@@ -1383,9 +1388,10 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
     if foreground() != w.hwnd() {
         w.activate();
     }
+    let old = w.frame();
     let since = log_lines().len();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let lines = log_lines().split_off(since);
     let about: Vec<&String> = lines
         .iter()
@@ -1398,8 +1404,8 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
         "want one `anim: failed … mostly off its monitor; instant` line and no animation: {about:?}"
     );
     note(about[0]);
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
@@ -1412,9 +1418,10 @@ pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
     if foreground() != w.hwnd() {
         w.activate();
     }
+    let old = w.frame();
     let since = log_lines().len();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let lines = log_lines().split_off(since);
     let about: Vec<&String> = lines
         .iter()
@@ -1428,8 +1435,8 @@ pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
         "want one `anim: skipped … class=Chrome_WidgetWin_1: …; instant` line and no animation: {about:?}"
     );
     note(about[0]);
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     drop(w);
     finish(&s)
 }
@@ -1539,7 +1546,7 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let _overlay = overlay(&app)?;
     let w = TestWindow::open("e2e animations off");
     let id = log_id(&w);
-    let rect = w.rect();
+    let rect = w.frame();
     let windows = WindowsAnimation::hold()?;
     let mut notes = vec![format!(
         "Windows' animation settings before (effects, minimize and maximize): {:?}",
@@ -1565,10 +1572,9 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
         }
         let since = log_lines().len();
         maximize_by_api(&w);
-        entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, Some(rect))
-            .map_err(|e| format!("{what}, after the restore: {e}"))?;
+        full_screen(&w).map_err(|e| format!("{what}: {e}"))?;
+        leave_by_api(&w);
+        left_full_screen(&w, rect).map_err(|e| format!("{what}, after the leave: {e}"))?;
         let all = all_over(&id, since).map_err(|e| format!("{what}: {e}"))?;
         let lines = log_lines().split_off(since);
         let skipped: Vec<&String> = lines
@@ -1626,14 +1632,21 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
                 "the enter failed: {}",
                 enters[cycle - 1]
             );
-            ensure!(current() != s.home, "home is still on screen");
+            ensure!(
+                !w.is_maximized() && covers(w.frame(), w.monitor()),
+                "the window is not full screen yet"
+            );
             Ok(())
         })
         .map_err(|e| format!("cycle {cycle}, enter: {e}"))?;
-        restore_by_api(&w);
+        // A press always leaves, however soon after the enter.
+        w.click_maximize_button();
         wait_for(TIMEOUT, || {
             ensure!(logged("leave", &id).len() >= cycle, "no leave line yet");
-            ensure!(current() == s.home, "home is not on screen");
+            ensure!(
+                !w.is_maximized() && !covers(w.frame(), w.monitor()),
+                "the window is still full screen"
+            );
             Ok(())
         })
         .map_err(|e| format!("cycle {cycle}, leave: {e}"))?;
@@ -1707,7 +1720,7 @@ pub fn animation_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     let overlay = overlay(&app)?;
     let w = TestWindow::open("e2e animation and Explorer");
     let id = log_id(&w);
-    let rect = w.rect();
+    let rect = w.frame();
     let mut notes = Vec::new();
     for round in ["before the restart", "after the restart"] {
         if round == "after the restart" {
@@ -1718,9 +1731,9 @@ pub fn animation_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
         }
         let since = log_lines().len();
         maximize_by_api(&w);
-        entered(&w, s.home, &s.desktops).map_err(|e| format!("{round}: {e}"))?;
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, Some(rect)).map_err(|e| format!("{round}: {e}"))?;
+        full_screen(&w).map_err(|e| format!("{round}: {e}"))?;
+        leave_by_api(&w);
+        left_full_screen(&w, rect).map_err(|e| format!("{round}: {e}"))?;
         let all = all_over(&id, since).map_err(|e| format!("{round}: {e}"))?;
         ensure!(
             all.len() == 2 && all.iter().all(|t| t.shown.is_some()),
@@ -1745,10 +1758,12 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
         let app = App::start_with(&ctx.app, Some(MAC));
         let (pid, overlay) = (app.pid(), overlay(&app)?);
         let a = TestWindow::open("e2e quit during animation A");
+        let a_old = a.rect();
         maximize_by_api(&a);
-        entered(&a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
-        go_to(s.home);
+        full_screen(&a).map_err(|e| format!("A: {e}"))?;
+        // B opens on A's space.
         let b = TestWindow::open("e2e quit during animation B");
+        let b_old = b.rect();
         let id = log_id(&b);
         let since = log_lines().len();
         maximize_by_api(&b);
@@ -1773,7 +1788,7 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
             windows_of(pid).contains(&overlay)
         );
         settles(|| {
-            all_home_maximized(&s, &[("A", &a), ("B", &b)])?;
+            shown_maximized(&s, &[("A", &a, a_old), ("B", &b, b_old)])?;
             ensure!(
                 foreground() == b.hwnd(),
                 "B, the window the user was looking at, is not focused (foreground: {})",
@@ -1867,27 +1882,21 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         };
         if let Some(why) = miss {
             drop(b);
-            if a.is_maximized() {
-                restore_by_api(&a);
-            }
+            undo(&a);
             return Ok(Err(why));
         }
-        // A's enter ends as ever: on its own desktop, tracked.
-        let own = wait_for(TIMEOUT, || {
+        // A's enter ends as ever: full screen on its space, tracked.
+        wait_for(TIMEOUT, || {
             let enters = logged("enter", &a_id);
-            let line = enters
+            enters
                 .last()
                 .filter(|l| !l.starts_with("enter failed"))
                 .ok_or_else(|| format!("A has no enter line: {enters:?}"))?;
-            let own = desktops()
-                .into_iter()
-                .find(|d| line.contains(&format!("own={d:?}")))
-                .ok_or_else(|| format!("A's own desktop is gone: {line}"))?;
             ensure!(
-                desktop_of(a.hwnd()) == Some(own),
-                "A is not on its own desktop"
+                !a.is_maximized() && covers(a.frame(), a.monitor()) && !is_cloaked(a.hwnd()),
+                "A is not full screen and shown"
             );
-            Ok(own)
+            Ok(())
         })
         .map_err(|e| format!("A: {e}"))?;
         // B left alone; its maximize made it foreground, so one after the grace is rightly entered.
@@ -1901,17 +1910,12 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         let alone = holds(OBSERVE, || {
             let enters = logged("enter", &b_id);
             ensure!(enters.is_empty(), "wingspan entered B: {enters:?}");
-            let extra: Vec<GUID> = desktops()
-                .into_iter()
-                .filter(|d| !s.desktops.contains(d) && *d != own)
-                .collect();
-            ensure!(extra.is_empty(), "a desktop for B: {}", order(&extra));
             Ok(())
         });
         if let Err(e) = alone {
             if b_late {
                 drop(b);
-                restore_by_api(&a);
+                undo(&a);
                 return Ok(Err(late(format!("was not left alone ({e})"))));
             }
             return Err(format!("B: {e}"));
@@ -1931,7 +1935,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         let Some((grace_ms, grace)) = at(&grace_prefix) else {
             if b_late {
                 drop(b);
-                restore_by_api(&a);
+                undo(&a);
                 return Ok(Err(late("was not judged by it".to_owned())));
             }
             return Err(format!(
@@ -1962,20 +1966,20 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         let turn = FIRST_SIGHT.as_millis() + u128::from(grace_ms.saturating_sub(began_ms));
         if turn <= (OPEN_GRACE + SIGHT_LAG).as_millis() {
             drop(b);
-            restore_by_api(&a);
+            undo(&a);
             return Ok(Err(format!(
                 "B's turn came only {turn} ms or more after B opened, not surely after wingspan's grace of {} ms: a build that judged the grace by the turn would pass too",
                 OPEN_GRACE.as_millis()
             )));
         }
-        let b_where = if desktop_of(b.hwnd()) == Some(own) {
-            "on A's own desktop"
+        let b_where = if hidden_by_shell(b.hwnd()) {
+            "on home, hidden"
         } else {
-            "on home"
+            "on A's space"
         };
         drop(b);
-        restore_by_api(&a);
-        wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A restored: {e}"))?;
+        undo(&a);
+        wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A left: {e}"))?;
         Ok(Ok(format!(
             "B maximized itself {b_after} ms after it began to show, while A's enter held the turn; its turn came {turn} ms or more after B opened; filled {b_where}; by the grace: {grace}"
         )))
@@ -2311,4 +2315,13 @@ fn hand_maximize_after_pause(
         went_on.as_millis()
     ));
     Ok(Ok(c))
+}
+
+/// Out of wherever it is: restored if maximized, left if full screen.
+fn undo(w: &TestWindow) {
+    if w.is_maximized() {
+        restore_by_api(w);
+    } else if covers(w.frame(), w.monitor()) {
+        leave_by_api(w);
+    }
 }

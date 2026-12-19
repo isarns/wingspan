@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
@@ -16,15 +17,15 @@ use wingspan::watch::RESTORE_SETTLE;
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::input::*;
 use crate::scenarios_anim::anim_lines;
 use crate::scenarios_core::*;
-use crate::scenarios_switches::*;
 use crate::windows::*;
 
 /// The file name the exclusion scenarios give a copy of the driver; listed with a lower-case ë.
 const EXCLUDED_EXE: &str = "Ëxcluded App.EXE";
 
-/// For [`OBSERVE`]: desktops as at the start, `w` on home, no enter beyond `enters_before`.
+/// For [`OBSERVE`]: as at the start, `w` shown, no enter beyond `enters_before`.
 pub fn left_alone(s: &Start, w: &TestWindow, enters_before: usize) -> Result<(), String> {
     left_alone_for(OBSERVE, s, w, enters_before)
 }
@@ -39,7 +40,7 @@ fn left_alone_for(
     let id = log_id(w);
     holds(period, || {
         at_start(s)?;
-        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         let enters = logged("enter", &id);
         ensure!(
             enters.len() == enters_before,
@@ -52,6 +53,7 @@ fn left_alone_for(
 
 /// Proves wingspan looks after `w`, so an earlier "left alone" had no other cause.
 pub fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
+    let _ = s;
     if w.is_maximized() {
         restore_by_api(w);
         ensure!(
@@ -64,35 +66,27 @@ pub fn still_enters(s: &Start, w: &TestWindow) -> Result<(), String> {
     if foreground() != w.hwnd() {
         w.activate();
     }
+    let old = w.frame();
     maximize_by_api(w);
-    entered(w, s.home, &s.desktops).map_err(|e| format!("maximized by hand later: {e}"))?;
-    restore_by_api(w);
-    back_home(w, s.home, &s.desktops, None).map_err(|e| format!("restored later: {e}"))
+    full_screen(w).map_err(|e| format!("maximized by hand later: {e}"))?;
+    leave_by_api(w);
+    left_full_screen(w, old)
+        .map(|_| ())
+        .map_err(|e| format!("left later: {e}"))
 }
 
-/// Desktops as at the start plus `own` right of home, `w` and the user on `own`, `w` not let go.
-fn still_tracked(s: &Start, w: &TestWindow, own: GUID) -> Result<(), String> {
-    let want = inserted_after(&s.desktops, s.home, own);
-    let now = desktops();
+/// `w` still on its full-screen space, shown, `home` still hidden, never let go.
+fn still_tracked(w: &TestWindow, home: &TestWindow) -> Result<(), String> {
+    one_desktop()?;
+    ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
     ensure!(
-        now == want,
-        "desktops {}, want {}",
-        order(&now),
-        order(&want)
+        hidden_by_shell(home.hwnd()),
+        "the home window is shown, so the full-screen space is not"
     );
+    let leaves = leave_lines(&log_id(w));
     ensure!(
-        desktop_of(w.hwnd()) == Some(own),
-        "the window left its own desktop"
-    );
-    ensure!(current() == own, "its own desktop left the screen");
-    let id = log_id(w);
-    let let_go: Vec<String> = ["leave", "forget"]
-        .iter()
-        .flat_map(|verb| logged(verb, &id))
-        .collect();
-    ensure!(
-        let_go.is_empty(),
-        "wingspan let go of the window: {let_go:?}"
+        leaves.is_empty(),
+        "wingspan let go of the window: {leaves:?}"
     );
     Ok(())
 }
@@ -104,43 +98,39 @@ pub fn new_desktop() -> Result<GUID, String> {
         .map_err(|e| format!("create a desktop: {e:?}"))
 }
 
-/// Waits for a `forget` line for `w`.
-fn forgotten(w: &TestWindow) -> Result<String, String> {
-    let id = log_id(w);
-    wait_for(TIMEOUT, || {
-        logged("forget", &id)
-            .pop()
-            .ok_or_else(|| format!("no forget line for {id}"))
-    })
-}
-
 pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let h = TestWindow::open("e2e home");
     let w = TestWindow::open("e2e minimize");
+    let old = w.frame();
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     w.minimize();
     ensure!(
         wait_until(TIMEOUT, || w.is_minimized()),
         "set-up: the window did not minimize"
     );
-    holds(OBSERVE, || still_tracked(&s, &w, own)).map_err(|e| format!("while minimized: {e}"))?;
+    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("while minimized: {e}"))?;
     w.restore();
     ensure!(
-        wait_until(TIMEOUT, || !w.is_minimized() && w.is_maximized()),
-        "set-up: the window did not come back maximized"
+        wait_until(TIMEOUT, || !w.is_minimized()),
+        "set-up: the window did not come back from minimized"
     );
-    holds(OBSERVE, || still_tracked(&s, &w, own))
-        .map_err(|e| format!("back from minimized: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("back from minimized: {e}"))?;
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    full_screen(&w).map_err(|e| format!("back from minimized: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
 pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let h = TestWindow::open("e2e home");
     let w = TestWindow::open_helper(
         "e2e fullscreen",
         &Helper {
@@ -148,64 +138,76 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
+    let old = w.frame();
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let animated = anim_lines();
     w.press_f11();
     ensure!(
-        wait_until(TIMEOUT, || w.is_fullscreen() && !w.is_maximized()),
-        "set-up: the window is not fullscreen and restored (at {:?}, monitor {:?}, maximized {})",
+        wait_until(TIMEOUT, || w.is_fullscreen()),
+        "set-up: the window is not fullscreen (at {:?}, monitor {:?}, maximized {})",
         w.rect(),
         w.monitor(),
         w.is_maximized()
     );
-    holds(OBSERVE, || still_tracked(&s, &w, own)).map_err(|e| format!("while fullscreen: {e}"))?;
+    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("while fullscreen: {e}"))?;
     w.press_f11();
     ensure!(
-        wait_until(TIMEOUT, || !w.is_fullscreen() && w.is_maximized()),
-        "set-up: the window did not come back maximized"
+        wait_until(TIMEOUT, || !w.is_fullscreen() && !w.is_maximized()),
+        "set-up: the window did not come back from fullscreen"
     );
-    holds(OBSERVE, || still_tracked(&s, &w, own))
-        .map_err(|e| format!("back from fullscreen: {e}"))?;
+    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("back from fullscreen: {e}"))?;
     no_new_animation(&animated).map_err(|e| format!("to fullscreen and back: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    full_screen(&w).map_err(|e| format!("back from fullscreen: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
-/// A stalling guest can stretch the 30 ms restore past [`RESTORE_SETTLE`]: then a new window.
-pub fn restore_then_maximize_within_settle_stays(ctx: &Ctx) -> Result<(), String> {
+/// Smaller for 30 ms, then covering again: under [`RESTORE_SETTLE`], so still full screen.
+pub fn transient_resize_keeps_full_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (w, own, timing, animated) = set_up_tries(&s, || {
-        let w = TestWindow::open("e2e restore and maximize");
+    let h = TestWindow::open("e2e home");
+    let (w, old, timing, animated) = set_up_tries(&s, || {
+        let w = TestWindow::open("e2e transient resize");
+        let old = w.frame();
         maximize_by_api(&w);
-        let own = entered(&w, s.home, &s.desktops)?;
+        full_screen(&w)?;
         let animated = anim_lines();
-        let timing = w.restore_and_maximize();
-        if timing.restored < RESTORE_SETTLE && w.is_maximized() {
-            return Ok(Ok((w, own, timing, animated)));
+        let timing = w.shrink_and_cover();
+        if timing.restored < RESTORE_SETTLE && covers(w.frame(), w.monitor()) {
+            return Ok(Ok((w, old, timing, animated)));
         }
         let why = format!(
-            "restored for {} ms (want under {} ms; both steps {} ms), maximized {}",
+            "small for {} ms (want under {} ms; both steps {} ms), covering {}",
             timing.restored.as_millis(),
             RESTORE_SETTLE.as_millis(),
             timing.took.as_millis(),
-            w.is_maximized()
+            covers(w.frame(), w.monitor())
         );
         drop(w);
         Ok(Err(why))
     })?;
-    holds(OBSERVE, || still_tracked(&s, &w, own))
-        .map_err(|e| format!("after the restore and maximize: {e}"))?;
-    no_new_animation(&animated).map_err(|e| format!("after the restore and maximize: {e}"))?;
+    holds(OBSERVE, || {
+        still_tracked(&w, &h)?;
+        ensure!(!w.is_maximized(), "the window is maximized");
+        let frame = w.frame();
+        ensure!(
+            covers(frame, w.monitor()),
+            "the window's frame {frame:?} no longer covers its screen"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after the shrink and cover: {e}"))?;
+    no_new_animation(&animated).map_err(|e| format!("after the shrink and cover: {e}"))?;
     note(format!(
-        "restored for {} ms, both steps {} ms",
+        "small for {} ms, both steps {} ms",
         timing.restored.as_millis(),
         timing.took.as_millis()
     ));
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
@@ -252,162 +254,51 @@ pub fn fullscreen_alone_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-pub fn own_deleted_forgets(ctx: &Ctx) -> Result<(), String> {
+/// Win+Shift+Left: on the other screen it ends full screen, at its old size, on the space shown there.
+pub fn moved_to_other_screen_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
-    let home = current();
-    let other = new_desktop()?;
     let s = Start::now();
+    let left = left_screen().ok_or("set-up: no screen left of the primary")?;
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e home");
+    let a = TestWindow::open("e2e moved");
+    let (width, height) = size_of_rect(a.frame());
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    chord(&[VK_LWIN, VK_SHIFT, VK_LEFT]);
+    let id = log_id(&a);
+    let line = settles(|| {
+        let line = left_by(&id, "screen")?;
+        ensure!(
+            screen_of(a.hwnd()).is_some_and(|on| on.rect == left.rect),
+            "the window is not on the left screen (frame {:?})",
+            a.frame()
+        );
+        ensure!(!a.is_maximized(), "the window is maximized");
+        let (w_now, h_now) = size_of_rect(a.frame());
+        ensure!(
+            w_now.abs_diff(width) <= 1 && h_now.abs_diff(height) <= 1,
+            "the window is {w_now}x{h_now}, want its old size {width}x{height}"
+        );
+        ensure!(!is_cloaked(a.hwnd()), "the window is cloaked");
+        ensure!(
+            !is_cloaked(h.hwnd()),
+            "the primary's home window is still cloaked"
+        );
+        Ok(line)
+    })?;
+    let strip = strip_of(&primary.device);
     ensure!(
-        s.home == home && s.desktops == [home, other],
-        "set-up: desktops {}, home on screen: {}",
-        order(&s.desktops),
-        s.home == home
+        strip
+            .as_ref()
+            .is_some_and(|st| st.spaces.len() == 1 && !st.spaces[0].1),
+        "the primary's strip is {strip:?}, want home alone"
     );
-    let w = TestWindow::open("e2e own deleted");
-    maximize_by_api(&w);
-    let own = entered(&w, home, &s.desktops)?;
-    winvd::remove_desktop(own, other).map_err(|e| format!("remove the own desktop: {e:?}"))?;
-    let on_other = || {
-        let now = desktops();
-        ensure!(
-            now == s.desktops,
-            "desktops {}, want {}",
-            order(&now),
-            order(&s.desktops)
-        );
-        ensure!(
-            current() == other,
-            "the user is not on the fallback desktop"
-        );
-        ensure!(
-            desktop_of(w.hwnd()) == Some(other),
-            "the window is not on the fallback desktop"
-        );
-        Ok(())
-    };
-    wait_for(TIMEOUT, on_other).map_err(|e| format!("set-up, after the removal: {e}"))?;
-    restore_by_api(&w);
-    ensure!(
-        wait_until(TIMEOUT, || !w.is_maximized()),
-        "the window did not restore"
-    );
-    let line = forgotten(&w)?;
-    let id = log_id(&w);
-    holds(OBSERVE, || {
-        on_other()?;
-        let leaves = logged("leave", &id);
-        ensure!(leaves.is_empty(), "wingspan left instead: {leaves:?}");
-        Ok(())
-    })
-    .map_err(|e| format!("after the restore: {e}"))?;
     note(line);
-    go_to(home);
     finish(&s)
 }
 
-/// Rule 6: Windows cloaks the moved window, so it is forgotten at once; the desktop stays marked.
-pub fn moved_off_own_forgets(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let w = TestWindow::open("e2e moved off");
-    maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
-    winvd::move_window_to_desktop(s.home, &w.hwnd())
-        .map_err(|e| format!("move the window home: {e:?}"))?;
-    ensure!(
-        wait_until(TIMEOUT, || desktop_of(w.hwnd()) == Some(s.home)),
-        "set-up: the window did not move home"
-    );
-    let line = forgotten(&w).map_err(|e| format!("after the move, before the restore: {e}"))?;
-    restore_by_api(&w);
-    ensure!(
-        wait_until(TIMEOUT, || !w.is_maximized()),
-        "the window did not restore"
-    );
-    let with_own = inserted_after(&s.desktops, s.home, own);
-    let id = log_id(&w);
-    holds(OBSERVE, || {
-        let now = desktops();
-        ensure!(
-            now == with_own,
-            "desktops {}, want {}",
-            order(&now),
-            order(&with_own)
-        );
-        ensure!(current() == own, "the user was taken off the own desktop");
-        ensure!(
-            desktop_of(w.hwnd()) == Some(s.home),
-            "the window is not on home"
-        );
-        ensure!(
-            marked() == [own],
-            "marked desktops {}, want the abandoned own desktop",
-            order(&marked())
-        );
-        let leaves = logged("leave", &id);
-        ensure!(leaves.is_empty(), "wingspan left instead: {leaves:?}");
-        Ok(())
-    })
-    .map_err(|e| format!("after the restore: {e}"))?;
-    note(line);
-    go_to(s.home);
-    winvd::remove_desktop(own, s.home)
-        .map_err(|e| format!("remove the abandoned own desktop: {e:?}"))?;
-    finish(&s)
-}
-
-pub fn home_deleted_leave_goes_left(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let first = current();
-    let (home, last) = (new_desktop()?, new_desktop()?);
-    go_to(home);
-    let s = Start::now();
-    ensure!(
-        s.desktops == [first, home, last],
-        "set-up: desktops {}",
-        order(&s.desktops)
-    );
-    let w = TestWindow::open("e2e home deleted");
-    ensure!(
-        desktop_of(w.hwnd()) == Some(home),
-        "set-up: the window did not open on home"
-    );
-    maximize_by_api(&w);
-    let own = entered(&w, home, &s.desktops)?;
-    winvd::remove_desktop(home, first).map_err(|e| format!("remove home: {e:?}"))?;
-    wait_for(TIMEOUT, || {
-        let now = desktops();
-        ensure!(
-            now == [first, own, last],
-            "desktops {}, want {}",
-            order(&now),
-            order(&[first, own, last])
-        );
-        ensure!(current() == own, "the own desktop left the screen");
-        ensure!(
-            desktop_of(w.hwnd()) == Some(own),
-            "the window left its own desktop"
-        );
-        Ok(())
-    })
-    .map_err(|e| format!("set-up, after removing home: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, first, &[first, last], None)
-        .map_err(|e| format!("after the restore (want the first desktop): {e}"))?;
-    let id = log_id(&w);
-    let leaves = logged("leave", &id);
-    ensure!(
-        leaves.len() == 1 && !leaves[0].contains("failed"),
-        "leave lines {leaves:?}, want one without a failure"
-    );
-    note(&leaves[0]);
-    finish(&Start {
-        home: first,
-        desktops: vec![first, last],
-    })
-}
-
-/// Opens filled; a double-click then gives it the app's own size, the button its own desktop.
+/// Opens filled; a double-click then gives it the app's own size, the button full screen.
 pub fn opens_maximized_fills(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -438,12 +329,11 @@ pub fn opens_maximized_fills(ctx: &Ctx) -> Result<(), String> {
         "put back at {:?}, its own frame {own:?}",
         w.frame()
     ));
-    let rect = w.rect();
+    let old = w.frame();
     w.click_maximize_button();
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, Some(rect))
-        .map_err(|e| format!("after the restore: {e}"))?;
+    full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
@@ -512,7 +402,7 @@ pub fn opens_maximized_excluded_stays(ctx: &Ctx) -> Result<(), String> {
         let id = log_id(w);
         holds(OBSERVE, || {
             ensure!(w.is_maximized(), "the window is not maximized");
-            ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+            ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
             at_start(&s)?;
             let acted: Vec<String> = ["enter", "fill"]
                 .iter()
@@ -634,9 +524,11 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
         "maximized itself {} ms after it appeared",
         after.as_millis()
     ));
-    entered(&w, s.home, &s.desktops)?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    // Its frame as it opened, before the maximize.
+    let old = framed(FIRST_PLACE, &w);
+    full_screen(&w)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
@@ -658,8 +550,9 @@ pub fn existing_window_can_be_entered_at_once(ctx: &Ctx) -> Result<(), String> {
         "set-up: the window is not in the foreground (foreground: {})",
         foreground_text()
     );
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let id = log_id(&w);
     // An animated enter says `anim:` as it starts, before the grow; its `enter` line comes after.
     let enter = [logged_at("anim:", &id), logged_at("enter", &id)]
@@ -683,8 +576,8 @@ pub fn existing_window_can_be_entered_at_once(ctx: &Ctx) -> Result<(), String> {
         "the enter began {} ms after the ready line",
         enter - ready
     ));
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
 }
 
@@ -714,11 +607,12 @@ pub fn paused_still_leaves(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e pause while tracked");
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     app.write_settings("enabled = false\n")?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("restored while paused: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("left while paused: {e}"))?;
     maximize_by_api(&w);
     ensure!(
         wait_until(TIMEOUT, || w.is_maximized()),
@@ -759,11 +653,11 @@ pub fn excluded_app_is_left_alone(ctx: &Ctx) -> Result<(), String> {
         "the excluded window did not restore"
     );
     let w = TestWindow::open("e2e not excluded");
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("a window not excluded: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None)
-        .map_err(|e| format!("a window not excluded, restored: {e}"))?;
+    full_screen(&w).map_err(|e| format!("a window not excluded: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("a window not excluded, left: {e}"))?;
     finish(&s)
 }
 
@@ -778,10 +672,11 @@ pub fn exclusion_applies_without_restart(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
+    let old = x.frame();
     maximize_by_api(&x);
-    entered(&x, s.home, &s.desktops).map_err(|e| format!("not excluded yet: {e}"))?;
-    restore_by_api(&x);
-    back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("not excluded yet: {e}"))?;
+    full_screen(&x).map_err(|e| format!("not excluded yet: {e}"))?;
+    leave_by_api(&x);
+    left_full_screen(&x, old).map_err(|e| format!("not excluded yet: {e}"))?;
 
     let line = app.write_settings("exclude = ëXCLUDED APP.EXE\n")?;
     maximize_by_api(&x);
@@ -888,11 +783,12 @@ pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
         "set-up: Settings is not in the foreground (foreground: {})",
         foreground_text()
     );
+    let old = x.frame();
     maximize_by_api(&x);
-    entered(&x, s.home, &s.desktops).map_err(|e| format!("{STORE_FRAME_CLASS}: {e}"))?;
+    full_screen(&x).map_err(|e| format!("{STORE_FRAME_CLASS}: {e}"))?;
     let enter = logged("enter", &log_id(&x)).pop().unwrap_or_default();
-    restore_by_api(&x);
-    back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("restored: {e}"))?;
+    leave_by_api(&x);
+    left_full_screen(&x, old).map_err(|e| format!("left: {e}"))?;
 
     app.write_settings(&format!(
         "exclude = ApplicationFrameHost.exe, {}\n",
@@ -912,10 +808,11 @@ pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
 
     app.write_settings("exclude = ApplicationFrameHost.exe\n")?;
     thread::sleep(OPEN_WAIT);
+    let old = x.frame();
     maximize_by_api(&x);
-    entered(&x, s.home, &s.desktops).map_err(|e| format!("only the host excluded: {e}"))?;
-    restore_by_api(&x);
-    back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("restored again: {e}"))?;
+    full_screen(&x).map_err(|e| format!("only the host excluded: {e}"))?;
+    leave_by_api(&x);
+    left_full_screen(&x, old).map_err(|e| format!("left again: {e}"))?;
     note(format!("{exe} ({hosted}): {enter}"));
     app.quit();
     finish(&s)
@@ -949,7 +846,7 @@ pub fn store_app_opens_maximized_excluded_stays(ctx: &Ctx) -> Result<(), String>
     ensure!(x.is_maximized(), "set-up: Settings did not open maximized");
     holds(OBSERVE, || {
         ensure!(x.is_maximized(), "Settings is not maximized");
-        ensure!(desktop_of(x.hwnd()) == Some(s.home), "Settings left home");
+        ensure!(!is_cloaked(x.hwnd()), "Settings is cloaked");
         at_start(&s)?;
         let acted: Vec<String> = ["enter", "fill"]
             .iter()
@@ -1078,68 +975,39 @@ pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The lines wingspan logged about switching to `to`, oldest first.
-fn switches_to(to: GUID) -> Vec<String> {
-    let start = format!("switch to={to:?} ");
-    log_lines()
-        .into_iter()
-        .filter(|l| l.starts_with(&start))
-        .collect()
-}
-
-/// Home is the only desktop, so the own desktop is right next to it, where the slide reaches.
-pub fn slide_setting_selects_slide(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start_with(&ctx.app, Some(&instant_settings()));
+/// An excluded app's window is still a window of its space: hidden while a full screen is shown.
+pub fn excluded_window_hides_with_its_space(ctx: &Ctx) -> Result<(), String> {
+    let exe = renamed_driver(EXCLUDED_EXE);
+    let _app = App::start_with(&ctx.app, Some("exclude = ëxcluded app.exe\n"));
     let s = Start::now();
-    ensure!(
-        s.desktops == [s.home],
-        "set-up: {} desktops, want only home",
-        s.desktops.len()
+    let x = TestWindow::open_helper(
+        "e2e excluded",
+        &Helper {
+            exe: Some(&exe),
+            ..Helper::default()
+        },
     );
-    let w = TestWindow::open("e2e animation setting");
-    let mut notes = Vec::new();
-    for (settings, path) in [
-        (None, "instant"),
-        (Some("animation = slide\n"), "slide"),
-        (Some("animation = mac\n"), "instant"),
-    ] {
-        let what = settings.map_or("animation = off", str::trim);
-        if let Some(text) = settings {
-            app.write_settings(text)?;
-        }
-        if foreground() != w.hwnd() {
-            w.activate();
-        }
-        maximize_by_api(&w);
-        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{what}: {e}"))?;
-        let there = switched_by(own, path).map_err(|e| format!("{what}, entering: {e}"))?;
-        if path == "slide" {
-            thread::sleep(SLIDE_PLAYS);
-        }
-        let home_switches = switches_to(s.home).len();
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("{what}: {e}"))?;
-        let back = wait_for(TIMEOUT, || {
-            switches_to(s.home)
-                .get(home_switches)
-                .cloned()
-                .ok_or_else(|| "no switch line for the leave".to_owned())
-        })
-        .map_err(|e| format!("{what}, leaving: {e}"))?;
-        ensure!(
-            field(&back, "path") == Some(path),
-            "{what}, leaving: switched another way: {back:?}, want path={path}"
-        );
-        if path == "instant" {
-            for line in [&there, &back] {
-                ensure!(
-                    field(line, "slide").is_none(),
-                    "{what}: the slide was tried: {line:?}"
-                );
-            }
-        }
-        notes.push(format!("{what}: {} in, {} back", took(&there), took(&back)));
-    }
-    note(notes.join("; "));
+    let a = TestWindow::open("e2e A");
+    let old = a.frame();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    holds(OBSERVE, || {
+        ensure!(hidden_by_shell(x.hwnd()), "the excluded window is shown");
+        Ok(())
+    })?;
+    leave_by_api(&a);
+    left_full_screen(&a, old)?;
+    ensure!(
+        !is_cloaked(x.hwnd()),
+        "the excluded window is still cloaked"
+    );
+    let acted: Vec<String> = ["enter", "fill"]
+        .iter()
+        .flat_map(|verb| logged(verb, &log_id(&x)))
+        .collect();
+    ensure!(
+        acted.is_empty(),
+        "wingspan acted on the excluded window: {acted:?}"
+    );
     finish(&s)
 }
