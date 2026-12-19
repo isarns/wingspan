@@ -4,8 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
-    WPARAM,
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
@@ -113,9 +112,16 @@ pub struct ScreenWindows {
     wallpaper: Option<isize>,
     /// `(window, thumbnail)` per card shown.
     thumbs: Vec<(isize, isize)>,
+    /// The cards and the windows whose card hides, as last placed.
+    placed: (Vec<(isize, Rect)>, Vec<isize>),
     /// The bar previews' thumbnails as last placed, and theirs.
     minis: Vec<Mini>,
     mini_thumbs: Vec<isize>,
+    /// What draws above the rest as last placed, and theirs (none where DWM refused).
+    top: Vec<Layer>,
+    top_thumbs: Vec<Option<isize>>,
+    /// A thumbnail was registered after the top ones, which must be registered again to stay above.
+    restack: bool,
     /// Labels and buttons over the cards; none if it could not be made.
     chrome: Option<Chrome>,
     /// What the chrome last drew.
@@ -144,8 +150,12 @@ impl ScreenWindows {
             shell,
             wallpaper: None,
             thumbs: Vec::new(),
+            placed: (Vec::new(), Vec::new()),
             minis: Vec::new(),
             mini_thumbs: Vec::new(),
+            top: Vec::new(),
+            top_thumbs: Vec::new(),
+            restack: false,
             chrome: None,
             scene: None,
         };
@@ -157,7 +167,7 @@ impl ScreenWindows {
         .map_err(|e| format!("the cards window: {e}"))?;
         if let Some(shell) = shell {
             let size = work.relative_to(work);
-            made.wallpaper = thumbnail(backdrop, shell, work, size)
+            made.wallpaper = thumbnail(backdrop, shell, Some(work), size)
                 .inspect_err(|e| log!("overview: no wallpaper thumbnail: {e}; its colour only"))
                 .ok();
         }
@@ -196,34 +206,82 @@ impl ScreenWindows {
     }
 
     /// The bar previews' thumbnails, registered back to front when they change; none while it is collapsed.
-    pub fn place_minis(&mut self, previews: &[Vec<Mini>]) {
-        let minis: Vec<Mini> = previews.iter().flatten().copied().collect();
+    pub fn place_minis(&mut self, minis: &[Mini]) {
         if minis == self.minis {
             return;
         }
         self.unregister_minis();
-        for mini in &minis {
-            let source = match mini.of {
-                Source::Desktop => match self.shell {
-                    Some(shell) => shell,
-                    None => continue,
-                },
-                Source::Window(hwnd) => HWND(hwnd as *mut _),
-            };
-            match thumbnail(
-                self.cards,
-                source,
-                mini.from,
-                mini.at.relative_to(self.work),
-            ) {
+        let layers: Vec<Layer> = minis.iter().filter_map(|m| self.layer(m)).collect();
+        for layer in layers {
+            let source = HWND(layer.source as *mut _);
+            match thumbnail(self.cards, source, layer.from, layer.at) {
                 Ok(thumb) => self.mini_thumbs.push(thumb),
-                Err(e) => log!(
-                    "overview: no preview thumbnail of {:#x}: {e}",
-                    source.0 as usize
-                ),
+                Err(e) => log!("overview: no preview thumbnail of {:#x}: {e}", layer.source),
             }
         }
-        self.minis = minis;
+        self.minis = minis.to_vec();
+        self.restack = true;
+    }
+
+    /// A mini as a layer on this window; none for the desktop if the shell's window is unknown.
+    fn layer(&self, mini: &Mini) -> Option<Layer> {
+        let source = match mini.of {
+            Source::Desktop => self.shell?.0 as isize,
+            Source::Window(hwnd) => hwnd,
+        };
+        Some(Layer {
+            source,
+            from: Some(mini.from),
+            at: mini.at.relative_to(self.work),
+        })
+    }
+
+    /// Above everything, in order: a dragged preview's thumbnails, then lifted cards; registered last, and moved in place while their sources stay the same.
+    pub fn place_top(&mut self, minis: &[Mini], cards: &[(isize, Rect)]) {
+        let minis = minis.iter().filter_map(|m| self.layer(m));
+        let cards = cards.iter().map(|&(source, at)| Layer {
+            source,
+            from: None,
+            at: at.relative_to(self.work),
+        });
+        let layers: Vec<Layer> = minis.chain(cards).collect();
+        if layers == self.top && !self.restack {
+            return;
+        }
+        let sources = |list: &[Layer]| list.iter().map(|l| l.source).collect::<Vec<_>>();
+        if self.restack || sources(&layers) != sources(&self.top) {
+            self.unregister_top();
+            for layer in &layers {
+                let source = HWND(layer.source as *mut _);
+                let made = thumbnail(self.cards, source, layer.from, layer.at);
+                let made = made.inspect_err(|e| {
+                    log!("overview: no lifted thumbnail of {:#x}: {e}", layer.source);
+                });
+                self.top_thumbs.push(made.ok());
+            }
+        } else {
+            for (layer, thumb) in layers.iter().zip(&self.top_thumbs) {
+                let Some(thumb) = *thumb else {
+                    continue;
+                };
+                let source = HWND(layer.source as *mut _);
+                if let Err(e) = show(thumb, source, layer.from, layer.at, true) {
+                    log!(
+                        "overview: lifted thumbnail of {:#x} not placed: {e}",
+                        layer.source
+                    );
+                }
+            }
+        }
+        self.top = layers;
+        self.restack = false;
+    }
+
+    fn unregister_top(&mut self) {
+        for thumb in self.top_thumbs.drain(..).flatten() {
+            // SAFETY: a thumbnail of ours, unregistered once.
+            let _ = unsafe { DwmUnregisterThumbnail(thumb) };
+        }
     }
 
     fn unregister_minis(&mut self) {
@@ -244,8 +302,11 @@ impl ScreenWindows {
         self.scene = Some(scene.clone());
     }
 
-    /// One live thumbnail per card, at the card's rect; a window DWM refuses gets none.
-    pub fn place(&mut self, cards: &[(isize, Rect)]) {
+    /// One live thumbnail per card, at the card's rect, hidden for the windows in `hidden`; a window DWM refuses gets none.
+    pub fn place(&mut self, cards: &[(isize, Rect)], hidden: &[isize]) {
+        if self.placed.0 == cards && self.placed.1 == hidden {
+            return;
+        }
         self.thumbs.retain(|&(window, thumb)| {
             let keep = cards.iter().any(|c| c.0 == window);
             if !keep {
@@ -261,6 +322,7 @@ impl ScreenWindows {
                 None => match unsafe { DwmRegisterThumbnail(self.cards, HWND(window as *mut _)) } {
                     Ok(thumb) => {
                         self.thumbs.push((window, thumb));
+                        self.restack = true;
                         thumb
                     }
                     Err(e) => {
@@ -269,27 +331,27 @@ impl ScreenWindows {
                     }
                 },
             };
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: to_rect(at.relative_to(self.work)),
-                opacity: 255,
-                fVisible: TRUE,
-                fSourceClientAreaOnly: false.into(),
-                ..Default::default()
-            };
-            // SAFETY: a thumbnail of ours; `props` outlives the call.
-            if let Err(e) = unsafe { DwmUpdateThumbnailProperties(thumb, &props) } {
+            let source = HWND(window as *mut _);
+            let at = at.relative_to(self.work);
+            if let Err(e) = show(thumb, source, None, at, !hidden.contains(&window)) {
                 log!("overview: thumbnail hwnd={window:#x} not placed: {e}");
             }
         }
+        self.placed = (cards.to_vec(), hidden.to_vec());
     }
+}
+
+/// A thumbnail above the rest on a cards window: the part `from` (virtual-screen pixels) of `source`, or all of it, drawn at `at` (client pixels).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layer {
+    source: isize,
+    from: Option<Rect>,
+    at: Rect,
 }
 
 impl Drop for ScreenWindows {
     fn drop(&mut self) {
+        self.unregister_top();
         self.unregister_minis();
         // Before its owner, the cards window.
         self.chrome = None;
@@ -341,38 +403,52 @@ fn create(
     }
 }
 
-/// A live thumbnail on `on`: the part `from` (virtual-screen pixels) of `source`, drawn at `at` (`on`'s client pixels).
-fn thumbnail(on: HWND, source: HWND, from: Rect, at: Rect) -> Result<isize, String> {
-    let mut origin = RECT::default();
-    // SAFETY: plain query into a RECT that outlives it.
-    unsafe { GetWindowRect(source, &mut origin) }.map_err(|e| format!("its rect: {e}"))?;
-    let origin = Rect {
-        left: origin.left,
-        top: origin.top,
-        right: origin.right,
-        bottom: origin.bottom,
-    };
+/// A live thumbnail on `on`: the part `from` (virtual-screen pixels) of `source`, or all of it, drawn at `at` (`on`'s client pixels).
+fn thumbnail(on: HWND, source: HWND, from: Option<Rect>, at: Rect) -> Result<isize, String> {
     // SAFETY: plain call; the source may be gone, then DWM refuses.
     let thumb = unsafe { DwmRegisterThumbnail(on, source) }.map_err(|e| e.to_string())?;
-    let props = DWM_THUMBNAIL_PROPERTIES {
+    if let Err(e) = show(thumb, source, from, at, true) {
+        // SAFETY: the thumbnail just registered, unregistered once.
+        let _ = unsafe { DwmUnregisterThumbnail(thumb) };
+        return Err(e);
+    }
+    Ok(thumb)
+}
+
+/// Places a thumbnail of `source`: its part `from` (virtual-screen pixels), or all of it, at `at` (client pixels).
+fn show(
+    thumb: isize,
+    source: HWND,
+    from: Option<Rect>,
+    at: Rect,
+    visible: bool,
+) -> Result<(), String> {
+    let mut props = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION
-            | DWM_TNP_RECTSOURCE
             | DWM_TNP_VISIBLE
             | DWM_TNP_OPACITY
             | DWM_TNP_SOURCECLIENTAREAONLY,
         rcDestination: to_rect(at),
-        rcSource: to_rect(from.relative_to(origin)),
         opacity: 255,
-        fVisible: TRUE,
+        fVisible: visible.into(),
         fSourceClientAreaOnly: false.into(),
+        ..Default::default()
     };
-    // SAFETY: the thumbnail just registered; `props` outlives the call.
-    if let Err(e) = unsafe { DwmUpdateThumbnailProperties(thumb, &props) } {
-        // SAFETY: as above, unregistered once.
-        let _ = unsafe { DwmUnregisterThumbnail(thumb) };
-        return Err(e.to_string());
+    if let Some(from) = from {
+        let mut origin = RECT::default();
+        // SAFETY: plain query into a RECT that outlives it.
+        unsafe { GetWindowRect(source, &mut origin) }.map_err(|e| format!("its rect: {e}"))?;
+        let origin = Rect {
+            left: origin.left,
+            top: origin.top,
+            right: origin.right,
+            bottom: origin.bottom,
+        };
+        props.dwFlags |= DWM_TNP_RECTSOURCE;
+        props.rcSource = to_rect(from.relative_to(origin));
     }
-    Ok(thumb)
+    // SAFETY: a thumbnail of ours; `props` outlives the call.
+    unsafe { DwmUpdateThumbnailProperties(thumb, &props) }.map_err(|e| e.to_string())
 }
 
 fn to_rect(r: Rect) -> RECT {

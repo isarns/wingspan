@@ -1,4 +1,4 @@
-//! One screen's overview chrome: the bar's labels, its "+", the shown preview's border and the close buttons, drawn with per-pixel alpha over the cards window; it takes no input.
+//! One screen's overview chrome: the bar's labels, its "+", the shown preview's border, the close buttons and the hovered card's ring and title, drawn with per-pixel alpha over the cards window; it takes no input.
 
 use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM,
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -63,6 +63,12 @@ const CROSS_LINE_DIP: f32 = 1.5;
 /// The exit glyph: two triangles, their right angles this far from the centre, pointing in.
 const EXIT_GAP_DIP: f32 = 1.0;
 const EXIT_LEG_DIP: f32 = 5.0;
+/// The hovered card's accent ring: this wide, this far outside the card.
+pub const RING_DIP: f32 = 3.0;
+pub const RING_GAP_DIP: f32 = 4.0;
+/// The title pill: black at this alpha, its text this far from its ends.
+pub const PILL_ALPHA: f32 = 0.6;
+const PILL_PAD_DIP: f32 = 10.0;
 const WHITE: u32 = 0xFFFFFF;
 
 /// A layered window over a screen's work area, owned by its cards window so it stays above it.
@@ -72,6 +78,7 @@ pub struct Chrome {
     scale: f32,
     accent: u32,
     d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
     regular: IDWriteTextFormat,
     bold: IDWriteTextFormat,
     /// Made at the first draw, and again after the display device was lost.
@@ -83,7 +90,7 @@ impl Chrome {
     /// Hidden until its first [`Chrome::draw`]; `scale` is the screen's DPI / 96.
     pub fn new(owner: HWND, work: Rect, scale: f32) -> Result<Chrome, String> {
         register()?;
-        let (d2d, regular, bold) = graphics(scale)?;
+        let (d2d, dwrite, regular, bold) = graphics(scale)?;
         // SAFETY: a registered class and a static title; the owner is a window of this thread.
         let window = unsafe {
             let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
@@ -113,6 +120,7 @@ impl Chrome {
             scale,
             accent: look::palette(tray::windows_is_dark()).accent,
             d2d,
+            dwrite,
             regular,
             bold,
             surface: None,
@@ -163,6 +171,10 @@ impl Chrome {
         let exits = scene.close.iter().filter(|c| c.1);
         let glyphs = exits.map(|&(at, _)| self.exit_glyph(at));
         let glyphs = glyphs.collect::<windows::core::Result<Vec<ID2D1PathGeometry>>>()?;
+        let pill = match &scene.title {
+            Some((band, title)) => Some(self.pill(*band, title)?),
+            None => None,
+        };
         // SAFETY: drawing calls on our render target, between BeginDraw and EndDraw.
         unsafe {
             let brush: ID2D1SolidColorBrush =
@@ -240,6 +252,24 @@ impl Chrome {
                     rt.DrawLine(a, b, &brush, line, none);
                 }
             }
+            if let Some(card) = scene.ring {
+                let width = dip(RING_DIP);
+                let edge = self.local(card, dip(RING_GAP_DIP) + width / 2.0);
+                ink(self.accent, 1.0);
+                rt.DrawRectangle(&edge, &brush, width, None::<&ID2D1StrokeStyle>);
+            }
+            if let Some((rect, text, origin)) = &pill {
+                let radius = (rect.bottom - rect.top) / 2.0;
+                let round = D2D1_ROUNDED_RECT {
+                    rect: *rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                ink(0, PILL_ALPHA);
+                rt.FillRoundedRectangle(&round, &brush);
+                ink(WHITE, 1.0);
+                rt.DrawTextLayout(*origin, text, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
             rt.EndDraw(None, None)
         }
     }
@@ -262,6 +292,37 @@ impl Chrome {
             sink.Close()?;
             Ok(path)
         }
+    }
+
+    /// The title pill centred in `band`, as wide as its text (cut with an ellipsis to fit), and its text laid out with where it goes.
+    fn pill(
+        &self,
+        band: Rect,
+        title: &str,
+    ) -> windows::core::Result<(D2D_RECT_F, IDWriteTextLayout, D2D_POINT_2F)> {
+        let b = self.local(band, 0.0);
+        let pad = PILL_PAD_DIP * self.scale;
+        let room = (b.right - b.left - 2.0 * pad).max(0.0);
+        let wide: Vec<u16> = title.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: plain calls on our factory and format; `metrics` outlives the query.
+        let text = unsafe {
+            let text =
+                self.dwrite
+                    .CreateTextLayout(&wide, &self.regular, room, b.bottom - b.top)?;
+            text.GetMetrics(&mut metrics)?;
+            text
+        };
+        let half = metrics.width.min(room) / 2.0 + pad;
+        let middle = (b.left + b.right) / 2.0;
+        let rect = D2D_RECT_F {
+            left: middle - half,
+            top: b.top,
+            right: middle + half,
+            bottom: b.bottom,
+        };
+        // The layout centres the text in its width, which starts one pad in from the band.
+        Ok((rect, text, point(b.left + pad, b.top)))
     }
 
     /// `at` in this window's pixels, grown by `by` on every side.
@@ -413,8 +474,16 @@ impl Drop for Surface {
     }
 }
 
-/// Direct2D's factory and the labels' two text formats, `LABEL_DIP` at `scale`, centred.
-fn graphics(scale: f32) -> Result<(ID2D1Factory, IDWriteTextFormat, IDWriteTextFormat), String> {
+/// Direct2D's and DirectWrite's factories, and the labels' regular and bold formats.
+type Graphics = (
+    ID2D1Factory,
+    IDWriteFactory,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+);
+
+/// Direct2D's and DirectWrite's factories and the labels' two text formats, `LABEL_DIP` at `scale`, centred.
+fn graphics(scale: f32) -> Result<Graphics, String> {
     // SAFETY: plain factory calls; the factories are reference counted.
     unsafe {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -429,7 +498,7 @@ fn graphics(scale: f32) -> Result<(ID2D1Factory, IDWriteTextFormat, IDWriteTextF
         };
         let regular = format(DWRITE_FONT_WEIGHT_NORMAL).map_err(|e| format!("text format: {e}"))?;
         let bold = format(DWRITE_FONT_WEIGHT_BOLD).map_err(|e| format!("text format: {e}"))?;
-        Ok((d2d, regular, bold))
+        Ok((d2d, dwrite, regular, bold))
     }
 }
 

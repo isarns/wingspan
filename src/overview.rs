@@ -388,6 +388,9 @@ struct Open {
     bars: Vec<Option<BarLine>>,
     /// Per screen, the spaces whose close button showed at the last look.
     buttons: Vec<Vec<SpaceId>>,
+    /// The card under the pointer, and the enlarged one, as last logged.
+    hovered: Option<isize>,
+    enlarged: Option<(isize, Rect)>,
 }
 
 impl Ui {
@@ -474,6 +477,8 @@ impl Ui {
             placed,
             bars,
             buttons,
+            hovered: None,
+            enlarged: None,
         });
         self.place();
         if !OPEN.load(Ordering::SeqCst) {
@@ -503,7 +508,7 @@ impl Ui {
         self.tell(News::Unavailable);
     }
 
-    /// Thumbnails and chrome follow the layouts; a screen's cards and bar are logged each time they change, a close button as it shows.
+    /// Thumbnails and chrome follow the layouts; a screen's cards and bar are logged each time they change, a close button as it shows, a hovered or enlarged card as it does.
     fn place(&mut self) {
         let Some(open) = &mut self.open else {
             return;
@@ -517,13 +522,20 @@ impl Ui {
                 continue;
             };
             if layout.cards != *placed {
-                windows.place(&layout.cards);
+                log!(
+                    "overview: {}",
+                    expose::cards_text(device, layout.cards.len())
+                );
                 for &(hwnd, at) in &layout.cards {
                     log!("overview: {}", expose::card_text(device, hwnd, at));
                 }
                 placed.clone_from(&layout.cards);
             }
-            windows.place_minis(&layout.minis);
+            // Registered in this order, which is DWM's from bottom to top.
+            let stack = overview.stack(i);
+            windows.place(&layout.cards, &stack.hidden);
+            windows.place_minis(&stack.minis);
+            windows.place_top(&stack.top, &stack.lifted);
             let bar = overview.bar_line(i);
             if bar != *logged {
                 if let Some(bar) = &bar {
@@ -538,6 +550,21 @@ impl Ui {
             *shown = buttons.iter().map(|b| b.id).collect();
             windows.draw(&overview.scene(i));
         }
+        let hovered = overview.hovered_card().map(|(_, hwnd)| hwnd);
+        if hovered != open.hovered
+            && let Some(hwnd) = hovered
+        {
+            let title = overview.window(hwnd).map_or("", |w| w.title.as_str());
+            log!("overview: {}", expose::hover_text(hwnd, title));
+        }
+        open.hovered = hovered;
+        let enlarged = overview.enlarged();
+        if enlarged != open.enlarged
+            && let Some((hwnd, at)) = enlarged
+        {
+            log!("overview: {}", expose::enlarge_text(hwnd, at));
+        }
+        open.enlarged = enlarged;
     }
 
     fn input(&mut self, input: Input) {
@@ -594,19 +621,25 @@ impl Ui {
         }
     }
 
-    /// Every [`FOLLOW_MS`]: the clock, the cards' windows, and who has the foreground.
+    /// Every [`FOLLOW_MS`]: the clock, the cards' windows (gone, hidden, minimized or moved), and who has the foreground.
     fn tick(&mut self) {
         let Some(open) = &mut self.open else {
             return;
         };
         let ms = u32::try_from(open.opened.elapsed().as_millis()).unwrap_or(u32::MAX);
-        let changed = open.overview.layouts().iter().any(|l| {
+        let overview = &open.overview;
+        let changed = overview.layouts().iter().any(|l| {
             l.cards.iter().any(|&(hwnd, _)| {
                 let h = HWND(hwnd as *mut _);
                 // SAFETY: plain queries; a stale handle answers false.
-                unsafe {
+                let gone = unsafe {
                     !IsWindow(h).as_bool() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool()
-                }
+                };
+                let moved = || {
+                    let frame = overview.window(hwnd).map(|w| w.frame);
+                    frame.is_some_and(|f| f != overview_spaces::frame(h))
+                };
+                gone || moved()
             })
         });
         let refresh = changed && !open.refreshing;

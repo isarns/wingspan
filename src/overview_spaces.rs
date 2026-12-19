@@ -12,7 +12,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetShellWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic,
-    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::anim;
@@ -20,7 +21,7 @@ use crate::arrange::{self, ScreenView, Snapshot, SpaceView, WindowFacts, WindowV
 use crate::decide::Bounds;
 use crate::desktops;
 use crate::expose::{self, Ask, Call};
-use crate::layout::{How, Hwnd, Screen, ScreenId, SpacesError};
+use crate::layout::{How, Hwnd, Screen, ScreenId, SpaceId, SpacesError};
 use crate::log;
 use crate::motion::Rect;
 
@@ -78,12 +79,12 @@ pub fn snapshot(app: Option<&str>, generation: u64) -> Snapshot {
 pub fn apply(ask: &Ask, of: &Snapshot) -> Result<(), String> {
     log!("overview: {}", expose::ask_text(ask, of));
     for call in expose::calls(ask, of)? {
-        run(call).map_err(|e| format!("{e:?}"))?;
+        run(call, of).map_err(|e| format!("{e:?}"))?;
     }
     Ok(())
 }
 
-fn run(call: Call) -> Result<(), SpacesError> {
+fn run(call: Call, of: &Snapshot) -> Result<(), SpacesError> {
     match call {
         Call::Show { screen, space } => {
             if spaces::shown(&screen) == Some(space) {
@@ -95,11 +96,11 @@ fn run(call: Call) -> Result<(), SpacesError> {
             hwnd,
             screen,
             space,
-        } => spaces::move_window(hwnd, &screen, space),
+        } => move_window(hwnd, &screen, space, of),
         Call::NewSpace { screen, with } => {
             let made = spaces::new_space(&screen)?;
             match with {
-                Some(hwnd) => spaces::move_window(hwnd, &screen, made),
+                Some(hwnd) => move_window(hwnd, &screen, made, of),
                 None => Ok(()),
             }
         }
@@ -107,6 +108,32 @@ fn run(call: Call) -> Result<(), SpacesError> {
         Call::MoveSpace { screen, space, to } => spaces::move_space(&screen, space, to),
         Call::LeaveFullScreen { hwnd } => spaces::leave_full_screen(hwnd, How::Instant),
     }
+}
+
+/// Into that space; to another screen the window itself goes first, to the same place in that screen's work area.
+fn move_window(
+    hwnd: Hwnd,
+    to: &ScreenId,
+    space: SpaceId,
+    of: &Snapshot,
+) -> Result<(), SpacesError> {
+    let from = spaces::space_of(hwnd).map(|(screen, _)| screen);
+    if let Some(from) = from.filter(|from| from != to) {
+        let work = |id: &ScreenId| of.screens.iter().find(|s| s.device == id.0).map(|s| s.work);
+        let (Some(from_work), Some(to_work)) = (work(&from), work(to)) else {
+            return Err(SpacesError::NoScreen);
+        };
+        // ponytail: stub move; Task 12 hands it to spaces::move_window
+        let h = HWND(hwnd as *mut _);
+        let at = arrange::land_on(window_rect(h), from_work, to_work);
+        let (width, height) = (at.right - at.left, at.bottom - at.top);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        // SAFETY: plain call; async, so a hung app's window cannot hold wingspan up.
+        unsafe { SetWindowPos(h, None, at.left, at.top, width, height, flags) }
+            .map_err(|e| SpacesError::Refused(format!("SetWindowPos: {e}")))?;
+        fake::sent(hwnd, to);
+    }
+    spaces::move_window(hwnd, to, space)
 }
 
 thread_local! {
@@ -126,13 +153,18 @@ fn view(hwnd: Hwnd) -> WindowView {
     });
     WindowView {
         hwnd,
-        frame: anim::frame_bounds(h).unwrap_or_else(|| window_rect(h)),
+        frame: frame(h),
         title: title(h),
         app,
         exe,
         // SAFETY: plain query.
         minimized: unsafe { IsIconic(h) }.as_bool(),
     }
+}
+
+/// The window's extended frame bounds, else its rect; never sends it a message.
+pub fn frame(hwnd: HWND) -> Rect {
+    anim::frame_bounds(hwnd).unwrap_or_else(|| window_rect(hwnd))
 }
 
 /// Never sends the window a message.
@@ -298,6 +330,7 @@ unsafe extern "system" fn push_monitor(
 #[allow(dead_code)] // The whole contract, used or not, so Task 11 swaps one line.
 mod fake {
     use std::cell::RefCell;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
@@ -309,15 +342,29 @@ mod fake {
     use crate::decide::Bounds;
     use crate::layout::{How, Hwnd, Kind, Layout, Screen, ScreenId, Space, SpaceId, SpacesError};
 
+    /// How long a window the stub sent to another screen may take to get there.
+    const LANDS_WITHIN: Duration = Duration::from_secs(5);
+
     struct Fake {
         layout: Layout,
         screens: Vec<Screen>,
+        /// Windows sent to another screen and not there yet (the move is async), with where and when.
+        sent: Vec<(Hwnd, ScreenId, Instant)>,
     }
 
     thread_local! {
         static FAKE: RefCell<Fake> = RefCell::new(Fake {
             layout: Layout::new(&[]),
             screens: Vec::new(),
+            sent: Vec::new(),
+        });
+    }
+
+    /// The stub moved `hwnd` to `to`: till it lands there, it is not taken back for being elsewhere.
+    pub fn sent(hwnd: Hwnd, to: &ScreenId) {
+        with(|f| {
+            f.sent.retain(|s| s.0 != hwnd);
+            f.sent.push((hwnd, to.clone(), Instant::now()));
         });
     }
 
@@ -356,11 +403,15 @@ mod fake {
                     f.layout.remove_window(*gone);
                 }
             }
+            let on_way = |h: &Hwnd, to: &ScreenId| windows.iter().any(|w| w.0 == *h && w.1 != *to);
+            f.sent
+                .retain(|(h, to, at)| at.elapsed() < LANDS_WITHIN && on_way(h, to));
             for (hwnd, screen, full) in &windows {
                 match f.layout.space_of(*hwnd) {
                     None => {
                         f.layout.add_window(*hwnd, screen);
                     }
+                    Some(_) if f.sent.iter().any(|s| s.0 == *hwnd) => {}
                     // Moved to another screen by hand: that screen's shown space.
                     Some((on, _)) if on != *screen => {
                         if let Some(to) = f.layout.strip(screen).map(|s| s.shown) {

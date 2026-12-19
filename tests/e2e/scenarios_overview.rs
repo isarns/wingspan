@@ -1,11 +1,13 @@
-//! Mission Control (M10): wingspan takes Win+Tab and Win+Ctrl+Up/Down, and its overview opens and closes.
+//! Mission Control (M10): wingspan takes Win+Tab and Win+Ctrl+Up/Down, its overview opens and closes, and its bar and cards act.
 
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LWIN, VK_MENU, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LWIN, VK_MENU, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
@@ -13,7 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use wingspan::anim::WATCHDOG;
 use wingspan::arrange;
-use wingspan::chrome::CLOSE_DISC;
+use wingspan::chrome::{CLOSE_DISC, PILL_ALPHA, RING_DIP, RING_GAP_DIP};
+use wingspan::expose;
 use wingspan::look;
 use wingspan::motion::Rect;
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
@@ -1321,6 +1324,575 @@ pub fn bar_plus_gone_at_sixteen(ctx: &Ctx) -> Result<(), String> {
         }
     }
     shoot("sixteen");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A window of this test painted `rgb`, `size` big with its middle at `at`.
+fn coloured(title: &str, rgb: u32, at: POINT, size: (i32, i32)) -> Result<TestWindow, String> {
+    let w = TestWindow::open(title);
+    w.paint(rgb);
+    w.place(at.x - size.0 / 2, at.y - size.1 / 2, size.0, size.1);
+    shows(w.client_middle(), rgb, &format!("set-up: {title:?}"))?;
+    Ok(w)
+}
+
+/// Low on the left of `work`: wallpaper once the overview is open, clear of every card and the bar.
+fn park(work: RECT) {
+    move_to(POINT {
+        x: work.left + 12,
+        y: work.bottom - 12,
+    });
+}
+
+/// `w`'s card in `device`'s latest layout, within `TIMEOUT`.
+fn card_now(device: &str, w: &TestWindow) -> Result<RECT, String> {
+    wait_for(TIMEOUT, || {
+        let cards = overview_cards_now(device)?;
+        let card = card_of(&cards, w);
+        card.ok_or_else(|| format!("{device} lays out no card for {}: {cards:?}", hex(w.hwnd())))
+    })
+}
+
+/// `w` has no card in `device`'s latest layout, within `TIMEOUT`.
+fn no_card_now(device: &str, w: &TestWindow) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let cards = overview_cards_now(device)?;
+        ensure!(
+            card_of(&cards, w).is_none(),
+            "{device} still lays out {}: {cards:?}",
+            hex(w.hwnd())
+        );
+        Ok(())
+    })
+}
+
+/// A probe point left of `p`, clear of the pointer's arrow, which hangs right and down from it.
+fn beside(p: POINT) -> POINT {
+    POINT { x: p.x - 16, ..p }
+}
+
+/// `at` does not show `rgb` within `TIMEOUT`; `what` says what must have gone.
+fn shows_not(at: POINT, rgb: u32, what: &str) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let seen = colour_at(at);
+        ensure!(!near(seen, rgb), "{what} still shows {seen:06x} at {at:?}");
+        Ok(())
+    })
+}
+
+/// A point on the left of `work`'s expanded strip, on no preview: the bar stays out.
+fn strip_left(work: RECT, bar: &Bar) -> Result<POINT, String> {
+    let preview = bar.previews.first().ok_or("the bar has no preview")?;
+    Ok(POINT {
+        x: work.left + 30,
+        y: (preview.top + preview.bottom) / 2,
+    })
+}
+
+/// `w`'s mini in `preview`, where its centre shows.
+fn mini_middle(w: &TestWindow, preview: RECT) -> POINT {
+    let mini = arrange::mini(to_rect(w.frame()), to_rect(w.monitor()), to_rect(preview));
+    centre(from_rect(mini))
+}
+
+fn hover_line(w: &TestWindow, title: &str) -> String {
+    format!("overview: hover hwnd={} title=\"{title}\"", hex(w.hwnd()))
+}
+
+/// The screen's scale at `at` (DPI / 96).
+fn scale_at(at: POINT) -> f32 {
+    let (mut x, mut y) = (0u32, 0u32);
+    // SAFETY: plain queries into two u32 that outlive them.
+    let read = unsafe {
+        GetDpiForMonitor(
+            MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST),
+            MDT_EFFECTIVE_DPI,
+            &mut x,
+            &mut y,
+        )
+    };
+    match read {
+        Ok(()) if x > 0 => x as f32 / 96.0,
+        _ => 1.0,
+    }
+}
+
+/// Each channel at `1 - alpha` of `rgb`'s: black at `alpha` over it.
+fn darkened(rgb: u32, alpha: f32) -> u32 {
+    (0..3).fold(0, |out, i| {
+        let c = (rgb >> (8 * i)) & 0xFF;
+        out | (((c as f32 * (1.0 - alpha)).round() as u32) << (8 * i))
+    })
+}
+
+/// `Space` for the overview, sent only while a cards window has the keyboard: never typed into another app.
+fn press_space() -> Result<(), String> {
+    let cards = overview_windows(CARDS_CLASS);
+    let front = foreground();
+    ensure!(
+        cards.iter().any(|c| c.0 == front),
+        "no cards window has the keyboard ({} has it), so Space was not sent",
+        foreground_text()
+    );
+    chord(&[VK_SPACE]);
+    Ok(())
+}
+
+/// The pointer on a card: one `hover` line with its title, its accent ring and its title pill; off it, the ring goes.
+pub fn card_hover_shows_title(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let a = coloured("e2e hover", pink, centre(work1), (460, 320))?;
+    park(work1);
+    open_overview()?;
+    let card = card_now(&d1, &a)?;
+    let scale = scale_at(centre(card));
+    // The ring's middle, left of the card, and the pill's top padding, clear of its text.
+    let out = ((RING_GAP_DIP + RING_DIP / 2.0) * scale).ceil() as i32;
+    let ring = POINT {
+        x: card.left - out,
+        y: (card.top + card.bottom) / 2,
+    };
+    let band = expose::title_band(to_rect(card), to_rect(work1), scale);
+    let pill = POINT {
+        x: (band.left + band.right) / 2,
+        y: band.top + 2,
+    };
+    let accent = look::palette(windows_light() == Some(0)).accent;
+    let bare = colour_at(ring);
+    ensure!(
+        !near(bare, accent),
+        "set-up: {ring:?} shows the accent {accent:06x} before any hover"
+    );
+    let under = colour_at(pill);
+    let dark = darkened(under, PILL_ALPHA);
+    move_to(centre(card));
+    let want = [hover_line(&a, "e2e hover")];
+    let once = || {
+        let lines = since_open("overview: hover ");
+        ensure!(lines == want, "hover lines {lines:?}, want {want:?}");
+        Ok(())
+    };
+    wait_for(TIMEOUT, once)?;
+    shows(ring, accent, "the hovered card's ring")?;
+    if near(under, dark) {
+        note(format!(
+            "the pill's spot {pill:?} is too dark ({under:06x}) to tell it"
+        ));
+    } else {
+        shows(pill, dark, "the title pill, 60% black")?;
+    }
+    shoot("hover");
+    // More moves on the same card log nothing more.
+    move_to(POINT {
+        x: centre(card).x + 10,
+        ..centre(card)
+    });
+    holds(Duration::from_millis(600), once)?;
+    park(work1);
+    shows_not(ring, accent, "off the card, its ring")?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A click on the back window's card closes the overview and brings that window to the front; nothing moves.
+pub fn card_click_activates(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let back = coloured(
+        "e2e click back",
+        0xFF00FF,
+        POINT {
+            x: work1.left + wide / 3,
+            y: work1.top + tall / 2,
+        },
+        (420, 300),
+    )?;
+    let front = coloured(
+        "e2e click front",
+        0x00C0C0,
+        POINT {
+            x: work1.left + wide * 2 / 3,
+            y: work1.top + tall / 2,
+        },
+        (420, 300),
+    )?;
+    ensure!(
+        foreground() == front.hwnd(),
+        "set-up: the front window is not in front: {}",
+        foreground_text()
+    );
+    let all = [&back, &front];
+    let before = rects(&all);
+    park(work1);
+    open_overview()?;
+    let card = card_now(&d1, &back)?;
+    let closes = close_lines().len();
+    click_at(centre(card));
+    closed("card", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            foreground() == back.hwnd(),
+            "{} has the foreground, not the clicked window {}",
+            foreground_text(),
+            hex(back.hwnd())
+        );
+        Ok(())
+    })?;
+    asked_ok(&format!(
+        "overview: ask activate hwnd={} screen={d1} space=0",
+        hex(back.hwnd())
+    ))?;
+    unchanged(&all, &before)?;
+    finish(&s)
+}
+
+/// After "+", A's card dragged onto Desktop 2's preview draws over the bar, and A moves into that desktop.
+pub fn card_drag_to_desktop(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let a = coloured("e2e drag desktop", pink, centre(work1), (560, 360))?;
+    open_expanded(&d1, work1)?;
+    let bar = add_desktop(&d1)?;
+    let preview = bar.previews[1];
+    park(work1);
+    bar_is(&d1, "collapsed", |b| !b.expanded)?;
+    let card = card_now(&d1, &a)?;
+    let onto = centre(preview);
+    drag_holding(centre(card), onto, || {
+        bar_is(&d1, "expanded under the drag", |b| b.expanded)?;
+        // Registered after the previews, so it draws over them.
+        shows(
+            beside(onto),
+            pink,
+            "the dragged card over Desktop 2's preview",
+        )?;
+        shoot("drag-over-bar");
+        Ok(())
+    })?;
+    no_card_now(&d1, &a)?;
+    asked_ok(&format!(
+        "overview: ask move hwnd={} screen={d1} space=1",
+        hex(a.hwnd())
+    ))?;
+    move_to(strip_left(work1, &bar)?);
+    let bar = bar_is(&d1, "expanded with two previews", |b| {
+        b.expanded && b.previews.len() == 2
+    })?;
+    shows(centre(bar.previews[1]), pink, "A in Desktop 2's preview")?;
+    shoot("moved");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A's card dropped in the other screen's windows area: A goes there, keeping B where it was.
+pub fn card_drag_to_other_screen(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let middle = |share: i32| POINT {
+        x: work1.left + wide * share / 4,
+        y: work1.top + tall / 2,
+    };
+    let a = coloured("e2e drag screen a", pink, middle(1), (420, 300))?;
+    let b = coloured("e2e drag screen b", 0x00C0C0, middle(3), (420, 300))?;
+    let b_was = b.rect();
+    park(work1);
+    open_overview()?;
+    let card = card_now(&d1, &a)?;
+    let onto = centre(work2);
+    drag_holding(centre(card), onto, || {
+        shows(beside(onto), pink, &format!("the dragged card on {d2}"))
+    })?;
+    wait_for(TIMEOUT, || {
+        let now = a.rect();
+        ensure!(
+            inside(now, work2),
+            "A {now:?} is not inside {d2}'s work area {work2:?}"
+        );
+        Ok(())
+    })?;
+    wait_for(TIMEOUT, || {
+        let two = overview_cards_now(&d2)?;
+        ensure!(
+            card_of(&two, &a).is_some(),
+            "{d2} has no card for A: {two:?}"
+        );
+        let one = overview_cards_now(&d1)?;
+        ensure!(
+            card_of(&one, &a).is_none() && card_of(&one, &b).is_some(),
+            "{d1}'s cards {one:?}, want B's alone"
+        );
+        Ok(())
+    })?;
+    asked_ok(&format!(
+        "overview: ask move hwnd={} screen={d2} space=0",
+        hex(a.hwnd())
+    ))?;
+    let b_now = b.rect();
+    ensure!(b_now == b_was, "B moved to {b_now:?} from {b_was:?}");
+    note(format!("A landed at {:?}", a.rect()));
+    shoot("other-screen");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A's card dropped on "+": a new Desktop 2 holding A.
+pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let a = coloured("e2e drag plus", pink, centre(work1), (560, 360))?;
+    let first = open_expanded(&d1, work1)?;
+    let plus = first
+        .plus
+        .ok_or_else(|| format!("{d1}'s bar has no +: {first:?}"))?;
+    park(work1);
+    bar_is(&d1, "collapsed", |b| !b.expanded)?;
+    let card = card_now(&d1, &a)?;
+    drag_holding(centre(card), centre(plus), || {
+        bar_is(&d1, "expanded under the drag", |b| b.expanded).map(|_| ())
+    })?;
+    let bar = bar_is(&d1, "Desktop 1|Desktop 2", |b| {
+        b.labels == ["Desktop 1", "Desktop 2"]
+    })?;
+    no_card_now(&d1, &a)?;
+    asked_ok(&format!(
+        "overview: ask new-space screen={d1} with={}",
+        hex(a.hwnd())
+    ))?;
+    move_to(strip_left(work1, &bar)?);
+    let bar = bar_is(&d1, "expanded with two previews", |b| {
+        b.expanded && b.previews.len() == 2
+    })?;
+    let mini = mini_middle(&a, bar.previews[1]);
+    shows(mini, pink, "A's mini in Desktop 2's preview")?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A screen showing a full-screen space takes no window: A's card springs back and no move is asked.
+pub fn card_drag_to_fullscreen_refused(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let all = screens();
+    let monitor1 = all.iter().find(|s| s.0 == d1).map(|s| s.1);
+    let monitor1 = monitor1.ok_or_else(|| format!("set-up: no {d1} in {all:?}"))?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let full = TestWindow::open_helper(
+        "e2e drag full screen",
+        &Helper {
+            flags: &["--colour", "00C0C0"],
+            ..Helper::default()
+        },
+    );
+    full.place(
+        monitor1.left,
+        monitor1.top,
+        monitor1.right - monitor1.left,
+        monitor1.bottom - monitor1.top,
+    );
+    ensure!(
+        wait_until(TIMEOUT, || full.rect() == monitor1),
+        "set-up: the helper {:?} does not cover {d1}'s monitor {monitor1:?}",
+        full.rect()
+    );
+    let (a, _) = open_on_left_screen("e2e drag refused")?;
+    a.paint(pink);
+    shows(a.client_middle(), pink, "set-up: A")?;
+    park(work2);
+    open_overview()?;
+    let app = test_app_name();
+    let want = ["Desktop", app.as_str()];
+    bar_is(&d1, "its full-screen space shown", |b| {
+        b.labels == want && b.shown == 1
+    })?;
+    let card = card_now(&d2, &a)?;
+    let onto = centre(work1);
+    drag_holding(centre(card), onto, || {
+        shows(beside(onto), pink, &format!("the dragged card on {d1}"))?;
+        shows_not(centre(card), pink, "A's resting card, while dragged")
+    })?;
+    shows(centre(card), pink, "A's card, back at its rect")?;
+    shows_not(beside(onto), pink, "the dropped card")?;
+    holds(OBSERVE, || {
+        let moves = since_open("overview: ask move ");
+        ensure!(moves.is_empty(), "a move was asked: {moves:?}");
+        let now = overview_cards_now(&d2)?;
+        ensure!(
+            card_of(&now, &a) == Some(card),
+            "A's card is at {:?}, was at {card:?}",
+            card_of(&now, &a)
+        );
+        Ok(())
+    })?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// `Esc` mid-drag puts the card back and keeps the overview open; a second `Esc` closes it.
+pub fn card_drag_esc_cancels(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let a = coloured("e2e drag esc", pink, centre(work1), (460, 320))?;
+    park(work1);
+    open_overview()?;
+    let card = card_now(&d1, &a)?;
+    // Low on the left: the dragged card leaves the resting one's middle uncovered.
+    let away = POINT {
+        x: work1.left + 160,
+        y: work1.bottom - 100,
+    };
+    let closes = close_lines().len();
+    drag_holding(centre(card), away, || {
+        shows(beside(away), pink, "the dragged card")?;
+        shows_not(centre(card), pink, "A's resting card, while dragged")?;
+        chord(&[VK_ESCAPE]);
+        shows(centre(card), pink, "A's card, put back by Esc")?;
+        shows_not(beside(away), pink, "the dragged card after Esc")
+    })?;
+    holds(OBSERVE, || {
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        let asks = since_open("overview: ask ");
+        ensure!(asks.is_empty(), "asked: {asks:?}");
+        Ok(())
+    })?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// `Space` on a hovered card shows its window at its own size; `Space` again puts it back.
+pub fn card_space_enlarges(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let middle = |share: i32| POINT {
+        x: work1.left + wide * share / 8,
+        y: work1.top + tall / 2,
+    };
+    // Too big to sit side by side: their cards are smaller than their frames.
+    let a = coloured("e2e enlarge a", pink, middle(3), (600, 420))?;
+    let _b = coloured("e2e enlarge b", 0x00C0C0, middle(5), (600, 420))?;
+    park(work1);
+    let ours = open_overview()?;
+    ensure!(
+        ours,
+        "no cards window took the foreground ({}), so Space cannot reach the overview",
+        foreground_text()
+    );
+    let card = card_now(&d1, &a)?;
+    let frame = a.frame();
+    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+    ensure!(
+        size(card).0 < size(frame).0,
+        "set-up: A's card {card:?} is not smaller than its frame {frame:?}"
+    );
+    move_to(centre(card));
+    let hovered = hover_line(&a, "e2e enlarge a");
+    wait_for(TIMEOUT, || {
+        let lines = since_open("overview: hover ");
+        ensure!(lines.contains(&hovered), "no `{hovered}` line: {lines:?}");
+        Ok(())
+    })?;
+    let closes = close_lines().len();
+    press_space()?;
+    let prefix = format!("overview: enlarge hwnd={} at=", hex(a.hwnd()));
+    let at = wait_for(TIMEOUT, || {
+        let lines = since_open(&prefix);
+        let line = lines.last().ok_or_else(|| format!("no `{prefix}…` line"))?;
+        let text = line.strip_prefix(&prefix).unwrap_or_default();
+        rect(text).ok_or_else(|| format!("unreadable enlarge line {line:?}"))
+    })?;
+    ensure!(
+        size(at) == size(frame),
+        "enlarged to {at:?}, not A's frame size {frame:?}"
+    );
+    // A spot of A's enlarged client that its card leaves bare.
+    let clear = |p: &POINT| {
+        p.x < card.left - 12
+            || p.x >= card.right + 12
+            || p.y < card.top - 12
+            || p.y >= card.bottom + 12
+    };
+    let mut bottom = (at.left + 12..at.right - 12).step_by(20).map(|x| POINT {
+        x,
+        y: at.bottom - 12,
+    });
+    let spot = bottom.find(clear);
+    let spot =
+        spot.ok_or_else(|| format!("set-up: no spot of {at:?} clear of the card {card:?}"))?;
+    shows(spot, pink, "A, enlarged")?;
+    shoot("enlarged");
+    press_space()?;
+    shows_not(spot, pink, "A's enlarged window")?;
+    shows(centre(card), pink, "A's card, back")?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A bar preview dragged sideways takes its thumbnails with it; `Esc` puts it back and reorders nothing.
+pub fn bar_preview_follows_drag(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let a = coloured("e2e preview drag", pink, centre(work1), (560, 360))?;
+    open_expanded(&d1, work1)?;
+    let bar = add_desktop(&d1)?;
+    let (one, two) = (bar.previews[0], bar.previews[1]);
+    let dx = (two.left - one.left) / 2;
+    let home = beside(mini_middle(&a, one));
+    let moved = POINT {
+        x: home.x + dx,
+        ..home
+    };
+    shows(home, pink, "set-up: A's mini in Desktop 1's preview")?;
+    let bare = colour_at(moved);
+    ensure!(
+        !near(bare, pink),
+        "set-up: {moved:?} shows A's colour before the drag"
+    );
+    let grab = centre(one);
+    let to = POINT {
+        x: grab.x + dx,
+        ..grab
+    };
+    let closes = close_lines().len();
+    drag_holding(grab, to, || {
+        shows(moved, pink, "A's mini, gone along with its preview")?;
+        shows_not(home, pink, "A's mini in its slot, while dragged")?;
+        shoot("drag-preview");
+        chord(&[VK_ESCAPE]);
+        shows(home, pink, "A's mini, back in its slot after Esc")?;
+        shows_not(moved, pink, "the dragged preview after Esc")
+    })?;
+    holds(OBSERVE, || {
+        let asks = since_open("overview: ask reorder");
+        ensure!(asks.is_empty(), "a reorder was asked: {asks:?}");
+        let now = overview_bar(&d1)?;
+        ensure!(now.ids == bar.ids, "the spaces moved: {now:?}");
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        Ok(())
+    })?;
     close_with_esc()?;
     finish(&s)
 }

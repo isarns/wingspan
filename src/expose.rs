@@ -13,6 +13,9 @@ pub const DRAG_PX: i32 = 4;
 pub const CLOSE_AFTER_MS: u32 = 500;
 /// A close button's side.
 pub const CLOSE_DIP: i32 = 18;
+/// The hovered card's title pill: its height, and its gap below the card (clear of the ring).
+pub const PILL_DIP: i32 = 24;
+const PILL_GAP_DIP: i32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -152,6 +155,23 @@ pub struct Scene {
     pub border: Option<Rect>,
     /// Each shown close button's box, and whether it leaves full screen (else it removes a desktop).
     pub close: Vec<(Rect, bool)>,
+    /// The hovered card where it shows, ringed in the accent colour.
+    pub ring: Option<Rect>,
+    /// Its title, in a pill centred in this band under it ([`title_band`]).
+    pub title: Option<(Rect, String)>,
+}
+
+/// What a screen's cards window shows besides its resting cards, each list back to front.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stack {
+    /// Windows whose resting card hides: dragged, enlarged, or just dropped elsewhere.
+    pub hidden: Vec<isize>,
+    /// The bar previews' thumbnails, but a dragged preview's.
+    pub minis: Vec<Mini>,
+    /// A dragged preview's thumbnails, where the pointer has them; above the other previews.
+    pub top: Vec<Mini>,
+    /// Cards above everything: the enlarged one, then the dragged one while the pointer is on this screen.
+    pub lifted: Vec<(isize, Rect)>,
 }
 
 /// A shown close button: its space by index and id, whether it leaves full screen, and its box.
@@ -213,6 +233,7 @@ enum Press {
     Preview {
         screen: usize,
         space: usize,
+        at: (i32, i32),
     },
 }
 
@@ -240,6 +261,8 @@ pub struct Overview {
     spent: Vec<(usize, SpaceId)>,
     enlarged: Option<isize>,
     selected: Option<isize>,
+    /// The window a drop asked to move away: its card stays hidden till the next snapshot.
+    leaving: Option<isize>,
 }
 
 impl Overview {
@@ -260,6 +283,7 @@ impl Overview {
             spent: Vec::new(),
             enlarged: None,
             selected: None,
+            leaving: None,
         }
     }
 
@@ -330,12 +354,70 @@ impl Overview {
             .layouts
             .iter()
             .find_map(|l| Some((l, l.cards.iter().find(|c| c.0 == hwnd)?.1)))?;
-        let spaces = self.snapshot.screens.iter().flat_map(|s| &s.spaces);
-        let frame = spaces
-            .flat_map(|s| &s.windows)
-            .find(|w| w.hwnd == hwnd)?
-            .frame;
+        let frame = self.window(hwnd)?.frame;
         Some((hwnd, quick_look(frame, card, layout.area)))
+    }
+
+    /// The preview being dragged: its screen and index, and how far it follows the pointer sideways, kept within the row.
+    pub fn dragged_preview(&self) -> Option<(usize, usize, i32)> {
+        let (Press::Preview { screen, space, at }, Some((x, _))) = (self.press, self.pointer)
+        else {
+            return None;
+        };
+        let bar = self.layouts.get(screen)?.bar.as_ref()?;
+        let preview = *bar.previews.get(space)?;
+        let left = bar.previews.iter().map(|p| p.left).min()?;
+        let right = bar.previews.iter().map(|p| p.right).max()?;
+        let dx = (x - at.0)
+            .max(left - preview.left)
+            .min(right - preview.right);
+        Some((screen, space, dx))
+    }
+
+    /// The card under the pointer, by screen; none during a drag.
+    pub fn hovered_card(&self) -> Option<(usize, isize)> {
+        match self.hover {
+            Some(Target::Card { screen, hwnd }) if !self.dragging() => Some((screen, hwnd)),
+            _ => None,
+        }
+    }
+
+    /// The snapshot's view of a window.
+    pub fn window(&self, hwnd: isize) -> Option<&WindowView> {
+        let spaces = self.snapshot.screens.iter().flat_map(|s| &s.spaces);
+        let mut windows = spaces.flat_map(|s| &s.windows);
+        windows.find(|w| w.hwnd == hwnd)
+    }
+
+    /// What the screen's cards window shows over its resting cards, and which of those hide.
+    pub fn stack(&self, screen: usize) -> Stack {
+        let Some(layout) = self.layouts.get(screen) else {
+            return Stack::default();
+        };
+        let preview = self.dragged_preview().filter(|d| d.0 == screen);
+        let (mut minis, mut top) = (Vec::new(), Vec::new());
+        for (j, list) in layout.minis.iter().enumerate() {
+            match preview {
+                Some((_, space, dx)) if space == j => top.extend(list.iter().map(|m| Mini {
+                    at: shifted(m.at, dx),
+                    ..*m
+                })),
+                _ => minis.extend_from_slice(list),
+            }
+        }
+        let mine = |h: &isize| layout.cards.iter().any(|c| c.0 == *h);
+        let enlarged = self.enlarged().filter(|e| mine(&e.0));
+        let dragged = self.dragged();
+        let hidden = [enlarged.map(|e| e.0), dragged.map(|d| d.0), self.leaving];
+        let hidden = hidden.into_iter().flatten().filter(mine).collect();
+        let here = self.pointer_screen() == Some(screen);
+        let dragged = dragged.filter(|_| here);
+        Stack {
+            hidden,
+            minis,
+            top,
+            lifted: enlarged.into_iter().chain(dragged).collect(),
+        }
     }
 
     /// The `(screen, space)` previews whose close button shows.
@@ -392,28 +474,42 @@ impl Overview {
         })
     }
 
-    /// What the screen's chrome draws: the labels, the shown one marked; expanded, the "+" and the shown preview's border.
+    /// What the screen's chrome draws: the labels, the shown one marked; expanded, the "+" and the shown preview's border; the hovered card's ring and title.
     pub fn scene(&self, screen: usize) -> Scene {
         let (Some(layout), Some(view)) =
             (self.layouts.get(screen), self.snapshot.screens.get(screen))
         else {
             return Scene::default();
         };
-        let Some(bar) = &layout.bar else {
-            return Scene::default();
-        };
-        let names = arrange::space_labels(&view.spaces);
-        let labels = bar.labels.iter().zip(names).enumerate();
-        let border = bar.previews.get(view.shown).copied();
-        let buttons = self.buttons(screen);
-        Scene {
-            labels: labels
-                .map(|(i, (&at, name))| (at, name, i == view.shown))
-                .collect(),
-            plus: bar.plus,
-            border: border.filter(|_| self.expanded(screen)),
-            close: buttons.iter().map(|b| (b.at, b.exit)).collect(),
+        let mut scene = Scene::default();
+        if let Some(bar) = &layout.bar {
+            // A dragged preview's label and border go with it.
+            let dragged = self.dragged_preview().filter(|d| d.0 == screen);
+            let dx = |j: usize| dragged.filter(|d| d.1 == j).map_or(0, |d| d.2);
+            let names = arrange::space_labels(&view.spaces);
+            let labels = bar.labels.iter().zip(names).enumerate();
+            scene.labels = labels
+                .map(|(i, (&at, name))| (shifted(at, dx(i)), name, i == view.shown))
+                .collect();
+            scene.plus = bar.plus;
+            let border = bar.previews.get(view.shown).copied();
+            let border = border.map(|b| shifted(b, dx(view.shown)));
+            scene.border = border.filter(|_| self.expanded(screen));
+            let buttons = self.buttons(screen);
+            scene.close = buttons.iter().map(|b| (b.at, b.exit)).collect();
         }
+        let hovered = self.hovered_card().filter(|h| h.0 == screen);
+        let shown = hovered.and_then(|(_, hwnd)| match self.enlarged() {
+            Some((h, at)) if h == hwnd => Some((hwnd, at)),
+            _ => Some((hwnd, self.card(screen, hwnd)?)),
+        });
+        if let Some((hwnd, at)) = shown {
+            scene.ring = Some(at);
+            let title = self.window(hwnd).map(|w| w.title.clone());
+            let title = title.filter(|t| !t.is_empty());
+            scene.title = title.map(|t| (title_band(at, layout.work, layout.scale), t));
+        }
+        scene
     }
 
     fn point(&mut self, x: i32, y: i32) {
@@ -421,8 +517,23 @@ impl Overview {
         self.settle();
     }
 
-    fn dragging(&self) -> bool {
+    /// A card or a preview follows the pointer.
+    pub fn dragging(&self) -> bool {
         matches!(self.press, Press::Card { .. } | Press::Preview { .. })
+    }
+
+    /// The screen the pointer is on, else the nearest.
+    fn pointer_screen(&self) -> Option<usize> {
+        let (x, y) = self.pointer?;
+        let off = |v: i32, lo: i32, hi: i32| i64::from((lo - v).max(v - (hi - 1)).max(0));
+        let distance = |r: Rect| {
+            let (dx, dy) = (off(x, r.left, r.right), off(y, r.top, r.bottom));
+            dx * dx + dy * dy
+        };
+        let screens = self.layouts.iter().enumerate();
+        screens
+            .min_by_key(|(_, l)| distance(l.work))
+            .map(|(i, _)| i)
     }
 
     fn card(&self, screen: usize, hwnd: isize) -> Option<Rect> {
@@ -459,7 +570,7 @@ impl Overview {
                 on: Some(Target::Preview { screen, space } | Target::CloseButton { screen, space }),
                 ..
             }
-            | Press::Preview { screen, space } => (screen, space),
+            | Press::Preview { screen, space, .. } => (screen, space),
             _ => return None,
         };
         self.space(screen, space).map(|s| s.id)
@@ -553,6 +664,8 @@ impl Overview {
             Some(Target::Card { screen, hwnd })
                 if self.mode == Mode::Mission && !self.full_screen_window(screen, hwnd) =>
             {
+                // A drag ends Quick Look.
+                self.enlarged = None;
                 let grab = self.card(screen, hwnd);
                 grab.map_or(Press::Up, |grab| Press::Card {
                     screen,
@@ -561,7 +674,7 @@ impl Overview {
                     grab,
                 })
             }
-            Some(Target::Preview { screen, space }) => Press::Preview { screen, space },
+            Some(Target::Preview { screen, space }) => Press::Preview { screen, space, at },
             _ => Press::Up,
         };
     }
@@ -580,8 +693,14 @@ impl Overview {
                 }
                 asks
             }
-            Press::Card { screen, hwnd, .. } => self.drop_card(screen, hwnd, on),
-            Press::Preview { screen, space } => match on {
+            Press::Card { screen, hwnd, .. } => {
+                let asks = self.drop_card(screen, hwnd, on);
+                if !asks.is_empty() {
+                    self.leaving = Some(hwnd);
+                }
+                asks
+            }
+            Press::Preview { screen, space, .. } => match on {
                 Some(Target::Preview {
                     screen: s,
                     space: to,
@@ -724,6 +843,7 @@ impl Overview {
     fn reload(&mut self, snapshot: Snapshot) {
         let pressed = self.pressed_space();
         self.spent.clear();
+        self.leaving = None;
         self.expanded.resize(snapshot.screens.len(), false);
         self.snapshot = snapshot;
         let screens = self.snapshot.screens.iter().zip(&self.expanded);
@@ -764,6 +884,26 @@ fn contains(a: Rect, x: i32, y: i32) -> bool {
 
 fn dip(v: i32, scale: f32) -> i32 {
     (v as f32 * scale).round() as i32
+}
+
+fn shifted(a: Rect, dx: i32) -> Rect {
+    Rect {
+        left: a.left + dx,
+        right: a.right + dx,
+        ..a
+    }
+}
+
+/// The row a hovered card's title pill is centred in: the card's width, `PILL_DIP` high just under it, inside `work`.
+pub fn title_band(card: Rect, work: Rect, scale: f32) -> Rect {
+    let height = dip(PILL_DIP, scale);
+    let top = (card.bottom + dip(PILL_GAP_DIP, scale)).min(work.bottom - height);
+    Rect {
+        left: card.left.max(work.left),
+        top,
+        right: card.right.min(work.right),
+        bottom: top + height,
+    }
 }
 
 /// One screen's layout: the bar (Mission only), the cards below it, the minis when expanded.
@@ -932,9 +1072,24 @@ pub fn rect_text(r: Rect) -> String {
     format!("{},{},{},{}", r.left, r.top, r.right, r.bottom)
 }
 
+/// What a screen logs before its cards' lines each time they change: `cards screen=<device> n=<count>`.
+pub fn cards_text(device: &str, n: usize) -> String {
+    format!("cards screen={device} n={n}")
+}
+
 /// What a laid-out card logs: `card screen=<device> hwnd=<0x…> at=<rect>`.
 pub fn card_text(device: &str, hwnd: isize, at: Rect) -> String {
     format!("card screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
+}
+
+/// What the pointer coming onto a card logs: `hover hwnd=<0x…> title="<title>"`.
+pub fn hover_text(hwnd: isize, title: &str) -> String {
+    format!("hover hwnd={hwnd:#x} title=\"{title}\"")
+}
+
+/// What Quick Look logs: `enlarge hwnd=<0x…> at=<rect>`.
+pub fn enlarge_text(hwnd: isize, at: Rect) -> String {
+    format!("enlarge hwnd={hwnd:#x} at={}", rect_text(at))
 }
 
 /// What a bar logs: `bar screen=<device> expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none>`.
@@ -2358,5 +2513,207 @@ mod tests {
         for (ask, want) in cases {
             assert_eq!(ask_text(&ask, &snap), want);
         }
+    }
+
+    #[test]
+    fn hover_rings_and_titles_the_card_but_not_during_a_drag() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        hover(&mut o, Target::Card { screen: 0, hwnd: 1 });
+        assert_eq!(o.hovered_card(), Some((0, 1)));
+        let card = o.layouts()[0].cards[0].1;
+        let scene = o.scene(0);
+        assert_eq!(scene.ring, Some(card));
+        let band = title_band(card, o.layouts()[0].work, 1.0);
+        assert_eq!(scene.title, Some((band, "window 1".to_owned())));
+        assert!(o.scene(1).ring.is_none() && o.scene(1).title.is_none());
+        start_drag(&mut o, 1);
+        assert_eq!(o.hovered_card(), None);
+        assert!(o.scene(0).ring.is_none() && o.scene(0).title.is_none());
+        // App windows rings its cards too.
+        let mut apps = Overview::open(Mode::AppWindows, two_screens());
+        hover(&mut apps, Target::Card { screen: 1, hwnd: 3 });
+        assert_eq!(apps.scene(1).ring, Some(apps.layouts()[1].cards[0].1));
+    }
+
+    #[test]
+    fn a_window_without_a_title_gets_no_pill() {
+        let mut snap = two_screens();
+        snap.screens[0].spaces[0].windows[0].title = String::new();
+        let mut o = Overview::open(Mode::Mission, snap);
+        hover(&mut o, Target::Card { screen: 0, hwnd: 1 });
+        let scene = o.scene(0);
+        assert!(scene.ring.is_some() && scene.title.is_none());
+    }
+
+    #[test]
+    fn title_band_sits_under_the_card_inside_the_work_area() {
+        let work = r(0, 0, 1000, 700);
+        assert_eq!(
+            title_band(r(100, 100, 400, 300), work, 1.0),
+            r(100, 310, 400, 334)
+        );
+        assert_eq!(
+            title_band(r(100, 100, 400, 300), work, 1.5),
+            r(100, 315, 400, 351)
+        );
+        // Low on the screen it rises to stay inside; it never leaves the sides.
+        assert_eq!(
+            title_band(r(-20, 500, 1100, 690), work, 1.0),
+            r(0, 676, 1000, 700)
+        );
+    }
+
+    #[test]
+    fn a_dragged_card_lifts_on_the_pointers_screen_and_hides_at_home() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        assert_eq!(o.stack(0), Stack::default());
+        start_drag(&mut o, 2);
+        let (_, moved) = o.dragged().unwrap();
+        let home = o.stack(0);
+        assert_eq!((home.hidden, home.lifted), (vec![2], vec![(2, moved)]));
+        assert_eq!(o.stack(1), Stack::default());
+        // Onto the other screen: lifted there instead, still hidden at home.
+        o.step(Input::Move(-500, 400));
+        let (_, there) = o.dragged().unwrap();
+        let (home, other) = (o.stack(0), o.stack(1));
+        assert_eq!((home.hidden, home.lifted), (vec![2], vec![]));
+        assert_eq!((other.hidden, other.lifted), (vec![], vec![(2, there)]));
+        // Below every work area (the taskbar): the nearest screen keeps it.
+        o.step(Input::Move(300, 760));
+        assert_eq!(o.stack(0).lifted.len(), 1);
+        assert!(o.stack(1).lifted.is_empty());
+        o.step(Input::Key(Key::Esc));
+        assert_eq!(
+            (o.stack(0), o.stack(1)),
+            (Stack::default(), Stack::default())
+        );
+    }
+
+    #[test]
+    fn a_card_dropped_away_stays_hidden_till_the_next_snapshot() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        start_drag(&mut o, 2);
+        o.step(Input::Move(512, STRIP_DIP));
+        let (x, y) = centre_of(
+            &o,
+            Target::Preview {
+                screen: 0,
+                space: 1,
+            },
+        );
+        o.step(Input::Move(x, y));
+        assert_eq!(o.step(Input::Release(x, y)).len(), 1);
+        let stack = o.stack(0);
+        assert_eq!((stack.hidden, stack.lifted), (vec![2], vec![]));
+        o.step(Input::Snapshot(snap.clone()));
+        assert!(o.stack(0).hidden.is_empty());
+        // Dropped where nothing takes it: back at once.
+        let mut o = Overview::open(Mode::Mission, snap);
+        start_drag(&mut o, 2);
+        let (x, y) = empty_point(&o, 0);
+        o.step(Input::Move(x, y));
+        assert!(o.step(Input::Release(x, y)).is_empty());
+        let stack = o.stack(0);
+        assert!(stack.hidden.is_empty() && stack.lifted.is_empty());
+    }
+
+    #[test]
+    fn an_enlarged_card_lifts_and_its_ring_follows_it() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        hover(&mut o, Target::Card { screen: 0, hwnd: 1 });
+        o.step(Input::Key(Key::Space));
+        let (_, at) = o.enlarged().unwrap();
+        let stack = o.stack(0);
+        assert_eq!((stack.hidden, stack.lifted), (vec![1], vec![(1, at)]));
+        assert_eq!(o.scene(0).ring, Some(at));
+        assert_eq!(o.stack(1), Stack::default());
+        // A drag ends Quick Look, so the window is lifted once.
+        start_drag(&mut o, 2);
+        assert!(o.enlarged().is_none());
+        assert_eq!(o.stack(0).lifted.len(), 1);
+    }
+
+    #[test]
+    fn a_dragged_preview_follows_sideways_within_the_row() {
+        let mut o = Overview::open(Mode::Mission, with_n_spaces(two_screens(), 0, 3));
+        expand(&mut o, 0);
+        let rest = o.stack(0);
+        let minis = o.layouts()[0].minis.clone();
+        let previews = o.layouts()[0].bar.clone().unwrap().previews;
+        let all: Vec<Mini> = minis.iter().flatten().copied().collect();
+        assert_eq!((rest.minis, rest.top.len()), (all, 0));
+        let (x, y) = centre_of(
+            &o,
+            Target::Preview {
+                screen: 0,
+                space: 1,
+            },
+        );
+        o.step(Input::Press(x, y));
+        o.step(Input::Move(x + 30, y));
+        assert_eq!(o.dragged_preview(), Some((0, 1, 30)));
+        let moved = o.stack(0);
+        let want: Vec<Mini> = minis[1]
+            .iter()
+            .map(|m| Mini {
+                at: shifted(m.at, 30),
+                ..*m
+            })
+            .collect();
+        let others: Vec<Mini> = [&minis[0], &minis[2]]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!((moved.top, moved.minis), (want, others));
+        let scene = o.scene(0);
+        let bar = o.layouts()[0].bar.clone().unwrap();
+        assert_eq!(scene.labels[1].0, shifted(bar.labels[1], 30));
+        assert_eq!(scene.labels[0].0, bar.labels[0]);
+        // Kept within the row of previews, either way.
+        o.step(Input::Move(x + 5000, y));
+        assert_eq!(
+            o.dragged_preview().map(|d| d.2),
+            Some(previews[2].right - previews[1].right)
+        );
+        o.step(Input::Move(x - 5000, y));
+        assert_eq!(
+            o.dragged_preview().map(|d| d.2),
+            Some(previews[0].left - previews[1].left)
+        );
+        // The shown preview's border goes with it.
+        let mut o = Overview::open(Mode::Mission, with_n_spaces(two_screens(), 0, 2));
+        expand(&mut o, 0);
+        let (x, y) = centre_of(
+            &o,
+            Target::Preview {
+                screen: 0,
+                space: 0,
+            },
+        );
+        o.step(Input::Press(x, y));
+        o.step(Input::Move(x + 20, y));
+        let border = o.layouts()[0].bar.clone().unwrap().previews[0];
+        assert_eq!(o.scene(0).border, Some(shifted(border, 20)));
+        o.step(Input::Key(Key::Esc));
+        assert_eq!(o.dragged_preview(), None);
+        assert!(o.stack(0).top.is_empty());
+    }
+
+    #[test]
+    fn hover_cards_and_enlarge_texts() {
+        assert_eq!(
+            cards_text(r"\\.\DISPLAY1", 0),
+            r"cards screen=\\.\DISPLAY1 n=0"
+        );
+        assert_eq!(
+            hover_text(0x2a, "e2e hover"),
+            r#"hover hwnd=0x2a title="e2e hover""#
+        );
+        assert_eq!(
+            enlarge_text(0x2a, r(10, 20, 630, 500)),
+            "enlarge hwnd=0x2a at=10,20,630,500"
+        );
     }
 }

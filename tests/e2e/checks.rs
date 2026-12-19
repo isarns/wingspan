@@ -1140,30 +1140,64 @@ pub fn overview_cards(device: &str) -> Vec<(HWND, RECT)> {
         .map_or(lines.len(), |i| i + 1);
     let mut cards: Vec<(HWND, RECT)> = Vec::new();
     for line in &lines[from..] {
-        let Some(rest) = line.strip_prefix("overview: card ") else {
-            continue;
-        };
-        let field = |name: &str| rest.split(' ').find_map(|w| w.strip_prefix(name));
-        let (Some(screen), Some(hwnd), Some(at)) = (field("screen="), field("hwnd="), field("at="))
-        else {
-            continue;
-        };
-        let hwnd = hwnd
-            .strip_prefix("0x")
-            .and_then(|h| usize::from_str_radix(h, 16).ok());
-        let (Some(hwnd), Some(at)) = (hwnd, rect(at)) else {
+        let Some((screen, hwnd, at)) = card_line(line) else {
             continue;
         };
         if screen != device {
             continue;
         }
-        let card = (HWND(hwnd as *mut _), at);
+        let card = (hwnd, at);
         match cards.iter_mut().find(|c| c.0 == card.0) {
             Some(known) => *known = card,
             None => cards.push(card),
         }
     }
     cards
+}
+
+/// The cards wingspan last laid out on `device` since its last `overview: open`: those its latest `cards` line counts.
+pub fn overview_cards_now(device: &str) -> Result<Vec<(HWND, RECT)>, String> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let head = format!("overview: cards screen={device} n=");
+    let at = lines[from..]
+        .iter()
+        .rposition(|l| l.starts_with(&head))
+        .map(|i| from + i)
+        .ok_or_else(|| format!("no `{head}…` line since the last open"))?;
+    let n: usize = lines[at]
+        .strip_prefix(&head)
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("unreadable cards line: {:?}", lines[at]))?;
+    let cards: Vec<(HWND, RECT)> = lines[at + 1..]
+        .iter()
+        .filter_map(|l| card_line(l))
+        .filter(|c| c.0 == device)
+        .take(n)
+        .map(|c| (c.1, c.2))
+        .collect();
+    ensure!(
+        cards.len() == n,
+        "{device}'s cards line counts {n}, {} card lines follow it",
+        cards.len()
+    );
+    Ok(cards)
+}
+
+/// `overview: card screen=<device> hwnd=<0x…> at=<rect>`.
+fn card_line(line: &str) -> Option<(&str, HWND, RECT)> {
+    let rest = line.strip_prefix("overview: card ")?;
+    let field = |name: &str| rest.split(' ').find_map(|w| w.strip_prefix(name));
+    let hwnd = field("hwnd=")?.strip_prefix("0x")?;
+    let hwnd = usize::from_str_radix(hwnd, 16).ok()?;
+    Some((
+        field("screen=")?,
+        HWND(hwnd as *mut _),
+        rect(field("at=")?)?,
+    ))
 }
 
 /// A screen's Spaces bar as wingspan logged it.
@@ -1223,7 +1257,7 @@ fn parse_bar(line: &str) -> Option<Bar> {
 }
 
 /// `l,t,r,b`, as every log line gives a rect.
-fn rect(text: &str) -> Option<RECT> {
+pub fn rect(text: &str) -> Option<RECT> {
     let v: Vec<i32> = text
         .split(',')
         .map(|v| v.parse().ok())
