@@ -1135,8 +1135,9 @@ fn handle(hwnd: HWND, seen: Seen) {
         && !now.gone
     {
         // Still opening: the app restores its remembered maximize; filled, never entered.
+        let unnamed = if known.exe.is_none() { " unnamed" } else { "" };
         log!(
-            "opened maximized hwnd={key:#x} ms={}",
+            "opened maximized hwnd={key:#x} ms={}{unnamed}",
             since_seen.as_millis()
         );
     }
@@ -1244,7 +1245,11 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool) {
 }
 
 /// Maximized at first sight (opened so, or so at the start): decided as a maximize while opening.
-fn fill_first_seen(hwnd: HWND, known: WindowState, at: Instant, why: &str) {
+fn fill_first_seen(hwnd: HWND, mut known: WindowState, at: Instant, why: &str) {
+    if known.exe.is_none() {
+        // A Store app's frame names its app once the app is in it.
+        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    }
     let now = read(hwnd, false);
     let found = Facts {
         was_maximized: false,
@@ -1416,7 +1421,8 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: In
         fill::last_gesture().filter(|&(_, _, at)| known.filled_at.is_none_or(|filled| at > filled));
     Facts {
         enabled,
-        excluded: listed(known) || known.above.is_some(),
+        // Unnamed while opening, it may be an excluded app (a Store frame before its app is in it).
+        excluded: listed(known) || known.above.is_some() || (opening && known.exe.is_none()),
         tracked: known.tracked.is_some(),
         gone: now.gone,
         displaced: known

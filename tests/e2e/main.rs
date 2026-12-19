@@ -240,6 +240,10 @@ mod driver {
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
         ("store_app_is_itself", store_app_is_itself),
         (
+            "store_app_opens_maximized_excluded_stays",
+            store_app_opens_maximized_excluded_stays,
+        ),
+        (
             "exclusion_applies_without_restart",
             exclusion_applies_without_restart,
         ),

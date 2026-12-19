@@ -839,13 +839,8 @@ fn hosted_exe(frame: HWND) -> Option<String> {
     Some(exe_path(app)).filter(|path| !path.is_empty())
 }
 
-/// Named after the app, not `ApplicationFrameHost.exe`; excluded by the app's exe, not the host's.
-pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start(&ctx.app);
-    let s = Start::now();
-    // One left open earlier goes first; this one goes at the end.
-    drop(SettingsClosed);
-    let _closed = SettingsClosed;
+/// Starts the Settings app: its frame.
+fn open_settings() -> Result<HWND, String> {
     Command::new("cmd")
         .args(["/d", "/c", "start", "", "ms-settings:"])
         .stdin(Stdio::null())
@@ -853,12 +848,27 @@ pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
         .stderr(Stdio::null())
         .status()
         .map_err(|e| format!("set-up: start Settings: {e}"))?;
-    let frame = wait_for(TIMEOUT * 3, || {
+    wait_for(TIMEOUT * 3, || {
         settings_frame().ok_or_else(|| "set-up: no Settings window".to_owned())
-    })?;
-    let hosted = wait_for(TIMEOUT, || {
+    })
+}
+
+/// The exe of the app the Settings frame hosts, once the app is in it (seconds under emulation).
+fn settings_app(frame: HWND) -> Result<String, String> {
+    wait_for(TIMEOUT * 3, || {
         hosted_exe(frame).ok_or_else(|| "set-up: the Settings frame hosts no app".to_owned())
-    })?;
+    })
+}
+
+/// Named after the app, not `ApplicationFrameHost.exe`; excluded by the app's exe, not the host's.
+pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    // One left open earlier goes first; this one goes at the end.
+    drop(SettingsClosed);
+    let _closed = SettingsClosed;
+    let frame = open_settings()?;
+    let hosted = settings_app(frame)?;
     let description = wingspan::desktops::version_string(&hosted, "FileDescription");
     let name = app_label(description.as_deref(), Some(&hosted));
     let exe = wingspan::settings::file_name(&hosted).to_owned();
@@ -907,6 +917,53 @@ pub fn store_app_is_itself(ctx: &Ctx) -> Result<(), String> {
     back_home(&x, s.home, &s.desktops, None).map_err(|e| format!("restored again: {e}"))?;
     note(format!("{exe} ({hosted}): {enter}"));
     app.quit();
+    finish(&s)
+}
+
+/// A Store app's frame can show maximized before it names its app: excluded, it is not filled.
+pub fn store_app_opens_maximized_excluded_stays(ctx: &Ctx) -> Result<(), String> {
+    drop(SettingsClosed);
+    let frame = open_settings()?;
+    let exe = wingspan::settings::file_name(&settings_app(frame)?).to_owned();
+    let x = TestWindow::adopt(frame, "Settings", "Settings");
+    maximize_by_api(&x);
+    ensure!(
+        wait_until(TIMEOUT, || x.is_maximized()),
+        "set-up: Settings did not maximize"
+    );
+    // Closed maximized, it opens maximized.
+    drop(SettingsClosed);
+    let s = Start::now();
+    let _app = App::start_with(&ctx.app, Some(&format!("exclude = {exe}\n")));
+    let _closed = SettingsClosed;
+    let x = TestWindow::adopt(open_settings()?, "Settings", "Settings");
+    let id = log_id(&x);
+    let filled = || logged("fill", &id);
+    wait_until(TIMEOUT, || x.is_maximized() || !filled().is_empty());
+    ensure!(
+        filled().is_empty(),
+        "wingspan filled Settings: {:?}",
+        filled()
+    );
+    ensure!(x.is_maximized(), "set-up: Settings did not open maximized");
+    holds(OBSERVE, || {
+        ensure!(x.is_maximized(), "Settings is not maximized");
+        ensure!(desktop_of(x.hwnd()) == Some(s.home), "Settings left home");
+        at_start(&s)?;
+        let acted: Vec<String> = ["enter", "fill"]
+            .iter()
+            .flat_map(|verb| logged(verb, &id))
+            .collect();
+        ensure!(acted.is_empty(), "wingspan acted: {acted:?}");
+        Ok(())
+    })?;
+    let seen = logged("opened", &id);
+    restore_by_api(&x);
+    note(format!(
+        "{exe}: {}",
+        seen.first()
+            .map_or("maximized at first sight", String::as_str)
+    ));
     finish(&s)
 }
 
