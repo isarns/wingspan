@@ -366,9 +366,8 @@ impl Layout {
         let (i, j) = self.find(hwnd).ok_or(SpacesError::NoWindow)?;
         let k = self.strip_pos(screen).ok_or(SpacesError::NoScreen)?;
         let to = self.strips[k].index(space).ok_or(SpacesError::NoSpace)?;
-        if self.strips[k].spaces[to].kind != Kind::Normal
-            || self.strips[i].spaces[j].kind != Kind::Normal
-        {
+        let own = self.strips[i].spaces[j].kind == Kind::FullScreen(hwnd);
+        if self.strips[k].spaces[to].kind != Kind::Normal || own {
             return Err(SpacesError::FullScreenSpace);
         }
         if (i, j) == (k, to) {
@@ -443,17 +442,22 @@ impl Layout {
     pub fn set_screens(&mut self, now: &[ScreenId], fallback: &ScreenId) -> (Change, Vec<Hwnd>) {
         let mut old = std::mem::take(&mut self.strips);
         let mut kept = Vec::new();
+        let mut added = Vec::new();
         for screen in now {
             match old.iter().position(|x| &x.screen == screen) {
                 Some(p) => kept.push(old.remove(p)),
                 None => {
                     let strip = self.fresh_strip(screen);
+                    added.push(screen.clone());
                     kept.push(strip);
                 }
             }
         }
         self.strips = kept;
-        let mut change = Change::default();
+        let mut change = Change {
+            changed: added,
+            ..Change::default()
+        };
         let mut ended = Vec::new();
         let target = self.strip_pos(fallback).or(if self.strips.is_empty() {
             None
@@ -679,6 +683,10 @@ pub fn migrate(desktops: &[OldDesktop], current: usize, screens: &[ScreenId]) ->
         for n in 0..screens.len() {
             // A full-screen desktop is one space on its own screen only.
             if lone.is_some() && lone_at != Some(n) {
+                // No space for the current desktop here: the one left of its place stands in.
+                if d == current {
+                    shown[n] = layout.strips[n].spaces.last().map(|x| x.id);
+                }
                 continue;
             }
             let id = layout.fresh_id();
@@ -1152,5 +1160,56 @@ mod tests {
         let m = migrate(&desktops, 0, &[s(1)]);
         assert!(m.full_screen.is_empty());
         assert_eq!(m.layout.strip(&s(1)).unwrap().spaces[1].kind, Kind::Normal);
+    }
+
+    #[test]
+    fn migration_shows_the_space_left_of_a_skipped_current_desktop() {
+        // N1, N2, then the current desktop is full screen on s1 only: s2 shows N2.
+        let desktops = [
+            OldDesktop {
+                marked: false,
+                windows: vec![(1, s(2), false)],
+            },
+            OldDesktop {
+                marked: false,
+                windows: vec![(2, s(2), false)],
+            },
+            OldDesktop {
+                marked: true,
+                windows: vec![(3, s(1), true)],
+            },
+        ];
+        let m = migrate(&desktops, 2, &[s(1), s(2)]);
+        let strip = m.layout.strip(&s(2)).unwrap();
+        assert_eq!(strip.shown, strip.spaces[1].id);
+        assert_eq!(m.change.cloak, vec![3, 1]);
+    }
+
+    #[test]
+    fn another_apps_window_can_leave_a_full_screen_space() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        let home = l.strip(&s(1)).unwrap().shown;
+        l.enter_full_screen(1).unwrap();
+        l.add_window(5, &s(1)); // opened on the full-screen space
+        let change = l.move_window(5, &s(1), home).unwrap();
+        assert_eq!(change.cloak, vec![5]);
+        assert_eq!(l.space_of(5), Some((s(1), home)));
+        assert_eq!(
+            l.move_window(1, &s(1), home),
+            Err(SpacesError::FullScreenSpace)
+        );
+    }
+
+    #[test]
+    fn a_new_screen_is_listed_as_changed_with_one_normal_space_shown() {
+        let mut l = Layout::new(&[s(1)]);
+        let (change, ended) = l.set_screens(&[s(1), s(2)], &s(1));
+        assert!(ended.is_empty());
+        assert_eq!(change.changed, vec![s(2)]);
+        let strip = l.strip(&s(2)).unwrap();
+        assert_eq!(strip.spaces.len(), 1);
+        assert_eq!(strip.spaces[0].kind, Kind::Normal);
+        assert_eq!(strip.shown, strip.spaces[0].id);
     }
 }
