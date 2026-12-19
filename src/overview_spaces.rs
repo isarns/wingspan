@@ -21,7 +21,7 @@ use crate::arrange::{self, ScreenView, Snapshot, SpaceView, WindowFacts, WindowV
 use crate::decide::Bounds;
 use crate::desktops;
 use crate::expose::{self, Ask, Call};
-use crate::layout::{How, Hwnd, Screen, ScreenId, SpaceId, SpacesError};
+use crate::layout::{How, Hwnd, Kind, Screen, ScreenId, SpaceId, SpacesError};
 use crate::log;
 use crate::motion::Rect;
 
@@ -99,10 +99,20 @@ fn run(call: Call, of: &Snapshot) -> Result<(), SpacesError> {
         } => move_window(hwnd, &screen, space, of),
         Call::NewSpace { screen, with } => {
             let made = spaces::new_space(&screen)?;
-            match with {
-                Some(hwnd) => move_window(hwnd, &screen, made, of),
-                None => Ok(()),
+            let Some(hwnd) = with else {
+                return Ok(());
+            };
+            let moved = move_window(hwnd, &screen, made, of);
+            if moved.is_err() {
+                // No empty desktop left behind by a refused move.
+                let list = spaces::list(&screen);
+                let normal = list.iter().find(|s| s.kind == Kind::Normal && s.id != made);
+                let removed = normal.map(|to| spaces::remove_space(&screen, made, to.id));
+                if let Some(Err(e)) = removed {
+                    log!("overview: the new desktop stays: {e:?}");
+                }
             }
+            moved
         }
         Call::RemoveSpace { screen, space, to } => spaces::remove_space(&screen, space, to),
         Call::MoveSpace { screen, space, to } => spaces::move_space(&screen, space, to),
@@ -125,6 +135,10 @@ fn move_window(
         };
         // ponytail: stub move; Task 12 hands it to spaces::move_window
         let h = HWND(hwnd as *mut _);
+        // SAFETY: plain query; its rect would be the iconic stub's, far off screen.
+        if unsafe { IsIconic(h) }.as_bool() {
+            return Err(SpacesError::Refused("minimized".into()));
+        }
         let at = arrange::land_on(window_rect(h), from_work, to_work);
         let (width, height) = (at.right - at.left, at.bottom - at.top);
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;

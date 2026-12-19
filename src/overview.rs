@@ -382,8 +382,8 @@ struct Open {
     before: HWND,
     /// A refresh was asked for and its snapshot has not come.
     refreshing: bool,
-    /// Per screen, the cards last placed and logged.
-    placed: Vec<Vec<(isize, Rect)>>,
+    /// Per screen, the cards last placed and logged; none before the first, so even no cards log once.
+    placed: Vec<Option<Vec<(isize, Rect)>>>,
     /// Per screen, the bar as last logged.
     bars: Vec<Option<BarLine>>,
     /// Per screen, the spaces whose close button showed at the last look.
@@ -462,7 +462,7 @@ impl Ui {
         let before = unsafe { GetForegroundWindow() };
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
-        let placed = vec![Vec::new(); made.len()];
+        let placed = vec![None; made.len()];
         let bars = vec![None; made.len()];
         let buttons = vec![Vec::new(); made.len()];
         self.open = Some(Open {
@@ -521,7 +521,7 @@ impl Ui {
             let Some(layout) = overview.layouts().get(i) else {
                 continue;
             };
-            if layout.cards != *placed {
+            if placed.as_ref() != Some(&layout.cards) {
                 log!(
                     "overview: {}",
                     expose::cards_text(device, layout.cards.len())
@@ -529,7 +529,7 @@ impl Ui {
                 for &(hwnd, at) in &layout.cards {
                     log!("overview: {}", expose::card_text(device, hwnd, at));
                 }
-                placed.clone_from(&layout.cards);
+                *placed = Some(layout.cards.clone());
             }
             // Registered in this order, which is DWM's from bottom to top.
             let stack = overview.stack(i);

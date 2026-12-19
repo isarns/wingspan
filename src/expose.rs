@@ -797,6 +797,8 @@ impl Overview {
             Key::Esc if self.dragging() => self.press = Press::Up,
             Key::Esc => return vec![Ask::Close],
             Key::Alt(down) => self.alt = down,
+            // Quick Look waits for the drop.
+            Key::Space if self.dragging() => {}
             Key::Space => {
                 let hovered = match self.hover {
                     Some(Target::Card { hwnd, .. }) => Some(hwnd),
@@ -2632,6 +2634,32 @@ mod tests {
         start_drag(&mut o, 2);
         assert!(o.enlarged().is_none());
         assert_eq!(o.stack(0).lifted.len(), 1);
+    }
+
+    #[test]
+    fn space_during_a_drag_enlarges_nothing() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        start_drag(&mut o, 2);
+        assert!(o.step(Input::Key(Key::Space)).is_empty());
+        assert!(o.enlarged().is_none());
+        assert_eq!(o.stack(0).lifted.len(), 1);
+        o.step(Input::Key(Key::Esc));
+        assert!(o.enlarged().is_none());
+        // A preview drag too.
+        let mut o = Overview::open(Mode::Mission, with_n_spaces(two_screens(), 0, 2));
+        expand(&mut o, 0);
+        hover(&mut o, Target::Card { screen: 0, hwnd: 1 });
+        let (x, y) = centre_of(
+            &o,
+            Target::Preview {
+                screen: 0,
+                space: 0,
+            },
+        );
+        o.step(Input::Press(x, y));
+        o.step(Input::Move(x + 30, y));
+        o.step(Input::Key(Key::Space));
+        assert!(o.enlarged().is_none());
     }
 
     #[test]
