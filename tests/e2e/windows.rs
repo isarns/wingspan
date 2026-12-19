@@ -491,9 +491,9 @@ impl Owner {
         }
     }
 
-    /// Waits for the pump to end after the window was asked to close.
-    fn wait(mut self) -> bool {
-        if !wait_until(TIMEOUT, || self.finished()) {
+    /// Waits (with the driver's patience) for the pump to end after the window was asked to close.
+    fn wait(mut self, timeout: Duration) -> bool {
+        if !wait_until(timeout, || self.finished()) {
             if let Owner::Process(child) = &mut self {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -839,9 +839,21 @@ impl TestWindow {
         if let Some(owner) = self.owner.take() {
             // SAFETY: posting to a window of this test.
             let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            if !owner.wait() {
+            if !owner.wait(TIMEOUT) {
                 panic!("close {:?}: window still open", self.title);
             }
+        }
+    }
+
+    /// Like [`TestWindow::close`] with room for a loaded machine: whether it closed (never panics).
+    pub fn close_within(&mut self, timeout: Duration) -> bool {
+        match self.owner.take() {
+            Some(owner) => {
+                // SAFETY: posting to a window of this test.
+                let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                owner.wait(timeout)
+            }
+            None => true,
         }
     }
 
@@ -1313,7 +1325,7 @@ impl Drop for TestWindow {
         if let Some(owner) = self.owner.take() {
             // SAFETY: posting to a window of this test.
             let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            owner.wait();
+            owner.wait(TIMEOUT);
         }
     }
 }
@@ -1359,6 +1371,8 @@ pub struct HelperFlags {
     pub captionless: bool,
     /// `--owned-by <hwnd>`: the window is owned by that window (another process's).
     pub owned_by: Option<isize>,
+    /// `--self-close-after-ms <n>`: with `--self-activate`, close after `n` ms, not [`SELF_CLOSE_AFTER`].
+    pub self_close_after: Option<Duration>,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1645,7 +1659,10 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                     SetTimer(
                         hwnd,
                         SELF_CLOSE_TIMER,
-                        SELF_CLOSE_AFTER.as_millis() as u32,
+                        flags
+                            .self_close_after
+                            .unwrap_or(SELF_CLOSE_AFTER)
+                            .as_millis() as u32,
                         None,
                     );
                 }

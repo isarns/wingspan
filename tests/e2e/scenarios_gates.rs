@@ -26,10 +26,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_MENU, V
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     FindWindowExW, GA_ROOT, GW_OWNER, GetAncestor, GetClientRect, GetWindow, GetWindowRect,
-    GetWindowTextW, IsWindow, IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW,
-    PostThreadMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_QUIT,
-    WindowFromPoint,
+    GetWindowTextW, IsHungAppWindow, IsWindow, IsWindowVisible, IsZoomed, OBJID_WINDOW,
+    PostMessageW, PostThreadMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_CLOSE, WM_QUIT, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::cloak::Shell;
@@ -54,8 +54,11 @@ const SHELL_VIEW: &str = "XamlExplorerHostIslandWindow";
 /// `PrintWindow`: the window's DirectComposition content too.
 const PW_RENDERFULLCONTENT: u32 = 2;
 const ELEVATED: &str = "Elevated";
-/// How long G1 retries a hide that finds no view (the Elevated window closes itself after 10 s).
+/// How long G1 retries a hide that finds no view.
 const VIEW_WAIT: Duration = Duration::from_secs(4);
+/// How long G1's Elevated window lives: past the gate's worst case on a loaded machine (about 25 s
+/// at patience 1); the gate's guard closes it sooner.
+const ELEVATED_LIFE: Duration = Duration::from_secs(90);
 
 pub fn is_gate(name: &str) -> bool {
     name.starts_with("gate_")
@@ -470,15 +473,17 @@ pub fn gate_elevated_cloaks(_ctx: &Ctx) -> Result<(), String> {
     );
     let e2e = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
     run_elevated(&format!(
-        "start \"\" \"{}\" --window {ELEVATED} --self-activate\r\n",
-        e2e.display()
+        "start \"\" \"{}\" --window {ELEVATED} --self-activate --self-close-after-ms {}\r\n",
+        e2e.display(),
+        ELEVATED_LIFE.as_millis()
     ))?;
-    // The driver cannot close it: it closes itself, and the reset must not find it.
+    // The driver cannot close it: the guard has it killed as administrator, else it closes itself.
     let _gone = ElevatedGone;
     let hwnd = wait_for(READY_TIMEOUT, || {
         find_test_window(ELEVATED).ok_or_else(|| "no Elevated window".to_owned())
     })
     .map_err(|e| format!("set-up: {e}"))?;
+    let opened_at = Instant::now();
     // SAFETY: a message the window ignores; Windows refuses it from a non-elevated program.
     let posted = unsafe { PostMessageW(hwnd, WM_APP + 2, WPARAM(0), LPARAM(0)) };
     ensure!(
@@ -496,18 +501,21 @@ pub fn gate_elevated_cloaks(_ctx: &Ctx) -> Result<(), String> {
     let asked = Instant::now();
     let mut tries = 0;
     let mut hid = Err(String::new());
+    let mut first_error = None;
     wait_until(VIEW_WAIT, || {
         tries += 1;
         hid = cloaks.hide(hwnd);
-        if hid.is_err() {
+        if let Err(e) = &hid {
+            first_error.get_or_insert_with(|| e.clone());
             thread::sleep(Duration::from_millis(250));
         }
         hid.is_ok()
     });
     note(format!(
-        "Explorer started {} ago; hide answered after {tries} tries in {} ms",
+        "Explorer started {} ago; hide tried {tries} times in {} ms, first error: {}",
         shell_age().map_or("?".to_owned(), |age| format!("{} s", age.as_secs())),
-        asked.elapsed().as_millis()
+        asked.elapsed().as_millis(),
+        first_error.as_deref().unwrap_or("none")
     ));
     let cloaked = wait_until(CLOAK_WAIT, || cloaked_by_shell(hwnd));
     let flags = cloak_flags(hwnd);
@@ -523,6 +531,14 @@ pub fn gate_elevated_cloaks(_ctx: &Ctx) -> Result<(), String> {
         cloak_flags(hwnd),
         describe(hit(middle).1)
     ));
+    // SAFETY: plain query.
+    let alive = unsafe { IsWindow(hwnd) }.as_bool();
+    ensure!(
+        alive,
+        "set-up: the Elevated window closed during the gate ({} s after it opened, life {} s): no verdict",
+        opened_at.elapsed().as_secs(),
+        ELEVATED_LIFE.as_secs()
+    );
     ensure!(hid.is_ok(), "hide failed: {hid:?}");
     ensure!(
         cloaked,
@@ -560,12 +576,16 @@ fn shell_age() -> Option<Duration> {
     ))
 }
 
-/// Waits, when dropped, for the Elevated window to close itself.
+/// When dropped: has the Elevated window killed as administrator, and waits till it is gone
+/// (at worst till it closes itself at the end of [`ELEVATED_LIFE`]).
 struct ElevatedGone;
 
 impl Drop for ElevatedGone {
     fn drop(&mut self) {
-        wait_until(SELF_CLOSE_AFTER + TIMEOUT, || {
+        if let Some(window) = find_test_window(ELEVATED) {
+            let _ = run_elevated(&format!("taskkill /f /pid {}\r\n", window_pid(window)));
+        }
+        wait_until(ELEVATED_LIFE + TIMEOUT, || {
             find_test_window(ELEVATED).is_none()
         });
     }
@@ -950,6 +970,10 @@ fn bottom_alike(a: &Picture, b: &Picture, rows: i32) -> Option<usize> {
 }
 
 /// Resized by 100 px while hidden, then shown: is the bottom left blank (research #1782)?
+///
+/// The brief's rule: 1 s after show, the bottom 50 px all one colour = half blank. A capture after a
+/// visible re-layout at the same size rules out a window whose own bottom is one colour; a capture
+/// 3 s after show is only reported.
 fn repaints_after_hidden_resize(cloaks: &mut Cloaks, hwnd: HWND) -> Result<String, String> {
     let before = print_client(hwnd).map_err(|e| format!("before: {e}"))?;
     let rect = window_rect(hwnd);
@@ -970,33 +994,44 @@ fn repaints_after_hidden_resize(cloaks: &mut Cloaks, hwnd: HWND) -> Result<Strin
     thread::sleep(Duration::from_secs(1));
     let reference = print_client(hwnd).map_err(|e| format!("reference: {e}"))?;
     let _ = resize(hwnd, rect.right - rect.left, rect.bottom - rect.top);
-    let (bottom_before, bottom_after, bottom_reference) = (
+    let (bottom_before, bottom_soon, bottom_after, bottom_reference) = (
         Strip::of(&before, 50),
+        Strip::of(&soon, 50),
         Strip::of(&after, 50),
         Strip::of(&reference, 50),
     );
-    let blank = bottom_after.colours == 1 && bottom_reference != bottom_after;
-    let alike = bottom_alike(&after, &reference, 50)
-        .map_or("not comparable (sizes differ)".to_owned(), |p| {
-            format!("{p}% alike")
-        });
+    let alike = |picture: &Picture| {
+        bottom_alike(picture, &reference, 50)
+            .map_or("not comparable (sizes differ)".to_owned(), |p| {
+                format!("{p}% alike")
+            })
+    };
     let text = format!(
-        "resized while hidden to {width}x{height}: {resized}; show {shown:?}, visible: {back}; client {}x{} before, {}x{} after show; whole client before: {}, 3 s after show: {}; bottom 50 px before: {bottom_before}, 1 s after show: {}, 3 s after: {bottom_after}, after a visible re-layout at that size ({relaid}): {bottom_reference}; 3 s after vs re-layout: {alike}",
+        "resized while hidden to {width}x{height}: {resized}; show {shown:?}, visible: {back}; client {}x{} before, {}x{} 1 s after show; whole client before: {}, 1 s after show: {}; bottom 50 px before: {bottom_before}, 1 s after show: {bottom_soon}, 3 s after (note only): {bottom_after}, after a visible re-layout at that size ({relaid}): {bottom_reference}; vs re-layout: 1 s {}, 3 s {}",
         before.width,
         before.height,
-        after.width,
-        after.height,
+        soon.width,
+        soon.height,
         Strip::of(&before, before.height),
-        Strip::of(&after, after.height),
-        Strip::of(&soon, 50),
+        Strip::of(&soon, soon.height),
+        alike(&soon),
+        alike(&after),
+    );
+    ensure!(
+        resized,
+        "set-up: {text}: the resize while hidden did not take"
     );
     ensure!(
         shown.is_ok() && back,
         "{text}: not visible again after show"
     );
     ensure!(
-        !blank,
-        "{text}: half blank after the resize while hidden (one colour, unlike the re-laid-out window)"
+        bottom_reference.colours > 1,
+        "set-up: {text}: the re-laid-out window's bottom 50 px is one colour too, so one colour 1 s after show proves nothing"
+    );
+    ensure!(
+        bottom_soon.colours > 1,
+        "{text}: half blank: the bottom 50 px is one colour 1 s after show"
     );
     Ok(text)
 }
@@ -1200,12 +1235,12 @@ fn alt_tab_to(title: &str) -> (AltHeld, String) {
 
 /// G4b: `Alt+Tab` to a hidden window; then `Alt+Tab`, `Esc` with it selected.
 pub fn gate_follow_alt_tab(_ctx: &Ctx) -> Result<(), String> {
-    let h = TestWindow::open("Gate alt hidden");
-    let front = TestWindow::open("Gate alt front");
+    let mut h = TestWindow::open("Gate alt hidden");
+    let mut front = TestWindow::open("Gate alt front");
     let events = WinEvents::start()?;
     let mut cloaks = Cloaks::connect()?;
     hidden(&mut cloaks, h.hwnd(), h.title())?;
-    let _closed = ViewClosed;
+    let closed = ViewClosed;
     let (alt, list) = alt_tab_to(h.title());
     let since = Instant::now();
     drop(alt);
@@ -1228,11 +1263,50 @@ pub fn gate_follow_alt_tab(_ctx: &Ctx) -> Result<(), String> {
     note(format!(
         "Alt+Tab, Esc with it selected (list {list}): {escaped}; focus on a hidden window: {on_hidden}"
     ));
+    let verdict = if picked.arrived() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Alt+Tab to the hidden window: neither event arrived: {picked}"
+        ))
+    };
+    if cloaked_by_shell(h.hwnd()) {
+        let _ = cloaks.show(h.hwnd());
+    }
+    drop(closed);
+    with_clean_up(verdict, close_patiently(&mut [&mut front, &mut h]))
+}
+
+/// Room for a loaded machine to close a gate's own windows (times the driver's patience).
+const CLEAN_UP_WAIT: Duration = Duration::from_secs(20);
+
+/// Closes a gate's own windows; one still open is a set-up error naming it, never a verdict.
+fn close_patiently(windows: &mut [&mut TestWindow]) -> Result<(), String> {
+    let mut open = Vec::new();
+    for window in windows.iter_mut() {
+        let hwnd = window.hwnd();
+        if !window.close_within(CLEAN_UP_WAIT) {
+            // SAFETY: plain query.
+            let hung = unsafe { IsHungAppWindow(hwnd) }.as_bool();
+            open.push(format!("{:?} (hung: {hung})", window.title()));
+        }
+    }
     ensure!(
-        picked.arrived(),
-        "Alt+Tab to the hidden window: neither event arrived: {picked}"
+        open.is_empty(),
+        "set-up: clean-up: still open {} s after WM_CLOSE: {}",
+        patient(CLEAN_UP_WAIT).as_secs(),
+        open.join(", ")
     );
     Ok(())
+}
+
+/// The gate's verdict, unless its clean-up failed: then a set-up error that still names the verdict.
+fn with_clean_up(verdict: Result<(), String>, clean_up: Result<(), String>) -> Result<(), String> {
+    match (verdict, clean_up) {
+        (verdict, Ok(())) => verdict,
+        (Ok(()), Err(e)) => Err(format!("{e} (the gate's own checks passed)")),
+        (Err(failed), Err(e)) => Err(format!("{e} (the gate's own checks failed: {failed})")),
+    }
 }
 
 /// G4c: does opening Task View uncloak a hidden foreground window; then a click on its thumbnail.

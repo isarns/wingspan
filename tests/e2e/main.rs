@@ -95,7 +95,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -674,6 +674,19 @@ mod driver {
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
                 "--self-activate" => options.helper.self_activate = true,
+                "--self-close-after-ms" => {
+                    let ms = value(&mut args, "--self-close-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => {
+                            options.helper.self_close_after = Some(Duration::from_millis(ms));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "--self-close-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
                 "--maximize-after-ms" => {
                     let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
                     match ms.parse() {
