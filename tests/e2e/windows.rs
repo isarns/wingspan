@@ -1,9 +1,10 @@
 //! The driver's test windows, on its threads or (`--window`) in a driver copy; window queries.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
+    EndPaint, FillRect, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -27,22 +29,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_ESCAPE,
     VK_F11, VK_LWIN, VK_UP,
 };
+use windows::Win32::UI::Shell::{
+    ABE_LEFT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_PARENT,
     GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
     GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_THICKFRAME, WindowFromPoint,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
+    SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -991,6 +997,30 @@ impl TestWindow {
         };
         drag(self.caption_point(), top);
     }
+
+    /// A `--borderless-after-ms` helper's: when it dropped its caption, after it began to show.
+    pub fn borderless_after(&self) -> Option<Duration> {
+        self.said_since(BORDERLESS_AFTER_PROP)
+    }
+
+    /// Its style has a caption (a `--borderless-after-ms` helper drops it).
+    pub fn has_caption(&self) -> bool {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) } as u32;
+        style & WS_CAPTION.0 == WS_CAPTION.0
+    }
+
+    /// Its rectangles and whether maximized, as its window procedure saw them; driver threads only.
+    pub fn moves(&self) -> Vec<(RECT, bool)> {
+        let key = self.hwnd.0 as isize;
+        MOVES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(hwnd, ..)| *hwnd == key)
+            .map(|&(_, rect, maximized)| (rect, maximized))
+            .collect()
+    }
 }
 
 impl Drop for TestWindow {
@@ -1037,6 +1067,8 @@ pub struct HelperFlags {
     pub custom_frame: bool,
     /// `--size-step <px>`: while normal it sizes itself in whole steps, as a terminal by its cells.
     pub size_step: Option<i32>,
+    /// `--borderless-after-ms <n>`: opens maximized with a caption, drops the caption `n` ms later.
+    pub borderless_after: Option<Duration>,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1081,6 +1113,10 @@ const FOREGROUND_TIMER: usize = 1;
 const MAXIMIZE_TIMER: usize = 2;
 const SELF_ACTIVATE_TIMER: usize = 3;
 const SELF_CLOSE_TIMER: usize = 4;
+/// With `--borderless-after-ms`: drop the caption.
+const BORDERLESS_TIMER: usize = 5;
+/// Where a `--borderless-after-ms` helper says when it dropped its caption ([`say_since`]).
+const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
 /// How long a `--self-activate` helper's window stays open.
 pub const SELF_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// How often a `--self-activate` helper asks for the foreground until it has it.
@@ -1259,7 +1295,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
-    let show = if flags.show_maximized {
+    let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
     } else {
         SW_SHOWNORMAL
@@ -1268,6 +1304,12 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
         Ok(hwnd) => {
             if flags.custom_frame || flags.size_step.is_some() {
                 own_frame(hwnd, flags.custom_frame);
+            }
+            if let Some(after) = flags.borderless_after {
+                // A timer, not a spin: the window must pump meanwhile, as wingspan's Fill lands.
+                let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX).max(1);
+                // SAFETY: a window of this thread; WM_TIMER comes through its pump.
+                unsafe { SetTimer(hwnd, BORDERLESS_TIMER, ms, None) };
             }
             if let Some(after) = flags.maximize_after {
                 if let Some(showing) = SHOWING.get() {
@@ -1595,9 +1637,14 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, REMAXIMIZED_PROP);
             let _ = RemovePropW(hwnd, AWAKE_PROP);
             let _ = RemovePropW(hwnd, CUSTOM_FRAME_PROP);
+            let _ = RemovePropW(hwnd, BORDERLESS_AFTER_PROP);
             PostQuitMessage(0);
         }
+        forget_moves(hwnd);
         return LRESULT(0);
+    }
+    if msg == WM_WINDOWPOSCHANGED {
+        note_move(hwnd);
     }
     if CUSTOM_FRAME.load(Ordering::Relaxed) {
         match msg {
@@ -1704,6 +1751,10 @@ extern "system" fn test_window_proc(
                     let _ = KillTimer(hwnd, SELF_CLOSE_TIMER);
                     let _ = DestroyWindow(hwnd);
                 }
+                BORDERLESS_TIMER => {
+                    let _ = KillTimer(hwnd, BORDERLESS_TIMER);
+                    drop_caption(hwnd);
+                }
                 _ => {}
             }
         }
@@ -1711,4 +1762,513 @@ extern "system" fn test_window_proc(
     }
     // SAFETY: default handling, including WM_CLOSE -> DestroyWindow.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// `--borderless-after-ms`: the caption style goes, as an app taking over its frame; says when.
+fn drop_caption(hwnd: HWND) {
+    // SAFETY: calls on this thread's own window.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & !WS_CAPTION.0;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED,
+        );
+    }
+    if let Some(shown) = SHOWING.get() {
+        say_since(hwnd, BORDERLESS_AFTER_PROP, shown);
+    }
+}
+
+/// Each driver-thread test window's rects, and whether maximized, as `WM_WINDOWPOSCHANGED` saw.
+static MOVES: Mutex<Vec<(isize, RECT, bool)>> = Mutex::new(Vec::new());
+
+/// A new rectangle or maximized state of `hwnd` (see [`TestWindow::moves`]).
+fn note_move(hwnd: HWND) {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries on this thread's own window; `rect` outlives them.
+    let (known, maximized) = unsafe {
+        (
+            GetWindowRect(hwnd, &mut rect).is_ok(),
+            IsZoomed(hwnd).as_bool(),
+        )
+    };
+    if !known {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    let mut moves = MOVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = moves.iter().rev().find(|(hwnd, ..)| *hwnd == key);
+    if last.is_none_or(|&(_, r, m)| (r, m) != (rect, maximized)) {
+        moves.push((key, rect, maximized));
+    }
+}
+
+/// A later window may get the same handle.
+fn forget_moves(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    MOVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(hwnd, ..)| *hwnd != key);
+}
+
+/// `l,t,r,b`, for notes and failures.
+pub fn rect_text(r: RECT) -> String {
+    format!("{},{},{},{}", r.left, r.top, r.right, r.bottom)
+}
+
+/// The primary monitor's information: [`Appbar`] reserves room there.
+fn primary_monitor() -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `info` outlives them.
+    unsafe {
+        GetMonitorInfoW(
+            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            &mut info,
+        )
+    }
+    .as_bool()
+    .then_some(info)
+}
+
+/// The primary monitor's work area.
+pub fn primary_work() -> Option<RECT> {
+    primary_monitor().map(|m| m.rcWork)
+}
+
+/// The edge of the primary monitor an [`Appbar`] docks on.
+#[derive(Debug, Clone, Copy)]
+pub enum Edge {
+    Left,
+    Top,
+}
+
+const APPBAR_CLASS: PCWSTR = w!("wingspan-e2e-appbar");
+/// The shell's news for the appbar (ignored); its own window, so any id.
+const APPBAR_CALLBACK: u32 = WM_APP + 1;
+
+/// An [`Appbar`] is up: the reset leaves the marker alone.
+static APPBAR_UP: AtomicBool = AtomicBool::new(false);
+
+/// Outside the scratch folder (emptied at start): names the appbar up and the work area before it.
+fn appbar_marker() -> PathBuf {
+    std::env::temp_dir().join("wingspan-e2e-appbar.txt")
+}
+
+/// A real appbar on the primary monitor; down on drop, even unwinding; a killed driver's: reset.
+pub struct Appbar {
+    hwnd: isize,
+    pump: Option<JoinHandle<()>>,
+    /// The primary monitor's work area before the bar.
+    before: RECT,
+}
+
+impl Appbar {
+    /// `px` wide (left) or high (top); returns once the work area has shrunk by it.
+    pub fn reserve(edge: Edge, px: i32) -> Result<Appbar, String> {
+        let before = primary_work().ok_or("set-up: appbar: no primary monitor")?;
+        APPBAR_UP.store(true, Ordering::Relaxed);
+        let (sent, received) = mpsc::channel();
+        let pump = thread::spawn(move || appbar_thread(edge, px, before, &sent));
+        let (hwnd, bar) = match received.recv_timeout(patient(TIMEOUT)) {
+            Ok(Ok(made)) => made,
+            outcome => {
+                // Refused, it ends by itself; still setting up, it takes itself down once done.
+                if pump.is_finished() {
+                    let _ = pump.join();
+                }
+                APPBAR_UP.store(false, Ordering::Relaxed);
+                return Err(match outcome {
+                    Ok(Err(e)) => format!("set-up: appbar: {e}"),
+                    _ => format!("set-up: appbar: not up within {:?}", patient(TIMEOUT)),
+                });
+            }
+        };
+        let appbar = Appbar {
+            hwnd,
+            pump: Some(pump),
+            before,
+        };
+        let want = match edge {
+            Edge::Left => RECT {
+                left: bar.right,
+                ..before
+            },
+            Edge::Top => RECT {
+                top: bar.bottom,
+                ..before
+            },
+        };
+        let mut now = None;
+        if !wait_until(TIMEOUT, || {
+            now = primary_work();
+            now == Some(want)
+        }) {
+            return Err(format!(
+                "set-up: appbar {edge:?} at {}: the work area is {:?}, want {} (before {})",
+                rect_text(bar),
+                now.map(rect_text),
+                rect_text(want),
+                rect_text(before)
+            ));
+        }
+        note(format!(
+            "appbar {edge:?} at {}: work area {} (was {})",
+            rect_text(bar),
+            rect_text(want),
+            rect_text(before)
+        ));
+        Ok(appbar)
+    }
+}
+
+impl Drop for Appbar {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        if let Some(pump) = self.pump.take() {
+            // SAFETY: posting to the bar's window; its thread takes the bar down and ends.
+            let _ =
+                unsafe { PostMessageW(HWND(self.hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            if wait_until(TIMEOUT, || pump.is_finished()) {
+                let _ = pump.join();
+            }
+        }
+        let mut now = None;
+        if wait_until(TIMEOUT, || {
+            now = primary_work();
+            now == Some(self.before)
+        }) {
+            let _ = fs::remove_file(appbar_marker());
+        } else {
+            note(format!(
+                "appbar: taken down, but the work area is {:?}, want {}; the next reset clears it",
+                now.map(rect_text),
+                rect_text(self.before)
+            ));
+        }
+        APPBAR_UP.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Puts the bar up and says so (or why not); then pumps until its window is closed.
+fn appbar_thread(
+    edge: Edge,
+    px: i32,
+    before: RECT,
+    sent: &mpsc::Sender<Result<(isize, RECT), String>>,
+) {
+    let made = put_up_appbar(edge, px, before);
+    let hwnd = made.as_ref().ok().map(|&(hwnd, _)| HWND(hwnd as *mut _));
+    if sent.send(made).is_err() {
+        // The driver gave up waiting: no one else would take it down.
+        if let Some(hwnd) = hwnd {
+            take_down_appbar(hwnd);
+        }
+        return;
+    }
+    if hwnd.is_some() {
+        pump_messages();
+    }
+}
+
+/// `ABM_NEW`, then `ABM_QUERYPOS` and `ABM_SETPOS` as the docs' appbar does; the marker first.
+fn put_up_appbar(edge: Edge, px: i32, before: RECT) -> Result<(isize, RECT), String> {
+    let monitor = primary_monitor().ok_or("no primary monitor")?.rcMonitor;
+    // SAFETY: static class name; `appbar_proc` matches WNDPROC.
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
+        // Registered again for every bar: a class that exists already just fails.
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(appbar_proc),
+            hInstance: instance.into(),
+            hbrBackground: HBRUSH((COLOR_HIGHLIGHT.0 + 1) as isize as *mut _),
+            lpszClassName: APPBAR_CLASS,
+            ..Default::default()
+        });
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            APPBAR_CLASS,
+            w!("e2e appbar"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            instance,
+            None,
+        )
+        .map_err(|e| format!("create its window: {e}"))?
+    };
+    let marker = format!(
+        "{} {} {} {} {}",
+        hwnd.0 as isize, before.left, before.top, before.right, before.bottom
+    );
+    if let Err(e) = fs::write(appbar_marker(), marker) {
+        // SAFETY: this thread's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return Err(format!("write {}: {e}", appbar_marker().display()));
+    }
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uCallbackMessage: APPBAR_CALLBACK,
+        uEdge: match edge {
+            Edge::Left => ABE_LEFT,
+            Edge::Top => ABE_TOP,
+        },
+        ..Default::default()
+    };
+    // SAFETY: `data` outlives the call.
+    if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } == 0 {
+        // SAFETY: this thread's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let _ = fs::remove_file(appbar_marker());
+        return Err("ABM_NEW refused".to_owned());
+    }
+    let thick = |rc: &mut RECT| match edge {
+        Edge::Left => rc.right = rc.left + px,
+        Edge::Top => rc.bottom = rc.top + px,
+    };
+    data.rc = monitor;
+    thick(&mut data.rc);
+    // SAFETY: `data` outlives the calls; the shell moves `rc` off the taskbar and other bars.
+    unsafe {
+        SHAppBarMessage(ABM_QUERYPOS, &mut data);
+        thick(&mut data.rc);
+        SHAppBarMessage(ABM_SETPOS, &mut data);
+    }
+    let rc = data.rc;
+    // SAFETY: this thread's own window; shown only for screenshots, the room is the shell's.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    Ok((hwnd.0 as isize, rc))
+}
+
+/// A handle the shell does not know (or one of a window gone) changes nothing.
+fn remove_appbar(hwnd: HWND) {
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        ..Default::default()
+    };
+    // SAFETY: `data` outlives the call.
+    unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
+}
+
+/// On the bar's own thread: its room given back, then its window gone (its pump then ends).
+fn take_down_appbar(hwnd: HWND) {
+    remove_appbar(hwnd);
+    // SAFETY: called on the window's own thread.
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+extern "system" fn appbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => {
+            take_down_appbar(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: plain call on the window's own thread.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: default handling (the shell's news included).
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// A killed driver's appbar (marker left): taken down, else Explorer (which forgets it) restarted.
+pub fn clear_leftover_appbar() -> Option<String> {
+    if APPBAR_UP.load(Ordering::Relaxed) {
+        return None;
+    }
+    let marker = appbar_marker();
+    let text = fs::read_to_string(&marker).ok()?;
+    let numbers: Vec<isize> = text
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [hwnd, left, top, right, bottom] = numbers[..] else {
+        let _ = fs::remove_file(&marker);
+        return Some(format!("removed an unreadable appbar marker {text:?}"));
+    };
+    let before = RECT {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    };
+    let back = || primary_work() == Some(before);
+    let outcome = if back() {
+        format!(
+            "an appbar ({hwnd:#x}) was left up; the work area is {} again",
+            rect_text(before)
+        )
+    } else {
+        remove_appbar(HWND(hwnd as *mut _));
+        if wait_until(TIMEOUT, back) {
+            format!("took down an appbar ({hwnd:#x}) left up")
+        } else {
+            match crate::scenarios_life::restart_shell() {
+                Ok(shell) if wait_until(TIMEOUT, back) => {
+                    format!("restarted Explorer for an appbar ({hwnd:#x}) left up: {shell}")
+                }
+                Ok(shell) => format!(
+                    "an appbar ({hwnd:#x}) left up: the work area is {:?}, want {}, even after Explorer restarted ({shell})",
+                    primary_work().map(rect_text),
+                    rect_text(before)
+                ),
+                Err(e) => format!("an appbar ({hwnd:#x}) left up: restart Explorer: {e}"),
+            }
+        }
+    };
+    let _ = fs::remove_file(&marker);
+    Some(outcome)
+}
+
+/// What [`FrameWatch`] saw of a window at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    /// Ms since the watch started.
+    pub ms: u64,
+    pub frame: RECT,
+    pub maximized: bool,
+    pub caption: bool,
+    /// Visible, not minimized, not cloaked.
+    pub shown: bool,
+}
+
+impl Look {
+    fn same(&self, other: &Look) -> bool {
+        (self.frame, self.maximized, self.caption, self.shown)
+            == (other.frame, other.maximized, other.caption, other.shown)
+    }
+}
+
+impl std::fmt::Display for Look {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ms: {}{}{}{}",
+            self.ms,
+            rect_text(self.frame),
+            if self.maximized { " maximized" } else { "" },
+            if self.caption { "" } else { " no caption" },
+            if self.shown { "" } else { " not shown" }
+        )
+    }
+}
+
+/// [`TestWindow::frame`] without the panic: `None` if DWM has none (not shown yet, or gone).
+pub fn frame_of(hwnd: HWND) -> Option<RECT> {
+    let mut frame = RECT::default();
+    // SAFETY: plain query into a RECT that outlives it; a stale handle just fails.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .ok()
+    .map(|()| frame)
+}
+
+/// One look at `hwnd`, unless DWM has no frame for it.
+fn look_at(hwnd: HWND, began: Instant) -> Option<Look> {
+    let frame = frame_of(hwnd)?;
+    // SAFETY: plain queries; a stale handle just answers no.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        Some(Look {
+            ms: began.elapsed().as_millis() as u64,
+            frame,
+            maximized: IsZoomed(hwnd).as_bool(),
+            caption: style & WS_CAPTION.0 == WS_CAPTION.0,
+            shown: IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && !is_cloaked(hwnd),
+        })
+    }
+}
+
+/// Each change of the test window titled `title` (once it exists), every 2 ms on its own thread.
+pub struct FrameWatch {
+    stop: Arc<AtomicBool>,
+    watcher: Option<JoinHandle<Vec<Look>>>,
+}
+
+impl FrameWatch {
+    pub fn start(title: &str) -> FrameWatch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let title = title.to_owned();
+        let watcher = thread::spawn(move || {
+            let began = Instant::now();
+            let mut looks: Vec<Look> = Vec::new();
+            let mut window = None;
+            while !stopped.load(Ordering::Relaxed) {
+                if window.is_none() {
+                    window = find_test_window(&title);
+                }
+                if let Some(look) = window.and_then(|hwnd| look_at(hwnd, began))
+                    && looks.last().is_none_or(|last| !last.same(&look))
+                {
+                    looks.push(look);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            looks
+        });
+        FrameWatch {
+            stop,
+            watcher: Some(watcher),
+        }
+    }
+
+    /// Everything it saw, in order.
+    pub fn stop(mut self) -> Vec<Look> {
+        self.end()
+    }
+
+    fn end(&mut self) -> Vec<Look> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.watcher
+            .take()
+            .and_then(|watcher| watcher.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for FrameWatch {
+    fn drop(&mut self) {
+        self.end();
+    }
 }

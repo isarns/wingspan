@@ -558,6 +558,207 @@ pub fn fill_by_drag_to_top_on_left_screen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// An appbar's room: clear of the test windows (from 160, 120) and their captions.
+const APPBAR_PX: i32 = 100;
+
+/// A Fill's border guess (8 px against a real 7) lands this close; a wrong offset lands 100 px off.
+const LANDING_SLACK: u32 = 2;
+
+/// Its moves since move `mark`, for a failure.
+fn moves_since(w: &TestWindow, mark: usize) -> Vec<String> {
+    let moves = w.moves();
+    moves[mark.min(moves.len())..]
+        .iter()
+        .map(|&(r, maximized)| format!("{}{}", rect_text(r), if maximized { " max" } else { "" }))
+        .collect()
+}
+
+/// Since move `mark`: every normal rect near where it ended (a correction hides a wrong landing).
+fn went_straight(w: &TestWindow, mark: usize, work: RECT) -> Result<(), String> {
+    let moves = w.moves();
+    let since = &moves[mark.min(moves.len())..];
+    ensure!(
+        !since.is_empty(),
+        "set-up: its window procedure saw no move since the gesture"
+    );
+    let end = w.rect();
+    // A maximized rect covers the work area, even if its style says so a step late.
+    let covers = |r: RECT| {
+        r.left <= work.left && r.top <= work.top && r.right >= work.right && r.bottom >= work.bottom
+    };
+    let astray: Vec<String> = since
+        .iter()
+        .filter(|&&(r, maximized)| !maximized && !covers(r) && !near_by(r, end, LANDING_SLACK))
+        .map(|&(r, _)| rect_text(r))
+        .collect();
+    ensure!(
+        astray.is_empty(),
+        "the window passed {astray:?} on its way to {} (work area {}); its moves since: {:?}",
+        rect_text(end),
+        rect_text(work),
+        moves_since(w, mark)
+    );
+    Ok(())
+}
+
+/// Filled by a double-click (or a drag to the top), back by a double-click: straight, exactly.
+fn round_trip_straight(s: &Start, w: &TestWindow, work: RECT, drag: bool) -> Result<(), String> {
+    let gesture = if drag {
+        "a drag to the top"
+    } else {
+        "a double-click"
+    };
+    let story = |mark| {
+        format!(
+            "{}; its moves since: {:?}",
+            fill_story(w, work),
+            moves_since(w, mark)
+        )
+    };
+    let before = w.frame();
+    let mut mark = w.moves().len();
+    if drag {
+        w.drag_to_top();
+        // The drag's own moves are not the Fill's.
+        mark = w.moves().len();
+    } else {
+        w.double_click_title();
+    }
+    filled(s, w, work).map_err(|e| format!("after {gesture}: {e}{}", story(mark)))?;
+    went_straight(w, mark, work).map_err(|e| format!("after {gesture}: {e}"))?;
+    let mark = w.moves().len();
+    w.double_click_title();
+    unfilled(s, w, before, 0)
+        .map_err(|e| format!("after {gesture}, a double-click: {e}{}", story(mark)))?;
+    went_straight(w, mark, work).map_err(|e| format!("after {gesture}, a double-click: {e}"))?;
+    Ok(())
+}
+
+/// The primary's work area starts `APPBAR_PX` in on `edge`: what `WINDOWPLACEMENT` is offset by.
+fn fill_with_appbar(ctx: &Ctx, edge: Edge) -> Result<(), String> {
+    let _bar = Appbar::reserve(edge, APPBAR_PX)?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = TestWindow::open("e2e fill appbar double click");
+    let (work, monitor) = (a.work_area(), a.monitor());
+    let offset = (work.left - monitor.left, work.top - monitor.top);
+    let want = match edge {
+        Edge::Left => (APPBAR_PX, 0),
+        Edge::Top => (0, APPBAR_PX),
+    };
+    ensure!(
+        offset == want,
+        "set-up: the window's work area {} is in from its monitor {} by {offset:?}, want {want:?}",
+        rect_text(work),
+        rect_text(monitor)
+    );
+    round_trip_straight(&s, &a, work, false)?;
+    drop(a);
+    let b = TestWindow::open("e2e fill appbar drag");
+    round_trip_straight(&s, &b, work, true)?;
+    drop(b);
+    // There the primary's offset and the screen's own (none) differ: which one Windows means.
+    let (c, left_work) = open_on_left_screen("e2e fill appbar left screen")?;
+    round_trip_straight(&s, &c, left_work, false)
+        .map_err(|e| format!("on the left screen: {e}"))?;
+    finish(&s)
+}
+
+pub fn fill_with_left_appbar(ctx: &Ctx) -> Result<(), String> {
+    fill_with_appbar(ctx, Edge::Left)
+}
+
+pub fn fill_with_top_appbar(ctx: &Ctx) -> Result<(), String> {
+    fill_with_appbar(ctx, Edge::Top)
+}
+
+/// When the helper drops its caption: before wingspan's Fill can land, and well after it has.
+const BORDERLESS_AFTER_MS: [u64; 2] = [50, 400];
+
+/// Smaller than this, a window counts as lost.
+const LOST_SIZE: (i32, i32) = (200, 150);
+
+/// Past its monitor's edges by more than this, a window counts as lost.
+const LOST_SLACK: i32 = 16;
+
+/// Hidden, minimized, cloaked, shrunk or off its monitor: nowhere a user would find it.
+fn lost(look: &Look, monitor: RECT) -> bool {
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = look.frame;
+    !look.shown
+        || right - left < LOST_SIZE.0
+        || bottom - top < LOST_SIZE.1
+        || left < monitor.left - LOST_SLACK
+        || top < monitor.top - LOST_SLACK
+        || right > monitor.right + LOST_SLACK
+        || bottom > monitor.bottom + LOST_SLACK
+}
+
+/// Opens maximized, then drops its caption (an app taking over its frame): filled all the same.
+pub fn opens_maximized_then_borderless(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    for ms in BORDERLESS_AFTER_MS {
+        opened_then_borderless(&s, ms)
+            .map_err(|e| format!("caption dropped after {ms} ms: {e}"))?;
+    }
+    finish(&s)
+}
+
+/// One `--borderless-after-ms` window: filled, never entered, and in view from its first frame on.
+fn opened_then_borderless(s: &Start, ms: u64) -> Result<(), String> {
+    let title = format!("e2e opens maximized then borderless {ms}");
+    let watch = FrameWatch::start(&title);
+    let after = ms.to_string();
+    let w = TestWindow::open_helper(
+        &title,
+        &Helper {
+            flags: &["--borderless-after-ms", &after],
+            ..Helper::default()
+        },
+    );
+    let (work, monitor) = (w.work_area(), w.monitor());
+    let dropped = wait_for(TIMEOUT, || {
+        let said = w
+            .borderless_after()
+            .ok_or("the helper did not drop its caption")?;
+        ensure!(
+            !w.has_caption(),
+            "the helper says it dropped its caption, but the window has one"
+        );
+        Ok(said)
+    })
+    .map_err(|e| format!("set-up: {e}"))?;
+    let ended = filled(s, &w, work);
+    let looks = watch.stop();
+    let seen: Vec<String> = looks.iter().map(ToString::to_string).collect();
+    ended.map_err(|e| format!("{e}{}; frames seen: {seen:?}", fill_story(&w, work)))?;
+    let first = looks
+        .iter()
+        .position(|l| l.shown)
+        .ok_or_else(|| format!("the watch never saw the window shown: {seen:?}"))?;
+    if let Some(gone) = looks[first..].iter().find(|l| lost(l, monitor)) {
+        return Err(format!(
+            "lost at {gone} (monitor {}): hidden, minimized, cloaked, under {LOST_SIZE:?} px or over {LOST_SLACK} px off it; frames seen: {seen:?}",
+            rect_text(monitor)
+        ));
+    }
+    let landed = looks
+        .windows(2)
+        .find(|pair| pair[0].maximized && !pair[1].maximized)
+        .map(|pair| pair[1].ms);
+    let bare = looks.iter().find(|l| !l.caption).map(|l| l.ms);
+    note(format!(
+        "{ms} ms: the helper dropped its caption {} ms after it began to show; watched: the Fill landed at {landed:?} ms, the caption went at {bare:?} ms",
+        dropped.as_millis()
+    ));
+    Ok(())
+}
+
 /// The maximize button still gives a filled window its own desktop; restored, it is filled again.
 pub fn filled_then_button_enters(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

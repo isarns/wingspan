@@ -129,6 +129,8 @@ mod driver {
             "fill_by_drag_to_top_on_left_screen",
             fill_by_drag_to_top_on_left_screen,
         ),
+        ("fill_with_left_appbar", fill_with_left_appbar),
+        ("fill_with_top_appbar", fill_with_top_appbar),
         ("filled_then_button_enters", filled_then_button_enters),
         (
             "filled_then_quick_button_enters",
@@ -254,7 +256,15 @@ mod driver {
         ("moved_off_own_forgets", moved_off_own_forgets),
         ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
         ("opens_maximized_fills", opens_maximized_fills),
+        (
+            "opens_maximized_then_borderless",
+            opens_maximized_then_borderless,
+        ),
         ("maximized_at_start_is_filled", maximized_at_start_is_filled),
+        (
+            "start_fills_windows_on_other_desktops",
+            start_fills_windows_on_other_desktops,
+        ),
         (
             "opens_maximized_excluded_stays",
             opens_maximized_excluded_stays,
@@ -620,6 +630,17 @@ mod driver {
                     match px.parse() {
                         Ok(px) if px > 0 => options.helper.size_step = Some(px),
                         _ => return Err(format!("--size-step needs pixels above 0, not {px:?}")),
+                    }
+                }
+                "--borderless-after-ms" => {
+                    let ms = value(&mut args, "--borderless-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => options.helper.borderless_after = Some(Duration::from_millis(ms)),
+                        Err(_) => {
+                            return Err(format!(
+                                "--borderless-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
                     }
                 }
                 "--list" => options.list = true,
@@ -1060,6 +1081,9 @@ mod driver {
         }
         if let Some(value) = left.run_value {
             problems.push(format!("had to remove the `wingspan` Run value {value:?}"));
+        }
+        if let Some(what) = left.appbar {
+            problems.push(format!("had to clear an appbar: {what}"));
         }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));
