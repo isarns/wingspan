@@ -57,14 +57,19 @@ impl Shell {
     }
 
     pub fn hide(&self, hwnd: HWND) -> Result<(), String> {
-        self.cloak(hwnd, 2)
+        self.cloak(hwnd, 2).map_err(|f| f.text)
     }
 
     pub fn show(&self, hwnd: HWND) -> Result<(), String> {
-        self.cloak(hwnd, 0)
+        self.cloak(hwnd, 0).map_err(|f| f.text)
     }
 
-    fn cloak(&self, hwnd: HWND, flags: i32) -> Result<(), String> {
+    /// [`Shell::hide`] or [`Shell::show`] with the shell's code, for retry and reconnect decisions.
+    pub fn set_cloak(&self, hwnd: HWND, hidden: bool) -> Result<(), Failed> {
+        self.cloak(hwnd, if hidden { 2 } else { 0 })
+    }
+
+    fn cloak(&self, hwnd: HWND, flags: i32) -> Result<(), Failed> {
         type View = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
         type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
         // SAFETY: slots fixed by the shell's interfaces (spike, 25H2/26H2); `out` checked before use.
@@ -73,15 +78,27 @@ impl Shell {
             let mut out = std::ptr::null_mut();
             let found = get(self.collection.as_raw(), hwnd, &mut out);
             if found.is_err() || out.is_null() {
-                return Err(format!("no view: {found:?}"));
+                return Err(Failed {
+                    code: found.0,
+                    text: format!("no view: {found:?}"),
+                });
             }
             let view = IUnknown::from_raw(out);
             let set: Cloak = std::mem::transmute(slot(view.as_raw(), SET_CLOAK));
-            set(view.as_raw(), 1, flags)
-                .ok()
-                .map_err(|e| format!("SetCloak: {e}"))
+            let done = set(view.as_raw(), 1, flags);
+            done.ok().map_err(|e| Failed {
+                code: done.0,
+                text: format!("SetCloak: {e}"),
+            })
         }
     }
+}
+
+/// A refused cloak or uncloak: the shell's `HRESULT` and what to log.
+#[derive(Debug, Clone)]
+pub struct Failed {
+    pub code: i32,
+    pub text: String,
 }
 
 /// `DWMWA_CLOAKED` reads `DWM_CLOAKED_SHELL`: the shell hides it (our cloak, or another desktop).

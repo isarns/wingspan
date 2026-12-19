@@ -240,10 +240,10 @@ impl Layout {
         Some((strip.screen.clone(), strip.spaces[j].id))
     }
 
-    /// A full-screen space right of the shown one on the window's screen, shown at once.
+    /// A full-screen space right of the shown one, shown at once (a guest of another full-screen space may go too).
     pub fn enter_full_screen(&mut self, hwnd: Hwnd) -> Result<(SpaceId, Change), SpacesError> {
         let (i, j) = self.find(hwnd).ok_or(SpacesError::NoWindow)?;
-        if self.strips[i].spaces[j].kind != Kind::Normal {
+        if self.strips[i].spaces[j].kind == Kind::FullScreen(hwnd) {
             return Err(SpacesError::FullScreenSpace);
         }
         let id = self.fresh_id();
@@ -273,7 +273,7 @@ impl Layout {
         Ok((id, change))
     }
 
-    /// Its windows go to the space it came from (else the one left of it); `gone`: dropped instead.
+    /// Its windows go to the space it came from, of either kind (else the normal one left of it); `gone`: dropped instead.
     pub fn end_full_screen(&mut self, hwnd: Hwnd, gone: bool) -> Result<Change, SpacesError> {
         let (i, j) = self
             .strips
@@ -291,7 +291,7 @@ impl Layout {
         let from = self.came_from.iter().find(|x| x.0 == own).map(|x| x.1);
         let target = from
             .and_then(|f| strip.index(f))
-            .filter(|&k| k != j && strip.spaces[k].kind == Kind::Normal)
+            .filter(|&k| k != j)
             .or_else(|| strip.normal_left_of(j))
             .map(|k| strip.spaces[k].id)
             .ok_or(SpacesError::NoSpace)?;
@@ -1213,6 +1213,49 @@ mod tests {
         let strip = m.layout.strip(&s(2)).unwrap();
         assert_eq!(strip.shown, strip.spaces[1].id);
         assert_eq!(m.change.cloak, vec![3, 1]);
+    }
+
+    #[test]
+    fn a_guest_of_a_full_screen_space_goes_full_screen_and_comes_back_to_it() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let home = l.strip(&s(1)).unwrap().shown;
+        let (a, _) = l.enter_full_screen(1).unwrap();
+        l.add_window(3, &s(1)); // opened on A's space
+        let (b, change) = l.enter_full_screen(3).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![home, a, b]);
+        assert_eq!(change.cloak, vec![1]);
+        assert_eq!(
+            l.enter_full_screen(3),
+            Err(SpacesError::FullScreenSpace),
+            "already full screen"
+        );
+        let end = l.end_full_screen(3, false).unwrap();
+        assert_eq!(end.shown, vec![(s(1), a)]);
+        assert_eq!(end.uncloak, vec![1]);
+        assert_eq!(ids(&l, &s(1)), vec![home, a]);
+        assert_eq!(l.space_of(3), Some((s(1), a)));
+        let strip = l.strip(&s(1)).unwrap();
+        assert_eq!(strip.spaces[1].kind, Kind::FullScreen(1));
+        // A ends too: both go home.
+        let end = l.end_full_screen(1, false).unwrap();
+        assert_eq!(end.shown, vec![(s(1), home)]);
+        assert_eq!(l.strip(&s(1)).unwrap().spaces[0].windows, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn a_full_screen_whose_full_screen_origin_ended_goes_left() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        let home = l.strip(&s(1)).unwrap().shown;
+        l.enter_full_screen(1).unwrap();
+        l.add_window(3, &s(1));
+        l.enter_full_screen(3).unwrap();
+        l.end_full_screen(1, false).unwrap(); // A ends while hidden
+        let end = l.end_full_screen(3, false).unwrap();
+        assert_eq!(end.shown, vec![(s(1), home)]);
+        assert_eq!(l.space_of(3), Some((s(1), home)));
     }
 
     #[test]

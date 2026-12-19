@@ -234,8 +234,9 @@ mod window {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST,
-        WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
 
@@ -302,7 +303,7 @@ mod window {
             return LRESULT(0);
         }
         match msg {
-            // Quit (rule 8): windows home, then end the loop; if busy, `WM_CLOSE` comes again.
+            // Quit (rule 8): every window shown, then end the loop; if busy, `WM_CLOSE` comes again.
             WM_CLOSE => {
                 // An update in the worker's hands finishes first (it posts `WM_CLOSE` again then).
                 if wingspan::update::puts_off_quit() {
@@ -340,7 +341,7 @@ mod window {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            // Settings reload; the reorder, the look, the animation watchdog (`watch::on_timer`).
+            // Settings reload; the look, the animation watchdog, `spaces`' timers (`watch::on_timer`).
             WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
                 wingspan::settings::on_timer();
                 LRESULT(0)
@@ -358,6 +359,12 @@ mod window {
             WM_TIMER => {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
+            }
+            // Screens added, removed or moved: `spaces` reads them again (ruling 15).
+            WM_DISPLAYCHANGE => {
+                wingspan::watch::display_changed();
+                // SAFETY: default handling, as for every other message.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             // The animation thread's news (see `anim::WM_ANIM`).
             wingspan::anim::WM_ANIM => {

@@ -268,7 +268,7 @@ pub enum Event {
     Done,
     /// `FAILED` (animation thread): a DWM call failed or its guard fired; the overlay is gone.
     Failed,
-    /// Engine ends it: window gone, minimized or restored (for a leave: maximized), or a quit.
+    /// Engine ends it: window gone, minimized or restored before the switch, or a quit.
     Abort,
     /// The engine's watchdog: asked [`crate::anim::WATCHDOG`] ago or longer and still under way.
     Watchdog,
@@ -317,9 +317,10 @@ pub fn step(stage: Stage, event: Event) -> (Stage, Effect) {
     }
 }
 
-/// Enter: shown, maximized, not minimized; leave: shown, restored, not minimized.
-pub fn stands(entering: bool, gone: bool, maximized: bool, minimized: bool) -> bool {
-    !gone && !minimized && maximized == entering
+/// Shown and not minimized; till the switch also maximized (an enter's start, a leave's trigger).
+pub fn stands(stage: Stage, gone: bool, maximized: bool, minimized: bool) -> bool {
+    let switched = matches!(stage, Stage::EnterSwitched | Stage::LeaveSwitched);
+    !gone && !minimized && (maximized || switched)
 }
 
 /// The engine watchdog's verdict on one animation (PRD section 5: overlay gone in about a second).
@@ -797,16 +798,20 @@ mod tests {
 
     #[test]
     fn stands_until_the_window_changes() {
-        // Enter: shown, maximized, not minimized.
-        assert!(stands(true, false, true, false));
-        assert!(!stands(true, true, true, false), "closed");
-        assert!(!stands(true, false, false, false), "restored");
-        assert!(!stands(true, false, true, true), "minimized");
-        // Leave: shown, restored, not minimized.
-        assert!(stands(false, false, false, false));
-        assert!(!stands(false, true, false, false), "closed");
-        assert!(!stands(false, false, true, false), "maximized again");
-        assert!(!stands(false, false, false, true), "minimized");
+        // Before the switch: shown, maximized, not minimized (a leave's trigger is a maximize too).
+        for stage in [Stage::EnterAsked, Stage::EnterMoved, Stage::LeaveAsked] {
+            assert!(stands(stage, false, true, false), "{stage:?}");
+            assert!(!stands(stage, true, true, false), "{stage:?} closed");
+            assert!(!stands(stage, false, false, false), "{stage:?} restored");
+            assert!(!stands(stage, false, true, true), "{stage:?} minimized");
+        }
+        // After it wingspan placed the window itself: only closed or minimized ends it.
+        for stage in [Stage::EnterSwitched, Stage::LeaveSwitched] {
+            assert!(stands(stage, false, false, false), "{stage:?}");
+            assert!(stands(stage, false, true, false), "{stage:?} maximized");
+            assert!(!stands(stage, true, false, false), "{stage:?} closed");
+            assert!(!stands(stage, false, false, true), "{stage:?} minimized");
+        }
     }
 
     const UNDER_WAY: [Stage; 5] = [

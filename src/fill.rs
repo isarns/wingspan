@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -25,22 +25,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEn
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
+    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsIconic, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYDOUBLECLK, SM_CYDRAG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageCallbackW, SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
+    SM_CYDOUBLECLK, SM_CYDRAG, SW_MAXIMIZE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageCallbackW, SetTimer, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
 use crate::anim;
 use crate::decide::{
-    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, drag_away_rects,
-    drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on, hook_lost,
-    is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect, press_caption, rearm,
-    remembered_size_framed, resolve, standard_frame, window_for, within_a_pixel,
+    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
+    drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
+    hook_lost, is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect,
+    press_caption, rearm, remembered_size_framed, resolve, standard_frame, window_for,
+    within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -855,6 +856,144 @@ pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
+}
+
+/// What [`cover_monitor`] asked for: the visible frame, the old place (workspace coordinates), the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Covered {
+    pub frame: Bounds,
+    pub back: Bounds,
+    pub monitor: Bounds,
+}
+
+/// Normal, its frame on its monitor's `rcMonitor`; old place = its restore rect if maximized, else its rect.
+pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
+    // SAFETY: plain query.
+    let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+        .ok_or("no monitor")?;
+    let target = from_win(monitor.rcMonitor);
+    let mut placement = placement_of(hwnd)?;
+    // SAFETY: plain queries.
+    let placed = unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+    let measured = if placed { None } else { measure(hwnd) };
+    // Work-area sized is a maximize or restore under way: its normal place is the one to keep.
+    let back = match measured {
+        Some((window, frame)) if !covers(frame, from_win(monitor.rcWork)) => to_workspace(window),
+        _ => from_win(placement.rcNormalPosition),
+    };
+    let window = to_workspace(window_for(target, measured, border(hwnd)));
+    placement.rcNormalPosition = to_win(window);
+    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    // SAFETY: plain call; `placement` outlives it.
+    unsafe { SetWindowPlacement(hwnd, &placement) }
+        .map_err(|e| format!("SetWindowPlacement: {e}"))?;
+    Ok(Covered {
+        frame: target,
+        back,
+        monitor: target,
+    })
+}
+
+/// Its old place exactly (`rcNormalPosition` = `back`), normal, not activated; nothing to correct.
+pub fn put_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
+    place(hwnd, back, SW_SHOWNOACTIVATE.0 as u32)
+}
+
+/// Maximized, restoring to `back` (show-all, the start's replay).
+pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
+    place(hwnd, back, SW_MAXIMIZE.0 as u32)
+}
+
+fn place(hwnd: HWND, back: Bounds, show: u32) -> Result<(), String> {
+    let mut placement = placement_of(hwnd)?;
+    placement.rcNormalPosition = to_win(back);
+    placement.showCmd = show;
+    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    // SAFETY: plain call; `placement` outlives it.
+    unsafe { SetWindowPlacement(hwnd, &placement) }.map_err(|e| format!("SetWindowPlacement: {e}"))
+}
+
+fn placement_of(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query; `placement` outlives it.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }
+        .map_err(|e| format!("GetWindowPlacement: {e}"))?;
+    Ok(placement)
+}
+
+/// Its window rect and visible frame now, in screen coordinates.
+pub fn measure(hwnd: HWND) -> Option<(Bounds, Bounds)> {
+    let frame = anim::frame_bounds(hwnd).map(bounds)?;
+    let mut window = RECT::default();
+    // SAFETY: plain query; `window` outlives it.
+    unsafe { GetWindowRect(hwnd, &mut window) }.ok()?;
+    Some((from_win(window), frame))
+}
+
+/// A workspace window rect (an old place) as the visible frame it gives, with the borders it has now.
+pub fn frame_of(hwnd: HWND, place: Bounds) -> Option<Bounds> {
+    let (window, frame) = measure(hwnd)?;
+    let at = to_screen(place);
+    Some(Bounds {
+        left: at.left + frame.left - window.left,
+        top: at.top + frame.top - window.top,
+        right: at.right + frame.right - window.right,
+        bottom: at.bottom + frame.bottom - window.bottom,
+    })
+}
+
+/// A title drag or border resize of it is under way (its thread is in the move/size loop).
+pub fn in_move_size(hwnd: HWND) -> bool {
+    let gui = gui_of(hwnd);
+    // SAFETY: plain query.
+    gui.is_some_and(|g| {
+        g.flags.0 & GUI_INMOVESIZE.0 != 0 && unsafe { GetAncestor(g.hwndMoveSize, GA_ROOT) } == hwnd
+    })
+}
+
+/// Waits up to `limit` while it holds the mouse capture (a press on its buttons decides on release).
+pub fn wait_released(hwnd: HWND, limit: Duration) {
+    let started = Instant::now();
+    // SAFETY: plain query.
+    let held =
+        || gui_of(hwnd).is_some_and(|g| unsafe { GetAncestor(g.hwndCapture, GA_ROOT) } == hwnd);
+    while held() && started.elapsed() < limit {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn gui_of(hwnd: HWND) -> Option<GUITHREADINFO> {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `gui` outlives them.
+    let ok = unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
+    };
+    ok.then_some(gui)
+}
+
+/// Its monitor's `rcMonitor` and `rcWork`.
+pub fn screen_of(hwnd: HWND) -> Option<(Bounds, Bounds)> {
+    // SAFETY: plain query.
+    let m = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
+    Some((from_win(m.rcMonitor), from_win(m.rcWork)))
+}
+
+/// Moves it so its frame is `frame`, posted (never waits); a maximized window stays so.
+pub fn move_frame(hwnd: HWND, frame: Bounds) {
+    let Some(now) = anim::frame_bounds(hwnd) else {
+        return;
+    };
+    if bounds(now) != frame {
+        correct(hwnd, rect(frame), now);
+    }
 }
 
 /// `WINDOWPLACEMENT` is in workspace coordinates: Windows offsets a rect by its own screen's bars.

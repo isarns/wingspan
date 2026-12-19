@@ -12,8 +12,12 @@ pub struct Facts {
     pub tracked: bool,
     /// The window was destroyed or hidden.
     pub gone: bool,
-    /// Tracked, but its desktop is gone or it left it; when `gone`, only if the desktop is gone.
-    pub displaced: bool,
+    /// Tracked: its frame covers its full-screen space's monitor ([`covers`]).
+    pub covering: bool,
+    /// Tracked: its monitor is no longer its full-screen space's.
+    pub moved_screen: bool,
+    /// Tracked: entered less than [`FILL_SETTLE`] ago, with no press on it since ([`just_filled`]).
+    pub just_entered: bool,
     /// Last maximized state ([`was_maximized_after`]), so a re-shown window is no maximize by hand.
     pub was_maximized: bool,
     pub maximized: bool,
@@ -56,7 +60,9 @@ pub fn decide(facts: Facts) -> Action {
         excluded,
         tracked,
         gone,
-        displaced,
+        covering,
+        moved_screen,
+        just_entered,
         was_maximized,
         maximized,
         minimized,
@@ -89,14 +95,19 @@ pub fn decide(facts: Facts) -> Action {
             Action::Nothing
         };
     }
-    if displaced {
-        Action::Forget
-    } else if gone {
+    if gone {
         Action::Leave
     } else if minimized || fullscreen {
         Action::Nothing
-    } else if !maximized {
-        Action::Leave
+    } else if maximized {
+        // Soon after the enter with no press, the app fights it; seen maximized before, it is no new maximize.
+        if just_entered || was_maximized {
+            Action::Nothing
+        } else {
+            Action::Leave
+        }
+    } else if moved_screen || !covering {
+        Action::Forget
     } else {
         Action::Nothing
     }
@@ -130,6 +141,39 @@ pub struct Bounds {
 /// What Windows adds to a `WINDOWPLACEMENT` rect on this screen: its own bars at top and left.
 pub fn workspace_offset(monitor: Bounds, work: Bounds) -> (i32, i32) {
     (work.left - monitor.left, work.top - monitor.top)
+}
+
+/// Every edge of `frame` at or beyond `monitor`'s, within a pixel: "still full screen" (oversize allowed).
+pub fn covers(frame: Bounds, monitor: Bounds) -> bool {
+    frame.left <= monitor.left + 1
+        && frame.top <= monitor.top + 1
+        && frame.right >= monitor.right - 1
+        && frame.bottom >= monitor.bottom - 1
+}
+
+/// `old`'s size at `now`'s top-left, moved into `work` where it sticks out.
+pub fn at_old_size(old: Bounds, now: Bounds, work: Bounds) -> Bounds {
+    let (width, height) = (old.right - old.left, old.bottom - old.top);
+    let left = now.left.min(work.right - width).max(work.left);
+    let top = now.top.min(work.bottom - height).max(work.top);
+    Bounds {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// Moved at full size (`now` is `monitor`'s size, ±1 px): the old size there; else `None`, as it is.
+pub fn after_moved_off(
+    old: Bounds,
+    now: Bounds,
+    monitor: Bounds,
+    work_now: Bounds,
+) -> Option<Bounds> {
+    let size = |b: Bounds| (b.right - b.left, b.bottom - b.top);
+    let ((w, h), (mw, mh)) = (size(now), size(monitor));
+    (w.abs_diff(mw) <= 1 && h.abs_diff(mh) <= 1).then(|| at_old_size(old, now, work_now))
 }
 
 /// Full monitor rect, no `WS_CAPTION`: a window merely filling a taskbar-less monitor keeps one.
@@ -699,54 +743,6 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
-/// Moves (applied in turn, as `move_desktop` takes them) putting each own desktop right of home.
-pub fn reorder_moves<T: Copy + PartialEq>(order: &[T], pairs: &[(T, T)]) -> Vec<(T, u32)> {
-    let mut live: Vec<(T, T)> = Vec::new();
-    for &(home, own) in pairs {
-        let exists = |d: T| order.contains(&d);
-        if home != own && exists(home) && exists(own) && !live.iter().any(|&(_, o)| o == own) {
-            live.push((home, own));
-        }
-    }
-    let is_own = |d: T| live.iter().any(|&(_, own)| own == d);
-
-    // Other desktops stay; each own desktop goes right of its home in entry order, newest nearest.
-    let mut want: Vec<T> = order.iter().copied().filter(|&d| !is_own(d)).collect();
-    for &(home, own) in &live {
-        let at = want
-            .iter()
-            .position(|&d| d == home)
-            .map_or(want.len(), |i| i + 1);
-        want.insert(at, own);
-    }
-
-    let mut now = order.to_vec();
-    let mut moves = Vec::new();
-    for (i, &desktop) in want.iter().enumerate() {
-        if !is_own(desktop) {
-            continue;
-        }
-        let Some(from) = now.iter().position(|&d| d == desktop) else {
-            continue;
-        };
-        let before = i
-            .checked_sub(1)
-            .and_then(|b| now.iter().position(|&d| d == want[b]));
-        let to = match before {
-            Some(before) if from > before => before + 1,
-            // Left of it: taking the desktop out shifts it one place left.
-            Some(before) => before,
-            None => 0,
-        };
-        if to != from {
-            now.remove(from);
-            now.insert(to, desktop);
-            moves.push((desktop, to as u32));
-        }
-    }
-    moves
-}
-
 /// Ends each desktop name wingspan gives, for rule 7's sweep; invisible in Task View.
 pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
 
@@ -773,6 +769,22 @@ pub fn shell_starting(code: i32) -> bool {
     const E_NOTIMPL: u32 = 0x8000_4001;
     const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
     matches!(code as u32, E_NOTIMPL | RPC_E_DISCONNECTED)
+}
+
+/// `TYPE_E_ELEMENTNOTFOUND` from the shell's view lookup: a new window's view comes late; retry.
+pub fn view_late(code: i32) -> bool {
+    code as u32 == 0x8002_802B
+}
+
+/// The shell's COM server went away (Explorer restarted): connect again on the next call.
+pub fn shell_gone(code: i32) -> bool {
+    const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
+    const RPC_S_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
+    const CO_E_OBJNOTCONNECTED: u32 = 0x8004_01FD;
+    matches!(
+        code as u32,
+        RPC_E_DISCONNECTED | RPC_S_SERVER_UNAVAILABLE | CO_E_OBJNOTCONNECTED
+    )
 }
 
 /// The window class of a Store app's frame, which `ApplicationFrameHost.exe` owns.
@@ -1167,7 +1179,9 @@ mod tests {
         excluded: false,
         tracked: false,
         gone: false,
-        displaced: false,
+        covering: false,
+        moved_screen: false,
+        just_entered: false,
         was_maximized: false,
         maximized: true,
         minimized: false,
@@ -1177,11 +1191,180 @@ mod tests {
         trigger: Trigger::FullScreen,
         just_filled: false,
     };
+    /// Full screen: a normal window covering its monitor.
     const TRACKED: Facts = Facts {
         tracked: true,
-        was_maximized: true,
+        was_maximized: false,
+        maximized: false,
+        covering: true,
         ..MAXIMIZE
     };
+    const FULL: Facts = Facts {
+        tracked: true,
+        was_maximized: false,
+        maximized: false,
+        covering: true,
+        moved_screen: false,
+        just_entered: false,
+        ..MAXIMIZE
+    };
+
+    #[test]
+    fn tracked_window_decisions() {
+        assert_eq!(decide(FULL), Action::Nothing); // covering its monitor
+        assert_eq!(
+            decide(Facts {
+                maximized: true,
+                ..FULL
+            }),
+            Action::Leave
+        ); // maximize toggles back
+        assert_eq!(
+            decide(Facts {
+                maximized: true,
+                just_entered: true,
+                ..FULL
+            }),
+            Action::Nothing
+        ); // app fights
+        assert_eq!(decide(Facts { gone: true, ..FULL }), Action::Leave);
+        assert_eq!(
+            decide(Facts {
+                minimized: true,
+                covering: false,
+                ..FULL
+            }),
+            Action::Nothing
+        );
+        assert_eq!(
+            decide(Facts {
+                fullscreen: true,
+                ..FULL
+            }),
+            Action::Nothing
+        ); // F11, video
+        assert_eq!(
+            decide(Facts {
+                covering: false,
+                ..FULL
+            }),
+            Action::Forget
+        ); // shrunk or dragged
+        assert_eq!(
+            decide(Facts {
+                moved_screen: true,
+                ..FULL
+            }),
+            Action::Forget
+        );
+        // Paused or excluded since: a tracked window still leaves.
+        assert_eq!(
+            decide(Facts {
+                enabled: false,
+                maximized: true,
+                ..FULL
+            }),
+            Action::Leave
+        );
+    }
+
+    #[test]
+    fn covering_allows_a_pixel_and_oversize() {
+        let m = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 768,
+        };
+        assert!(covers(m, m));
+        assert!(covers(
+            Bounds {
+                left: -1,
+                top: 0,
+                right: 1025,
+                bottom: 768
+            },
+            m
+        ));
+        assert!(covers(
+            Bounds {
+                left: -8,
+                top: -8,
+                right: 1032,
+                bottom: 776
+            },
+            m
+        )); // M11 may oversize
+        assert!(!covers(
+            Bounds {
+                left: 0,
+                top: 0,
+                right: 1024,
+                bottom: 728
+            },
+            m
+        )); // work area
+    }
+
+    #[test]
+    fn a_pure_move_at_full_size_takes_the_old_size() {
+        let monitor = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 768,
+        };
+        let work = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 728,
+        };
+        let old = Bounds {
+            left: 100,
+            top: 100,
+            right: 700,
+            bottom: 500,
+        };
+        let dragged = Bounds {
+            left: 200,
+            top: 150,
+            right: 1224,
+            bottom: 918,
+        };
+        assert_eq!(
+            after_moved_off(old, dragged, monitor, work),
+            Some(Bounds {
+                left: 200,
+                top: 150,
+                right: 800,
+                bottom: 550
+            })
+        );
+        let far = Bounds {
+            left: 900,
+            top: 600,
+            right: 1924,
+            bottom: 1368,
+        };
+        assert_eq!(
+            after_moved_off(old, far, monitor, work),
+            Some(Bounds {
+                left: 424,
+                top: 328,
+                right: 1024,
+                bottom: 728
+            }),
+            "clamped into the work area"
+        );
+        let resized = Bounds {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        assert_eq!(after_moved_off(old, resized, monitor, work), None);
+    }
 
     #[test]
     fn maximize_by_hand_enters() {
@@ -1348,7 +1531,7 @@ mod tests {
         );
         assert_eq!(
             decide(Facts {
-                maximized: false,
+                maximized: true,
                 trigger: Trigger::Fill,
                 ..TRACKED
             }),
@@ -2119,88 +2302,107 @@ mod tests {
     #[test]
     fn tracked_window_stays_put_while() {
         for f in [
-            TRACKED, // still maximized
+            TRACKED, // still covering its monitor
             Facts {
-                maximized: false,
                 minimized: true,
+                covering: false,
                 ..TRACKED
             }, // rule 4
             Facts {
-                maximized: false,
                 fullscreen: true,
+                maximized: true,
                 ..TRACKED
-            }, // rule 5
+            }, // rule 5, even when Windows also says maximized
+            Facts {
+                maximized: true,
+                just_entered: true,
+                foreground: false,
+                ..TRACKED
+            }, // the app fights the enter
+            Facts {
+                maximized: true,
+                was_maximized: true,
+                ..TRACKED
+            }, // seen maximized already: the app's own maximize after the enter, still there
         ] {
             assert_eq!(decide(f), Action::Nothing, "{f:?}");
         }
     }
 
     #[test]
-    fn restore_or_close_leaves() {
+    fn maximize_or_close_leaves() {
         for f in [
             Facts {
-                maximized: false,
+                maximized: true,
                 ..TRACKED
-            }, // rule 2
+            }, // the maximize toggles back
             Facts {
                 gone: true,
                 ..TRACKED
-            }, // rule 3
+            }, // closed
             Facts {
-                maximized: false,
+                maximized: true,
                 enabled: false,
                 ..TRACKED
             }, // paused after tracking
             Facts {
-                maximized: false,
+                maximized: true,
                 excluded: true,
                 ..TRACKED
             }, // excluded after tracking
             Facts {
-                maximized: false,
+                maximized: true,
                 foreground: false,
                 ..TRACKED
-            }, // restored from the background
+            }, // maximized from the background
+            Facts {
+                maximized: true,
+                trigger: Trigger::Fill,
+                ..TRACKED
+            }, // a title double-click on it is a maximize too
             Facts {
                 gone: true,
-                maximized: false,
                 minimized: true,
                 ..TRACKED
-            }, // rule 3 beats rule 4: closed while minimized
+            }, // closed while minimized
             Facts {
                 gone: true,
-                maximized: false,
                 fullscreen: true,
                 ..TRACKED
-            }, // rule 3 beats rule 5: closed while fullscreen
+            }, // closed while fullscreen
+            Facts {
+                gone: true,
+                covering: false,
+                moved_screen: true,
+                ..TRACKED
+            }, // closed beats moved
         ] {
             assert_eq!(decide(f), Action::Leave, "{f:?}");
         }
     }
 
     #[test]
-    fn displaced_window_is_forgotten() {
+    fn window_off_its_monitor_is_forgotten() {
         for f in [
             Facts {
-                displaced: true,
+                covering: false,
+                ..TRACKED
+            }, // shrunk or dragged
+            Facts {
+                moved_screen: true,
+                ..TRACKED
+            }, // on another screen, even covering it
+            Facts {
+                moved_screen: true,
+                covering: false,
+                just_entered: true,
                 ..TRACKED
             },
             Facts {
-                displaced: true,
-                gone: true,
+                covering: false,
+                enabled: false,
                 ..TRACKED
-            },
-            Facts {
-                displaced: true,
-                maximized: false,
-                ..TRACKED
-            },
-            Facts {
-                displaced: true,
-                maximized: false,
-                minimized: true,
-                ..TRACKED
-            }, // rule 6 beats rule 4
+            }, // paused
         ] {
             assert_eq!(decide(f), Action::Forget, "{f:?}");
         }
@@ -2368,169 +2570,16 @@ mod tests {
         assert_eq!(FOCUS_BUDGET, ms(60));
     }
 
-    /// `order` after `moves`, each to its index as `move_desktop` does.
-    fn moved<T: Copy + PartialEq>(order: &[T], moves: &[(T, u32)]) -> Vec<T> {
-        let mut now = order.to_vec();
-        for &(desktop, to) in moves {
-            let from = now.iter().position(|&d| d == desktop).unwrap();
-            now.remove(from);
-            now.insert(to as usize, desktop);
+    #[test]
+    fn shell_codes_say_retry_or_reconnect() {
+        assert!(view_late(0x8002_802Bu32 as i32));
+        assert!(!view_late(0x8001_0108u32 as i32));
+        for code in [0x8001_0108u32, 0x8007_06BA, 0x8004_01FD] {
+            assert!(shell_gone(code as i32), "{code:#x}");
+            assert!(!view_late(code as i32), "{code:#x}");
         }
-        now
-    }
-
-    #[test]
-    fn nothing_moves_when_every_own_desktop_is_right_of_home() {
-        assert!(reorder_moves(&["h", "a"], &[("h", "a")]).is_empty());
-        assert!(reorder_moves(&["x", "h", "b", "a", "y"], &[("h", "a"), ("h", "b")]).is_empty());
-        assert!(reorder_moves::<&str>(&["h", "x"], &[]).is_empty());
-    }
-
-    #[test]
-    fn an_own_desktop_at_the_end_moves_right_of_home() {
-        // Home was not the last desktop: Windows put the new one at the end.
-        assert_eq!(reorder_moves(&["h", "x", "a"], &[("h", "a")]), [("a", 1)]);
-        assert_eq!(
-            reorder_moves(&["x", "h", "y", "z", "a"], &[("h", "a")]),
-            [("a", 2)]
-        );
-    }
-
-    #[test]
-    fn two_windows_from_one_home_end_newest_first() {
-        // A, then B, entered from h: one move, B's desktop next to home.
-        let order = ["h", "a", "b"];
-        let pairs = [("h", "a"), ("h", "b")];
-        let moves = reorder_moves(&order, &pairs);
-        assert_eq!(moves, [("b", 1)]);
-        assert_eq!(moved(&order, &moves), ["h", "b", "a"]);
-        // A third, C: still one move.
-        let order = ["h", "b", "a", "c"];
-        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
-        assert_eq!(reorder_moves(&order, &pairs), [("c", 1)]);
-        // p was placed by an earlier pass; B and C entered since: newest first, then p.
-        let order = ["h", "p", "x", "b", "c"];
-        let moves = reorder_moves(&order, &[("h", "b"), ("h", "c")]);
-        assert_eq!(moved(&order, &moves), ["h", "c", "b", "p", "x"]);
-    }
-
-    #[test]
-    fn a_desktop_placed_by_an_earlier_pass_is_left_alone() {
-        // 1. A is maximized from h; its pass puts A's desktop right of h.
-        let order = ["h", "x", "a"];
-        let first = moved(&order, &reorder_moves(&order, &[("h", "a")]));
-        assert_eq!(first, ["h", "a", "x"]);
-        // 2. The user moves A's desktop away: to the end of the row, or left of h.
-        for (by_user, placed) in [
-            (["h", "x", "a"], ["h", "b", "x", "a"]),
-            (["a", "h", "x"], ["a", "h", "b", "x"]),
-        ] {
-            // 3. B maximized from h: its desktop goes at the end, and B's pass is handed B only.
-            let mut order = by_user.to_vec();
-            order.push("b");
-            let moves = reorder_moves(&order, &[("h", "b")]);
-            assert!(moves.iter().all(|&(d, _)| d != "a"), "{order:?}: {moves:?}");
-            assert_eq!(moved(&order, &moves), placed, "{order:?}: {moves:?}");
-            // Handed A again, the pass would take A's desktop back.
-            let again = reorder_moves(&order, &[("h", "a"), ("h", "b")]);
-            assert!(again.iter().any(|&(d, _)| d == "a"), "{order:?}: {again:?}");
-        }
-    }
-
-    #[test]
-    fn each_home_keeps_its_own_desktops() {
-        let order = ["h1", "h2", "a", "b"];
-        let pairs = [("h1", "a"), ("h2", "b")];
-        let moves = reorder_moves(&order, &pairs);
-        assert_eq!(moves, [("a", 1)]);
-        assert_eq!(moved(&order, &moves), ["h1", "a", "h2", "b"]);
-    }
-
-    #[test]
-    fn an_own_desktop_left_of_home_moves_right_of_it() {
-        let order = ["a", "h", "x"];
-        let moves = reorder_moves(&order, &[("h", "a")]);
-        assert_eq!(moves, [("a", 1)]);
-        assert_eq!(moved(&order, &moves), ["h", "a", "x"]);
-    }
-
-    #[test]
-    fn a_window_maximized_on_another_ones_desktop_follows_it() {
-        // B was maximized while on A's own desktop: B's home is A's desktop.
-        let order = ["h", "x", "a", "b"];
-        let pairs = [("h", "a"), ("a", "b")];
-        let moves = reorder_moves(&order, &pairs);
-        assert_eq!(moved(&order, &moves), ["h", "a", "b", "x"]);
-    }
-
-    #[test]
-    fn pairs_whose_desktops_are_gone_are_left_alone() {
-        assert!(reorder_moves(&["h", "x", "a"], &[("gone", "a")]).is_empty());
-        assert!(reorder_moves(&["h", "x"], &[("h", "gone")]).is_empty());
-        // The pair that is still whole is still put in place.
-        assert_eq!(
-            reorder_moves(&["h", "x", "a"], &[("h", "gone"), ("h", "a")]),
-            [("a", 1)]
-        );
-    }
-
-    /// Every order of h, x and own desktops a, b, c.
-    fn every_order() -> Vec<Vec<&'static str>> {
-        let mut orders = vec![vec![]];
-        for d in ["h", "x", "a", "b", "c"] {
-            orders = orders
-                .into_iter()
-                .flat_map(|o: Vec<&str>| {
-                    (0..=o.len()).map(move |i| {
-                        let mut o = o.clone();
-                        o.insert(i, d);
-                        o
-                    })
-                })
-                .collect();
-        }
-        assert_eq!(orders.len(), 120);
-        orders
-    }
-
-    #[test]
-    fn every_order_ends_in_place_and_stays_there() {
-        // Ends h, c, b, a; a second pass moves nothing.
-        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
-        for order in every_order() {
-            let moves = reorder_moves(&order, &pairs);
-            let after = moved(&order, &moves);
-            let h = after.iter().position(|&d| d == "h").unwrap();
-            assert_eq!(after[h + 1..h + 4], ["c", "b", "a"], "{order:?}: {moves:?}");
-            let x_left =
-                |o: &[&str]| o.iter().position(|&d| d == "x") < o.iter().position(|&d| d == "h");
-            assert_eq!(x_left(&after), x_left(&order), "{order:?}: {moves:?}");
-            assert!(moves.len() <= 3, "{order:?}: {moves:?}");
-            assert!(reorder_moves(&after, &pairs).is_empty(), "{order:?}");
-        }
-    }
-
-    #[test]
-    fn one_move_per_pass_ends_where_the_whole_plan_does() {
-        // Each pass reads the order again and makes only the first move of its plan.
-        let pairs = [("h", "a"), ("h", "b"), ("h", "c")];
-        for order in every_order() {
-            let plan = reorder_moves(&order, &pairs);
-            let mut now = order.clone();
-            let mut passes = 0;
-            while let Some(&first) = reorder_moves(&now, &pairs).first() {
-                let next = moved(&now, &[first]);
-                assert_ne!(next, now, "{first:?} changes nothing in {now:?}");
-                now = next;
-                passes += 1;
-                assert!(
-                    passes <= pairs.len(),
-                    "{order:?}: still moving after {now:?}"
-                );
-            }
-            assert_eq!(now, moved(&order, &plan), "{order:?}");
-            assert_eq!(passes, plan.len(), "{order:?}");
-        }
+        assert!(!shell_gone(0x8002_802Bu32 as i32));
+        assert!(!shell_gone(0));
     }
 
     #[test]
@@ -2742,14 +2791,14 @@ mod tests {
 
     #[test]
     fn invariants_hold_for_every_input() {
-        for bits in 0u16..(1 << 13) {
-            let b = |i: u16| bits & (1 << i) != 0;
+        for bits in 0u32..(1 << 15) {
+            let b = |i: u32| bits & (1 << i) != 0;
             let f = Facts {
                 enabled: b(0),
                 excluded: b(1),
                 tracked: b(2),
                 gone: b(3),
-                displaced: b(4),
+                covering: b(4),
                 was_maximized: b(5),
                 maximized: b(6),
                 minimized: b(7),
@@ -2762,6 +2811,8 @@ mod tests {
                     Trigger::FullScreen
                 },
                 just_filled: b(12),
+                moved_screen: b(13),
+                just_entered: b(14),
             };
             let maximize = !f.tracked
                 && f.enabled
@@ -2786,7 +2837,25 @@ mod tests {
                             || (f.foreground && f.trigger == Trigger::Fill)),
                     "{f:?}"
                 ),
-                Action::Leave | Action::Forget => assert!(f.tracked, "{f:?}"),
+                Action::Leave => assert!(
+                    f.tracked
+                        && (f.gone
+                            || (f.maximized
+                                && !f.was_maximized
+                                && !f.just_entered
+                                && !f.minimized
+                                && !f.fullscreen)),
+                    "{f:?}"
+                ),
+                Action::Forget => assert!(
+                    f.tracked
+                        && !f.gone
+                        && !f.maximized
+                        && !f.minimized
+                        && !f.fullscreen
+                        && (f.moved_screen || !f.covering),
+                    "{f:?}"
+                ),
                 Action::Nothing => {}
             }
         }

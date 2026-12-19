@@ -20,7 +20,6 @@ pub mod motion;
 pub mod settings;
 #[cfg(windows)]
 pub mod spaces;
-pub mod switches;
 #[cfg(windows)]
 pub mod tray;
 pub mod update;
