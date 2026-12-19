@@ -370,6 +370,13 @@ pub fn spends_gesture(was_maximized: bool, maximized: bool, minimized: bool, gon
     gone || minimized || maximized != was_maximized
 }
 
+/// Each check: the pointer moved unseen, so set the hook again; once till it sees an event (UIPI).
+pub fn hook_lost(armed: &mut bool, moved: bool, saw: bool) -> bool {
+    let lost = *armed && moved && !saw;
+    *armed = saw || (*armed && !lost);
+    lost
+}
+
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
 pub fn ticks_ago(now: u32, then: u32) -> Duration {
     Duration::from_millis(u64::from(now.wrapping_sub(then)))
@@ -831,6 +838,22 @@ mod tests {
         assert!(spends_gesture(false, false, false, true)); // closed or hidden: dropped
         assert!(!spends_gesture(false, false, false, false)); // moved, still normal
         assert!(!spends_gesture(true, true, false, false)); // still maximized
+    }
+
+    #[test]
+    fn a_lost_hook_is_set_again_once_till_it_sees_an_event() {
+        let mut armed = true;
+        // (moved, saw): healthy, then a still pointer.
+        assert!(!hook_lost(&mut armed, true, true));
+        assert!(!hook_lost(&mut armed, false, false));
+        // Moved unseen (over an elevated window, or by SetCursorPos): once.
+        assert!(hook_lost(&mut armed, true, false));
+        assert!(!hook_lost(&mut armed, true, false));
+        assert!(!hook_lost(&mut armed, false, false));
+        assert!(!hook_lost(&mut armed, true, false));
+        // An event seen arms it again.
+        assert!(!hook_lost(&mut armed, false, true));
+        assert!(hook_lost(&mut armed, true, false));
     }
 
     #[test]

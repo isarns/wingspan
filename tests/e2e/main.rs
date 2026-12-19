@@ -128,6 +128,10 @@ mod driver {
         ("fill_paused_is_stock", fill_paused_is_stock),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),
+        (
+            "unseen_moves_set_the_hook_again_once",
+            unseen_moves_set_the_hook_again_once,
+        ),
         ("restore_returns_home", restore_returns_home),
         ("restore_by_win_down", restore_by_win_down),
         (

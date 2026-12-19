@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::anim;
 use crate::decide::{
-    Back, Bounds, Click, Gesture, Plan, back_to, fill_plan, frame_to_window, gesture_on,
+    Back, Bounds, Click, Gesture, Plan, back_to, fill_plan, frame_to_window, gesture_on, hook_lost,
     is_double_click, note_gesture, standard_frame, window_for, within_a_pixel,
 };
 use crate::log;
@@ -172,6 +172,7 @@ fn run(sent: Sender<Result<u32, String>>) {
     // SAFETY: plain query.
     let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
     let mut was = cursor_at();
+    let mut armed = true;
     // The hook is called from inside GetMessageW.
     // SAFETY: `msg` outlives each call.
     let ended = loop {
@@ -186,7 +187,7 @@ fn run(sent: Sender<Result<u32, String>>) {
                 let now = cursor_at();
                 let moved = now.is_some() && was.is_some() && now != was;
                 was = now;
-                if moved && !saw {
+                if hook_lost(&mut armed, moved, saw) {
                     hook = set_again(hook, AGAIN[0]);
                 }
             }

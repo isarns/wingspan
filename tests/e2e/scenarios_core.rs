@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PBT_APMRESUMEAUTOMATIC, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    PBT_APMRESUMEAUTOMATIC, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SetCursorPos,
     WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
 };
 use windows::core::GUID;
@@ -685,6 +685,38 @@ pub fn hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
             log_lines()
         );
     }
+    finish(&s)
+}
+
+/// Over three of wingspan's checks: pointer moves its hook never sees.
+const UNSEEN_MOVES: Duration = Duration::from_secs(10);
+
+/// Moves the hook cannot see (`SetCursorPos`, or over an elevated window): set again once, not every check.
+pub fn unseen_moves_set_the_hook_again_once(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e unseen moves");
+    let r = w.rect();
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let jumping = Instant::now();
+    let mut jumps = 0;
+    while jumping.elapsed() < UNSEEN_MOVES {
+        // A new spot each time, repeating only after 10 s: every check finds the pointer moved.
+        let dx = jumps % 101 - 50;
+        // SAFETY: plain call; the pointer jumps with no input event, so no hook sees it.
+        unsafe { SetCursorPos(x + dx, y) }.map_err(|e| format!("set-up: move cursor: {e}"))?;
+        jumps += 1;
+        thread::sleep(Duration::from_millis(100));
+    }
+    let lost = lines_starting("fill: hook lost");
+    note(format!(
+        "{} `fill: hook lost` lines in {} s of {jumps} jumps",
+        lost.len(),
+        UNSEEN_MOVES.as_secs()
+    ));
+    ensure!(lost.len() <= 1, "want at most one: {lost:?}");
+    w.double_click_title();
+    filled(&s, &w, w.work_area()).map_err(|e| format!("after the jumps: {e}"))?;
     finish(&s)
 }
 
