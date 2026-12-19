@@ -18,7 +18,7 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{fill, keys, log, overview, taskview, tray, update, watch};
+    use wingspan::{fill, keys, log, overview, taskbar, taskview, tray, update, watch};
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -118,6 +118,9 @@ fn run() -> u32 {
     }
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
+        // A crash's leftover marks go before anything can hide a taskbar.
+        taskbar::start(window);
+        taskbar::recover();
         autostart::set_window(window);
         fill::start(window);
         keys::start(window);
@@ -138,6 +141,8 @@ fn run() -> u32 {
             1
         }
     };
+    // Every taskbar back as it was, before the windows go home.
+    taskbar::stop();
     // However the loop ended (after a quit or the session's end it was stopped already).
     taskview::stop();
     overview::stop();
@@ -341,6 +346,10 @@ mod window {
     }
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // The taskbar's reveal and re-mark timers; it sees `TaskbarCreated` and passes it on.
+        if wingspan::taskbar::handle(hwnd, msg, wparam) {
+            return LRESULT(0);
+        }
         // The tray's clicks, commands, new taskbar, retry timer; the first-run question's answer.
         if wingspan::tray::handle(hwnd, msg, wparam, lparam)
             || wingspan::autostart::handle(hwnd, msg, wparam)

@@ -15,6 +15,7 @@ use windows::Win32::System::Com::{
     CoInitializeEx, IServiceProvider,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
     UIA_ControlTypePropertyId,
@@ -27,7 +28,7 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetCursorPos,
     GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
     SET_WINDOW_POS_FLAGS, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
@@ -35,12 +36,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, VARIANT, w};
+use wingspan::dock::{DWELL, HIDE_AFTER, Marked, journal_line, parse_journal};
+use wingspan::layout::ScreenId;
 
 use crate::checks::*;
 use crate::driver::{empty_scratch, guarded, note, record_panics, shell_pid};
 use crate::input::*;
 use crate::scenarios_life::restart_shell;
-use crate::taskbar::{Screen, Taskbar, bottom_edge, primary, screens, shown, taskbar_on, topmost};
+use crate::taskbar::{
+    Screen, Taskbar, bottom_edge, left, primary, screens, shown, taskbar_on, topmost,
+};
 use crate::windows::*;
 
 /// How often a change is looked for, and how long at most.
@@ -52,7 +57,7 @@ const REMARK_FOR: Duration = Duration::from_secs(120);
 /// The renamed driver every helper window runs in.
 const HELPER_EXE: &str = "e2e-probe-fs.exe";
 
-/// `--probe-taskbar` with no step runs the gates; `mark|unmark <hwnd>` is a child step.
+/// `--probe-taskbar` with no step runs the gates; `glue` proves `wingspan::taskbar`; the rest are child steps.
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None => probe(None),
@@ -64,9 +69,11 @@ pub fn run(args: &[String]) -> i32 {
             }
         },
         Some(step @ ("mark" | "unmark")) => child_step(step == "mark", args.get(1)),
+        Some("glue") => glue(),
+        Some("hide-and-exit") => hide_and_exit(args.get(1), args.get(2)),
         Some(other) => {
             println!(
-                "e2e --probe-taskbar: unknown step {other:?}; steps: only <ids> | mark|unmark <hwnd>"
+                "e2e --probe-taskbar: unknown step {other:?}; steps: only <ids> | mark|unmark <hwnd> | glue | hide-and-exit <hwnd> <device>"
             );
             1
         }
@@ -1709,5 +1716,823 @@ impl Probe {
         println!(
             "VERDICT hide={hide} reveal={reveal} per_screen={per_screen} explorer_remark_s={remark} signal={signal}"
         );
+    }
+}
+
+/// `hide-and-exit` ends itself with this code, as a crash would end it.
+const HIDE_AND_EXIT_CODE: u32 = 7;
+/// The glue probe's steps, in the order they print (GL9 needs the module running, GL8 stops it).
+const GLUE_STEPS: [&str; 9] = [
+    "GL1", "GL2", "GL3", "GL4", "GL5", "GL6", "GL7", "GL9", "GL8",
+];
+
+/// Hands every message to `wingspan::taskbar::handle` first, as wingspan's own window does.
+extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if wingspan::taskbar::handle(hwnd, msg, wparam) {
+        return LRESULT(0);
+    }
+    // SAFETY: default handling.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Top-level and never shown, as wingspan's window is, so `TaskbarCreated` reaches it.
+fn make_host() -> Result<HWND, String> {
+    // SAFETY: a window of the calling thread; static class name; `host_proc` matches WNDPROC.
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(|e| format!("module: {e}"))?;
+        let class = w!("e2e-glue-host");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(host_proc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        });
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!("e2e glue host"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            instance,
+            None,
+        )
+        .map_err(|e| format!("host window: {e}"))
+    }
+}
+
+/// Pumps (the module's timers run) until `cond` holds: the ms since `since`, or `None` after `limit`.
+fn pumped_within(since: Instant, limit: Duration, mut cond: impl FnMut() -> bool) -> Option<u128> {
+    loop {
+        let late = since.elapsed() >= limit;
+        pump_waiting();
+        if cond() {
+            return Some(since.elapsed().as_millis());
+        }
+        if late {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Pumps for all of `period`: the first ms at which `cond` failed, if it did.
+fn pumped_breaks(period: Duration, mut cond: impl FnMut() -> bool) -> Option<u128> {
+    let since = Instant::now();
+    while since.elapsed() < period {
+        pump_waiting();
+        if !cond() {
+            return Some(since.elapsed().as_millis());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+fn pump_for(period: Duration) {
+    let _ = pumped_breaks(period, || true);
+}
+
+fn bar_lowered(device: &str) -> bool {
+    taskbar_on(device).is_some_and(|t| !shown(&t))
+}
+
+fn bar_shown(device: &str) -> bool {
+    taskbar_on(device).is_some_and(|t| shown(&t))
+}
+
+fn journal() -> Vec<Marked> {
+    std::fs::read_to_string(wingspan::taskbar::journal_path())
+        .map(|text| parse_journal(&text))
+        .unwrap_or_default()
+}
+
+fn raw(w: &TestWindow) -> isize {
+    w.hwnd().0 as isize
+}
+
+fn marked_of(w: &TestWindow) -> Marked {
+    Marked {
+        hwnd: raw(w),
+        pid: window_pid(w.hwnd()),
+    }
+}
+
+fn cursor() -> POINT {
+    let mut point = POINT::default();
+    // SAFETY: plain query into a POINT that outlives it.
+    let _ = unsafe { GetCursorPos(&mut point) };
+    point
+}
+
+/// Each edge within 1 px.
+fn same_frame(a: RECT, b: RECT) -> bool {
+    [
+        (a.left, b.left),
+        (a.top, b.top),
+        (a.right, b.right),
+        (a.bottom, b.bottom),
+    ]
+    .iter()
+    .all(|(x, y)| (x - y).abs() <= 1)
+}
+
+/// `hide-and-exit <hwnd> <device>`: hides through the module, waits for the line and the lowering, then dies.
+fn hide_and_exit(hwnd: Option<&String>, device: Option<&String>) -> i32 {
+    let (Some(raw), Some(device)) = (hwnd.map(String::as_str).and_then(parse_handle), device)
+    else {
+        println!("e2e --probe-taskbar: hide-and-exit needs a window handle and a device name");
+        return 1;
+    };
+    // The driver's log, in the driver's folder (its `TEMP` comes with this process).
+    wingspan::log::init_appending();
+    let host = match make_host() {
+        Ok(host) => host,
+        Err(e) => {
+            println!("child: {e}");
+            return 1;
+        }
+    };
+    wingspan::taskbar::start(host);
+    wingspan::taskbar::set_fullscreen(&ScreenId(device.clone()), Some(raw));
+    let written = || journal().iter().any(|m| m.hwnd == raw);
+    let done = pumped_within(Instant::now(), Duration::from_secs(30), || {
+        written() && bar_lowered(device)
+    });
+    if done.is_none() {
+        println!(
+            "child: after 30 s: journal line {}, {device} lowered {}",
+            written(),
+            bar_lowered(device)
+        );
+        return 1;
+    }
+    println!("child: {raw:#x} marked on {device} and journaled; ending itself");
+    // SAFETY: ends this process at once, as a crash would; nothing runs after it.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), HIDE_AND_EXIT_CODE) };
+    1
+}
+
+/// `e2e --probe-taskbar glue`: `wingspan::taskbar` in this process, on this one thread, against Explorer.
+fn glue() -> i32 {
+    if let Err(e) = empty_scratch() {
+        println!("e2e: {e}");
+        return 1;
+    }
+    let exe = renamed_driver(HELPER_EXE);
+    let folder = crate::driver::scratch().join("glue");
+    let (local, temp) = (folder.join("local"), folder.join("temp"));
+    for dir in [&local, &temp] {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            println!("e2e: create {}: {e}", dir.display());
+            return 1;
+        }
+    }
+    let old_temp = std::env::var_os("TEMP");
+    // SAFETY: no other thread runs yet; children inherit `LOCALAPPDATA` (the journal's home).
+    unsafe {
+        std::env::set_var("LOCALAPPDATA", &local);
+        std::env::set_var("TEMP", &temp);
+    }
+    wingspan::log::init();
+    // SAFETY: as above; the log file is open, and the driver's own folders stay where they were.
+    unsafe {
+        match &old_temp {
+            Some(old) => std::env::set_var("TEMP", old),
+            None => std::env::remove_var("TEMP"),
+        }
+    }
+    // After the log's own panic hook.
+    record_panics();
+    if let Err(e) = guarded(|| {
+        on_fresh_thread(|| {
+            reset();
+        });
+        Ok(())
+    }) {
+        println!("glue: reset: {e}");
+    }
+    let mut g = match Glue::set_up(exe, temp) {
+        Ok(g) => g,
+        Err(e) => {
+            for id in GLUE_STEPS {
+                println!("FAIL {id}: set-up: {e}");
+            }
+            return GLUE_STEPS.len() as i32;
+        }
+    };
+    let failures = g.run();
+    g.clean_up();
+    println!(
+        "glue: {} passed, {failures} failed",
+        GLUE_STEPS.len() as i32 - failures
+    );
+    failures
+}
+
+/// The glue probe's state.
+struct Glue {
+    /// Primary first, then the screen left of it.
+    screens: [Screen; 2],
+    ids: [ScreenId; 2],
+    names: [String; 2],
+    exe: PathBuf,
+    /// The driver's own marks (GL7's C), not the module's.
+    com: Com,
+    driver_marked: Vec<isize>,
+    /// The folder `wingspan.log` is in.
+    temp: PathBuf,
+    failures: i32,
+    /// Steps that printed their line.
+    judged: Vec<String>,
+}
+
+impl Glue {
+    fn set_up(exe: PathBuf, temp: PathBuf) -> Result<Glue, String> {
+        let main = primary().ok_or("no primary screen")?;
+        let side = left().ok_or("no screen holds (-512, 384)")?;
+        for s in [&main, &side] {
+            if !wait_until(TIMEOUT, || bar_shown(&s.device)) {
+                return Err(format!("{}'s taskbar is not shown", s.device));
+            }
+        }
+        let mut data = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `data` is sized and outlives the call; ABM_GETSTATE only reads.
+        let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32;
+        if state & ABS_AUTOHIDE != 0 {
+            return Err(format!("the taskbar auto-hides (state {state:#x})"));
+        }
+        let host = make_host()?;
+        wingspan::taskbar::start(host);
+        wingspan::taskbar::recover();
+        Ok(Glue {
+            ids: [ScreenId(main.device.clone()), ScreenId(side.device.clone())],
+            names: [short(&main.device), short(&side.device)],
+            screens: [main, side],
+            exe,
+            com: Com::start(),
+            driver_marked: Vec::new(),
+            temp,
+            failures: 0,
+            judged: Vec::new(),
+        })
+    }
+
+    fn lowered(&self, s: usize) -> bool {
+        bar_lowered(&self.screens[s].device)
+    }
+
+    fn shown(&self, s: usize) -> bool {
+        bar_shown(&self.screens[s].device)
+    }
+
+    fn hide(&self, s: usize, w: Option<&TestWindow>) {
+        wingspan::taskbar::set_fullscreen(&self.ids[s], w.map(raw));
+    }
+
+    /// Captioned, its visible frame on S's `rcMonitor` (as M8 places a full-screen window).
+    fn full(&self, s: usize, title: &str) -> TestWindow {
+        let frame = frame_arg(self.screens[s].monitor);
+        self.helper(&format!("{title} {}", self.names[s]), &["--frame", &frame])
+    }
+
+    fn helper(&self, title: &str, flags: &[&str]) -> TestWindow {
+        TestWindow::open_helper(
+            title,
+            &Helper {
+                exe: Some(&self.exe),
+                flags,
+                no_wait: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn log_messages(&self) -> Vec<String> {
+        std::fs::read_to_string(wingspan::log::path_in(&self.temp))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let line = line.trim_start();
+                line.split_once(' ').map_or(line, |(_, msg)| msg).to_owned()
+            })
+            .collect()
+    }
+
+    fn recovered_lines(&self) -> Vec<String> {
+        self.log_messages()
+            .into_iter()
+            .filter(|m| m.starts_with("taskbar: recovered"))
+            .collect()
+    }
+
+    fn logged(&self, start: &str) -> usize {
+        self.log_messages()
+            .iter()
+            .filter(|m| m.starts_with(start))
+            .count()
+    }
+
+    /// Prints `PASS <id>` and a note, or `FAIL <id>: <reason>`.
+    fn step(&mut self, id: &str, f: impl FnOnce(&mut Glue) -> Result<String, String>) {
+        self.judged.push(id.to_owned());
+        let mut detail = String::new();
+        let outcome = guarded(|| {
+            detail = f(self)?;
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => {
+                println!("PASS {id}");
+                note(format!("{id}: {detail}"));
+            }
+            Err(e) => {
+                println!("FAIL {id}: {e}");
+                self.failures += 1;
+            }
+        }
+    }
+
+    fn run(&mut self) -> i32 {
+        let opened = guarded(|| {
+            let a = self.full(0, "e2e glue A");
+            let b = self.full(1, "e2e glue B");
+            self.steps(&a, &b);
+            Ok(())
+        });
+        if let Err(e) = opened {
+            for id in GLUE_STEPS
+                .iter()
+                .filter(|id| !self.judged.iter().any(|j| j == *id))
+            {
+                println!("FAIL {id}: not reached: {e}");
+                self.failures += 1;
+            }
+        }
+        self.failures
+    }
+
+    fn steps(&mut self, a: &TestWindow, b: &TestWindow) {
+        self.step("GL1", |g| g.gl1(a));
+        self.step("GL2", |g| g.gl2(a, b));
+        self.step("GL3", |g| g.reveal(0, a));
+        self.step("GL4", |g| g.reveal(1, b));
+        self.step("GL5", |g| g.gl5());
+        self.step("GL6", |g| g.gl6(b));
+        self.step("GL7", |g| g.gl7());
+        self.step("GL9", |g| g.gl9(a));
+        self.step("GL8", |g| g.gl8(b));
+    }
+
+    fn gl1(&mut self, a: &TestWindow) -> Result<String, String> {
+        let at = Instant::now();
+        self.hide(0, Some(a));
+        let low = pumped_within(at, TIMEOUT, || self.lowered(0));
+        let other = self.shown(1);
+        let lines = journal();
+        let want = vec![marked_of(a)];
+        ensure!(
+            low.is_some(),
+            "{}'s taskbar not lowered within {TIMEOUT:?}",
+            self.names[0]
+        );
+        ensure!(other, "{}'s taskbar is not shown", self.names[1]);
+        ensure!(lines == want, "journal {lines:?}, want {want:?}");
+        Ok(format!(
+            "lowered={} other shown, journal {lines:?}",
+            ms(low)
+        ))
+    }
+
+    fn gl2(&mut self, a: &TestWindow, b: &TestWindow) -> Result<String, String> {
+        let at = Instant::now();
+        self.hide(1, Some(b));
+        let low = pumped_within(at, TIMEOUT, || self.lowered(1));
+        let both = self.lowered(0) && self.lowered(1);
+        let lines = journal();
+        let want = vec![marked_of(a), marked_of(b)];
+        ensure!(
+            low.is_some() && both,
+            "lowered: {} {}, {} {} (within {TIMEOUT:?})",
+            self.names[0],
+            self.lowered(0),
+            self.names[1],
+            self.lowered(1)
+        );
+        ensure!(lines == want, "journal {lines:?}, want {want:?}");
+        Ok(format!(
+            "lowered={} both lowered, journal {lines:?}",
+            ms(low)
+        ))
+    }
+
+    /// GL3/GL4: dwell on the bottom row shows S's taskbar; leaving lowers it; the window keeps its frame.
+    fn reveal(&mut self, s: usize, w: &TestWindow) -> Result<String, String> {
+        ensure!(self.lowered(s), "set-up: {} not lowered", self.names[s]);
+        let frame = w.frame();
+        let device = &self.screens[s].device;
+        let (shows, overs) = (
+            self.logged(&format!("taskbar: reveal screen={device}")),
+            self.logged(&format!("taskbar: reveal over screen={device}")),
+        );
+        let edge = bottom_edge(&self.screens[s]);
+        let at = Instant::now();
+        move_to(edge);
+        let early = pumped_within(at, Duration::from_millis(300), || self.shown(s));
+        let pointer = cursor();
+        let m = self.screens[s].monitor;
+        ensure!(
+            pointer.y == m.bottom - 1 && pointer.x >= m.left && pointer.x < m.right,
+            "the pointer is at ({}, {}), not on {}'s bottom row (aimed at ({}, {}))",
+            pointer.x,
+            pointer.y,
+            self.names[s],
+            edge.x,
+            edge.y
+        );
+        ensure!(
+            early.is_none(),
+            "shown {} after the pointer reached the bottom row, before the dwell",
+            ms(early)
+        );
+        let up = pumped_within(at, DWELL + Duration::from_millis(500), || self.shown(s));
+        ensure!(
+            up.is_some(),
+            "not shown {} ms after the pointer reached the bottom row",
+            (DWELL + Duration::from_millis(500)).as_millis()
+        );
+        let away = Instant::now();
+        move_to(middle(self.screens[s].monitor));
+        let limit = HIDE_AFTER + Duration::from_millis(500);
+        let down = pumped_within(away, limit, || self.lowered(s));
+        ensure!(
+            down.is_some(),
+            "not lowered {} ms after the pointer left",
+            limit.as_millis()
+        );
+        let after = w.frame();
+        ensure!(
+            same_frame(frame, after),
+            "the window's frame changed: {frame:?} then {after:?}"
+        );
+        let (shows, overs) = (
+            self.logged(&format!("taskbar: reveal screen={device}")) - shows,
+            self.logged(&format!("taskbar: reveal over screen={device}")) - overs,
+        );
+        ensure!(
+            shows == 1 && overs == 1,
+            "logged reveal {shows} and reveal over {overs} times, want once each"
+        );
+        Ok(format!(
+            "not shown by 300 ms; shown={} after the pointer reached the bottom row; lowered={} after it left; frame held {frame:?}",
+            ms(up),
+            ms(down)
+        ))
+    }
+
+    fn gl5(&mut self) -> Result<String, String> {
+        ensure!(self.lowered(0), "set-up: {} not lowered", self.names[0]);
+        move_to(bottom_edge(&self.screens[0]));
+        pump_for(Duration::from_millis(100));
+        move_to(middle(self.screens[0].monitor));
+        let broke = pumped_breaks(Duration::from_secs(1), || self.lowered(0));
+        ensure!(
+            broke.is_none(),
+            "a 100 ms touch of the bottom row: not lowered at {}",
+            ms(broke)
+        );
+        Ok("a 100 ms touch of the bottom row: lowered held for 1 s".to_owned())
+    }
+
+    fn gl6(&mut self, b: &TestWindow) -> Result<String, String> {
+        let at = Instant::now();
+        self.hide(0, None);
+        let back = pumped_within(at, TIMEOUT, || self.shown(0));
+        let want = vec![marked_of(b)];
+        // The worker rewrites the journal just after the unmark.
+        let rewritten = pumped_within(at, TIMEOUT, || journal() == want);
+        let lines = journal();
+        ensure!(
+            back.is_some(),
+            "{}'s taskbar not shown within {TIMEOUT:?}",
+            self.names[0]
+        );
+        ensure!(
+            self.lowered(1),
+            "{}'s taskbar is no longer lowered",
+            self.names[1]
+        );
+        ensure!(
+            rewritten.is_some(),
+            "journal {lines:?} {TIMEOUT:?} after, want {want:?}"
+        );
+        Ok(format!(
+            "shown={}, journal {lines:?} after {}",
+            ms(back),
+            ms(rewritten)
+        ))
+    }
+
+    /// A crash's leftover is undone, a stale line and a reused handle (wrong pid) are left alone.
+    fn gl7(&mut self) -> Result<String, String> {
+        let path = wingspan::taskbar::journal_path();
+        let at = Instant::now();
+        self.hide(1, None);
+        let back = pumped_within(at, TIMEOUT, || self.shown(1) && !path.exists());
+        ensure!(
+            back.is_some() && !path.exists(),
+            "set-up: {} shown {}, journal still there {}",
+            self.names[1],
+            self.shown(1),
+            path.exists()
+        );
+
+        let mut d = self.full(0, "e2e glue D");
+        let stale = marked_of(&d);
+        d.close();
+        let c = self.full(1, "e2e glue C");
+        self.driver_marked.push(raw(&c));
+        self.com.mark(c.hwnd(), true, false)?;
+        let at = Instant::now();
+        ensure!(
+            pumped_within(at, TIMEOUT, || self.lowered(1)).is_some(),
+            "set-up: the driver's mark of C did not lower {}",
+            self.names[1]
+        );
+        let reused = Marked {
+            pid: marked_of(&c).pid + 1,
+            ..marked_of(&c)
+        };
+        let text = format!("{}\n{}\n", journal_line(stale), journal_line(reused));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("journal folder: {e}"))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("write the stale lines: {e}"))?;
+
+        let e = self.full(0, "e2e glue E");
+        let (code, out) = self.hide_in_child(&e)?;
+        let lines = journal();
+        ensure!(
+            code == Some(HIDE_AND_EXIT_CODE as i32),
+            "the child ended with {code:?}, want {HIDE_AND_EXIT_CODE}: {out:?}"
+        );
+        ensure!(
+            lines == vec![stale, reused, marked_of(&e)],
+            "set-up: journal after the child {lines:?}"
+        );
+        ensure!(
+            self.lowered(0),
+            "set-up: {} not lowered after the child died",
+            self.names[0]
+        );
+
+        let recovered = self.recovered_lines().len();
+        let at = Instant::now();
+        wingspan::taskbar::recover();
+        let up = pumped_within(at, TIMEOUT, || self.shown(0));
+        ensure!(
+            up.is_some(),
+            "{} not shown within {TIMEOUT:?} after recover()",
+            self.names[0]
+        );
+        let broke = pumped_breaks(OBSERVE, || self.lowered(1));
+        ensure!(
+            broke.is_none(),
+            "{} not lowered at {} after recover(): the wrong-pid line touched C",
+            self.names[1],
+            ms(broke)
+        );
+        ensure!(!path.exists(), "the journal is still there after recover()");
+        let said = self
+            .recovered_lines()
+            .get(recovered..)
+            .unwrap_or_default()
+            .to_vec();
+        ensure!(
+            said == ["taskbar: recovered n=1"],
+            "recover() logged {said:?}, want one `taskbar: recovered n=1`"
+        );
+        let known = [
+            "taskbar: hide ",
+            "taskbar: back ",
+            "taskbar: reveal ",
+            "taskbar: recovered n=",
+        ];
+        let odd: Vec<String> = self
+            .log_messages()
+            .into_iter()
+            .filter(|m| !known.iter().any(|k| m.starts_with(k)))
+            .collect();
+        ensure!(odd.is_empty(), "the log has other lines: {odd:?}");
+
+        self.com.mark(c.hwnd(), false, false)?;
+        self.driver_marked.retain(|&m| m != raw(&c));
+        let at = Instant::now();
+        let free = pumped_within(at, TIMEOUT, || self.shown(1));
+        ensure!(
+            free.is_some(),
+            "{} not shown after the driver unmarked C",
+            self.names[1]
+        );
+        Ok(format!(
+            "child: exit {code:?} {out:?}; after recover(): {} shown={}, {} lowered held {} ms (wrong pid left alone), journal gone, `recovered n=1`, no other log lines; C unmarked: shown={}",
+            self.names[0],
+            ms(up),
+            self.names[1],
+            OBSERVE.as_millis(),
+            ms(free)
+        ))
+    }
+
+    /// Runs `hide-and-exit` for `w` on the primary: its exit code and output.
+    fn hide_in_child(&mut self, w: &TestWindow) -> Result<(Option<i32>, String), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+        let mut child = Command::new(&exe)
+            .args([
+                "--probe-taskbar",
+                "hide-and-exit",
+                &format!("{:#x}", raw(w)),
+                &self.screens[0].device,
+            ])
+            .env("TEMP", &self.temp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("start the child: {e}"))?;
+        let started = Instant::now();
+        let code = loop {
+            if let Some(status) = child.try_wait().map_err(|e| format!("child: {e}"))? {
+                break status.code();
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            pump_for(Duration::from_millis(20));
+        };
+        let mut out = String::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            let _ = pipe.read_to_string(&mut out);
+        }
+        Ok((code, out.trim().to_owned()))
+    }
+
+    /// An Explorer restart: the module marks again on `TaskbarCreated` and its retry ticks.
+    fn gl9(&mut self, a: &TestWindow) -> Result<String, String> {
+        let at = Instant::now();
+        self.hide(0, Some(a));
+        ensure!(
+            pumped_within(at, TIMEOUT, || self.lowered(0)).is_some(),
+            "set-up: {} not lowered",
+            self.names[0]
+        );
+        let line = "taskbar: marked again after Explorer restarted";
+        let before = self.logged(line);
+        let old = shell_pid();
+        let restarting = thread::spawn(|| restart_shell().map(|back| back.to_string()));
+        let device = self.screens[0].device.clone();
+        let appeared = pumped_within(Instant::now(), Duration::from_secs(120), || {
+            shell_pid().is_some_and(|pid| Some(pid) != old) && taskbar_on(&device).is_some()
+        });
+        // Lowered for good after the module marked again (a starting shell can leave its taskbar under A).
+        let back = Instant::now();
+        let (mut created, mut low) = (None, None);
+        while appeared.is_some() && low.is_none() && back.elapsed() < Duration::from_secs(60) {
+            let Some(t) = pumped_within(back, Duration::from_secs(60), || {
+                if created.is_none() && self.logged(line) > before {
+                    created = Some(back.elapsed().as_millis());
+                }
+                created.is_some() && self.lowered(0)
+            }) else {
+                break;
+            };
+            if pumped_breaks(OBSERVE, || self.lowered(0)).is_none() {
+                low = Some(t);
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(180);
+        while !restarting.is_finished() && Instant::now() < until {
+            pump_for(Duration::from_millis(50));
+        }
+        let settled = if restarting.is_finished() {
+            restarting
+                .join()
+                .map_err(|_| "the restart thread panicked".to_owned())
+                .and_then(|r| r)
+                .unwrap_or_else(|e| e)
+        } else {
+            "the restart did not settle within 180 s".to_owned()
+        };
+        let after_settling = pumped_breaks(OBSERVE, || self.lowered(0));
+        let again = self.logged(line) - before;
+        ensure!(
+            appeared.is_some(),
+            "no new taskbar on {} within 120 s ({settled})",
+            self.names[0]
+        );
+        ensure!(
+            low.is_some(),
+            "{} not lowered (for {} ms) after `{line}` within 60 s of the new taskbar; the line came {} after it ({settled})",
+            self.names[0],
+            OBSERVE.as_millis(),
+            ms(created)
+        );
+        ensure!(
+            after_settling.is_none(),
+            "{} not lowered at {} after Explorer settled ({settled})",
+            self.names[0],
+            ms(after_settling)
+        );
+        ensure!(again == 1, "`{line}` logged {again} times, want once");
+        Ok(format!(
+            "{settled}; new taskbar after {}; `marked again` {} and lowered again {} after it appeared (held {} ms, and again once settled); logged once",
+            ms(appeared),
+            ms(created),
+            ms(low),
+            OBSERVE.as_millis()
+        ))
+    }
+
+    fn gl8(&mut self, b: &TestWindow) -> Result<String, String> {
+        let at = Instant::now();
+        self.hide(1, Some(b));
+        ensure!(
+            pumped_within(at, Duration::from_secs(30), || self.lowered(1)).is_some(),
+            "set-up: {} not lowered within 30 s",
+            self.names[1]
+        );
+        let path = wingspan::taskbar::journal_path();
+        let at = Instant::now();
+        wingspan::taskbar::stop();
+        let took = at.elapsed().as_millis();
+        let back = pumped_within(at, TIMEOUT, || {
+            self.shown(0) && self.shown(1) && !path.exists()
+        });
+        ensure!(
+            back.is_some(),
+            "after stop(): {} shown {}, {} shown {}, journal there {}",
+            self.names[0],
+            self.shown(0),
+            self.names[1],
+            self.shown(1),
+            path.exists()
+        );
+        Ok(format!(
+            "stop() took {took} ms; both shown and the journal gone {} after it began",
+            ms(back)
+        ))
+    }
+
+    /// Stops the module, takes back the driver's marks, closes every helper, both taskbars topmost.
+    fn clean_up(&mut self) {
+        wingspan::taskbar::stop();
+        for raw in std::mem::take(&mut self.driver_marked) {
+            let _ = self.com.mark(HWND(raw as *mut c_void), false, false);
+        }
+        if let Err(e) = guarded(|| {
+            on_fresh_thread(|| {
+                reset();
+            });
+            Ok(())
+        }) {
+            note(format!("glue: clean-up: {e}"));
+        }
+        let devices = [
+            self.screens[0].device.clone(),
+            self.screens[1].device.clone(),
+        ];
+        if !wait_until(Duration::from_secs(90), || {
+            devices.iter().all(|d| taskbar_on(d).is_some())
+        }) {
+            note("glue: clean-up: a taskbar is missing");
+        }
+        let normal = || {
+            devices
+                .iter()
+                .all(|d| taskbar_on(d).is_some_and(|t| shown(&t) && topmost(&t)))
+        };
+        if !wait_until(Duration::from_secs(5), normal) {
+            for d in &devices {
+                if let Some(t) = taskbar_on(d).filter(|t| !topmost(t)) {
+                    note(format!(
+                        "glue: clean-up: raised {d}'s taskbar back to topmost ({})",
+                        raise(t.hwnd)
+                    ));
+                }
+            }
+            if !wait_until(Duration::from_secs(3), normal) {
+                note("glue: clean-up: taskbars not back to normal");
+            }
+        }
+        move_to(middle(self.screens[0].monitor));
     }
 }

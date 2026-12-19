@@ -98,6 +98,15 @@ pub fn parse_journal(text: &str) -> Vec<Marked> {
     text.lines().filter_map(parse_line).collect()
 }
 
+/// The journal after an unmark: every other well-formed line, one per line.
+pub fn journal_without(text: &str, hwnd: isize) -> String {
+    parse_journal(text)
+        .into_iter()
+        .filter(|m| m.hwnd != hwnd)
+        .map(|m| journal_line(m) + "\n")
+        .collect()
+}
+
 fn parse_line(line: &str) -> Option<Marked> {
     let mut parts = line.split(' ');
     let (mark, hwnd, pid) = (parts.next()?, parts.next()?, parts.next()?);
@@ -220,6 +229,17 @@ mod tests {
         );
         assert_eq!(parse_journal(&text), vec![a, b]);
         assert_eq!(parse_journal(""), vec![]);
+    }
+
+    #[test]
+    fn journal_without_drops_that_handle_only() {
+        let text = "mark 0x10 7\nmark 0x20 8\nbad\nmark 0x10 9\r\n";
+        assert_eq!(journal_without(text, 0x10), "mark 0x20 8\n");
+        assert_eq!(
+            journal_without(text, 0x30),
+            "mark 0x10 7\nmark 0x20 8\nmark 0x10 9\n"
+        );
+        assert_eq!(journal_without("mark 0x10 7\n", 0x10), "");
     }
 
     #[test]
