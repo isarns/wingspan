@@ -28,9 +28,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
     GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
-    GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP,
-    IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
+    GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_BOTTOM,
+    HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos,
@@ -307,6 +307,54 @@ impl TestWindow {
                     }
                 }
             }
+            pump_messages();
+        });
+        let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
+            Ok(Ok(raw)) => HWND(raw as *mut _),
+            Ok(Err(e)) => panic!("open {title:?}: {e}"),
+            Err(e) => panic!("open {title:?}: {e}"),
+        };
+        TestWindow {
+            hwnd,
+            title: title.to_owned(),
+            app: test_app_name(),
+            appeared: Instant::now(),
+            owner: Some(Owner::Thread(pump)),
+        }
+    }
+
+    /// Shown unactivated, maximized `after` later (spun), then sunk and its thread busy for `busy`.
+    pub fn open_busy_after_maximize(title: &str, after: Duration, busy: Duration) -> TestWindow {
+        let (sent, received) = mpsc::channel();
+        let owned = title.to_owned();
+        let pump = thread::spawn(move || {
+            let created = create_window(&owned, SW_HIDE);
+            let hwnd = created.as_ref().ok().copied();
+            let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
+            let Some(hwnd) = hwnd else {
+                return;
+            };
+            // Created hidden, so wingspan's first sight is the show, not the slower creation.
+            thread::sleep(HIDDEN_FOR);
+            // SAFETY: calls on this thread's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                spin_for(after);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            // Messages sent to it now wait.
+            thread::sleep(busy);
+            // SAFETY: a property of this thread's own window; a flag (non-null), no handle.
+            let _ = unsafe { SetPropW(hwnd, AWAKE_PROP, HANDLE(std::ptr::dangling_mut())) };
             pump_messages();
         });
         let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
@@ -663,6 +711,12 @@ impl TestWindow {
         rect
     }
 
+    /// A window of [`TestWindow::open_busy_after_maximize`] is busy no longer.
+    pub fn awake(&self) -> bool {
+        // SAFETY: plain query.
+        !unsafe { GetPropW(self.hwnd, AWAKE_PROP) }.0.is_null()
+    }
+
     /// A `--remaximize-ms` helper says it maximized its window again.
     pub fn remaximized(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -851,6 +905,10 @@ static REMAXIMIZE_MS: AtomicU64 = AtomicU64::new(0);
 static REMAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// Where a `--remaximize-ms` helper says it maximized again (non-zero: it did).
 const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
+/// Where a window of [`TestWindow::open_busy_after_maximize`] says it is busy no longer.
+const AWAKE_PROP: PCWSTR = w!("e2e-awake");
+/// Long enough for wingspan to pass over a hidden window's creation.
+const HIDDEN_FOR: Duration = Duration::from_millis(300);
 
 /// `--maximize-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
@@ -1163,6 +1221,7 @@ extern "system" fn test_window_proc(
         unsafe {
             let _ = RemovePropW(hwnd, MAXIMIZED_AFTER_PROP);
             let _ = RemovePropW(hwnd, REMAXIMIZED_PROP);
+            let _ = RemovePropW(hwnd, AWAKE_PROP);
             PostQuitMessage(0);
         }
         return LRESULT(0);

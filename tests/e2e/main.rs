@@ -117,6 +117,7 @@ mod driver {
         ),
         ("filled_then_button_enters", filled_then_button_enters),
         ("fill_fight_is_left_alone", fill_fight_is_left_alone),
+        ("fill_busy_app_does_not_block", fill_busy_app_does_not_block),
         ("fill_paused_is_stock", fill_paused_is_stock),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("restore_returns_home", restore_returns_home),

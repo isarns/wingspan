@@ -453,6 +453,61 @@ pub fn fill_fight_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// How long B's thread is busy right after it maximizes (under Windows' 5 s "not responding").
+const BUSY: Duration = Duration::from_millis(4000);
+
+/// wingspan has seen B open by then; B, maximizing right after, is within its grace.
+const B_SEEN: Duration = Duration::from_millis(100);
+
+/// On a slow guest B's maximize can still come past the grace, or before wingspan saw it open.
+const BUSY_TRIES: u32 = 8;
+
+/// wingspan never waits on the window it fills: a busy app's Fill holds up no other window.
+pub fn fill_busy_app_does_not_block(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = TestWindow::open("e2e not held up");
+    let b = set_up_tries_n(&s, BUSY_TRIES, || {
+        let b = TestWindow::open_busy_after_maximize("e2e busy after maximize", B_SEEN, BUSY);
+        // Logged as wingspan takes B's maximize up, before the Fill: the fill-on-open path.
+        let id = log_id(&b);
+        let said = |verb| !logged(verb, &id).is_empty();
+        if wait_until(TIMEOUT, || said("opened") || said("enter")) && said("opened") {
+            return Ok(Ok(b));
+        }
+        drop(b);
+        Ok(Err(
+            "wingspan did not see B maximize while opening".to_owned()
+        ))
+    })?;
+    let clicked = Instant::now();
+    a.click_maximize_button();
+    let a_id = log_id(&a);
+    // Waiting on B, wingspan could take A up only once B is awake again.
+    let mut b_awake = false;
+    ensure!(
+        wait_until(BUSY + TIMEOUT, || {
+            let entered = !logged("enter", &a_id).is_empty();
+            b_awake |= !entered && b.awake();
+            entered
+        }),
+        "A was not entered"
+    );
+    let took = clicked.elapsed();
+    ensure!(
+        !b_awake,
+        "A's enter came {} ms after its click, once B was busy no longer: wingspan waited on B",
+        took.as_millis()
+    );
+    note(format!("A's enter {} ms after its click", took.as_millis()));
+    // Busy no longer before A's leave: Explorer's switch may wait on a busy window too.
+    wait_until(TIMEOUT, || !b.is_maximized());
+    restore_by_api(&a);
+    back_home(&a, s.home, &s.desktops, None).map_err(|e| format!("A, restored: {e}"))?;
+    filled(&s, &b, b.work_area()).map_err(|e| format!("B: {e}"))?;
+    finish(&s)
+}
+
 /// Paused, a double-click on the title bar maximizes as Windows does, nothing more.
 pub fn fill_paused_is_stock(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some("enabled = false\n"));
