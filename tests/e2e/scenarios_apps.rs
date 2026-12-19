@@ -163,8 +163,7 @@ fn answers(hwnd: HWND, wait_ms: u32) -> bool {
 /// wingspan's hit-test time: a busy app's double-click is full screen by design.
 const QUICK_MS: u32 = 50;
 
-/// Leftwards from the buttons, row by row: the first title-row spot whose window under the pointer
-/// (the one that gets the click) answers HTCAPTION within [`QUICK_MS`].
+/// The first title-row spot whose window under the pointer answers HTCAPTION within [`QUICK_MS`].
 fn caption_spot(w: &TestWindow) -> Option<POINT> {
     let frame = w.frame();
     [14, 6, 24, 34].into_iter().find_map(|dy| {
