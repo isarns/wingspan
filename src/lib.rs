@@ -23,6 +23,8 @@ pub mod layout;
 pub mod log;
 pub mod look;
 pub mod motion;
+#[cfg(windows)]
+pub mod overview;
 pub mod settings;
 #[cfg(windows)]
 pub mod spaces;

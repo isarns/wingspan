@@ -295,6 +295,7 @@ pub struct Leftovers {
     /// Desktops carrying the wingspan marker.
     pub marked: usize,
     pub start_menu: bool,
+    pub task_view: bool,
     /// The user's `Run` registry value `wingspan` (real per-user state).
     pub run_value: Option<String>,
     /// What clearing an appbar a killed driver left up took (see [`clear_leftover_appbar`]).
@@ -305,7 +306,7 @@ pub struct Leftovers {
     pub cloaked: usize,
 }
 
-/// No appbar, Start menu, wingspan, `Run` value, journal or test windows; one desktop, on screen.
+/// No appbar, Start menu, Task View, wingspan, `Run` value, journal or test windows; one desktop, on screen.
 pub fn reset() -> Leftovers {
     // First: a later scenario must not see the work area it left.
     let appbar = clear_leftover_appbar();
@@ -321,6 +322,13 @@ pub fn reset() -> Leftovers {
         chord(&[VK_ESCAPE]);
         if !wait_until(TIMEOUT, || !start_menu_open()) {
             panic!("reset: the Start menu does not close");
+        }
+    }
+    let task_view = task_view_open();
+    if task_view {
+        chord(&[VK_ESCAPE]);
+        if !wait_until(TIMEOUT, || !task_view_open()) {
+            panic!("reset: Task View does not close");
         }
     }
     // A hand-over's copy no scenario followed may still wait with no window (if it is a wingspan).
@@ -394,6 +402,7 @@ pub fn reset() -> Leftovers {
         wingspan: running.is_some() || stray,
         marked,
         start_menu,
+        task_view,
         run_value,
         appbar,
         taskbar,

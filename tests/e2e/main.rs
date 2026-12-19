@@ -50,6 +50,8 @@ mod scenarios_gates;
 #[cfg(windows)]
 mod scenarios_life;
 #[cfg(windows)]
+mod scenarios_overview;
+#[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
 mod scenarios_scaling;
@@ -93,6 +95,7 @@ mod driver {
     use crate::scenarios_drag::*;
     use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
+    use crate::scenarios_overview::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
@@ -100,7 +103,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -274,6 +277,13 @@ mod driver {
         ),
         ("log_tells_the_story", log_tells_the_story),
         ("driver_sees_start_menu", driver_sees_start_menu),
+        ("win_tab_is_taken", win_tab_is_taken),
+        ("win_ctrl_up_down_are_taken", win_ctrl_up_down_are_taken),
+        ("win_tab_repeat_toggles_once", win_tab_repeat_toggles_once),
+        ("win_tab_paused_is_stock", win_tab_paused_is_stock),
+        ("alt_tab_untouched", alt_tab_untouched),
+        ("keys_hook_failure_falls_back", keys_hook_failure_falls_back),
+        ("keys_hook_lost_is_set_again", keys_hook_lost_is_set_again),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
@@ -769,19 +779,21 @@ mod driver {
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
     ];
 
-    /// Whether `--only` picks scenario `name`; a gate only when `--only` names it (`gate_…`).
-    fn picked(name: &str, only: Option<&str>) -> bool {
-        match only {
-            None => !is_gate(name),
-            Some(only) => name.contains(only) && (!is_gate(name) || only.contains("gate_")),
+    /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
+    fn picked(name: &str, only: &[String]) -> bool {
+        if only.is_empty() {
+            return !is_gate(name);
         }
+        only.iter()
+            .any(|o| name.contains(o.as_str()) && (!is_gate(name) || o.contains("gate_")))
     }
 
     /// The command line, parsed.
     #[derive(Default)]
     struct Options {
         app: Option<PathBuf>,
-        only: Option<String>,
+        /// `--only`, as often as wanted: scenarios whose name contains any of them.
+        only: Vec<String>,
         task_view: Option<Duration>,
         window: Option<String>,
         helper: HelperFlags,
@@ -833,7 +845,9 @@ mod driver {
                         "the path to wingspan.exe",
                     )?));
                 }
-                "--only" => options.only = Some(value(&mut args, "--only", "a substring")?),
+                "--only" => options
+                    .only
+                    .push(value(&mut args, "--only", "a substring")?),
                 "--fixtures" => {
                     options.fixtures = Some(PathBuf::from(value(
                         &mut args,
@@ -1149,18 +1163,18 @@ mod driver {
             };
         }
         // The gates test Windows, not wingspan: run by name, they need no wingspan.exe.
-        let gates_only = options.only.as_deref().is_some_and(|only| {
+        let gates_only = !options.only.is_empty() && {
             let mut chosen = SCENARIOS
                 .iter()
-                .filter(|(name, _)| picked(name, Some(only)))
+                .filter(|(name, _)| picked(name, &options.only))
                 .peekable();
             chosen.peek().is_some() && chosen.all(|(name, _)| is_gate(name))
-        });
+        };
         let app = match options.app {
             Some(app) => app,
             None if gates_only => PathBuf::new(),
             None => {
-                if options.only.is_some()
+                if !options.only.is_empty()
                     || options.task_view.is_some()
                     || options.repeat.is_some()
                     || options.poll.is_some()
@@ -1241,11 +1255,13 @@ mod driver {
         let only = options.only;
         let chosen: Vec<_> = SCENARIOS
             .iter()
-            .filter(|(name, _)| picked(name, only.as_deref()))
+            .filter(|(name, _)| picked(name, &only))
             .collect();
         let gates_skipped = SCENARIOS
             .iter()
-            .filter(|(name, _)| is_gate(name) && only.as_deref().is_none_or(|o| name.contains(o)))
+            .filter(|(name, _)| {
+                is_gate(name) && (only.is_empty() || only.iter().any(|o| name.contains(o.as_str())))
+            })
             .count()
             - chosen.iter().filter(|(name, _)| is_gate(name)).count();
         if gates_skipped > 0 {
@@ -1254,7 +1270,7 @@ mod driver {
             );
         }
         if chosen.is_empty() {
-            println!("e2e: no scenario name contains {only:?}");
+            println!("e2e: no scenario name contains any of {only:?}");
             return 1;
         }
         let (mut passed, mut failed) = (0usize, 0usize);
@@ -1406,6 +1422,8 @@ mod driver {
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
         set_no_keeper(false);
+        set_no_keys_hook(false);
+        set_keys_hook_lost(false);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1462,6 +1480,9 @@ mod driver {
         }
         if left.start_menu {
             problems.push("had to close the Start menu".to_owned());
+        }
+        if left.task_view {
+            problems.push("had to close Task View".to_owned());
         }
         if let Some(value) = left.run_value {
             problems.push(format!("had to remove the `wingspan` Run value {value:?}"));
@@ -1831,6 +1852,22 @@ mod driver {
         NO_KEEPER.store(on, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_NO_KEYS_HOOK=1` to the wingspans the scenario starts ([`set_no_keys_hook`]).
+    static NO_KEYS_HOOK: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan starts as if its keyboard hook could not be set.
+    pub fn set_no_keys_hook(on: bool) {
+        NO_KEYS_HOOK.store(on, Ordering::Relaxed);
+    }
+
+    /// Gives `WINGSPAN_TEST_KEYS_HOOK_LOST=1` to the wingspans the scenario starts.
+    static KEYS_HOOK_LOST: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: Windows removes wingspan's keyboard hook right after it is set.
+    pub fn set_keys_hook_lost(on: bool) {
+        KEYS_HOOK_LOST.store(on, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1882,6 +1919,16 @@ mod driver {
             command.env("WINGSPAN_TEST_NO_KEEPER", "1");
         } else {
             command.env_remove("WINGSPAN_TEST_NO_KEEPER");
+        }
+        if NO_KEYS_HOOK.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_KEYS_HOOK", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_KEYS_HOOK");
+        }
+        if KEYS_HOOK_LOST.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_KEYS_HOOK_LOST", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_KEYS_HOOK_LOST");
         }
         command
             .stdin(Stdio::null())

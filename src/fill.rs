@@ -13,9 +13,6 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
     THREAD_PRIORITY_HIGHEST,
@@ -172,8 +169,6 @@ pub fn start(window: HWND) {
         Ok(handle) => match told.recv() {
             Ok(Ok(id)) => {
                 *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, handle));
-                // SAFETY: plain call; without the news the check still finds a lost hook.
-                let _ = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) };
                 return;
             }
             Ok(Err(e)) => e,
@@ -286,12 +281,6 @@ pub fn on_session(message: u32, wparam: usize) {
         // SAFETY: posting to the hook thread, which has a message queue.
         let _ = unsafe { PostThreadMessageW(*id, WM_SET_AGAIN, WPARAM(why), LPARAM(0)) };
     }
-}
-
-/// Before wingspan's window goes: no more session news for it.
-pub fn closing(window: HWND) {
-    // SAFETY: plain call; it fails harmlessly if the window never asked.
-    let _ = unsafe { WTSUnRegisterSessionNotification(window) };
 }
 
 /// The hook may drag `hwnd` away now (M7.1-R1): filled where it is, with `back` to give its size.

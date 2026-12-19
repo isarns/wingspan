@@ -268,6 +268,9 @@ fn main() {
 mod window {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
         PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
@@ -309,6 +312,8 @@ mod window {
             )
             .map_err(|e| format!("create window: {e}"))?
         };
+        // SAFETY: plain call; without the news the hooks' own checks still find a lost hook.
+        let _ = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) };
 
         ready(window);
 
@@ -378,7 +383,8 @@ mod window {
             }
             WM_DESTROY => {
                 wingspan::tray::remove();
-                wingspan::fill::closing(hwnd);
+                // SAFETY: plain call; no more session news for a window that goes.
+                let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
                 // SAFETY: plain call on the window's thread.
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
@@ -432,13 +438,16 @@ mod window {
                 use wingspan::triggers::Chord;
                 wingspan::keys::read_one();
                 match Chord::from_wparam(wparam.0) {
+                    Some(chord @ (Chord::Mission | Chord::AppWindows)) => {
+                        wingspan::overview::toggle(chord, "keys");
+                    }
                     Some(
                         chord @ (Chord::SpaceLeft
                         | Chord::SpaceRight
                         | Chord::LeaveFullScreen
                         | Chord::KeepFullScreen),
                     ) => wingspan::watch::on_chord(chord),
-                    Some(Chord::Mission | Chord::AppWindows) | None => {}
+                    None => {}
                 }
                 LRESULT(0)
             }

@@ -56,19 +56,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO,
-    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetCursorPos,
+    SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -211,6 +212,28 @@ pub fn exe_path(pid: u32) -> String {
 pub fn start_menu_open() -> bool {
     let window = foreground();
     is_start_menu(window) && !is_cloaked(window)
+}
+
+/// Task View in front: Explorer's XAML host titled `Task View` (the VM is English), not cloaked.
+pub fn task_view_open() -> bool {
+    let window = foreground();
+    is_task_view(window) && !is_cloaked(window)
+}
+
+/// Whether `window` is Task View's, open or not.
+pub fn is_task_view(window: HWND) -> bool {
+    !window.is_invalid()
+        && class_name(window) == "XamlExplorerHostIslandWindow"
+        && title(window) == "Task View"
+        && exe_name(window_pid(window)).eq_ignore_ascii_case("explorer.exe")
+}
+
+/// Sends the window no message (`InternalGetWindowText`): a busy Explorer never holds the driver.
+fn title(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer's length is passed along with it.
+    let len = unsafe { InternalGetWindowText(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
 }
 
 /// As Windows does with the closed Start menu's window and with windows on another desktop.
