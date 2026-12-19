@@ -211,7 +211,7 @@ pub fn standard_frame(window: Bounds, border: i32) -> Bounds {
     }
 }
 
-/// A maximize this soon after first sight is the app restoring state ("By hand only"): filled.
+/// A maximize this soon after first sight is the app restoring state ("Opens filled"): filled.
 pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 
 /// Measured between event times ([`ticks_ago`]), not handling times: events wait while animating.
