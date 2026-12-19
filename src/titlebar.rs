@@ -20,16 +20,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUI_INMOVESIZE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetGUIThreadInfo, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION,
-    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos,
-    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
+    SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER, SetTimer, SetWindowPlacement,
+    SetWindowPos, USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
 use crate::anim;
 use crate::decide::{
     Bounds, Caption, Concealment, PLACE_SETTLE, Placing, Verdict, alone_vertically, caption_of,
-    covers_most, fullscreen_window, journal_text, placed, within_a_pixel,
+    covers_most, fullscreen_window, journal_text, lowered, placed, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -82,7 +82,9 @@ struct State {
     held: Vec<Held>,
     /// Windows that fought back, left alone for the rest of that full screen (R7).
     fought: Vec<isize>,
-    /// Set while any window is held.
+    /// Let go by the user's move or drag; Windows may give `set` back later (Ruling L).
+    watched: Vec<Concealment>,
+    /// Set while any window is held or watched.
     hooks: Vec<HWINEVENTHOOK>,
 }
 
@@ -115,6 +117,9 @@ pub fn conceal(hwnd: HWND, back: Bounds) -> Result<Caption, String> {
     let key = hwnd.0 as isize;
     if let Some(held) = find(key) {
         return Ok(held.caption);
+    }
+    if unwatch(key) {
+        after_change();
     }
     if !fill::hook_running() {
         return skip(key, "no-hook");
@@ -194,11 +199,14 @@ pub fn conceal(hwnd: HWND, back: Bounds) -> Result<Caption, String> {
 pub fn release(hwnd: HWND) {
     let key = hwnd.0 as isize;
     STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
-    let Some(held) = take(key) else {
-        return;
-    };
-    uncover(&held, "release");
-    after_change();
+    let watched = unwatch(key);
+    let held = take(key);
+    if let Some(held) = held {
+        uncover(key, held.plain, "release");
+    }
+    if watched || held.is_some() {
+        after_change();
+    }
 }
 
 /// The window's rect is wingspan's to set while its caption is held.
@@ -302,6 +310,19 @@ fn take(key: isize) -> Option<Held> {
         let at = s.held.iter().position(|h| h.hwnd == key)?;
         Some(s.held.remove(at))
     })
+}
+
+/// No longer watched; whether it was.
+fn unwatch(key: isize) -> bool {
+    STATE.with_borrow_mut(|s| {
+        let before = s.watched.len();
+        s.watched.retain(|w| w.hwnd != key);
+        s.watched.len() != before
+    })
+}
+
+fn watching(key: isize) -> Option<Concealment> {
+    STATE.with_borrow(|s| s.watched.iter().find(|w| w.hwnd == key).copied())
 }
 
 fn update(key: isize, change: impl FnOnce(&mut Held)) {
@@ -472,7 +493,7 @@ fn unhook(hooks: Vec<HWINEVENTHOOK>) {
     }
 }
 
-/// On the main thread, from its message loop; acts only on held windows.
+/// On the main thread, from its message loop; acts only on held and watched windows.
 unsafe extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -488,14 +509,27 @@ unsafe extern "system" fn on_event(
     let key = hwnd.0 as isize;
     if event == EVENT_OBJECT_DESTROY {
         STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
+        if unwatch(key) {
+            after_change();
+        }
     }
-    if find(key).is_none() {
+    if event == EVENT_OBJECT_LOCATIONCHANGE
+        && let Some(watched) = watching(key)
+    {
+        return look(hwnd, &watched);
+    }
+    let Some(held) = find(key) else {
         return;
-    }
+    };
     match event {
-        EVENT_OBJECT_DESTROY => let_go(key, "gone", false),
+        EVENT_OBJECT_DESTROY => let_go(key, "gone", None, false),
         // SAFETY: plain query. Ruling B: an app may show it again, so the caption comes back first.
-        EVENT_OBJECT_HIDE => let_go(key, "gone", unsafe { IsWindow(hwnd) }.as_bool()),
+        EVENT_OBJECT_HIDE => let_go(
+            key,
+            "gone",
+            unsafe { IsWindow(hwnd) }.as_bool().then_some(held.plain),
+            false,
+        ),
         EVENT_OBJECT_LOCATIONCHANGE => {
             update(key, |h| h.moved = true);
             check(key);
@@ -512,7 +546,7 @@ fn check(key: isize) {
     };
     let hwnd = HWND(key as *mut _);
     if in_move_size(hwnd) {
-        return let_go(key, "drag", false);
+        return let_go(key, "drag", None, true);
     }
     // SAFETY: plain queries.
     if unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
@@ -524,7 +558,12 @@ fn check(key: isize) {
     };
     let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
     if !covers_most(frame, held.monitor) {
-        return let_go(key, "moved", frame.top < held.monitor.top);
+        return let_go(
+            key,
+            "moved",
+            back_on_screen(hwnd, &held, window, frame),
+            true,
+        );
     }
     let Some(client) = client_on_screen(hwnd) else {
         return;
@@ -536,12 +575,42 @@ fn check(key: isize) {
         Verdict::Again => again(hwnd, &held),
         Verdict::GiveUp => {
             if let Some(held) = take(key) {
-                uncover(&held, "fights");
+                uncover(key, held.plain, "fights");
                 STATE.with_borrow_mut(|s| s.fought.push(key));
                 after_change();
             }
         }
     }
+}
+
+/// Ruling K: a caption Windows moved with the window stays above its screen; at `plain` on its own, lowered on another.
+fn back_on_screen(hwnd: HWND, held: &Held, window: Bounds, frame: Bounds) -> Option<Bounds> {
+    let screen = anim::monitor_of(hwnd).map(bounds)?;
+    (frame.top < screen.top).then(|| {
+        if screen == held.monitor {
+            held.plain
+        } else {
+            lowered(window, screen.top - frame.top)
+        }
+    })
+}
+
+/// Ruling L: Windows gave a watched window its `set` back (an un-snap, a cancelled move), so the caption comes back.
+/// Only the top is matched: Windows clamps the height it gives back to the screen's max-track size.
+fn look(hwnd: HWND, watched: &Concealment) {
+    let Some(window) = window_rect(hwnd) else {
+        return;
+    };
+    let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
+    let Some(screen) = anim::monitor_of(hwnd).map(bounds) else {
+        return;
+    };
+    if frame.top >= screen.top || window.top.abs_diff(watched.set.top) > 1 {
+        return;
+    }
+    unwatch(watched.hwnd);
+    uncover(watched.hwnd, watched.plain, "letgo");
+    after_change();
 }
 
 /// The user drags it: Windows' move loop runs on its thread for this window.
@@ -581,22 +650,24 @@ fn again(hwnd: HWND, held: &Held) {
     log!("caption again hwnd={:#x} n={tries}", held.hwnd);
 }
 
-/// No longer held; `put_back` first brings a caption above its screen back.
-fn let_go(key: isize, reason: &str, put_back: bool) {
+/// No longer held; a caption above its screen first comes back, the window to `to`. `watch`: Ruling L.
+fn let_go(key: isize, reason: &str, to: Option<Bounds>, watch: bool) {
     let Some(held) = take(key) else {
         return;
     };
-    if put_back {
-        uncover(&held, "letgo");
+    if let Some(to) = to {
+        uncover(key, to, "letgo");
+    }
+    if watch {
+        STATE.with_borrow_mut(|s| s.watched.push(entry(&held)));
     }
     log!("caption letgo hwnd={key:#x} reason={reason}");
     after_change();
 }
 
-/// The caption back on screen at `plain`; a minimized or maximized window through its placement.
-fn uncover(held: &Held, reason: &str) {
-    let hwnd = HWND(held.hwnd as *mut _);
-    let to = held.plain;
+/// The window to `to`, its caption on screen; a minimized or maximized one through its placement.
+fn uncover(key: isize, to: Bounds, reason: &str) {
+    let hwnd = HWND(key as *mut _);
     // SAFETY: plain queries.
     let by_placement = unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() };
     let done = if by_placement {
@@ -606,21 +677,17 @@ fn uncover(held: &Held, reason: &str) {
     };
     match done {
         Ok(()) => log!(
-            "caption uncover hwnd={:#x} reason={reason} to={},{},{},{}",
-            held.hwnd,
+            "caption uncover hwnd={key:#x} reason={reason} to={},{},{},{}",
             to.left,
             to.top,
             to.right,
             to.bottom
         ),
-        Err(e) => log!(
-            "caption uncover hwnd={:#x} reason={reason} failed: {e}",
-            held.hwnd
-        ),
+        Err(e) => log!("caption uncover hwnd={key:#x} reason={reason} failed: {e}"),
     }
 }
 
-/// The journal follows the held windows; with none left, no events and no timer.
+/// The journal follows the held and watched windows; with none left, no events and no timer.
 fn after_change() {
     let journal = entries();
     if let Err(e) = write_journal(&journal) {
@@ -649,7 +716,7 @@ fn place(hwnd: HWND, to: Bounds, flags: SET_WINDOW_POS_FLAGS) -> Result<(), Stri
     .map_err(|e| format!("SetWindowPos: {e}"))
 }
 
-/// Its restore rect becomes `to`; minimized or maximized, it stays so.
+/// Its restore rect becomes `to`; minimized, maximized or hidden, it stays so.
 fn restore_rect(hwnd: HWND, to: Bounds) -> Result<(), String> {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -665,7 +732,11 @@ fn restore_rect(hwnd: HWND, to: Bounds) -> Result<(), String> {
         right: to.right - dx,
         bottom: to.bottom - dy,
     };
-    if placement.showCmd == SW_SHOWMINIMIZED.0 as u32 {
+    // SAFETY: plain query.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        // Hidden by its app (to the tray), it stays hidden.
+        placement.showCmd = SW_HIDE.0 as u32;
+    } else if placement.showCmd == SW_SHOWMINIMIZED.0 as u32 {
         // Minimized still, but not activated.
         placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
     }
@@ -703,8 +774,15 @@ fn journal_path() -> PathBuf {
     settings::path().with_file_name("titlebar.journal")
 }
 
+/// Held, then watched: a restart puts back either if its caption is still above the screen.
 fn entries() -> Vec<Concealment> {
-    STATE.with_borrow(|s| s.held.iter().map(entry).collect())
+    STATE.with_borrow(|s| {
+        s.held
+            .iter()
+            .map(entry)
+            .chain(s.watched.iter().copied())
+            .collect()
+    })
 }
 
 fn entry(held: &Held) -> Concealment {
