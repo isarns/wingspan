@@ -13,7 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
 };
 use windows::core::GUID;
-use wingspan::decide::{FILL_SETTLE, GESTURE_WINDOW, is_own_desktop_name, own_desktop_name};
+use wingspan::decide::{
+    FILL_SETTLE, GESTURE_WINDOW, HIT_LIFE, is_own_desktop_name, own_desktop_name,
+};
 use wingspan::settings::Animation;
 
 use crate::checks::*;
@@ -533,6 +535,187 @@ pub fn fill_too_slow_is_full_screen(ctx: &Ctx) -> Result<(), String> {
     restore_by_api(&w);
     back_home(&w, s.home, &s.desktops, Some(rect))
         .map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// Four times the 50 ms the hook once waited for each hit-test, and well within [`HIT_LIFE`].
+const LATE_HIT_TEST: Duration = Duration::from_millis(200);
+
+/// Its hit-test lines in wingspan's log (asked again later, answered late, unanswered).
+fn hit_test_lines(w: &TestWindow) -> Vec<String> {
+    lines_starting(&format!("fill: hit-test on {} ", log_id(w)))
+}
+
+/// The app answers wingspan's hit-test late, but answers: the double-click is still a Fill.
+pub fn fill_late_hit_test(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let ms = LATE_HIT_TEST.as_millis().to_string();
+    let w = TestWindow::open_helper(
+        "e2e fill late hit-test",
+        &Helper {
+            flags: &["--hit-test-ms", &ms],
+            ..Helper::default()
+        },
+    );
+    let work = w.work_area();
+    // The driver's own check of the caption point is one of the late hit-tests.
+    let point = w.caption_point();
+    let asked = w.sent_hit_tests();
+    double_click_at(point);
+    ensure!(
+        wait_until(TIMEOUT, || w.sent_hit_tests() > asked),
+        "set-up: wingspan never asked the window to hit-test the double-click ({asked} asked, all the driver's)"
+    );
+    filled(&s, &w, work).map_err(|e| {
+        format!(
+            "{e}; its hit-test lines {:?}{}",
+            hit_test_lines(&w),
+            fill_story(&w, work)
+        )
+    })?;
+    note(format!(
+        "answered {} ms late; its hit-test lines: {:?}",
+        LATE_HIT_TEST.as_millis(),
+        hit_test_lines(&w)
+    ));
+    finish(&s)
+}
+
+/// Past [`HIT_LIFE`] and under Windows' 5 s "not responding": a hung app's hit-test.
+const HUNG_HIT_TEST: Duration = Duration::from_millis(4000);
+
+/// A dragged window lands this soon after the button is let go, or the input lagged.
+const NO_LAG: Duration = Duration::from_millis(500);
+
+/// Wingspan's hook thread checks every 3 s: by this long after the last move, it has looked.
+const HOOK_LOOKED: Duration = Duration::from_millis(3500);
+
+/// A hung app's hit-test holds nothing: another window drags at once, and the hook stays set.
+pub fn fill_hung_hit_test_does_not_hold_the_hook(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e dragged while one hangs");
+    b.place(540, 380, 420, 300);
+    let ms = HUNG_HIT_TEST.as_millis().to_string();
+    let h = TestWindow::open_helper(
+        "e2e hung hit-test",
+        &Helper {
+            flags: &["--hit-test-ms", &ms],
+            ..Helper::default()
+        },
+    );
+    h.place(40, 40, 440, 300);
+    let h_id = log_id(&h);
+    // Both found first: the driver's own hit-test of the hung window takes as long as wingspan's.
+    let from = b.caption_point();
+    let at = h.caption_point();
+    let asked = h.sent_hit_tests();
+    let start = b.rect();
+    let (dx, dy) = (-60, 30);
+    let to = POINT {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let want = RECT {
+        left: start.left + dx,
+        top: start.top + dy,
+        right: start.right + dx,
+        bottom: start.bottom + dy,
+    };
+    double_click_at(at);
+    let clicked = Instant::now();
+    // Across the screen to the other window, as a mouse goes.
+    for step in 1..=10 {
+        move_to(POINT {
+            x: at.x + (from.x - at.x) * step / 10,
+            y: at.y + (from.y - at.y) * step / 10,
+        });
+        thread::sleep(Duration::from_millis(10));
+    }
+    drag_holding(from, to, || Ok(()))?;
+    let let_go = Instant::now();
+    let mut seen = b.rect();
+    let landed = wait_until(NO_LAG, || {
+        seen = b.rect();
+        near_by(seen, want, 2)
+    });
+    let lag = let_go.elapsed();
+    let hung_for = clicked.elapsed();
+    ensure!(
+        landed,
+        "the other window, dragged by ({dx}, {dy}) from {}, is at {} {} ms after the button was let go, want {}: the input lagged",
+        rect_text(start),
+        rect_text(seen),
+        lag.as_millis(),
+        rect_text(want)
+    );
+    ensure!(
+        foreground() == b.hwnd(),
+        "the other window's title press did not bring it to the front (foreground: {})",
+        foreground_text()
+    );
+    ensure!(
+        h.sent_hit_tests() > asked,
+        "set-up: wingspan never asked the hung window to hit-test the double-click ({asked} asked, all the driver's)"
+    );
+    ensure!(
+        hung_for < HUNG_HIT_TEST && !h.is_maximized(),
+        "set-up: the drag ended {} ms after the double-click (maximized: {}), not while the {} ms hit-test hung",
+        hung_for.as_millis(),
+        h.is_maximized(),
+        HUNG_HIT_TEST.as_millis()
+    );
+    note(format!(
+        "the other window landed {} ms after its button was let go, {} ms after the double-click on the hung one",
+        lag.as_millis(),
+        hung_for.as_millis()
+    ));
+    // Awake again it takes its double-click: maximized, as no gesture came in time.
+    ensure!(
+        wait_until(HUNG_HIT_TEST + TIMEOUT, || h.is_maximized()),
+        "the hung window did not maximize once awake; its log lines: {:?}",
+        hit_test_lines(&h)
+    );
+    let dropped = wait_for(TIMEOUT, || {
+        let lines = hit_test_lines(&h);
+        ensure!(
+            !lines.is_empty(),
+            "no `fill: hit-test on {h_id} … no Fill` line for its hit-test, {} ms late",
+            HUNG_HIT_TEST.as_millis()
+        );
+        Ok(lines)
+    })?;
+    note(format!("{dropped:?}"));
+    thread::sleep(HOOK_LOOKED.saturating_sub(let_go.elapsed()));
+    let lost = lines_starting("fill: hook lost");
+    ensure!(lost.is_empty(), "the hook was lost: {lost:?}");
+    let fills = logged("fill", &h_id);
+    ensure!(
+        fills.is_empty(),
+        "the hung window was filled, though its answer came after {} ms: {fills:?}",
+        HIT_LIFE.as_millis()
+    );
+    // Full screen as without wingspan's Fill: its own desktop if in front, else left alone.
+    let entered_h = !logged("enter", &h_id).is_empty();
+    note(format!(
+        "the hung window, maximized: {}",
+        if entered_h {
+            "entered (it was in front)"
+        } else {
+            "left alone (the other window was in front)"
+        }
+    ));
+    restore_by_api(&h);
+    if entered_h {
+        back_home(&h, s.home, &s.desktops, None)
+            .map_err(|e| format!("the hung window, restored: {e}"))?;
+    } else {
+        ensure!(
+            wait_until(TIMEOUT, || !h.is_maximized()),
+            "set-up: the hung window did not restore"
+        );
+    }
     finish(&s)
 }
 

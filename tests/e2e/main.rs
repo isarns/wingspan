@@ -124,6 +124,11 @@ mod driver {
         ),
         ("fill_slow_app", fill_slow_app),
         ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
+        ("fill_late_hit_test", fill_late_hit_test),
+        (
+            "fill_hung_hit_test_does_not_hold_the_hook",
+            fill_hung_hit_test_does_not_hold_the_hook,
+        ),
         ("fill_on_left_screen", fill_on_left_screen),
         (
             "fill_by_drag_to_top_on_left_screen",
@@ -639,6 +644,19 @@ mod driver {
                         Err(_) => {
                             return Err(format!(
                                 "--borderless-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
+                "--hit-test-ms" => {
+                    let ms = value(&mut args, "--hit-test-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) if ms > 0 => {
+                            options.helper.hit_test = Some(Duration::from_millis(ms));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "--hit-test-ms needs milliseconds above 0, not {ms:?}"
                             ));
                         }
                     }

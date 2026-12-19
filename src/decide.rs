@@ -475,6 +475,54 @@ pub fn spends_gesture(was_maximized: bool, maximized: bool, minimized: bool, gon
     gone || minimized || maximized != was_maximized
 }
 
+/// A double-click's hit-test this young may still name a gesture: a maximize waits for it, once.
+pub const HIT_PENDING: Duration = Duration::from_millis(300);
+
+/// How long that maximize waits before it is decided again ([`HIT_PENDING`]).
+pub const HIT_WAIT: Duration = Duration::from_millis(30);
+
+/// An answer later than this names no gesture: the hit-test is dropped.
+pub const HIT_LIFE: Duration = Duration::from_secs(1);
+
+/// One window's answer to a caption hit-test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Caption,
+    Other,
+    /// No answer: the send failed, or the window is hung or gone (dropped after [`HIT_LIFE`]).
+    Missing,
+}
+
+/// The answers so far from the window under the pointer (`child`) and its root; `None`: asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hits {
+    pub child: Option<Hit>,
+    pub root: Option<Hit>,
+}
+
+/// Child, then root (R21): `Some(true)` caption, `Some(false)` none, `None` still waiting.
+pub fn resolve(hits: Hits, same_window: bool) -> Option<bool> {
+    let caption = |hit: Option<Hit>| hit == Some(Hit::Caption);
+    // A root caption needs no child: after the child's no it is the answer anyway.
+    if caption(hits.child) || (!same_window && caption(hits.root)) {
+        Some(true)
+    } else if hits.child.is_some() && (same_window || hits.root.is_some()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Some hit-test asked of `window` (`open`: root, when asked) is younger than [`HIT_PENDING`].
+pub fn hit_pending_on(
+    open: impl IntoIterator<Item = (isize, Instant)>,
+    window: isize,
+    now: Instant,
+) -> bool {
+    open.into_iter()
+        .any(|(on, asked)| on == window && now.saturating_duration_since(asked) < HIT_PENDING)
+}
+
 /// Each check: the pointer moved unseen, so set the hook again; once till it sees an event (UIPI).
 pub fn hook_lost(armed: &mut bool, moved: bool, saw: bool) -> bool {
     let lost = *armed && moved && !saw;
@@ -1054,6 +1102,79 @@ mod tests {
         assert!(spends_gesture(false, false, false, true)); // closed or hidden: dropped
         assert!(!spends_gesture(false, false, false, false)); // moved, still normal
         assert!(!spends_gesture(true, true, false, false)); // still maximized
+    }
+
+    fn hits(child: Option<Hit>, root: Option<Hit>) -> Hits {
+        Hits { child, root }
+    }
+
+    #[test]
+    fn a_child_caption_is_a_caption_before_the_root_answers() {
+        assert_eq!(resolve(hits(Some(Hit::Caption), None), false), Some(true));
+        assert_eq!(
+            resolve(hits(Some(Hit::Caption), Some(Hit::Other)), false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_child_with_no_caption_waits_for_the_root() {
+        for child in [Hit::Other, Hit::Missing] {
+            // Missing (hung, gone or the send failed) behaves as Other.
+            assert_eq!(resolve(hits(Some(child), None), false), None, "{child:?}");
+            assert_eq!(
+                resolve(hits(Some(child), Some(Hit::Caption)), false),
+                Some(true),
+                "{child:?}"
+            );
+            assert_eq!(
+                resolve(hits(Some(child), Some(Hit::Other)), false),
+                Some(false),
+                "{child:?}"
+            );
+            assert_eq!(
+                resolve(hits(Some(child), Some(Hit::Missing)), false),
+                Some(false),
+                "{child:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_caption_needs_no_child_answer() {
+        // Either way it is a caption: a child caption, or the root's after a child's no.
+        assert_eq!(resolve(hits(None, Some(Hit::Caption)), false), Some(true));
+        // A root's no still waits for the child.
+        assert_eq!(resolve(hits(None, Some(Hit::Other)), false), None);
+        assert_eq!(resolve(hits(None, Some(Hit::Missing)), false), None);
+    }
+
+    #[test]
+    fn the_same_window_resolves_on_its_one_answer() {
+        assert_eq!(resolve(hits(Some(Hit::Caption), None), true), Some(true));
+        assert_eq!(resolve(hits(Some(Hit::Other), None), true), Some(false));
+        assert_eq!(resolve(hits(Some(Hit::Missing), None), true), Some(false));
+        assert_eq!(resolve(hits(None, None), true), None);
+    }
+
+    #[test]
+    fn nothing_answered_is_still_waiting() {
+        assert_eq!(resolve(Hits::default(), false), None);
+        assert_eq!(resolve(Hits::default(), true), None);
+    }
+
+    #[test]
+    fn a_hit_test_is_pending_on_its_root_while_young() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let open = [(7, t), (8, t + ms(100))];
+        assert!(hit_pending_on(open, 7, t + ms(299)));
+        assert!(!hit_pending_on(open, 7, t + HIT_PENDING));
+        assert!(hit_pending_on(open, 8, t + ms(350)));
+        assert!(!hit_pending_on(open, 9, t));
+        assert!(!hit_pending_on([], 7, t));
+        // Asked a tick after the clock read: still young.
+        assert!(hit_pending_on([(7, t + ms(5))], 7, t));
     }
 
     #[test]

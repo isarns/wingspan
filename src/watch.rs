@@ -28,10 +28,10 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, SETTLE_CAP, Trigger,
-    correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled, maximized_late,
-    may_request_focus, opening_at, spends_gesture, stale_gesture, ticks_ago, trigger_for,
-    was_maximized_after,
+    Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP,
+    Trigger, correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled,
+    maximized_late, may_request_focus, opening_at, spends_gesture, stale_gesture, ticks_ago,
+    trigger_for, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -171,6 +171,9 @@ struct State {
     busy: bool,
     /// Windows whose events arrived while busy (see [`Seen`]).
     queue: VecDeque<(isize, Seen)>,
+    /// Maximizes waiting for a double-click's hit-test ([`wait_for_hit`]), with when they are due.
+    waiting: Vec<(isize, Seen, Instant)>,
+    hit_timer_set: bool,
     /// Doing an action's work now, not waiting in the message loop for an animation's next message.
     working: bool,
     /// The animated enter or leave under way; it holds the turn (`busy`) until it is over.
@@ -209,6 +212,8 @@ struct Seen {
     moved_first: Option<Instant>,
     /// The last location change: a maximize the turn finds happened by then (cloaks come later).
     moved: Option<Instant>,
+    /// It waited once for a double-click's hit-test already ([`wait_for_hit`]).
+    waited: bool,
 }
 
 impl Seen {
@@ -219,7 +224,17 @@ impl Seen {
             first: Instant::now(),
             moved_first: None,
             moved: None,
+            waited: false,
         }
+    }
+
+    /// One turn for both.
+    fn merge(&mut self, other: Seen) {
+        self.destroyed |= other.destroyed;
+        self.first = self.first.min(other.first);
+        self.moved_first = earliest(self.moved_first, other.moved_first);
+        self.moved = self.moved.max(other.moved);
+        self.waited |= other.waited;
     }
 }
 
@@ -315,6 +330,8 @@ const REORDER_TIMER: usize = 1;
 /// The look's timer; ids share our window (settings reload 2, tray 4, updater 6).
 const PROBE_TIMER: usize = 3;
 const WATCHDOG_TIMER: usize = 5;
+/// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
+const HIT_TIMER: usize = 7;
 
 /// How often wingspan looks at the desktop API while idle, or while waiting for Explorer.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
@@ -505,9 +522,11 @@ pub fn stop() {
     stop_reorder_timer();
     stop_probe();
     stop_watchdog();
+    stop_hit_timer();
     let animator = STATE.with_borrow_mut(|s| {
         s.phase = Phase::Stopped;
         s.queue.clear();
+        s.waiting.clear();
         s.animator.take()
     });
     if let Some(animator) = animator {
@@ -640,7 +659,95 @@ pub fn on_timer(id: usize) {
         REORDER_TIMER => on_reorder_timer(),
         PROBE_TIMER => on_probe_timer(),
         WATCHDOG_TIMER => on_watchdog_timer(),
+        HIT_TIMER => on_hit_timer(),
         _ => {}
+    }
+}
+
+/// Its turn again [`HIT_WAIT`] from now; false (decide now) if no timer can be set.
+fn wait_for_hit(key: isize, seen: Seen) -> bool {
+    let set = STATE.with_borrow(|s| s.hit_timer_set) || set_hit_timer(HIT_WAIT);
+    if !set {
+        return false;
+    }
+    let first = STATE.with_borrow_mut(|s| match s.waiting.iter_mut().find(|(k, ..)| *k == key) {
+        Some((_, waiting, _)) => {
+            waiting.merge(seen);
+            false
+        }
+        None => {
+            s.waiting.push((key, seen, Instant::now() + HIT_WAIT));
+            true
+        }
+    });
+    if first {
+        log!(
+            "fill: hit-test on hwnd={key:#x} pending; decided again in {} ms",
+            HIT_WAIT.as_millis()
+        );
+    }
+    true
+}
+
+/// Never early: rounded up to the next ms, at least 1 ms.
+fn set_hit_timer(after: Duration) -> bool {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let ms = u32::try_from(after.as_micros().div_ceil(1000))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    // SAFETY: as in `start_reorder_timer`; a timer with this id is replaced.
+    let set = unsafe { SetTimer(window, HIT_TIMER, ms, None) } != 0;
+    if !set {
+        log!(
+            "fill: no timer to wait for a hit-test: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+    STATE.with_borrow_mut(|s| s.hit_timer_set = set);
+    set
+}
+
+fn stop_hit_timer() {
+    let (window, set) =
+        STATE.with_borrow_mut(|s| (s.timer_window, std::mem::take(&mut s.hit_timer_set)));
+    if set {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, HIT_TIMER) };
+    }
+}
+
+/// Those due decide again, once: never waiting a second time; a stale `WM_TIMER` finds none.
+fn on_hit_timer() {
+    if !STATE.with_borrow(|s| s.hit_timer_set) {
+        return;
+    }
+    stop_hit_timer();
+    let now = Instant::now();
+    let (mut due, next) = STATE.with_borrow_mut(|s| {
+        let (due, left): (Vec<_>, Vec<_>) = std::mem::take(&mut s.waiting)
+            .into_iter()
+            .partition(|&(.., at)| at <= now);
+        let next = left.iter().map(|&(.., at)| at).min();
+        s.waiting = left;
+        (due, next)
+    });
+    if let Some(next) = next
+        && !set_hit_timer(next.saturating_duration_since(now))
+    {
+        // No timer for the rest: they decide now rather than never.
+        due.extend(STATE.with_borrow_mut(|s| std::mem::take(&mut s.waiting)));
+    }
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        return;
+    }
+    for (key, seen, _) in due {
+        take_turn(
+            HWND(key as *mut _),
+            Seen {
+                waited: true,
+                ..seen
+            },
+        );
     }
 }
 
@@ -817,26 +924,29 @@ fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant) {
     if STATE.with_borrow(|s| s.phase != Phase::Ready) {
         return;
     }
-    let seen = Seen {
-        destroyed,
-        first: at,
-        moved_first: moved,
-        moved,
-    };
+    take_turn(
+        hwnd,
+        Seen {
+            destroyed,
+            first: at,
+            moved_first: moved,
+            moved,
+            waited: false,
+        },
+    );
+}
+
+/// The window's turn now, or queued (one per window) if the turn is taken.
+fn take_turn(hwnd: HWND, seen: Seen) {
     if exclusive(|| handle(hwnd, seen)) {
         return;
     }
     let key = hwnd.0 as isize;
     STATE.with_borrow_mut(|s| match s.queue.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, queued)) => {
-            queued.destroyed |= destroyed;
-            queued.first = queued.first.min(at);
-            queued.moved_first = earliest(queued.moved_first, moved);
-            queued.moved = queued.moved.max(moved);
-        }
+        Some((_, queued)) => queued.merge(seen),
         None => s.queue.push_back((key, seen)),
     });
-    abort_if_changed(hwnd, destroyed);
+    abort_if_changed(hwnd, seen.destroyed);
 }
 
 /// Events from wingspan's own steps (cloak and uncloak by the move and switch) end nothing.
@@ -1197,6 +1307,8 @@ fn handle(hwnd: HWND, seen: Seen) {
         );
     }
     let opening = opening_since.is_some();
+    // Before the facts: an answer notes its gesture first, then closes its ticket.
+    let hit_pending = fill::hit_pending(key);
     let found = facts(hwnd, &known, &now, opening, seen.first);
     let mut action = decide(found);
     if let Some(above) = known.above
@@ -1219,6 +1331,10 @@ fn handle(hwnd: HWND, seen: Seen) {
         thread::sleep(RESTORE_SETTLE);
         now = read(hwnd, destroyed);
         action = decide(facts(hwnd, &known, &now, opening, seen.first));
+    }
+    if action == Action::Enter && !seen.waited && hit_pending && wait_for_hit(key, seen) {
+        // Nothing recorded: decided again once the double-click's hit-test has had its time.
+        return;
     }
     let gesture = fill::gesture(key);
     if action == Action::Enter

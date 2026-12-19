@@ -1,6 +1,6 @@
 //! Fill: which maximize a Fill gesture asked for (a mouse hook), and filling a maximized window.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
@@ -27,17 +27,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SM_CXDOUBLECLK, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDOUBLECLK, SMTO_ABORTIFHUNG,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST,
-    WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
-    WTS_SESSION_UNLOCK, WindowFromPoint,
+    SM_CXDOUBLECLK, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDOUBLECLK, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageCallbackW, SetTimer,
+    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK,
+    WindowFromPoint,
 };
 
 use crate::decide::{
-    Back, Bounds, Click, Gesture, Plan, back_to, fill_plan, frame_to_window, gesture_on, hook_lost,
-    is_double_click, note_gesture, rearm, standard_frame, window_for, within_a_pixel,
+    Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, fill_plan, frame_to_window,
+    gesture_on, hit_pending_on, hook_lost, is_double_click, note_gesture, rearm, resolve,
+    standard_frame, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -51,8 +52,8 @@ static PRESS: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
-/// How long the hook waits for each window it asks to hit-test a double-click's second press.
-const HIT_TEST_MS: u32 = 50;
+/// Open hit-tests ([`Ticket`]) for the main thread ([`hit_pending`]): ticket, root window, asked.
+static ASKED: Mutex<Vec<(usize, isize, Instant)>> = Mutex::new(Vec::new());
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
@@ -67,11 +68,28 @@ const AGAIN: [&str; 3] = [
     "set again after resume",
 ];
 
+/// A caption hit-test on its way: asked of the window under the pointer, then of its root (R21).
+struct Ticket {
+    id: usize,
+    /// The root window: what a caption under the pointer is a gesture on.
+    window: HWND,
+    asked: Instant,
+    /// The root is the window under the pointer: its one answer is the child's.
+    same_window: bool,
+    hits: Hits,
+    /// Called with `window` and `asked` once the answers say caption.
+    then: fn(HWND, Instant),
+}
+
 thread_local! {
     /// On the hook thread: the press a next one may make a double-click with.
     static PRESSED: Cell<Option<Click>> = const { Cell::new(None) };
     /// On the hook thread: the hook was called since the last check.
     static SAW: Cell<bool> = const { Cell::new(false) };
+    /// On the hook thread: hit-tests asked and not yet resolved; [`on_answer`] finds them by id.
+    static TICKETS: RefCell<Vec<Ticket>> = const { RefCell::new(Vec::new()) };
+    /// On the hook thread: the next ticket's id.
+    static NEXT_TICKET: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Without the hook every maximize is full screen (today's behaviour); a failure is logged once.
@@ -115,6 +133,16 @@ pub fn gesture(window: isize) -> Option<(Gesture, Instant)> {
     gesture_on(
         &GESTURES.lock().unwrap_or_else(PoisonError::into_inner),
         window,
+    )
+}
+
+/// A double-click's hit-test on root `window` is still on its way ([`hit_pending_on`]).
+pub fn hit_pending(window: isize) -> bool {
+    let asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    hit_pending_on(
+        asked.iter().map(|&(_, on, at)| (on, at)),
+        window,
+        Instant::now(),
     )
 }
 
@@ -184,6 +212,7 @@ fn run(sent: Sender<Result<u32, String>>) {
         }
         match msg.message {
             WM_TIMER => {
+                drop_unanswered();
                 let saw = SAW.replace(false);
                 let now = cursor_at();
                 let moved = now.is_some() && was.is_some() && now != was;
@@ -204,6 +233,8 @@ fn run(sent: Sender<Result<u32, String>>) {
     };
     // SAFETY: the hook this thread set.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+    // Their answers will never be read: nothing waits for them any more.
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner).clear();
     if let Some(e) = ended {
         log!("fill: hook stopped: {e}; every maximize is full screen");
     }
@@ -268,7 +299,7 @@ fn cursor_at() -> Option<POINT> {
     unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
 }
 
-/// Returns at once except on a double-click's second press, which waits for at most two hit-tests.
+/// Returns at once, always: a hit-test's answer comes later ([`on_answer`]).
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     SAW.set(true);
     if code == HC_ACTION as i32 {
@@ -319,34 +350,142 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     }
     // A third press starts a new pair, as in Windows.
     PRESSED.set(None);
-    // There a double-click restores: no Fill to note, no window to wait on.
+    // There a double-click restores: no Fill to note, no window to ask.
     // SAFETY: plain query.
     if unsafe { IsZoomed(window) }.as_bool() || crate::watch::fullscreen(window) {
         return;
     }
+    ask_caption(under, window, at, title_double_click);
+}
+
+fn title_double_click(window: HWND, at: Instant) {
+    note(Gesture::TitleDoubleClick, window, at);
+}
+
+/// Asks `under`, then `window` (its root), if `at` is on a caption; never waits ([`answered`]).
+fn ask_caption(under: HWND, window: HWND, at: POINT, then: fn(HWND, Instant)) {
+    let id = NEXT_TICKET.replace(NEXT_TICKET.get().wrapping_add(1));
+    let same_window = under == window;
+    let asked = Instant::now();
+    ASKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((id, window.0 as isize, asked));
+    TICKETS.with_borrow_mut(|tickets| {
+        tickets.push(Ticket {
+            id,
+            window,
+            asked,
+            same_window,
+            hits: Hits::default(),
+            then,
+        });
+    });
     // The window under the pointer first: Explorer's title bar is a child; only it says caption.
-    if on_caption(under, at) || (under != window && on_caption(window, at)) {
-        note(Gesture::TitleDoubleClick, window);
+    let child_asked = send_hit_test(under, at, id, false);
+    let root_asked = same_window || send_hit_test(window, at, id, true);
+    if !child_asked {
+        answered(id, false, Hit::Missing);
+    }
+    if !root_asked {
+        answered(id, true, Hit::Missing);
     }
 }
 
-fn on_caption(window: HWND, at: POINT) -> bool {
+/// `WM_NCHITTEST`, not waited for: [`on_answer`] runs when this thread next pumps.
+fn send_hit_test(window: HWND, at: POINT, id: usize, root: bool) -> bool {
     // MAKELPARAM(x, y): screen x in the low word, y in the high word.
     let point = ((u32::from(at.y as u16) << 16) | u32::from(at.x as u16)) as isize;
-    let mut hit = 0usize;
-    // SAFETY: plain call; `hit` outlives it.
-    let answered = unsafe {
-        SendMessageTimeoutW(
+    // The ticket and which window: [`on_answer`] gets it back.
+    let data = (id << 1) | usize::from(root);
+    // SAFETY: plain call; `on_answer` matches SENDASYNCPROC and lives as long as the exe.
+    unsafe {
+        SendMessageCallbackW(
             window,
             WM_NCHITTEST,
             WPARAM(0),
             LPARAM(point),
-            SMTO_ABORTIFHUNG,
-            HIT_TEST_MS,
-            Some(&mut hit),
+            Some(on_answer),
+            data,
         )
+    }
+    .is_ok()
+}
+
+/// Run by `GetMessageW` on the hook thread, never inside the hook: one window's answer.
+unsafe extern "system" fn on_answer(_window: HWND, _message: u32, data: usize, result: LRESULT) {
+    let hit = if result.0 == HTCAPTION as isize {
+        Hit::Caption
+    } else {
+        Hit::Other
     };
-    answered.0 != 0 && hit == HTCAPTION as usize
+    answered(data >> 1, data & 1 == 1, hit);
+}
+
+/// Resolved ([`resolve`]) or too late ([`HIT_LIFE`]): the ticket ends; a closed one is ignored.
+fn answered(id: usize, root: bool, hit: Hit) {
+    let ended = TICKETS.with_borrow_mut(|tickets| {
+        let at = tickets.iter().position(|t| t.id == id)?;
+        let ticket = &mut tickets[at];
+        let slot = if root {
+            &mut ticket.hits.root
+        } else {
+            &mut ticket.hits.child
+        };
+        *slot = Some(hit);
+        let late = ticket.asked.elapsed() >= HIT_LIFE;
+        let caption = if late {
+            false
+        } else {
+            resolve(ticket.hits, ticket.same_window)?
+        };
+        Some((tickets.swap_remove(at), caption, late))
+    });
+    let Some((ticket, caption, late)) = ended else {
+        return;
+    };
+    if late {
+        log!(
+            "fill: hit-test on hwnd={:#x} answered after {} ms; no Fill",
+            ticket.window.0 as isize,
+            ticket.asked.elapsed().as_millis()
+        );
+    } else if caption {
+        (ticket.then)(ticket.window, ticket.asked);
+    }
+    // Only now: a main thread that saw it open sees its gesture too ([`hit_pending`]).
+    forget(ticket.id);
+}
+
+/// Each check: hit-tests unanswered for [`HIT_LIFE`] (hung or gone) are dropped, said once each.
+fn drop_unanswered() {
+    let old = TICKETS.with_borrow_mut(|tickets| {
+        let mut old = Vec::new();
+        tickets.retain_mut(|t| {
+            let keep = t.asked.elapsed() < HIT_LIFE;
+            if !keep {
+                old.push((t.id, t.window, t.asked));
+            }
+            keep
+        });
+        old
+    });
+    for (id, window, asked) in old {
+        forget(id);
+        log!(
+            "fill: hit-test on hwnd={:#x} unanswered after {} ms; no Fill",
+            window.0 as isize,
+            asked.elapsed().as_millis()
+        );
+    }
+}
+
+/// The main thread no longer waits for ticket `id`.
+fn forget(id: usize) {
+    ASKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(open, ..)| open != id);
 }
 
 /// A caption drag let go at its monitor's top edge: Windows maximizes it after this returns.
@@ -374,13 +513,14 @@ fn released(at: POINT) {
     // SAFETY: plain query.
     let window = unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) };
     if !window.is_invalid() && !ours(window) {
-        note(Gesture::DragToTop, window);
+        note(Gesture::DragToTop, window, Instant::now());
     }
 }
 
-fn note(gesture: Gesture, window: HWND) {
+/// `at`: when the gesture happened (a double-click's second press, not its hit-test's answer).
+fn note(gesture: Gesture, window: HWND, at: Instant) {
     let mut gestures = GESTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    note_gesture(&mut gestures, window.0 as isize, gesture, Instant::now());
+    note_gesture(&mut gestures, window.0 as isize, gesture, at);
 }
 
 fn ours(window: HWND) -> bool {

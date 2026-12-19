@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,18 +37,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
     GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
-    SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND,
+    InSendMessageEx, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -857,6 +858,12 @@ impl TestWindow {
         !unsafe { GetPropW(self.hwnd, AWAKE_PROP) }.0.is_null()
     }
 
+    /// How many `WM_NCHITTEST`s from other threads a `--hit-test-ms` helper got (the driver's too).
+    pub fn sent_hit_tests(&self) -> usize {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, SENT_HIT_TESTS_PROP) }.0 as usize
+    }
+
     /// A `--remaximize-ms` helper says it maximized its window again.
     pub fn remaximized(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -1069,6 +1076,8 @@ pub struct HelperFlags {
     pub size_step: Option<i32>,
     /// `--borderless-after-ms <n>`: opens maximized with a caption, drops the caption `n` ms later.
     pub borderless_after: Option<Duration>,
+    /// `--hit-test-ms <n>`: a `WM_NCHITTEST` from another thread is answered `n` ms late.
+    pub hit_test: Option<Duration>,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1081,6 +1090,13 @@ pub const CUSTOM_CAPTION: i32 = 32;
 const CUSTOM_EDGE: i32 = 8;
 /// `--size-step`, in this helper process (0: not given).
 static SIZE_STEP: AtomicI32 = AtomicI32::new(0);
+
+/// `--hit-test-ms`, in this helper process (0: not given).
+static HIT_TEST_MS: AtomicU64 = AtomicU64::new(0);
+/// `WM_NCHITTEST`s from other threads so far, in this helper process.
+static SENT_HIT_TESTS: AtomicUsize = AtomicUsize::new(0);
+/// Where a `--hit-test-ms` helper says how many it got ([`TestWindow::sent_hit_tests`]).
+const SENT_HIT_TESTS_PROP: PCWSTR = w!("e2e-sent-hit-tests");
 
 /// `--slow-double-click-ms`, in this helper process (0: not given).
 static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1295,6 +1311,9 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
+    if let Some(late) = flags.hit_test {
+        HIT_TEST_MS.store(late.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
     } else {
@@ -1638,6 +1657,7 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, AWAKE_PROP);
             let _ = RemovePropW(hwnd, CUSTOM_FRAME_PROP);
             let _ = RemovePropW(hwnd, BORDERLESS_AFTER_PROP);
+            let _ = RemovePropW(hwnd, SENT_HIT_TESTS_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -1645,6 +1665,9 @@ extern "system" fn test_window_proc(
     }
     if msg == WM_WINDOWPOSCHANGED {
         note_move(hwnd);
+    }
+    if msg == WM_NCHITTEST {
+        answer_late(hwnd);
     }
     if CUSTOM_FRAME.load(Ordering::Relaxed) {
         match msg {
@@ -1762,6 +1785,20 @@ extern "system" fn test_window_proc(
     }
     // SAFETY: default handling, including WM_CLOSE -> DestroyWindow.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// `--hit-test-ms`: sent from another thread (wingspan's hook, the driver), it is answered late.
+fn answer_late(hwnd: HWND) {
+    let late = HIT_TEST_MS.load(Ordering::Relaxed);
+    // SAFETY: plain query; Windows' own hit-tests of this thread's input are not sent: quick.
+    let sent = unsafe { InSendMessageEx(None) } & (ISMEX_SEND | ISMEX_CALLBACK) != 0;
+    if late == 0 || !sent {
+        return;
+    }
+    let got = SENT_HIT_TESTS.fetch_add(1, Ordering::Relaxed) + 1;
+    // SAFETY: a property of this thread's own window; the value is a count, not a handle.
+    let _ = unsafe { SetPropW(hwnd, SENT_HIT_TESTS_PROP, HANDLE(got as *mut _)) };
+    thread::sleep(Duration::from_millis(late));
 }
 
 /// `--borderless-after-ms`: the caption style goes, as an app taking over its frame; says when.
