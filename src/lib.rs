@@ -8,12 +8,16 @@ pub mod desktops;
 pub mod fill;
 #[cfg(windows)]
 pub mod flyout;
+pub mod hooks;
 #[cfg(windows)]
 pub mod http;
+pub mod layout;
 pub mod log;
 pub mod look;
 pub mod motion;
 pub mod settings;
+#[cfg(windows)]
+pub mod spaces;
 pub mod switches;
 #[cfg(windows)]
 pub mod tray;
