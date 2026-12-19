@@ -251,7 +251,7 @@ pub fn maximize_by_win_up(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// Each edge within a pixel (DPI rounding).
-fn near(a: RECT, b: RECT) -> bool {
+pub fn near(a: RECT, b: RECT) -> bool {
     [
         (a.left, b.left),
         (a.top, b.top),
@@ -283,7 +283,7 @@ pub fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
 }
 
 /// A filled window put back by a second Fill: its frame `before` again, on home, never entered.
-fn unfilled(s: &Start, w: &TestWindow, before: RECT) -> Result<(), String> {
+pub fn unfilled(s: &Start, w: &TestWindow, before: RECT) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");

@@ -201,6 +201,16 @@ pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i3
     frame_to_window(target, window, frame)
 }
 
+/// A window rect's frame, standard borders assumed: [`window_for`] with no measure, undone.
+pub fn standard_frame(window: Bounds, border: i32) -> Bounds {
+    Bounds {
+        left: window.left + border,
+        top: window.top,
+        right: window.right - border,
+        bottom: window.bottom - border,
+    }
+}
+
 /// A maximize this soon after first sight is the app restoring state ("By hand only"): filled.
 pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 
@@ -764,6 +774,24 @@ mod tests {
         };
         assert_eq!(window_for(target, Some((window, dragged)), 8), standard);
         assert_eq!(window_for(target, None, 8), standard);
+    }
+
+    #[test]
+    fn standard_frame_undoes_window_for() {
+        let window = Bounds {
+            left: 160,
+            top: 120,
+            right: 800,
+            bottom: 540,
+        };
+        let frame = Bounds {
+            left: 168,
+            top: 120,
+            right: 792,
+            bottom: 532,
+        };
+        assert_eq!(standard_frame(window, 8), frame);
+        assert_eq!(window_for(frame, None, 8), window);
     }
 
     #[test]

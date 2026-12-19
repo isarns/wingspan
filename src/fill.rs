@@ -28,7 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::anim;
 use crate::decide::{
-    Bounds, Click, Gesture, fill_rect, frame_to_window, is_double_click, window_for, within_a_pixel,
+    Bounds, Click, Gesture, fill_rect, frame_to_window, is_double_click, standard_frame,
+    window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -266,12 +267,6 @@ pub fn apply(
     unsafe { GetWindowPlacement(hwnd, &mut placement) }
         .map_err(|e| format!("GetWindowPlacement: {e}"))?;
     let (dx, dy) = workspace_offset();
-    let shift = |b: Bounds, x: i32, y: i32| Bounds {
-        left: b.left + x,
-        top: b.top + y,
-        right: b.right + x,
-        bottom: b.bottom + y,
-    };
     let normal = shift(from_win(placement.rcNormalPosition), dx, dy);
     let window = window_for(target, before.map(|frame| (normal, frame)), border(hwnd));
     placement.rcNormalPosition = to_win(shift(window, -dx, -dy));
@@ -283,6 +278,19 @@ pub fn apply(
     unsafe { SetWindowPlacement(hwnd, &placement) }
         .map_err(|e| format!("SetWindowPlacement: {e}"))?;
     Ok((rect(target), remember.map(rect)))
+}
+
+/// Its normal place's frame (`rcNormalPosition`), standard borders assumed: the app's own size.
+pub fn normal_frame(hwnd: HWND) -> Option<Rect> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query; `placement` outlives it.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let (dx, dy) = workspace_offset();
+    let window = shift(from_win(placement.rcNormalPosition), dx, dy);
+    Some(rect(standard_frame(window, border(hwnd))))
 }
 
 /// The Fill seen done: borders guessed wrong leave the frame off; one posted move fixes it.
@@ -327,6 +335,15 @@ fn workspace_offset() -> (i32, i32) {
             )
         },
     )
+}
+
+fn shift(b: Bounds, x: i32, y: i32) -> Bounds {
+    Bounds {
+        left: b.left + x,
+        top: b.top + y,
+        right: b.right + x,
+        bottom: b.bottom + y,
+    }
 }
 
 /// Invisible resize border of a standard frame: left, right and bottom; the caption has none.

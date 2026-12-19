@@ -320,6 +320,7 @@ fn begin(count: u32) -> Result<(), String> {
     let window = STATE.with_borrow(|s| s.timer_window);
     // No window event is handled before this returns, so every decision sees these settings.
     settings::start_reload(window);
+    fill_existing();
     crate::autostart::ask_if_first_run(window);
     Ok(())
 }
@@ -1106,7 +1107,8 @@ fn handle(hwnd: HWND, seen: Seen) {
     let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
             let first = WindowState::first_sight(hwnd, Some(seen.first));
-            STATE.with_borrow_mut(|s| s.windows.insert(key, first));
+            STATE.with_borrow_mut(|s| s.windows.insert(key, first.clone()));
+            fill_first_seen(hwnd, first, seen.first, "opened maximized");
         }
         return;
     };
@@ -1178,7 +1180,7 @@ fn handle(hwnd: HWND, seen: Seen) {
             Begun::Over(pair) => Outcome::entered(pair),
         },
         (Action::Fill, tracked) => {
-            fill_window(hwnd, &mut pending);
+            fill_window(hwnd, &mut pending, found.opening && !found.just_filled);
             Outcome {
                 tracked,
                 entered: false,
@@ -1213,10 +1215,16 @@ fn handle(hwnd: HWND, seen: Seen) {
 }
 
 /// Recorded as it is then: maximized still while its app has not taken the Fill up yet.
-fn fill_window(hwnd: HWND, pending: &mut Pending) {
+fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool) {
     let key = hwnd.0 as isize;
     let known = &mut pending.known;
-    match fill::apply(hwnd, known.frames.restored, known.filled) {
+    // Opened maximized: a later Fill puts back the app's own size, not a frame seen while opening.
+    let (before, remembered) = if opened {
+        (None, fill::normal_frame(hwnd))
+    } else {
+        (known.frames.restored, known.filled)
+    };
+    match fill::apply(hwnd, before, remembered) {
         Ok((to, remember)) => {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
@@ -1232,6 +1240,46 @@ fn fill_window(hwnd: HWND, pending: &mut Pending) {
             );
         }
         Err(e) => log!("fill failed hwnd={key:#x}: {e}"),
+    }
+}
+
+/// Maximized at first sight (opened so, or so at the start): decided as a maximize while opening.
+fn fill_first_seen(hwnd: HWND, known: WindowState, at: Instant, why: &str) {
+    let now = read(hwnd, false);
+    let found = Facts {
+        was_maximized: false,
+        ..facts(hwnd, &known, &now, true, at)
+    };
+    if decide(found) != Action::Fill {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    log!("{why} hwnd={key:#x}");
+    let above_logged = known.above_logged;
+    let mut pending = Pending {
+        key,
+        known,
+        now,
+        above_logged,
+    };
+    fill_window(hwnd, &mut pending, true);
+    record(
+        pending,
+        Outcome {
+            tracked: None,
+            entered: false,
+            postponed: false,
+        },
+    );
+}
+
+/// After the settings, so paused or excluded ones stay maximized; none is tracked yet.
+fn fill_existing() {
+    let windows: Vec<(isize, WindowState)> =
+        STATE.with_borrow(|s| s.windows.iter().map(|(&key, w)| (key, w.clone())).collect());
+    let now = Instant::now();
+    for (key, known) in windows {
+        fill_first_seen(HWND(key as *mut _), known, now, "maximized at start");
     }
 }
 

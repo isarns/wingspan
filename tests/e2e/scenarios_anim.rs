@@ -961,7 +961,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
             ));
             let _ = winvd::remove_desktop(*desktop, s.home);
         }
-        wait_for(TIMEOUT, || all_home_maximized(&s, &[("the window", &w)]))
+        wait_for(TIMEOUT, || all_home_filled(&s, &[("the window", &w)]))
             .map_err(|e| format!("round {round}, after the next start: {e}"))?;
         again.quit();
         if landed {
@@ -1069,7 +1069,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
             ));
             let _ = winvd::remove_desktop(*desktop, s.home);
         }
-        wait_for(TIMEOUT, || all_home_maximized(&s, &[("the window", &w)]))
+        wait_for(TIMEOUT, || all_home_filled(&s, &[("the window", &w)]))
             .map_err(|e| format!("round {round}, after the next start: {e}"))?;
         again.quit();
         let last = last.split(" us=").next().unwrap_or_default().to_owned();

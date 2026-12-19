@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
@@ -407,7 +407,8 @@ pub fn home_deleted_leave_goes_left(ctx: &Ctx) -> Result<(), String> {
     })
 }
 
-pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+/// Opens filled; a double-click then gives it the app's own size, the button its own desktop.
+pub fn opens_maximized_fills(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open_helper(
@@ -417,16 +418,110 @@ pub fn opens_maximized_is_left_alone(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
+    filled(&s, &w, w.work_area())?;
+    let id = log_id(&w);
+    let lines = log_lines();
+    let line_of = |verb: &str| {
+        lines
+            .iter()
+            .position(|l| l.split(' ').next() == Some(verb) && l.split(' ').any(|t| t == id))
+    };
+    ensure!(
+        line_of("opened").is_some() && line_of("fill") > line_of("opened"),
+        "want `opened maximized`, then `fill` for {id}: {lines:?}"
+    );
+    let own = framed(FIRST_PLACE, &w);
+    w.double_click_title();
+    unfilled(&s, &w, own).map_err(|e| format!("after a double-click: {e}"))?;
+    note(format!(
+        "put back at {:?}, its own frame {own:?}",
+        w.frame()
+    ));
+    let rect = w.rect();
+    w.click_maximize_button();
+    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
+    restore_by_api(&w);
+    back_home(&w, s.home, &s.desktops, Some(rect))
+        .map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// The frame of window rect `place`, with the borders `w` has now (it must be normal).
+fn framed(place: RECT, w: &TestWindow) -> RECT {
+    let (rect, frame) = (w.rect(), w.frame());
+    RECT {
+        left: place.left + frame.left - rect.left,
+        top: place.top + frame.top - rect.top,
+        right: place.right + frame.right - rect.right,
+        bottom: place.bottom + frame.bottom - rect.bottom,
+    }
+}
+
+/// Maximized when wingspan starts: filled, as if it opened so.
+pub fn maximized_at_start_is_filled(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let w = TestWindow::open_helper(
+        "e2e maximized at start",
+        &Helper {
+            flags: &["--show-maximized"],
+            ..Helper::default()
+        },
+    );
     ensure!(
         w.is_maximized(),
         "set-up: the window did not open maximized"
     );
+    let _app = App::start(&ctx.app);
+    filled(&s, &w, w.work_area())?;
+    let lines = log_lines();
+    let id = log_id(&w);
+    let ready = lines.iter().position(|l| l.starts_with("ready:"));
+    let fill = lines
+        .iter()
+        .position(|l| l.starts_with("fill ") && l.split(' ').any(|t| t == id));
     ensure!(
-        foreground() == w.hwnd(),
-        "set-up: the window is not in the foreground"
+        ready.is_some() && fill > ready,
+        "want `ready:`, then `fill` for {id}: {lines:?}"
     );
-    left_alone(&s, &w, 0)?;
-    still_enters(&s, &w)?;
+    finish(&s)
+}
+
+/// An excluded app's window maximized at the start, or opening maximized, stays maximized.
+pub fn opens_maximized_excluded_stays(ctx: &Ctx) -> Result<(), String> {
+    let exe = renamed_driver(EXCLUDED_EXE);
+    let s = Start::now();
+    let open = |title| {
+        TestWindow::open_helper(
+            title,
+            &Helper {
+                exe: Some(&exe),
+                flags: &["--show-maximized"],
+                ..Helper::default()
+            },
+        )
+    };
+    let early = open("e2e excluded maximized at start");
+    ensure!(
+        early.is_maximized(),
+        "set-up: the window did not open maximized"
+    );
+    let _app = App::start_with(&ctx.app, Some("exclude = ëxcluded app.exe\n"));
+    let late = open("e2e excluded opens maximized");
+    for (name, w) in [("at the start", &early), ("opened later", &late)] {
+        let id = log_id(w);
+        holds(OBSERVE, || {
+            ensure!(w.is_maximized(), "the window is not maximized");
+            ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+            at_start(&s)?;
+            let acted: Vec<String> = ["enter", "fill"]
+                .iter()
+                .flat_map(|verb| logged(verb, &id))
+                .collect();
+            ensure!(acted.is_empty(), "wingspan acted: {acted:?}");
+            Ok(())
+        })
+        .map_err(|e| format!("{name}: {e}"))?;
+    }
     finish(&s)
 }
 

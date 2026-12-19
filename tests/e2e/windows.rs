@@ -1151,6 +1151,14 @@ fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     create_window_of(TEST_CLASS, title, show)
 }
 
+/// A process's first test window's normal rect; each next one steps right and down.
+pub const FIRST_PLACE: RECT = RECT {
+    left: 160,
+    top: 120,
+    right: 800,
+    bottom: 540,
+};
+
 /// [`create_window`] with the static window class `class`, registered on first use.
 fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     static OFFSET: AtomicI32 = AtomicI32::new(0);
@@ -1173,10 +1181,10 @@ fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result
             class,
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
-            160 + 40 * step,
-            120 + 30 * step,
-            640,
-            420,
+            FIRST_PLACE.left + 40 * step,
+            FIRST_PLACE.top + 30 * step,
+            FIRST_PLACE.right - FIRST_PLACE.left,
+            FIRST_PLACE.bottom - FIRST_PLACE.top,
             HWND::default(),
             None,
             instance,

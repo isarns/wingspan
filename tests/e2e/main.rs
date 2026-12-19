@@ -220,9 +220,11 @@ mod driver {
         ("own_deleted_forgets", own_deleted_forgets),
         ("moved_off_own_forgets", moved_off_own_forgets),
         ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
+        ("opens_maximized_fills", opens_maximized_fills),
+        ("maximized_at_start_is_filled", maximized_at_start_is_filled),
         (
-            "opens_maximized_is_left_alone",
-            opens_maximized_is_left_alone,
+            "opens_maximized_excluded_stays",
+            opens_maximized_excluded_stays,
         ),
         (
             "maximize_right_after_open_fills",
