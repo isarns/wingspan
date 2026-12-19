@@ -39,7 +39,7 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 ## How it behaves
 
 - **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new desktop, named after the app, and you go there. Windows makes a new desktop at the right end of the row; wingspan moves it next to the desktop you came from about a second later. You only see that in Task View.
-- **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its desktop, like a double-click on a Mac. It covers the screen it is on, apart from the taskbar, with no gaps. It is not maximized, so its maximize button still takes it full screen. Double-click its title bar again and it goes back to the size it had.
+- **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its desktop, like a double-click on a Mac. It covers the screen it is on, apart from the taskbar, with no gaps. It is not maximized, so its maximize button still takes it full screen. Double-click its title bar again and it goes back to the size it had (after a drag, to where the drag began).
 - **Opens maximized:** a window that opens maximized (the app remembered it), or maximizes itself within about a second of opening, is filled instead. So is a window that is maximized when wingspan starts. Double-click its title bar for its normal size.
 - **Restore:** the window goes back to its old desktop at its old size, you go back with it if you were on its desktop, and its desktop is removed. This happens about a tenth of a second after the click, so an app that restores its window just before it goes fullscreen, or maximizes it again, keeps its desktop.
 - **Close, or hide to the tray:** its desktop is removed. If you were looking at it, you go back to where the window came from.
@@ -52,7 +52,7 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 What does not give a window its own desktop:
 
 - A Fill: a double-click on the title bar, a drag to the top of the screen, or a window that opens maximized. The window is filled instead.
-- A window maximized again within a second of a Fill: an app that maximizes its window again right after, or a click on the maximize button that soon. It stays maximized where it is.
+- A window its app maximizes again within a second of a Fill. It stays maximized where it is. A click on its maximize button that soon still gives it its own desktop.
 - A window that opens maximized before wingspan can tell which program it belongs to, as a Store app such as Settings can. It stays maximized.
 - A window that maximizes itself after opening, while another window is in front.
 - A window that goes fullscreen without being maximized first.
@@ -176,6 +176,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.
 - With **Windows slide**, if Windows handles wingspan's keys more than a second late, wingspan has already switched instantly, and the late keys move you one desktop further.
 - The tray menu turns dark through an undocumented part of Windows. If a Windows update removes it, the menu stays light.
+- Dragging a filled window moves it at its full size. On a Mac it would go back to its size from before the Fill; for now, double-click its title bar first.
 
 ## Troubleshooting
 
@@ -184,7 +185,11 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan usually undoes it and the window stays where it is, still maximized.
 - **Desktops left over after a crash:** start wingspan again; it removes them.
 - **A window does not get its own desktop:** see [what does not give a window its own desktop](#how-it-behaves). The log names a window wingspan filled (`fill`), one that maximized itself while opening (`opened maximized`, with `unnamed` if wingspan could not tell its program yet), one that was maximized when wingspan started (`maximized at start`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). The other cases leave no line.
-- **A double-click or a drag to the top goes full screen instead of filling:** wingspan could not tell it from the maximize button. If the log has a line starting `fill: hook`, wingspan could not watch the mouse, and both go full screen until wingspan starts again. Otherwise the window maximized more than half a second after the double-click or the drag, or did not answer wingspan in time, as a busy app may.
+- **A double-click or a drag to the top goes full screen instead of filling:** wingspan could not tell it from the maximize button.
+  - `fill: hook unavailable` or `fill: hook stopped` in the log: wingspan could not watch the mouse, and both go full screen until wingspan starts again.
+  - `fill: hook lost; set again`: Windows had stopped passing the mouse to wingspan, as it does to a program that answers too slowly. wingspan noticed when the pointer moved and fills again from then on; a double-click in the few seconds before that went full screen.
+  - `fill: gesture on hwnd=… stale ms=…`: the window maximized more than 3 seconds after the double-click or the drag, as a very busy app may, so wingspan took it for the maximize button.
+  - A double-click on a window that is already maximized (one wingspan left alone, say) restores it, as in Windows; it does not fill.
 
 ## Building from source
 

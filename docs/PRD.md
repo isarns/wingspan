@@ -4,7 +4,7 @@
 
 ## 1. What and why
 
-**wingspan brings the Mac green-button habit to Windows 11.** Maximize any window the normal way and it gets its own virtual desktop, growing into it the way a Mac window grows into its own Space. Un-maximize or close it and everything goes back: the window returns to where it came from and the extra desktop disappears.
+**wingspan brings the Mac green-button habit to Windows 11.** Maximize a window with its maximize button (or `Win+↑`) and it gets its own virtual desktop, growing into it the way a Mac window grows into its own Space; a double-click on its title bar or a drag to the top of the screen fills the screen instead, as on a Mac. Un-maximize or close it and everything goes back: the window returns to where it came from and the extra desktop disappears.
 
 The owner uses a Mac daily and wants the same habit on their Windows PC. They tried Scott Hanselman's MaximizeToVirtualDesktop and rejected it: it needs a special key combination to trigger and did not feel intuitive. wingspan is the version with **nothing to learn**: it works the moment it runs, with no hotkey and no setup. Settings exist, but nobody should need them.
 
@@ -62,7 +62,7 @@ The owner uses a Mac daily and wants the same habit on their Windows PC. They tr
 
 ## 4. Core behaviour
 
-Terms: **home** is the desktop a window was on when it was maximized. **Own desktop** is the temporary one made for it. A window is **tracked** from rule 1 until rule 2, 3 or 6 ends it. **Full screen** is rule 1: maximized, on its own desktop. **Filled** is rule 9: a normal window whose visible frame is its monitor's work area. A **Fill gesture** is a double-click on a window's title bar, or a drag of it let go at the top edge of a monitor, at most half a second before it maximizes. A window is **opening** for `OPEN_GRACE` (1 s) after wingspan first sees it.
+Terms: **home** is the desktop a window was on when it was maximized. **Own desktop** is the temporary one made for it. A window is **tracked** from rule 1 until rule 2, 3 or 6 ends it. **Full screen** is rule 1: maximized, on its own desktop. **Filled** is rule 9: a normal window whose visible frame is its monitor's work area. A **Fill gesture** is a double-click on a window's title bar, or a drag of it let go at the top edge of a monitor. It applies to that window's next maximize within `GESTURE_WINDOW` (3 s), however slow the app, and the first change of the window's maximized state after it spends it. A window is **opening** for `OPEN_GRACE` (1 s) after wingspan first sees it.
 
 1. **Maximize: full screen.** wingspan is enabled, and a window that is the foreground window, top-level, not tracked and not excluded changes from not-maximized to maximized, and rule 9 does not take it (the maximize button, `Win+↑`, the window menu's Maximize, the app's own maximize, any maximize wingspan cannot tie to a Fill gesture):
    - create its own desktop, immediately to the right of home, named after the app plus a recognisable wingspan marker
@@ -80,10 +80,10 @@ Terms: **home** is the desktop a window was on when it was maximized. **Own desk
    - **Crash, shutdown, sign-out:** nothing is cleaned up. Windows keeps virtual desktops across reboots, so rule 7 handles leftovers at the next start.
 9. **Fill.** wingspan is enabled, and a window that is top-level, not tracked and not excluded opens maximized, maximizes while opening (in front or not), or maximizes after a Fill gesture as the foreground window:
    - make it a normal window, not maximized, whose visible frame is its monitor's work area: edge to edge, no margins, as on the owner's Mac. It stays on its desktop, nothing switches, and it is not tracked. Its maximize button then goes full screen (rule 1).
-   - remember the frame it had before; for a window that opened maximized, the normal size Windows holds for it. A Fill gesture on a window whose frame is still the work area puts that frame back.
+   - remember where it was: the frame it had before; for a window that opened maximized or was dragged to the top, its normal place exactly as Windows holds it (after a drag, where the drag began). A Fill gesture on a window whose frame is still the work area puts that back.
    - never wait on the app: the new placement is posted to the window, so a busy or hung app holds up nothing else
-   - **Left alone,** so Windows' maximize stands: a maximize less than `FILL_SETTLE` (1 s) after a Fill that is not a new Fill gesture (the app fighting the Fill, or the maximize button clicked that soon); an opening window whose program wingspan cannot name yet (a Store app such as Settings can be one), since it may be an excluded app.
-   - **No mouse hook:** if the hook that sees Fill gestures cannot be set, every maximize by hand is full screen, and the log says `fill: hook unavailable`.
+   - **Left alone,** so Windows' maximize stands: a maximize less than `FILL_SETTLE` (1 s) after a Fill that is not a new Fill gesture and follows no press on the window (the app fighting the Fill; a click on its maximize button that soon is the user's, so rule 1 takes it); an opening window whose program wingspan cannot name yet (a Store app such as Settings can be one), since it may be an excluded app.
+   - **No mouse hook:** if the hook that sees Fill gestures cannot be set, every maximize by hand is full screen, and the log says `fill: hook unavailable`. Windows removes a hook that answers too slowly without telling anyone: when the pointer moves and the hook saw nothing for a few seconds, wingspan sets it again and logs `fill: hook lost; set again`. It also sets it again after the session is unlocked and after the PC resumes.
 
 Notes:
 
@@ -180,7 +180,7 @@ A downloaded program that runs itself is the most dangerous thing wingspan does.
 - **Few dependencies.** Each one beyond those two needs a reason written next to it in `Cargo.toml`.
 - **As small as this feature list allows.** A handful of files, each with one job: core decisions, desktops, tray and settings, animation, updates.
 - **Detection by state, not by click:** a global `SetWinEventHook` for window location-change, hide and destroy events, plus a plain message loop. Keep the last known state of each top-level window and react to changes. A low-level mouse hook (`WH_MOUSE_LL`, on its own thread) only notes Fill gestures, so a maximize can be told apart (rule 9); it acts on nothing by itself.
-- **A pure decision function** takes (enabled?, excluded?, tracked?, gone?, displaced?, was maximized?, maximized?, minimized?, fullscreen?, foreground?, opening?, Fill gesture?, just filled?) and returns one of: enter, fill, leave, forget, nothing. "Gone" means destroyed or hidden; "displaced" means its own desktop no longer exists or the window is no longer on it; "just filled" means wingspan filled it less than `FILL_SETTLE` ago. It has unit tests and no Windows imports.
+- **A pure decision function** takes (enabled?, excluded?, tracked?, gone?, displaced?, was maximized?, maximized?, minimized?, fullscreen?, foreground?, opening?, Fill gesture?, just filled?) and returns one of: enter, fill, leave, forget, nothing. "Gone" means destroyed or hidden; "displaced" means its own desktop no longer exists or the window is no longer on it; "just filled" means wingspan filled it less than `FILL_SETTLE` ago, with no mouse press on it since. It has unit tests and no Windows imports.
 - **Tracking state in memory only.** The marker in the desktop name is the one thing about tracking that outlives the process, and Windows stores it.
 - **MIT licence.**
 
