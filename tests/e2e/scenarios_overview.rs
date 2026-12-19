@@ -215,10 +215,11 @@ pub fn keys_hook_failure_falls_back(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let _w = TestWindow::open("e2e no keys hook");
-    replaces(|| {
+    let ours = replaces(|| {
         chord(&[VK_LWIN, VK_TAB]);
         Ok(())
     })?;
+    ensure!(ours, "{NO_FOREGROUND}");
     let lines = log_lines();
     ensure!(
         lines
@@ -2284,6 +2285,10 @@ fn replaced_lines() -> Result<String, String> {
     Ok(lines[replaced].clone())
 }
 
+/// Without the keyboard hook only the overview's own window takes Esc.
+const NO_FOREGROUND: &str =
+    "no foreground after the replace: Esc cannot reach the overview without the hook";
+
 /// `show` brings up Task View past wingspan's keyboard hook: wingspan closes it, then opens Mission Control on every screen.
 fn replaces(show: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
     let outcome = overview_opened(show).and_then(|ours| {
@@ -2317,10 +2322,11 @@ pub fn win_tab_without_hook_is_replaced(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let _w = TestWindow::open("e2e win tab without hook");
-    replaces(|| {
+    let ours = replaces(|| {
         chord(&[VK_LWIN, VK_TAB]);
         Ok(())
     })?;
+    ensure!(ours, "{NO_FOREGROUND}");
     close_with_esc()?;
     nothing_held()?;
     finish(&s)
@@ -2408,11 +2414,14 @@ pub fn alt_tab_is_not_replaced(ctx: &Ctx) -> Result<(), String> {
         ensure!(cards.is_empty(), "the overview opened: {cards:?}");
         Ok(())
     };
+    let before = explorer_popups();
     send(
         &[key(VK_MENU, false), key(VK_TAB, false), key(VK_TAB, true)],
         "keys",
     );
-    let switcher = wait_until(TIMEOUT, || !explorer_popups().is_empty());
+    let switcher = wait_until(TIMEOUT, || {
+        explorer_popups().iter().any(|h| !before.contains(h))
+    });
     let held = holds(Duration::from_secs(1), untouched);
     send(&[key(VK_MENU, true)], "keys");
     ensure!(switcher, "set-up: Alt+Tab's switcher never showed");
@@ -2463,6 +2472,8 @@ fn is_desktop(window: HWND) -> bool {
 
 /// Task View right after a click on the wallpaper (Explorer's bug opens it so): only closed, no Mission Control.
 pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), String> {
+    // Win+Tab past the hook: Task View with no new explorer.exe inside the 1 s.
+    set_no_keys_hook(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     // In front first, so the click gives the desktop the foreground.
@@ -2492,12 +2503,13 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
         "set-up: the click did not give the desktop the foreground (foreground: {})",
         foreground_text()
     );
-    task_view_by_verb()?;
-    note(format!(
-        "Explorer's verb {} ms after the click",
-        clicked.elapsed().as_millis()
-    ));
-    let dismissed = wait_for(TIMEOUT, || {
+    chord(&[VK_LWIN, VK_TAB]);
+    let pressed = clicked.elapsed().as_millis();
+    let mut seen = None;
+    let outcome = wait_for(TIMEOUT, || {
+        if seen.is_none() && task_view_open() {
+            seen = Some(clicked.elapsed().as_millis());
+        }
         let lines = taskview_lines();
         let line = lines
             .iter()
@@ -2505,15 +2517,20 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
             .ok_or_else(|| format!("no `taskview: dismissed after desktop` line: {lines:?}"))?;
         ensure!(!task_view_open(), "Task View is open");
         Ok(line.clone())
-    })
-    .map_err(|e| match close_stock() {
-        Err(open) => format!("{e}; {open}"),
-        Ok(()) => e,
+    });
+    let seen = seen.map_or("never seen open".to_owned(), |ms| format!("at {ms} ms"));
+    let timing = format!("after the click: Win+Tab at {pressed} ms, Task View {seen}");
+    let dismissed = outcome.map_err(|e| match close_stock() {
+        Err(open) => format!("{e}; {timing}; {open}"),
+        Ok(()) => format!("{e}; {timing}"),
     })?;
-    note(dismissed);
+    note(format!("{dismissed}; {timing}"));
     holds(OBSERVE, || {
         ensure!(open_count() == 0, "the overview opened: {:?}", log_tail(8));
-        let lines = taskview_lines();
+        let lines: Vec<String> = taskview_lines()
+            .into_iter()
+            .filter(|l| !l.ends_with("; Esc again"))
+            .collect();
         ensure!(lines.len() == 1, "taskview lines {lines:?}, want one");
         ensure!(!task_view_open(), "Task View opened again");
         Ok(())
@@ -2724,7 +2741,6 @@ fn facts_of(name: &str, case: impl FnOnce() -> Result<(), String>) -> Result<boo
         ))
     });
     let sightings = events.stop();
-    outcome?;
     let mut printed: Vec<String> = Vec::new();
     let mut matched = false;
     for s in &sightings {
@@ -2745,7 +2761,7 @@ fn facts_of(name: &str, case: impl FnOnce() -> Result<(), String>) -> Result<boo
         sightings.len(),
         if matched { "matched" } else { "not matched" }
     );
-    Ok(matched)
+    outcome.map(|()| matched)
 }
 
 fn facts_shell_verb() -> Result<(), String> {
