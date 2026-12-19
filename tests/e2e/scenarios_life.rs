@@ -81,6 +81,24 @@ pub fn all_home_maximized(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<
     Ok(())
 }
 
+/// [`all_home_maximized`] after a start: each window filled, as one maximized at the start is.
+pub fn all_home_filled(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), String> {
+    at_start(s)?;
+    for (name, w) in windows {
+        ensure!(
+            desktop_of(w.hwnd()) == Some(s.home),
+            "{name} is not on home"
+        );
+        ensure!(!w.is_maximized(), "{name} is maximized, not filled");
+        let (frame, work) = (w.frame(), w.work_area());
+        ensure!(
+            near(frame, work),
+            "{name}'s frame is {frame:?}, want the work area {work:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The one leave line for `w`, which must start with `want`.
 pub fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
     let leaves = logged("leave", &log_id(w));
@@ -339,7 +357,7 @@ pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Rule 7's second half: recorded, not acted on, even un-minimized; a later hand maximize enters.
+/// Rule 7's second half: minimized at the start, it comes back maximized and is not acted on.
 pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e existing maximized");
@@ -348,13 +366,12 @@ pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
         wait_until(TIMEOUT, || w.is_maximized()),
         "set-up: the window did not maximize"
     );
-    let _app = App::start(&ctx.app);
-    left_alone(&s, &w, 0).map_err(|e| format!("after the start: {e}"))?;
     w.minimize();
     ensure!(
         wait_until(TIMEOUT, || w.is_minimized()),
         "set-up: the window did not minimize"
     );
+    let _app = App::start(&ctx.app);
     w.restore();
     ensure!(
         wait_until(TIMEOUT, || !w.is_minimized() && w.is_maximized()),
@@ -363,6 +380,14 @@ pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     if foreground() != w.hwnd() {
         w.activate();
     }
+    let id = log_id(&w);
+    holds(OBSERVE, || {
+        ensure!(w.is_maximized(), "the window is not maximized");
+        let filled = logged("fill", &id);
+        ensure!(filled.is_empty(), "wingspan filled it: {filled:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("back from minimized: {e}"))?;
     left_alone(&s, &w, 0).map_err(|e| format!("back from minimized: {e}"))?;
     still_enters(&s, &w)?;
     finish(&s)
@@ -377,6 +402,7 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     go_to(s.home);
     let b = TestWindow::open("e2e quit B");
     let with_a = desktops();
+    // `open` waited past its opening grace: a maximize by hand, however late wingspan sees it.
     maximize_by_api(&b);
     entered(&b, s.home, &with_a).map_err(|e| format!("B: {e}"))?;
 
@@ -493,11 +519,8 @@ pub fn kill_then_restart_cleans(ctx: &Ctx) -> Result<(), String> {
     .map_err(|e| format!("after the kill: {e}"))?;
 
     let _again = App::start(&ctx.app);
-    wait_for(TIMEOUT, || {
-        all_home_maximized(&s, &[("the window", &w)])?;
-        Ok(())
-    })
-    .map_err(|e| format!("after the next start: {e}"))?;
+    settles(|| all_home_filled(&s, &[("the window", &w)]))
+        .map_err(|e| format!("after the next start: {e}"))?;
     let removed = lines_starting("leftover removed");
     ensure!(
         removed.len() == 1 && removed[0].contains(&format!("{own:?}")),
@@ -554,7 +577,7 @@ pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
     );
     note(format!("ended {} ms after WM_ENDSESSION", took.as_millis()));
     let _again = App::start(&ctx.app);
-    wait_for(TIMEOUT, || all_home_maximized(&s, &[("the window", &w)]))
+    wait_for(TIMEOUT, || all_home_filled(&s, &[("the window", &w)]))
         .map_err(|e| format!("after the next start: {e}"))?;
     finish(&s)
 }

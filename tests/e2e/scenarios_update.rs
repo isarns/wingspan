@@ -1651,7 +1651,7 @@ pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String
     maximize_by_api(&w);
     entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
     update_to(&mut app, NEWER, &folder.exe())?;
-    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+    settles(|| all_home_filled(&s, &[("the window", &w)]))
         .map_err(|e| format!("after the update: {e}"))?;
     let lines = log_lines();
     let position = |want: &str| lines.iter().position(|l| l.starts_with(want));
@@ -1795,7 +1795,7 @@ pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
-    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+    settles(|| all_home_filled(&s, &[("the window", &w)]))
         .map_err(|e| format!("after the next start: {e}"))?;
     still_enters(&s, &w).map_err(|e| format!("after the next start: {e}"))?;
     again.quit();
@@ -2270,7 +2270,7 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
-    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+    settles(|| all_home_filled(&s, &[("the window", &w)]))
         .map_err(|e| format!("after the roll-back: {e}"))?;
     still_enters(&s, &w).map_err(|e| format!("with the version before again: {e}"))?;
     let checked = outcome(2)?;
