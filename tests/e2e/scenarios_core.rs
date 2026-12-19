@@ -233,7 +233,7 @@ fn round_trip(
 
 pub fn maximize_by_api_enters(ctx: &Ctx) -> Result<(), String> {
     if ctx.task_view.is_some() {
-        // Win+Tab is wingspan's now: without its keyboard hook it is still Task View.
+        // Without its keyboard hook Win+Tab opens Task View, which wingspan replaces: Mission Control shows.
         set_no_keys_hook(true);
     }
     let _app = App::start(&ctx.app);

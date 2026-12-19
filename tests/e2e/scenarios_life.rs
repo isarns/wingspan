@@ -841,7 +841,7 @@ pub fn kill_then_restart_shows_every_window(ctx: &Ctx) -> Result<(), String> {
 /// Run elevated in the desktop session by the VM harness's scheduled task `ws-elevated`.
 const ELEVATED_CMD: &str = r"C:\ws\elevated.cmd";
 const ELEVATED_TASK: &str = "ws-elevated";
-const ELEVATED_TITLE: &str = "Elevated";
+pub const ELEVATED_TITLE: &str = "Elevated";
 
 /// Runs `lines` (cmd, `\r\n` after each) as administrator in the desktop session; does not wait.
 pub fn run_elevated(lines: &str) -> Result<(), String> {

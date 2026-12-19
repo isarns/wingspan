@@ -35,6 +35,8 @@ pub mod settings;
 #[cfg(windows)]
 pub mod spaces;
 #[cfg(windows)]
+pub mod taskview;
+#[cfg(windows)]
 pub mod tray;
 pub mod triggers;
 pub mod update;

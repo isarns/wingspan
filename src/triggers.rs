@@ -1,4 +1,6 @@
-//! The keyboard chords wingspan takes (`CHORDS`), and what its hook does with each key event; pure.
+//! The keyboard chords wingspan takes (`CHORDS`), what its hook does with each key event, and native Task View; pure.
+
+use std::time::Duration;
 
 /// What a taken chord asks for; its value is `keys::WM_KEYS`'s `wParam`.
 #[repr(usize)]
@@ -259,6 +261,65 @@ impl Seen {
         self.mods = self.mods.still(down);
         self.down = Keys::new();
         self.swallowed = Keys::new();
+    }
+}
+
+/// Explorer's XAML popups' class: Task View, Alt+Tab, the Snap and desktop flyouts.
+pub const TASK_VIEW_CLASS: &str = "XamlExplorerHostIslandWindow";
+/// `ZBID_IMMERSIVE_APPCHROME`: the z-order band Task View shows in.
+pub const TASK_VIEW_BAND: u32 = 5;
+/// The description of the Explorer thread Task View runs on.
+pub const TASK_VIEW_THREAD: &str = "MultitaskingView";
+/// Task View's title in English, read only where Windows does not say the rest.
+pub const TASK_VIEW_TITLE: &str = "Task View";
+
+/// A shown window, as told apart from Explorer's other popups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellWindow<'a> {
+    pub class: &'a str,
+    /// Its process is explorer.exe.
+    pub explorer: bool,
+    /// Its z-order band; `None` where Windows lacks `GetWindowBand`.
+    pub band: Option<u32>,
+    /// Its thread's description; `None` if Windows does not say.
+    pub thread: Option<&'a str>,
+    pub title: &'a str,
+}
+
+/// Explorer's XAML host in Task View's band, on its thread; the title stands in for what is unknown.
+pub fn is_task_view(w: ShellWindow) -> bool {
+    if w.class != TASK_VIEW_CLASS || !w.explorer {
+        return false;
+    }
+    match (w.band, w.thread) {
+        (Some(band), Some(thread)) => band == TASK_VIEW_BAND && thread == TASK_VIEW_THREAD,
+        (Some(band), None) => band == TASK_VIEW_BAND && w.title == TASK_VIEW_TITLE,
+        (None, _) => w.title == TASK_VIEW_TITLE,
+    }
+}
+
+/// What wingspan does with a native Task View its keyboard hook did not stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnTaskView {
+    /// Stock Windows: wingspan is paused or idle, or its overview cannot open.
+    Leave,
+    /// Closed, nothing opened: Explorer's bug that opens Task View by itself.
+    DismissOnly,
+    /// Closed, and Mission Control opens in its place.
+    Replace,
+}
+
+/// A Task View sooner than this after the desktop took the foreground is Explorer's bug (25H2, 26H2).
+pub const DESKTOP_BUG: Duration = Duration::from_millis(1000);
+
+/// `armed`: [`OVERVIEW_CHORDS`] are wingspan's; `desktop_foreground_ago`: since the desktop last took the foreground.
+pub fn on_task_view(armed: bool, desktop_foreground_ago: Option<Duration>) -> OnTaskView {
+    if !armed {
+        OnTaskView::Leave
+    } else if desktop_foreground_ago.is_some_and(|ago| ago < DESKTOP_BUG) {
+        OnTaskView::DismissOnly
+    } else {
+        OnTaskView::Replace
     }
 }
 
@@ -533,5 +594,86 @@ mod tests {
         let down = down.still(|vk| vk == 0x12);
         assert_eq!(down.held(), Held { alt: true, ..NONE });
         assert_eq!(down.still(|_| false).held(), NONE);
+    }
+
+    const TV: ShellWindow = ShellWindow {
+        class: "XamlExplorerHostIslandWindow",
+        explorer: true,
+        band: Some(5),
+        thread: Some("MultitaskingView"),
+        title: "Task View",
+    };
+
+    #[test]
+    fn only_task_view_is_task_view() {
+        let tv = TV;
+        assert!(is_task_view(tv));
+        assert!(!is_task_view(ShellWindow {
+            band: Some(16),
+            title: "Task Switching",
+            ..tv
+        })); // Alt+Tab
+        assert!(!is_task_view(ShellWindow {
+            band: Some(7),
+            ..tv
+        })); // desktop switcher flyout
+        assert!(!is_task_view(ShellWindow {
+            thread: Some("Snap"),
+            ..tv
+        }));
+        assert!(!is_task_view(ShellWindow {
+            explorer: false,
+            ..tv
+        }));
+        assert!(is_task_view(ShellWindow {
+            band: None,
+            thread: None,
+            ..tv
+        }));
+        assert!(!is_task_view(ShellWindow {
+            band: None,
+            thread: None,
+            title: "Task Switching",
+            ..tv
+        }));
+        assert!(!is_task_view(ShellWindow {
+            class: "wingspan-overview",
+            ..tv
+        }));
+    }
+
+    #[test]
+    fn an_unknown_thread_leaves_the_title_to_decide() {
+        let tv = TV;
+        assert!(is_task_view(ShellWindow { thread: None, ..tv }));
+        assert!(!is_task_view(ShellWindow {
+            thread: None,
+            title: "Snap Assist",
+            ..tv
+        }));
+        assert!(!is_task_view(ShellWindow {
+            band: Some(16),
+            thread: None,
+            ..tv
+        }));
+    }
+
+    #[test]
+    fn task_view_is_replaced_unless_paused_or_just_after_the_desktop() {
+        assert_eq!(on_task_view(false, None), OnTaskView::Leave);
+        assert_eq!(on_task_view(true, None), OnTaskView::Replace);
+        assert_eq!(
+            on_task_view(true, Some(Duration::from_millis(999))),
+            OnTaskView::DismissOnly
+        );
+        assert_eq!(
+            on_task_view(true, Some(Duration::from_millis(1001))),
+            OnTaskView::Replace
+        );
+        assert_eq!(
+            on_task_view(false, Some(Duration::from_millis(10))),
+            OnTaskView::Leave
+        );
+        assert_eq!(DESKTOP_BUG, Duration::from_millis(1000));
     }
 }

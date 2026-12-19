@@ -18,7 +18,7 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{fill, keys, log, overview, tray, update, watch};
+    use wingspan::{fill, keys, log, overview, taskview, tray, update, watch};
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -125,6 +125,7 @@ fn run() -> u32 {
         watch::start(window, login);
         // Before any cloak: the first comes with a window event, after this returns.
         keeper::start(window);
+        taskview::start(window);
         tray::install(window);
         update::start(window);
         update::started(updated.as_deref(), failed);
@@ -138,6 +139,7 @@ fn run() -> u32 {
         }
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
+    taskview::stop();
     overview::stop();
     watch::stop();
     keys::stop();
@@ -417,12 +419,16 @@ mod window {
                 wingspan::keeper::on_timer();
                 LRESULT(0)
             }
+            // A Task View being closed (`taskview`).
+            WM_TIMER if wparam.0 == wingspan::taskview::TIMER => {
+                wingspan::taskview::on_timer();
+                LRESULT(0)
+            }
             WM_TIMER => {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
             }
-            // Screens added, removed or moved: the overview's windows no longer fit them, so it
-            // closes first; `spaces` reads them again (ruling 15).
+            // Screens added, removed or moved: the overview's windows no longer fit them, so it closes first; `spaces` reads them again (ruling 15).
             WM_DISPLAYCHANGE => {
                 wingspan::overview::close_now("display");
                 wingspan::watch::display_changed();

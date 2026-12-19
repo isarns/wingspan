@@ -103,7 +103,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -284,6 +284,21 @@ mod driver {
         ("alt_tab_untouched", alt_tab_untouched),
         ("keys_hook_failure_falls_back", keys_hook_failure_falls_back),
         ("keys_hook_lost_is_set_again", keys_hook_lost_is_set_again),
+        ("task_view_is_replaced", task_view_is_replaced),
+        (
+            "win_tab_without_hook_is_replaced",
+            win_tab_without_hook_is_replaced,
+        ),
+        (
+            "task_view_over_elevated_window_is_replaced",
+            task_view_over_elevated_window_is_replaced,
+        ),
+        ("alt_tab_is_not_replaced", alt_tab_is_not_replaced),
+        ("task_view_paused_stays", task_view_paused_stays),
+        (
+            "task_view_after_desktop_click_only_dismissed",
+            task_view_after_desktop_click_only_dismissed,
+        ),
         (
             "overview_opens_on_every_screen",
             overview_opens_on_every_screen,
@@ -869,6 +884,8 @@ mod driver {
         attach: Option<Attach>,
         /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
         cloak_hold: Option<isize>,
+        /// `--task-view-facts`: the Task View gate's diagnostic (no wingspan runs).
+        facts: bool,
         fixtures: Option<PathBuf>,
         /// `--shoot`: where scenarios save pictures of every screen.
         shoot: Option<PathBuf>,
@@ -1078,6 +1095,7 @@ mod driver {
                 "--popup" => options.helper.popup = true,
                 "--empty" => options.helper.empty = true,
                 "--list" => options.list = true,
+                "--task-view-facts" => options.facts = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"
                 | "--hold-flyout"
@@ -1238,6 +1256,23 @@ mod driver {
                     1
                 }
             };
+        }
+        if options.facts {
+            record_panics();
+            // It only logs what it sees; whatever happens, it passes.
+            let outcome = guarded(|| {
+                reset();
+                task_view_facts();
+                Ok(())
+            });
+            if let Err(e) = outcome.and(guarded(|| {
+                reset();
+                Ok(())
+            })) {
+                println!("e2e: facts: {e}");
+            }
+            println!("e2e: facts done");
+            return 0;
         }
         // The gates test Windows, not wingspan: run by name, they need no wingspan.exe.
         let gates_only = !options.only.is_empty() && {

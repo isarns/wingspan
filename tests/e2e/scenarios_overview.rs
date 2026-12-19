@@ -1,18 +1,26 @@
-//! Mission Control (M10): wingspan takes Win+Tab and Win+Ctrl+Up/Down, its overview opens and closes, and its bar and cards act.
+//! Mission Control (M10): wingspan takes Win+Tab and Win+Ctrl+Up/Down, replaces Task View, its overview opens and closes, and its bar and cards act.
 
-use std::thread;
+use std::panic::{self, AssertUnwindSafe};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LWIN, VK_MENU, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetLayeredWindowAttributes, IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW,
-    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
+    CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
+    GetAncestor, GetLayeredWindowAttributes, IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
+    PostMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
+use windows::core::w;
 use wingspan::anim::WATCHDOG;
 use wingspan::arrange;
 use wingspan::chrome::{CLOSE_DISC, PILL_ALPHA, RING_DIP, RING_GAP_DIP};
@@ -21,11 +29,14 @@ use wingspan::look;
 use wingspan::motion::{Rect, monotonic};
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
 use wingspan::settings::{Animation, Settings};
+use wingspan::taskview::{self, Facts};
+use wingspan::triggers;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::open_on_left_screen;
+use crate::scenarios_life::{ELEVATED_TITLE, run_elevated};
 use crate::scenarios_tray::windows_light;
 use crate::windows::*;
 
@@ -198,13 +209,16 @@ pub fn alt_tab_untouched(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Without its keyboard hook wingspan takes no chord: Win+Tab is Task View.
+/// Without its keyboard hook wingspan takes no chord: Win+Tab is Task View, which wingspan replaces.
 pub fn keys_hook_failure_falls_back(ctx: &Ctx) -> Result<(), String> {
     set_no_keys_hook(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let _w = TestWindow::open("e2e no keys hook");
-    stock_task_view()?;
+    replaces(|| {
+        chord(&[VK_LWIN, VK_TAB]);
+        Ok(())
+    })?;
     let lines = log_lines();
     ensure!(
         lines
@@ -212,8 +226,13 @@ pub fn keys_hook_failure_falls_back(ctx: &Ctx) -> Result<(), String> {
             .any(|l| l.starts_with("keys: hook unavailable")),
         "no `keys: hook unavailable` line: {lines:?}"
     );
-    let asked = asked_lines();
-    ensure!(asked.is_empty(), "wingspan took it: {asked:?}");
+    let by_keys: Vec<String> = asked_lines()
+        .into_iter()
+        .filter(|l| l.ends_with(" by=keys"))
+        .collect();
+    ensure!(by_keys.is_empty(), "the keyboard hook took it: {by_keys:?}");
+    close_with_esc()?;
+    nothing_held()?;
     finish(&s)
 }
 
@@ -319,11 +338,18 @@ fn said_no_foreground() -> bool {
     since.iter().any(|l| l == "overview: no foreground")
 }
 
-/// Win+Tab, then settled: a new `open` line, a shown cards window over each work area, and the foreground decided.
-/// True: a cards window has the foreground; false: wingspan said it got none.
+/// Win+Tab, then settled (see [`overview_opened`]).
 fn open_overview() -> Result<bool, String> {
+    overview_opened(|| {
+        chord(&[VK_LWIN, VK_TAB]);
+        Ok(())
+    })
+}
+
+/// `open`, then settled: a new `open` line, a shown cards window over each work area, the foreground decided (true: a cards window has it).
+fn overview_opened(open: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
     let opens = open_count();
-    chord(&[VK_LWIN, VK_TAB]);
+    open()?;
     wait_for(TIMEOUT, || {
         ensure!(
             open_count() > opens,
@@ -2215,4 +2241,554 @@ pub fn overview_follows_a_new_window(ctx: &Ctx) -> Result<(), String> {
     ensure!(lines.len() == closes, "the overview closed: {lines:?}");
     close_with_esc()?;
     finish(&s)
+}
+
+/// Explorer's verb for Task View, as a shortcut runs it: wingspan's keyboard hook never sees it.
+const TASK_VIEW_VERB: &str = "shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}";
+
+fn task_view_by_verb() -> Result<(), String> {
+    Command::new("explorer.exe")
+        .arg(TASK_VIEW_VERB)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("set-up: explorer.exe {TASK_VIEW_VERB}: {e}"))?;
+    Ok(())
+}
+
+fn taskview_lines() -> Vec<String> {
+    log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("taskview:"))
+        .collect()
+}
+
+/// Logged in this order: Task View closed, Mission Control asked for by it, and opened.
+fn replaced_lines() -> Result<String, String> {
+    let lines = log_lines();
+    let find = |prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .ok_or_else(|| format!("no `{prefix}` line; log tail: {:?}", log_tail(8)))
+    };
+    let replaced = find("taskview: replaced ms=")?;
+    let asked = find("overview: asked chord=mission by=task-view")?;
+    let opened = find("overview: open mode=mission by=task-view ")?;
+    ensure!(
+        replaced < asked && asked < opened,
+        "out of order: {:?}",
+        [&lines[replaced], &lines[asked], &lines[opened]]
+    );
+    Ok(lines[replaced].clone())
+}
+
+/// `show` brings up Task View past wingspan's keyboard hook: wingspan closes it, then opens Mission Control on every screen.
+fn replaces(show: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    let outcome = overview_opened(show).and_then(|ours| {
+        let line = wait_for(TIMEOUT, || {
+            ensure!(!task_view_open(), "Task View is open");
+            replaced_lines()
+        })?;
+        note(line);
+        Ok(ours)
+    });
+    outcome.map_err(|e| match close_stock() {
+        Err(open) => format!("{e}; {open}"),
+        Ok(()) => e,
+    })
+}
+
+/// Task View by Explorer's verb: Mission Control opens in its place.
+pub fn task_view_is_replaced(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let _w = TestWindow::open("e2e task view verb");
+    replaces(task_view_by_verb)?;
+    close_with_esc()?;
+    nothing_held()?;
+    finish(&s)
+}
+
+/// No keyboard hook, as with an elevated window in front: Win+Tab is Task View, replaced.
+pub fn win_tab_without_hook_is_replaced(ctx: &Ctx) -> Result<(), String> {
+    set_no_keys_hook(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let _w = TestWindow::open("e2e win tab without hook");
+    replaces(|| {
+        chord(&[VK_LWIN, VK_TAB]);
+        Ok(())
+    })?;
+    close_with_esc()?;
+    nothing_held()?;
+    finish(&s)
+}
+
+/// An elevated window in front, then Explorer's verb: replaced all the same.
+pub fn task_view_over_elevated_window_is_replaced(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    if let Some(old) = find_test_window(ELEVATED_TITLE) {
+        return Err(format!(
+            "set-up: an Elevated window from an earlier run is still open ({old:?})"
+        ));
+    }
+    let e2e = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+    run_elevated(&format!(
+        "start \"\" \"{}\" --window {ELEVATED_TITLE} --self-activate\r\n",
+        e2e.display()
+    ))?;
+    let hwnd = wait_for(READY_TIMEOUT, || {
+        find_test_window(ELEVATED_TITLE).ok_or_else(|| "no Elevated window".to_owned())
+    })
+    .map_err(|e| format!("set-up: {e}"))?;
+    let outcome = elevated_in_front(hwnd).and_then(|()| {
+        let ours = replaces(task_view_by_verb)?;
+        if ours {
+            return close_with_esc();
+        }
+        // Esc would go to the elevated window, which wingspan's hook cannot see.
+        let took = app.quit();
+        note(format!(
+            "no foreground over the elevated window: closed by a quit after {} ms",
+            took.as_millis()
+        ));
+        wait_for(TIMEOUT, no_overview_windows)
+    });
+    // It closes itself; the driver cannot (reset would wait on it).
+    let gone = wait_until(SELF_CLOSE_AFTER + TIMEOUT, || {
+        find_test_window(ELEVATED_TITLE).is_none()
+    });
+    outcome?;
+    ensure!(gone, "the Elevated window did not close itself");
+    finish(&s)
+}
+
+fn elevated_in_front(hwnd: HWND) -> Result<(), String> {
+    // SAFETY: a message the window ignores; Windows refuses it from a non-elevated program.
+    let posted = unsafe { PostMessageW(hwnd, WM_APP + 2, WPARAM(0), LPARAM(0)) };
+    ensure!(
+        posted.is_err(),
+        "set-up: the Elevated window takes messages from the driver: it is not elevated"
+    );
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == hwnd),
+        "set-up: the Elevated window did not take the foreground (foreground: {})",
+        foreground_text()
+    );
+    Ok(())
+}
+
+/// Explorer's popups that show now: Task View, Alt+Tab's switcher, the Snap and desktop flyouts.
+fn explorer_popups() -> Vec<HWND> {
+    let all = overview_windows(w!("XamlExplorerHostIslandWindow"));
+    // SAFETY: plain query; a stale handle answers false.
+    let shown = |h: &HWND| unsafe { IsWindowVisible(*h) }.as_bool() && !is_cloaked(*h);
+    all.into_iter().map(|(h, _)| h).filter(shown).collect()
+}
+
+/// Alt+Tab's switcher, held open 1 s, is Explorer's popup much like Task View: left alone.
+pub fn alt_tab_is_not_replaced(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let _a = TestWindow::open("e2e alt tab held a");
+    let b = TestWindow::open("e2e alt tab held b");
+    b.activate();
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == b.hwnd()),
+        "set-up: B is not in front (foreground: {})",
+        foreground_text()
+    );
+    let untouched = || {
+        let lines = taskview_lines();
+        ensure!(lines.is_empty(), "wingspan acted on it: {lines:?}");
+        let cards = overview_windows(CARDS_CLASS);
+        ensure!(cards.is_empty(), "the overview opened: {cards:?}");
+        Ok(())
+    };
+    send(
+        &[key(VK_MENU, false), key(VK_TAB, false), key(VK_TAB, true)],
+        "keys",
+    );
+    let switcher = wait_until(TIMEOUT, || !explorer_popups().is_empty());
+    let held = holds(Duration::from_secs(1), untouched);
+    send(&[key(VK_MENU, true)], "keys");
+    ensure!(switcher, "set-up: Alt+Tab's switcher never showed");
+    held?;
+    holds(OBSERVE, untouched).map_err(|e| format!("after Alt went up: {e}"))?;
+    nothing_held()?;
+    finish(&s)
+}
+
+/// Paused, Task View by Explorer's verb is Windows' own and stays.
+pub fn task_view_paused_stays(ctx: &Ctx) -> Result<(), String> {
+    let paused = wingspan::settings::render(&Settings {
+        enabled: false,
+        ..defaults()
+    });
+    let _app = App::start_with(&ctx.app, Some(&paused));
+    let s = Start::now();
+    let _w = TestWindow::open("e2e task view paused");
+    task_view_by_verb()?;
+    ensure!(
+        wait_until(TIMEOUT, task_view_open),
+        "set-up: Explorer's verb did not open Task View (foreground: {})",
+        foreground_text()
+    );
+    let stayed = holds(OBSERVE, || {
+        ensure!(
+            task_view_open(),
+            "Task View closed (foreground: {})",
+            foreground_text()
+        );
+        let lines = taskview_lines();
+        ensure!(lines.is_empty(), "wingspan acted on it: {lines:?}");
+        Ok(())
+    });
+    chord(&[VK_ESCAPE]);
+    let closed = wait_until(TIMEOUT, || !task_view_open());
+    stayed?;
+    ensure!(closed, "Esc did not close Task View");
+    let opens = open_count();
+    ensure!(opens == 0, "the overview opened: {:?}", log_tail(8));
+    nothing_held()?;
+    finish(&s)
+}
+
+fn is_desktop(window: HWND) -> bool {
+    ["Progman", "WorkerW"].contains(&class_name(window).as_str())
+}
+
+/// Task View right after a click on the wallpaper (Explorer's bug opens it so): only closed, no Mission Control.
+pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    // In front first, so the click gives the desktop the foreground.
+    let w = TestWindow::open("e2e desktop click");
+    w.activate();
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == w.hwnd()),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    let work = w.work_area();
+    let wallpaper = POINT {
+        x: work.right - 24,
+        y: work.bottom - 24,
+    };
+    // SAFETY: plain queries.
+    let under = unsafe { GetAncestor(WindowFromPoint(wallpaper), GA_ROOT) };
+    ensure!(
+        is_desktop(under),
+        "set-up: not the wallpaper at {wallpaper:?}: {}",
+        describe(under)
+    );
+    click_at(wallpaper);
+    let clicked = Instant::now();
+    ensure!(
+        wait_until(Duration::from_millis(250), || is_desktop(foreground())),
+        "set-up: the click did not give the desktop the foreground (foreground: {})",
+        foreground_text()
+    );
+    task_view_by_verb()?;
+    note(format!(
+        "Explorer's verb {} ms after the click",
+        clicked.elapsed().as_millis()
+    ));
+    let dismissed = wait_for(TIMEOUT, || {
+        let lines = taskview_lines();
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with("taskview: dismissed after desktop ms="))
+            .ok_or_else(|| format!("no `taskview: dismissed after desktop` line: {lines:?}"))?;
+        ensure!(!task_view_open(), "Task View is open");
+        Ok(line.clone())
+    })
+    .map_err(|e| match close_stock() {
+        Err(open) => format!("{e}; {open}"),
+        Ok(()) => e,
+    })?;
+    note(dismissed);
+    holds(OBSERVE, || {
+        ensure!(open_count() == 0, "the overview opened: {:?}", log_tail(8));
+        let lines = taskview_lines();
+        ensure!(lines.len() == 1, "taskview lines {lines:?}, want one");
+        ensure!(!task_view_open(), "Task View opened again");
+        Ok(())
+    })?;
+    nothing_held()?;
+    finish(&s)
+}
+
+/// What the facts diagnostic saw of one window at one event.
+struct Sighting {
+    ms: u128,
+    event: &'static str,
+    hwnd: isize,
+    facts: Facts,
+    visible: bool,
+    cloaked: bool,
+}
+
+static SIGHTINGS: Mutex<Vec<Sighting>> = Mutex::new(Vec::new());
+static SIGHTED_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+unsafe extern "system" fn on_shell_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // SAFETY: plain query; only a top-level window can be Task View.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
+    if hwnd.is_invalid() || !root || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return;
+    }
+    let facts = taskview::facts(hwnd);
+    if event != EVENT_SYSTEM_FOREGROUND && !facts.explorer {
+        return;
+    }
+    let event = match event {
+        EVENT_SYSTEM_FOREGROUND => "foreground",
+        EVENT_OBJECT_SHOW => "show",
+        _ => "uncloaked",
+    };
+    let since = *SIGHTED_SINCE.lock().unwrap_or_else(PoisonError::into_inner);
+    let sighting = Sighting {
+        ms: since.map_or(0, |t| t.elapsed().as_millis()),
+        event,
+        hwnd: hwnd.0 as isize,
+        facts,
+        // SAFETY: plain query.
+        visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        cloaked: is_cloaked(hwnd),
+    };
+    SIGHTINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(sighting);
+}
+
+/// Explorer's windows showing or uncloaking, and every foreground change, on a thread of its own.
+struct ShellEvents {
+    thread: u32,
+    pump: Option<JoinHandle<()>>,
+}
+
+impl ShellEvents {
+    fn start() -> Result<ShellEvents, String> {
+        SIGHTINGS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *SIGHTED_SINCE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        let (sent, received) = mpsc::channel();
+        let pump = thread::spawn(move || {
+            let events = [
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_UNCLOAKED,
+            ];
+            // SAFETY: `on_shell_event` is a WINEVENTPROC; this thread pumps messages until told.
+            let hooks = events.map(|event| unsafe {
+                SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(on_shell_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            });
+            let all = hooks.iter().all(|h| !h.is_invalid());
+            // SAFETY: plain query.
+            let _ = sent.send((unsafe { GetCurrentThreadId() }, all));
+            if all {
+                pump_messages();
+            }
+            for hook in hooks {
+                // SAFETY: a hook this thread set (an invalid one just fails).
+                let _ = unsafe { UnhookWinEvent(hook) };
+            }
+        });
+        match received.recv_timeout(patient(TIMEOUT)) {
+            Ok((thread, true)) => Ok(ShellEvents {
+                thread,
+                pump: Some(pump),
+            }),
+            Ok((_, false)) => Err("SetWinEventHook failed".to_owned()),
+            Err(e) => Err(format!("the event thread: {e}")),
+        }
+    }
+
+    fn stop(mut self) -> Vec<Sighting> {
+        self.end();
+        std::mem::take(&mut *SIGHTINGS.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn end(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            // SAFETY: posting to a thread of this driver.
+            let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            let _ = pump.join();
+        }
+    }
+}
+
+impl Drop for ShellEvents {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Opens Task View by `open` and tells how long it took to come to the front.
+fn facts_task_view(name: &str, open: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let asked = Instant::now();
+    open()?;
+    let opened = wait_until(TIMEOUT, task_view_open);
+    let took = asked.elapsed().as_millis();
+    if opened {
+        println!("facts: {name}: Task View in front after {took} ms");
+    } else {
+        println!("facts: {name}: Task View not in front within {took} ms");
+    }
+    thread::sleep(Duration::from_millis(1000));
+    Ok(())
+}
+
+fn facts_alt_tab_held() -> Result<(), String> {
+    let _a = TestWindow::open("e2e facts a");
+    let b = TestWindow::open("e2e facts b");
+    b.activate();
+    send(
+        &[key(VK_MENU, false), key(VK_TAB, false), key(VK_TAB, true)],
+        "keys",
+    );
+    thread::sleep(Duration::from_millis(1500));
+    send(&[key(VK_MENU, true)], "keys");
+    thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+fn facts_ctrl_alt_tab() -> Result<(), String> {
+    let _a = TestWindow::open("e2e facts a");
+    let b = TestWindow::open("e2e facts b");
+    b.activate();
+    chord(&[VK_CONTROL, VK_MENU, VK_TAB]);
+    thread::sleep(Duration::from_millis(1500));
+    chord(&[VK_ESCAPE]);
+    thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+fn facts_snap_flyout() -> Result<(), String> {
+    let w = TestWindow::open("e2e facts snap");
+    w.activate();
+    move_to(w.maximize_button());
+    thread::sleep(Duration::from_millis(2000));
+    move_to(w.client_middle());
+    thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+fn facts_wallpaper_click() -> Result<(), String> {
+    let w = TestWindow::open("e2e facts click");
+    w.activate();
+    let work = w.work_area();
+    click_at(POINT {
+        x: work.right - 24,
+        y: work.bottom - 24,
+    });
+    thread::sleep(Duration::from_millis(1000));
+    println!(
+        "facts: a click on the wallpaper: foreground {}",
+        foreground_text()
+    );
+    Ok(())
+}
+
+/// One way of opening a popup, recorded; true if a window it showed reads as Task View.
+fn facts_of(name: &str, case: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    let events = ShellEvents::start()?;
+    let outcome = panic::catch_unwind(AssertUnwindSafe(case)).unwrap_or_else(|p| {
+        let text = p.downcast_ref::<String>().map(String::as_str);
+        Err(format!(
+            "panicked: {}",
+            text.or(p.downcast_ref::<&str>().copied()).unwrap_or("?")
+        ))
+    });
+    let sightings = events.stop();
+    outcome?;
+    let mut printed: Vec<String> = Vec::new();
+    let mut matched = false;
+    for s in &sightings {
+        let f = &s.facts;
+        let task_view = triggers::is_task_view(f.window());
+        matched |= task_view && s.visible && !s.cloaked;
+        let line = format!(
+            "{} {:#x} class={:?} explorer={} band={:?} thread={:?} title={:?} visible={} cloaked={} is_task_view={task_view}",
+            s.event, s.hwnd, f.class, f.explorer, f.band, f.thread, f.title, s.visible, s.cloaked
+        );
+        if !printed.contains(&line) {
+            println!("facts: {name}: +{} ms {line}", s.ms);
+            printed.push(line);
+        }
+    }
+    println!(
+        "facts: {name}: {} events, Task View {}",
+        sightings.len(),
+        if matched { "matched" } else { "not matched" }
+    );
+    Ok(matched)
+}
+
+fn facts_shell_verb() -> Result<(), String> {
+    facts_task_view("shell verb", task_view_by_verb)
+}
+
+fn facts_win_tab() -> Result<(), String> {
+    facts_task_view("Win+Tab, no wingspan running", || {
+        chord(&[VK_LWIN, VK_TAB]);
+        Ok(())
+    })
+}
+
+/// One way of opening a popup, for the facts diagnostic.
+type FactsCase = fn() -> Result<(), String>;
+
+/// `--task-view-facts`: what wingspan reads of each window Explorer shows per way of opening a popup; never fails.
+pub fn task_view_facts() {
+    let cases: [(&str, FactsCase); 6] = [
+        ("shell verb", facts_shell_verb),
+        ("Win+Tab, no wingspan running", facts_win_tab),
+        ("Alt+Tab held", facts_alt_tab_held),
+        ("Ctrl+Alt+Tab", facts_ctrl_alt_tab),
+        ("Snap flyout", facts_snap_flyout),
+        ("a click on the wallpaper", facts_wallpaper_click),
+    ];
+    let mut matched = Vec::new();
+    for (name, case) in cases {
+        match facts_of(name, case) {
+            Ok(true) => matched.push(name),
+            Ok(false) => {}
+            Err(e) => println!("facts: {name}: {e}"),
+        }
+        if let Err(open) = close_stock() {
+            println!("facts: {name}: closed afterwards: {open}");
+        }
+        let held = release_held_input();
+        if !held.is_empty() {
+            println!("facts: {name}: let go of {}", held.join(", "));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    println!(
+        "facts: Task View matched in {matched:?}; want only [\"shell verb\", \"Win+Tab, no wingspan running\"]"
+    );
 }
