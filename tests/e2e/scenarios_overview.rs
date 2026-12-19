@@ -2267,11 +2267,10 @@ fn open_other(title: &str) -> TestWindow {
 }
 
 /// The driver's exe file name, lowercased, as wingspan names App windows' app.
-fn own_app() -> String {
-    let exe = std::env::current_exe().ok();
-    let name = exe.as_deref().and_then(|p| p.file_name());
-    name.map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|| panic!("the driver's own exe name"))
+fn own_app() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("the driver's own exe: {e}"))?;
+    let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    name.ok_or_else(|| format!("the driver's exe {} has no file name", exe.display()))
 }
 
 /// What a switch, or an open, to App windows of `app` logs.
@@ -2415,7 +2414,7 @@ pub fn app_windows_shows_one_app(ctx: &Ctx) -> Result<(), String> {
     let a2 = TestWindow::open("e2e app windows a2");
     in_front(&a2)?;
     park(work1);
-    open_app_windows(&own_app())?;
+    open_app_windows(&own_app()?)?;
     wait_for(TIMEOUT, || only_cards(&[&a1, &a2]))?;
     holds(OBSERVE, || {
         only_cards(&[&a1, &a2])?;
@@ -2444,7 +2443,7 @@ pub fn app_windows_keys(ctx: &Ctx) -> Result<(), String> {
     let right = coloured("e2e app keys right", 0x00C0C0, at(3), (360, 260))?;
     in_front(&right)?;
     park(work1);
-    let ours = open_app_windows(&own_app())?;
+    let ours = open_app_windows(&own_app()?)?;
     ensure!(
         ours,
         "no cards window took the foreground ({}), so the keys cannot reach the overview",
@@ -2489,7 +2488,7 @@ pub fn app_windows_tab_next_app(ctx: &Ctx) -> Result<(), String> {
     let a = TestWindow::open("e2e app tab a");
     in_front(&a)?;
     park(work1);
-    let ours = open_app_windows(&own_app())?;
+    let ours = open_app_windows(&own_app()?)?;
     ensure!(
         ours,
         "no cards window took the foreground ({}), so Tab cannot reach the overview",
@@ -2499,6 +2498,7 @@ pub fn app_windows_tab_next_app(ctx: &Ctx) -> Result<(), String> {
     let want = app_windows_line(OTHER_APP, "next-app");
     switched(|| press_for_overview(VK_TAB, "Tab"), &want)?;
     wait_for(TIMEOUT, || only_cards(&[&b]))?;
+    holds(OBSERVE, || only_cards(&[&b]).map(|_| ()))?;
     asked_ok("overview: ask next-app back=false")?;
     close_with_esc()?;
     finish(&s)
@@ -2521,7 +2521,7 @@ pub fn app_windows_minimized_row(ctx: &Ctx) -> Result<(), String> {
     }
     in_front(&shown)?;
     park(work1);
-    open_app_windows(&own_app())?;
+    open_app_windows(&own_app()?)?;
     let tile = wait_for(TIMEOUT, || {
         let tiles = tiles_since_open();
         let found = tiles.iter().find(|t| t.1 == gone.hwnd()).map(|t| t.2);
@@ -2575,7 +2575,7 @@ pub fn app_windows_switch_with_mission(ctx: &Ctx) -> Result<(), String> {
         Ok(cb.unwrap_or_default())
     };
     wait_for(TIMEOUT, both)?;
-    let own = own_app();
+    let own = own_app()?;
     let down: &'static [VIRTUAL_KEY] = &[VK_LWIN, VK_CONTROL, VK_DOWN];
     switched(keys(down), &app_windows_line(&own, "keys"))?;
     wait_for(TIMEOUT, || only_cards(&[&a]))?;
@@ -2603,6 +2603,85 @@ pub fn app_windows_switch_with_mission(ctx: &Ctx) -> Result<(), String> {
     let closes = close_lines().len();
     chord(down);
     closed("toggle", closes)?;
+    finish(&s)
+}
+
+/// The desktop in front: Explorer has no window to show, so Win+Ctrl+Down says so and opens nothing.
+pub fn app_windows_none_for_an_app_without_windows(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    // In front first, so the click gives the desktop the foreground.
+    let w = TestWindow::open("e2e app windows none");
+    in_front(&w)?;
+    let work = w.work_area();
+    let wallpaper = POINT {
+        x: work.right - 24,
+        y: work.bottom - 24,
+    };
+    // SAFETY: plain queries.
+    let under = unsafe { GetAncestor(WindowFromPoint(wallpaper), GA_ROOT) };
+    ensure!(
+        is_desktop(under),
+        "set-up: not the wallpaper at {wallpaper:?}: {}",
+        describe(under)
+    );
+    click_at(wallpaper);
+    ensure!(
+        wait_until(TIMEOUT, || is_desktop(foreground())),
+        "set-up: the click did not give the desktop the foreground (foreground: {})",
+        foreground_text()
+    );
+    let opens = open_count();
+    chord(&[VK_LWIN, VK_CONTROL, VK_DOWN]);
+    let want = "overview: app windows: none for explorer.exe";
+    wait_for(TIMEOUT, || {
+        let lines = log_lines();
+        ensure!(
+            lines.iter().any(|l| l == want),
+            "no `{want}` line; log tail: {:?}",
+            log_tail(8)
+        );
+        Ok(())
+    })?;
+    holds(OBSERVE, || {
+        ensure!(open_count() == opens, "it opened: `{}`", last_open_line());
+        no_overview_windows()
+    })?;
+    nothing_held()?;
+    finish(&s)
+}
+
+/// Win+Ctrl+Down while Mission Control flies out, one of its windows still in front: App windows of the app that was in front, not wingspan's.
+pub fn app_windows_right_after_a_close(ctx: &Ctx) -> Result<(), String> {
+    let ((_, work1), _) = two_screens()?;
+    let _app = App::start_with(&ctx.app, Some(&animated(Animation::Mac)));
+    let s = Start::now();
+    let a = TestWindow::open("e2e app after close");
+    in_front(&a)?;
+    park(work1);
+    let ours = open_overview()?;
+    ensure!(
+        ours,
+        "set-up: no cards window took the foreground ({})",
+        foreground_text()
+    );
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    wait_for(TIMEOUT, || {
+        let lines = close_lines();
+        ensure!(lines.len() > closes, "no new close line: {lines:?}");
+        Ok(())
+    })?;
+    let front = foreground();
+    let flying = overview_windows(CARDS_CLASS).iter().any(|c| c.0 == front);
+    ensure!(
+        flying,
+        "set-up: the close ended before Win+Ctrl+Down ({} has the foreground)",
+        foreground_text()
+    );
+    open_app_windows(&own_app()?)?;
+    wait_for(TIMEOUT, || only_cards(&[&a]))?;
+    close_with_esc()?;
     finish(&s)
 }
 

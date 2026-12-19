@@ -359,6 +359,14 @@ mod driver {
             "app_windows_switch_with_mission",
             app_windows_switch_with_mission,
         ),
+        (
+            "app_windows_none_for_an_app_without_windows",
+            app_windows_none_for_an_app_without_windows,
+        ),
+        (
+            "app_windows_right_after_a_close",
+            app_windows_right_after_a_close,
+        ),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
