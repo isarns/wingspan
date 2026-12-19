@@ -544,7 +544,11 @@ pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), St
     app.kill();
     let _app = App::start_again(&ctx.app);
     // Through its placement: it stays minimized until the user restores it.
-    let _ = wait_until(TIMEOUT, || !caption_lines(&w, "recover").is_empty());
+    ensure!(
+        wait_until(TIMEOUT, || !caption_lines(&w, "recover").is_empty()),
+        "no `caption recover` line after the restart: {:?}",
+        logged("caption", &log_id(&w))
+    );
     ensure!(
         w.is_minimized(),
         "the minimized window was restored at the start"

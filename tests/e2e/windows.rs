@@ -1730,8 +1730,8 @@ unsafe extern "system" fn add_screen(
     let found = unsafe { &mut *(found.0 as *mut Vec<Screen>) };
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: plain query into a MONITORINFOEXW, whose size says so, that outlives it.
-    if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+    // SAFETY: plain query; `cbSize` says the whole MONITORINFOEXW, which the pointer covers and which outlives it.
+    if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool() {
         let name = &info.szDevice;
         let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
         found.push(Screen {
