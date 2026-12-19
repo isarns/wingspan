@@ -2071,7 +2071,7 @@ const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Th
 const SYSTEM_LIGHT: PCWSTR = w!("SystemUsesLightTheme");
 
 /// Windows mode as the registry says; `None` when the value is missing.
-fn windows_light() -> Option<u32> {
+pub(crate) fn windows_light() -> Option<u32> {
     let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
     // SAFETY: `value` holds `size` bytes; both outlive the call.
     let read = unsafe {

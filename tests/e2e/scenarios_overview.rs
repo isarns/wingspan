@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use wingspan::anim::WATCHDOG;
 use wingspan::arrange;
+use wingspan::look;
 use wingspan::motion::Rect;
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
 use wingspan::settings::Settings;
@@ -21,6 +22,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::open_on_left_screen;
+use crate::scenarios_tray::windows_light;
 use crate::windows::*;
 
 /// What `overview::toggle` logs first for a chord the keyboard hook took.
@@ -773,6 +775,38 @@ fn shows(at: POINT, rgb: u32, what: &str) -> Result<(), String> {
     })
 }
 
+/// One shown chrome window over each work area, and no chrome failure in the log (made before the `open` line, so all of it).
+fn chrome_shown() -> Result<(), String> {
+    let windows = overview_windows(CHROME_CLASS);
+    let works: Vec<RECT> = screens().iter().map(|s| s.2).collect();
+    ensure!(
+        windows.len() == works.len(),
+        "{} chrome windows {windows:?} for {} screens",
+        windows.len(),
+        works.len()
+    );
+    for work in works {
+        let over = windows.iter().filter(|w| w.1 == work).count();
+        ensure!(
+            over == 1,
+            "{over} chrome windows over the work area {work:?}: {windows:?}"
+        );
+    }
+    for &(hwnd, _) in &windows {
+        // SAFETY: plain query.
+        let shown = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        ensure!(shown, "the chrome window {} is not shown", hex(hwnd));
+    }
+    let failed: Vec<String> = log_lines()
+        .into_iter()
+        .filter(|l| {
+            l.starts_with("overview: no chrome") || l.starts_with("overview: chrome not drawn")
+        })
+        .collect();
+    ensure!(failed.is_empty(), "the chrome failed: {failed:?}");
+    Ok(())
+}
+
 /// Collapsed at open, a strip of names; the pointer on it opens live previews and a "+"; off it, it collapses.
 pub fn bar_collapsed_then_expanded(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
@@ -812,9 +846,26 @@ pub fn bar_collapsed_then_expanded(ctx: &Ctx) -> Result<(), String> {
     let mini = arrange::mini(to_rect(a.frame()), to_rect(a.monitor()), preview);
     let what = format!("A's mini {mini:?} in the preview {preview:?}");
     shows(centre(from_rect(mini)), pink, &what)?;
+    wait_for(TIMEOUT, chrome_shown)?;
+    // The chrome draws: the shown preview's accent border, just outside its left edge.
+    let accent = look::palette(windows_light() == Some(0)).accent;
+    let edge = POINT {
+        x: preview.left - 2,
+        y: (preview.top + preview.bottom) / 2,
+    };
+    shows(edge, accent, "the shown preview's border")?;
     shoot("expanded");
     move_to(centre(work1));
     bar_is(&d1, "collapsed again", |b| !b.expanded && b.plus.is_none())?;
+    // Collapsed, no border: so the wallpaper there did not pass for it.
+    wait_for(TIMEOUT, || {
+        let seen = colour_at(edge);
+        ensure!(
+            !near(seen, accent),
+            "collapsed, {edge:?} still shows the accent {accent:06x} ({seen:06x})"
+        );
+        Ok(())
+    })?;
     let closes = close_lines().len();
     chord(&[VK_ESCAPE]);
     closed("esc", closes)?;
