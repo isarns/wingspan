@@ -13,6 +13,8 @@ pub mod flyout;
 pub mod hooks;
 #[cfg(windows)]
 pub mod http;
+#[cfg(windows)]
+pub mod keys;
 pub mod layout;
 pub mod log;
 pub mod look;
@@ -22,6 +24,7 @@ pub mod settings;
 pub mod spaces;
 #[cfg(windows)]
 pub mod tray;
+pub mod triggers;
 pub mod update;
 #[cfg(windows)]
 pub mod watch;

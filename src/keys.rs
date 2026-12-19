@@ -1,0 +1,347 @@
+//! wingspan's one low-level keyboard hook: takes the chords in `triggers::CHORDS` while armed.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+};
+use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_UP, MSG, PBT_APMRESUMEAUTOMATIC,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WTS_SESSION_UNLOCK,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::decide::hook_lost;
+use crate::log;
+use crate::triggers::{Chord, MARK, MASK_VK, Seen, Verdict};
+
+/// Posted to wingspan's window for a taken chord; `wParam` is the [`Chord`].
+pub const WM_KEYS: u32 = WM_APP + 40;
+
+/// Posted to the hook thread: set the hook again; `wParam` says why ([`AGAIN`]).
+const WM_SET_AGAIN: u32 = WM_APP + 42;
+
+/// Why the hook is set again, as `WM_SET_AGAIN`'s `wParam` gives it.
+const AGAIN: [&str; 3] = [
+    "lost; set again",
+    "set again after unlock",
+    "set again after resume",
+];
+
+/// How often the hook thread checks that Windows has not removed its hook.
+const CHECK_MS: u32 = 3000;
+
+/// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
+static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
+
+/// wingspan's window, which `WM_KEYS` goes to.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// One [`Chord::bit`] per armed chord; an unarmed chord is stock Windows.
+static ARMED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// On the hook thread: modifiers, keys down and presses swallowed, as the hook saw them.
+    static SEEN: Cell<Seen> = const { Cell::new(Seen::new()) };
+    /// On the hook thread: the hook was called since the last check.
+    static SAW: Cell<bool> = const { Cell::new(false) };
+    /// On the hook thread: raw keyboard input came since the last check.
+    static TYPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Without the hook every chord is stock Windows; a failure is logged once.
+pub fn start(window: HWND) {
+    if std::env::var_os("WINGSPAN_TEST_NO_KEYS_HOOK").is_some_and(|v| v == "1") {
+        log!("keys: hook unavailable: WINGSPAN_TEST_NO_KEYS_HOOK is set");
+        return;
+    }
+    WINDOW.store(window.0 as isize, Ordering::Relaxed);
+    let (sent, told) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("keys".to_owned())
+        .spawn(move || run(sent));
+    let error = match spawned {
+        Ok(handle) => match told.recv() {
+            Ok(Ok(id)) => {
+                *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, handle));
+                return;
+            }
+            Ok(Err(e)) => e,
+            Err(_) => "the hook thread ended".to_owned(),
+        },
+        Err(e) => format!("no thread: {e}"),
+    };
+    log!("keys: hook unavailable: {error}");
+}
+
+pub fn stop() {
+    let Some((id, handle)) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        return;
+    };
+    // SAFETY: posting to the hook thread, which has a message queue.
+    if unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+        let _ = handle.join();
+    }
+}
+
+/// Takes `chords` from Windows, or gives them back; read by the hook on its next key.
+pub fn arm(chords: &[Chord], on: bool) {
+    let bits = chords.iter().fold(0, |bits, &c| bits | c.bit());
+    if on {
+        ARMED.fetch_or(bits, Ordering::Relaxed);
+    } else {
+        ARMED.fetch_and(!bits, Ordering::Relaxed);
+    }
+}
+
+/// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
+pub fn on_session(message: u32, wparam: usize) {
+    let why = match (message, wparam as u32) {
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => 1,
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => 2,
+        _ => return,
+    };
+    if let Some((id, _)) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        // SAFETY: posting to the hook thread, which has a message queue.
+        let _ = unsafe { PostThreadMessageW(*id, WM_SET_AGAIN, WPARAM(why), LPARAM(0)) };
+    }
+}
+
+/// Sends its thread id once the hook is set (or why not), then pumps until `WM_QUIT`.
+fn run(sent: Sender<Result<u32, String>>) {
+    let mut msg = MSG::default();
+    // SAFETY: plain calls; `msg` outlives them. The peek gives the thread its queue for `stop`.
+    unsafe {
+        // Run soon however busy the machine: past LowLevelHooksTimeout Windows removes the hook.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let mut hook = match set_hook() {
+        Ok(hook) => hook,
+        Err(e) => {
+            let _ = sent.send(Err(e));
+            return;
+        }
+    };
+    if std::env::var_os("WINGSPAN_TEST_KEYS_HOOK_LOST").is_some_and(|v| v == "1") {
+        // As Windows removes a hook that took too long: without a word.
+        // SAFETY: the hook this thread set.
+        let _ = unsafe { UnhookWindowsHookEx(hook) };
+    }
+    let listener = listen();
+    // SAFETY: plain call; a thread timer: its `WM_TIMER` comes to this loop.
+    let _ = unsafe { SetTimer(None, 0, CHECK_MS, None) };
+    // SAFETY: plain query.
+    let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
+    let mut may_lose = true;
+    // The hook is called from inside GetMessageW.
+    // SAFETY: `msg` outlives each call.
+    let ended = loop {
+        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+            0 => break None,
+            -1 => break Some(windows::core::Error::from_win32()),
+            _ => {}
+        }
+        match msg.message {
+            WM_TIMER if msg.hwnd.is_invalid() => {
+                let mut seen = SEEN.get();
+                seen.still(is_down);
+                SEEN.set(seen);
+                if hook_lost(&mut may_lose, TYPED.replace(false), SAW.replace(false)) {
+                    hook = set_again(hook, AGAIN[0]);
+                }
+            }
+            WM_SET_AGAIN => hook = set_again(hook, AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0])),
+            _ => {
+                if msg.message == WM_INPUT {
+                    TYPED.set(true);
+                }
+                if !msg.hwnd.is_invalid() {
+                    // SAFETY: the message GetMessageW just filled in; WM_INPUT needs its clean-up.
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        }
+    };
+    // SAFETY: the hook and the window this thread made.
+    unsafe {
+        let _ = UnhookWindowsHookEx(hook);
+        if let Some(window) = listener {
+            let _ = DestroyWindow(window);
+        }
+    }
+    if let Some(e) = ended {
+        log!("keys: hook stopped: {e}; every chord is stock Windows");
+    }
+}
+
+fn set_hook() -> Result<HHOOK, String> {
+    // SAFETY: plain calls; `on_key` matches HOOKPROC and lives as long as the exe.
+    unsafe {
+        GetModuleHandleW(None).and_then(|module| {
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), HINSTANCE::from(module), 0)
+        })
+    }
+    .map_err(|e| format!("SetWindowsHookExW: {e}"))
+}
+
+/// A new hook first, so none is missing meanwhile; then the old one goes. What it missed is dropped.
+fn set_again(old: HHOOK, why: &str) -> HHOOK {
+    let mut seen = SEEN.get();
+    seen.again(is_down);
+    SEEN.set(seen);
+    match set_hook() {
+        Ok(new) => {
+            if new != old {
+                // SAFETY: the hook this thread set; removed by Windows already, this fails.
+                let _ = unsafe { UnhookWindowsHookEx(old) };
+            }
+            log!("keys: hook {why}");
+            new
+        }
+        Err(e) => {
+            log!("keys: hook {why}: failed: {e}");
+            old
+        }
+    }
+}
+
+/// A message-only window getting every keyboard's raw input: what tells a lost hook.
+fn listen() -> Option<HWND> {
+    // SAFETY: plain calls; the class name is static and `listening` matches WNDPROC.
+    let made = unsafe {
+        GetModuleHandleW(None).and_then(|module| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(listening),
+                hInstance: module.into(),
+                lpszClassName: w!("wingspan-keys"),
+                ..Default::default()
+            };
+            // Registered already by an earlier start: the window still comes.
+            RegisterClassW(&class);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("wingspan-keys"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                module,
+                None,
+            )?;
+            let keyboard = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: window,
+            };
+            if let Err(e) = RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32)
+            {
+                let _ = DestroyWindow(window);
+                return Err(e);
+            }
+            Ok(window)
+        })
+    };
+    made.map_err(|e| log!("keys: no raw keyboard input: {e}; a lost hook goes unnoticed"))
+        .ok()
+}
+
+extern "system" fn listening(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: default handling, which frees WM_INPUT's data.
+    unsafe { DefWindowProcW(window, msg, wparam, lparam) }
+}
+
+fn is_down(vk: u16) -> bool {
+    // SAFETY: plain query.
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    // The high bit means "down now".
+    state < 0
+}
+
+/// Reads atomics and its own thread's state; posts at most one message, sends at most one tap.
+unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    SAW.set(true);
+    if code == HC_ACTION as i32 {
+        // SAFETY: with HC_ACTION, `lparam` points at this event's KBDLLHOOKSTRUCT.
+        let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if taken(event) {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: passes the event on unchanged.
+    unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
+}
+
+/// True if nobody else may see the event ([`Seen::event`]); wingspan's own keys always go on.
+fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
+    let vk = event.vkCode as u16;
+    let up = event.flags.0 & LLKHF_UP.0 != 0;
+    let mut seen = SEEN.get();
+    let verdict = seen.event(
+        vk,
+        up,
+        event.dwExtraInfo == MARK,
+        ARMED.load(Ordering::Relaxed),
+    );
+    let told = match verdict {
+        Verdict::Act(chord) => {
+            let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+            // SAFETY: posting to wingspan's window; no pointers. Not posted: the chord stays stock.
+            let posted =
+                unsafe { PostMessageW(window, WM_KEYS, WPARAM(chord as usize), LPARAM(0)) };
+            if posted.is_err() {
+                seen.untake(vk);
+            }
+            posted.is_ok()
+        }
+        Verdict::Swallow | Verdict::Pass => false,
+    };
+    // Before the tap, which comes back through this hook.
+    SEEN.set(seen);
+    if told {
+        mask();
+    }
+    told || verdict == Verdict::Swallow
+}
+
+/// One tap of [`MASK_VK`], marked so the hook lets it through: Windows sees a key while Win is down.
+fn mask() {
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(MASK_VK),
+                dwFlags: flags,
+                dwExtraInfo: MARK,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: plain input call; the hook sees the tap again, marked, and passes it.
+    let _ = unsafe {
+        SendInput(
+            &[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)],
+            size_of::<INPUT>() as i32,
+        )
+    };
+}

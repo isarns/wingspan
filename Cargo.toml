@@ -52,6 +52,8 @@ windows = { version = "0.58", features = [
     "Win32_UI_Controls",
     # Per-monitor DPI: real pixels on scaled displays, for rule 5's exact rectangle check.
     "Win32_UI_HiDpi",
+    # Raw keyboard input: keys seen with no call to the keyboard hook mean Windows removed it.
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     # The tray icon (Shell_NotifyIcon) and opening files (ShellExecute).
     "Win32_UI_Shell",

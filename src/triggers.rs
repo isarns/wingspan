@@ -1,0 +1,471 @@
+//! The keyboard chords wingspan takes (`CHORDS`), and what its hook does with each key event; pure.
+
+/// What a taken chord asks for; its value is `keys::WM_KEYS`'s `wParam`.
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chord {
+    /// Mission Control: every window on every screen.
+    Mission = 1,
+    /// App Exposé: the front app's windows.
+    AppWindows = 2,
+}
+
+/// The modifiers down when a key comes: an exact match for a chord.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    pub win: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+/// What the hook does with one key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// On to the next hook, as if wingspan were not there.
+    Pass,
+    /// Nobody else sees it.
+    Swallow,
+    /// Nobody else sees it; wingspan's window is told.
+    Act(Chord),
+}
+
+pub const VK_TAB: u16 = 0x09;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+
+/// Unassigned: tapped while Win is down, so letting Win go after a taken chord opens no Start menu.
+pub const MASK_VK: u16 = 0xE8;
+
+/// Every key wingspan injects carries it in `dwExtraInfo`; the hook notes it, never takes it.
+pub const MARK: usize = 0x5753_4B59;
+
+/// The chords Mission Control arms.
+pub const OVERVIEW_CHORDS: &[Chord] = &[Chord::Mission, Chord::AppWindows];
+
+const WIN: Held = Held {
+    win: true,
+    ctrl: false,
+    alt: false,
+    shift: false,
+};
+const WIN_CTRL: Held = Held { ctrl: true, ..WIN };
+
+/// Every chord, each modifier matched exactly; another milestone adds a line.
+pub const CHORDS: &[(Held, u16, Chord)] = &[
+    (WIN, VK_TAB, Chord::Mission),
+    (WIN_CTRL, VK_UP, Chord::Mission),
+    (WIN_CTRL, VK_DOWN, Chord::AppWindows),
+];
+
+impl Chord {
+    /// Every chord has a line in [`CHORDS`].
+    pub fn from_wparam(wparam: usize) -> Option<Chord> {
+        CHORDS
+            .iter()
+            .map(|&(_, _, c)| c)
+            .find(|&c| c as usize == wparam)
+    }
+
+    /// Its bit in the hook's mask of armed chords.
+    pub const fn bit(self) -> u32 {
+        1 << self as usize
+    }
+}
+
+pub fn chord(held: Held, vk: u16) -> Option<Chord> {
+    CHORDS
+        .iter()
+        .find(|&&(mods, key, _)| mods == held && key == vk)
+        .map(|&(_, _, c)| c)
+}
+
+/// `armed`: the chord `held` and `vk` make is armed. A swallowed press keeps its key's events.
+pub fn verdict(held: Held, vk: u16, up: bool, swallowed_down: bool, armed: bool) -> Verdict {
+    if swallowed_down {
+        return Verdict::Swallow;
+    }
+    if up || !armed {
+        return Verdict::Pass;
+    }
+    chord(held, vk).map_or(Verdict::Pass, Verdict::Act)
+}
+
+/// As the log names it.
+pub fn word(c: Chord) -> &'static str {
+    match c {
+        Chord::Mission => "mission",
+        Chord::AppWindows => "app-windows",
+    }
+}
+
+/// The key Windows asks about for each bit of [`Down`]: Win per side, the rest by their neutral code.
+const ASK: [u16; 8] = [0x5B, 0x5C, 0x11, 0x11, 0x12, 0x12, 0x10, 0x10];
+
+/// Modifier keys down as the hook saw them, left and right apart: left/right Win, Ctrl, Alt, Shift.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Down(u8);
+
+impl Down {
+    pub const fn new() -> Down {
+        Down(0)
+    }
+
+    /// Injected keys may come as the neutral codes, taken as the left key.
+    pub fn note(&mut self, vk: u16, up: bool) {
+        let bit = match vk {
+            0x5B => 0,
+            0x5C => 1,
+            0xA2 | 0x11 => 2,
+            0xA3 => 3,
+            0xA4 | 0x12 => 4,
+            0xA5 => 5,
+            0xA0 | 0x10 => 6,
+            0xA1 => 7,
+            _ => return,
+        };
+        if up {
+            self.0 &= !(1 << bit);
+        } else {
+            self.0 |= 1 << bit;
+        }
+    }
+
+    pub fn held(self) -> Held {
+        Held {
+            win: self.0 & 0b11 != 0,
+            ctrl: self.0 & 0b1100 != 0,
+            alt: self.0 & 0b11_0000 != 0,
+            shift: self.0 & 0b1100_0000 != 0,
+        }
+    }
+
+    /// Only what Windows says is still down: a key let go unseen (the secure desktop) is dropped.
+    pub fn still(self, down: impl Fn(u16) -> bool) -> Down {
+        let kept = (0..8).filter(|&bit| self.0 & (1 << bit) != 0 && down(ASK[bit]));
+        Down(kept.fold(0, |all, bit| all | (1 << bit)))
+    }
+}
+
+/// A set of virtual-key codes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keys([u64; 4]);
+
+impl Keys {
+    pub const fn new() -> Keys {
+        Keys([0; 4])
+    }
+
+    pub fn has(self, vk: u16) -> bool {
+        self.0[usize::from(vk >> 6) & 3] & (1 << (vk & 63)) != 0
+    }
+
+    pub fn set(&mut self, vk: u16, on: bool) {
+        let (word, bit) = (usize::from(vk >> 6) & 3, vk & 63);
+        if on {
+            self.0[word] |= 1 << bit;
+        } else {
+            self.0[word] &= !(1 << bit);
+        }
+    }
+
+    /// Only the keys `down` says are down.
+    pub fn still(self, down: impl Fn(u16) -> bool) -> Keys {
+        let mut kept = Keys::new();
+        for vk in (0..256).filter(|&vk| self.has(vk) && down(vk)) {
+            kept.set(vk, true);
+        }
+        kept
+    }
+}
+
+/// What the hook has seen of the keyboard: modifiers down, keys down, presses it swallowed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seen {
+    mods: Down,
+    down: Keys,
+    swallowed: Keys,
+}
+
+impl Seen {
+    pub const fn new() -> Seen {
+        Seen {
+            mods: Down::new(),
+            down: Keys::new(),
+            swallowed: Keys::new(),
+        }
+    }
+
+    /// One key event; `armed` has a [`Chord::bit`] per armed chord. A `marked` one is only noted.
+    pub fn event(&mut self, vk: u16, up: bool, marked: bool, armed: u32) -> Verdict {
+        let held = self.mods.held();
+        let was_down = self.down.has(vk);
+        self.mods.note(vk, up);
+        self.down.set(vk, !up);
+        if marked {
+            return Verdict::Pass;
+        }
+        // A repeat of a press that went on goes on, its up too, whatever the modifiers now.
+        let armed = !was_down && chord(held, vk).is_some_and(|c| armed & c.bit() != 0);
+        let verdict = verdict(held, vk, up, self.swallowed.has(vk), armed);
+        match verdict {
+            Verdict::Act(_) => self.swallowed.set(vk, true),
+            Verdict::Swallow if up => self.swallowed.set(vk, false),
+            _ => {}
+        }
+        verdict
+    }
+
+    /// The chord could not be told: its press goes on after all, and so do its repeats.
+    pub fn untake(&mut self, vk: u16) {
+        self.swallowed.set(vk, false);
+    }
+
+    /// Each check: keys let go unseen (the secure desktop) are dropped, as `down` says.
+    pub fn still(&mut self, down: impl Fn(u16) -> bool) {
+        self.mods = self.mods.still(&down);
+        self.down = self.down.still(&down);
+    }
+
+    /// The hook set again: what it missed meanwhile is unknown, so only `down`'s modifiers stay.
+    pub fn again(&mut self, down: impl Fn(u16) -> bool) {
+        self.mods = self.mods.still(down);
+        self.down = Keys::new();
+        self.swallowed = Keys::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIN: Held = Held {
+        win: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+    const WIN_CTRL: Held = Held { ctrl: true, ..WIN };
+    const NONE: Held = Held { win: false, ..WIN };
+
+    #[test]
+    fn takes_the_three_chords() {
+        assert_eq!(
+            verdict(WIN, VK_TAB, false, false, true),
+            Verdict::Act(Chord::Mission)
+        );
+        assert_eq!(
+            verdict(WIN_CTRL, VK_UP, false, false, true),
+            Verdict::Act(Chord::Mission)
+        );
+        assert_eq!(
+            verdict(WIN_CTRL, VK_DOWN, false, false, true),
+            Verdict::Act(Chord::AppWindows)
+        );
+    }
+
+    #[test]
+    fn repeat_is_swallowed_not_acted() {
+        assert_eq!(verdict(WIN, VK_TAB, false, true, true), Verdict::Swallow);
+        assert_eq!(verdict(WIN, VK_TAB, true, true, true), Verdict::Swallow);
+        // Win let go first: the Tab up still belongs to the swallowed press.
+        assert_eq!(verdict(NONE, VK_TAB, true, true, true), Verdict::Swallow);
+    }
+
+    #[test]
+    fn leaves_everything_else() {
+        for (held, vk) in [
+            (NONE, VK_TAB),
+            (Held { alt: true, ..NONE }, VK_TAB),
+            (Held { shift: true, ..WIN }, VK_TAB),
+            (Held { alt: true, ..WIN }, VK_TAB),
+            (WIN_CTRL, VK_LEFT),
+            (WIN_CTRL, VK_RIGHT),
+            (WIN, VK_UP),
+        ] {
+            assert_eq!(
+                verdict(held, vk, false, false, true),
+                Verdict::Pass,
+                "{held:?} {vk:#x}"
+            );
+        }
+        assert_eq!(verdict(WIN, VK_TAB, false, false, false), Verdict::Pass);
+    }
+
+    #[test]
+    fn an_up_without_its_down_passes() {
+        assert_eq!(verdict(WIN, VK_TAB, true, false, true), Verdict::Pass);
+    }
+
+    #[test]
+    fn the_table_gives_each_chord_its_wparam() {
+        assert_eq!(chord(WIN, VK_TAB), Some(Chord::Mission));
+        assert_eq!(chord(WIN_CTRL, VK_DOWN), Some(Chord::AppWindows));
+        assert_eq!(chord(WIN_CTRL, VK_TAB), None);
+        assert_eq!(Chord::from_wparam(1), Some(Chord::Mission));
+        assert_eq!(Chord::from_wparam(2), Some(Chord::AppWindows));
+        assert_eq!(Chord::from_wparam(0), None);
+        assert_eq!(Chord::from_wparam(99), None);
+        assert_ne!(Chord::Mission.bit(), Chord::AppWindows.bit());
+        assert_eq!(OVERVIEW_CHORDS, &[Chord::Mission, Chord::AppWindows]);
+    }
+
+    #[test]
+    fn words_for_the_log() {
+        assert_eq!(word(Chord::Mission), "mission");
+        assert_eq!(word(Chord::AppWindows), "app-windows");
+    }
+
+    #[test]
+    fn modifiers_follow_the_keys_seen() {
+        let mut down = Down::default();
+        down.note(0x5B, false); // left Win
+        down.note(0xA2, false); // left Ctrl
+        assert_eq!(down.held(), WIN_CTRL);
+        down.note(0xA3, false); // right Ctrl too
+        down.note(0xA2, true);
+        assert_eq!(down.held(), WIN_CTRL, "the right Ctrl is still down");
+        down.note(0xA3, true);
+        down.note(0x5B, true);
+        assert_eq!(down.held(), NONE);
+        // Injected keys may come as the neutral codes.
+        down.note(0x11, false);
+        down.note(0x12, false);
+        down.note(0x10, false);
+        down.note(0x5C, false); // right Win
+        assert_eq!(
+            down.held(),
+            Held {
+                win: true,
+                ctrl: true,
+                alt: true,
+                shift: true
+            }
+        );
+        down.note(0x11, true);
+        down.note(0x12, true);
+        down.note(0x10, true);
+        down.note(0x5C, true);
+        assert_eq!(down.held(), NONE);
+        // Other keys change nothing.
+        down.note(VK_TAB, false);
+        assert_eq!(down.held(), NONE);
+    }
+
+    const ALL: u32 = u32::MAX;
+    const LWIN: u16 = 0x5B;
+    const LSHIFT: u16 = 0xA0;
+
+    #[test]
+    fn a_chord_is_taken_once_with_its_repeats_and_up() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LWIN, false, false, ALL), Verdict::Pass);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Swallow);
+        assert_eq!(seen.event(LWIN, true, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Swallow);
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_repeat_after_a_modifier_change_passes() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL);
+        seen.event(LSHIFT, false, false, ALL);
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Pass);
+        seen.event(LSHIFT, true, false, ALL);
+        // Win+Tab now, but a repeat of a press that went on: its up must go on too.
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Pass);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+    }
+
+    #[test]
+    fn a_key_held_while_armed_stays_stock() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL);
+        assert_eq!(seen.event(VK_TAB, false, false, 0), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Pass);
+        // Unarmed chords pass; an armed one is taken.
+        assert_eq!(
+            seen.event(VK_TAB, false, false, Chord::AppWindows.bit()),
+            Verdict::Pass
+        );
+        seen.event(VK_TAB, true, false, ALL);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, Chord::Mission.bit()),
+            Verdict::Act(Chord::Mission)
+        );
+    }
+
+    #[test]
+    fn wingspans_own_keys_are_noted_never_taken() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LWIN, false, true, ALL), Verdict::Pass);
+        assert_eq!(seen.event(0xA2, false, true, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_UP, false, true, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_UP, true, true, ALL), Verdict::Pass);
+        // Its modifiers count for the user's next key.
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, ALL),
+            Verdict::Act(Chord::AppWindows)
+        );
+        // Its key up for a swallowed press is not the user's: the press stays swallowed.
+        assert_eq!(seen.event(VK_DOWN, true, true, ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_DOWN, true, false, ALL), Verdict::Swallow);
+    }
+
+    #[test]
+    fn a_hook_set_again_forgets_what_it_may_have_missed() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+        // Tab's up came while the hook was gone; Win is still down.
+        seen.again(|vk| vk == LWIN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+        // A chord that could not be told passes with its up.
+        seen.untake(VK_TAB);
+        assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Pass);
+    }
+
+    #[test]
+    fn keys_let_go_unseen_are_no_longer_down() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL);
+        seen.event(LSHIFT, false, false, ALL);
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Pass);
+        // Shift and Tab went up unseen.
+        seen.still(|vk| vk == LWIN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+    }
+
+    #[test]
+    fn a_key_let_go_unseen_is_dropped() {
+        let mut down = Down::default();
+        down.note(0x5B, false);
+        down.note(0xA4, false); // left Alt
+        // Windows says only Alt is down (Win went up on the secure desktop).
+        let down = down.still(|vk| vk == 0x12);
+        assert_eq!(down.held(), Held { alt: true, ..NONE });
+        assert_eq!(down.still(|_| false).held(), NONE);
+    }
+}
