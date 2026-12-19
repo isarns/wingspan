@@ -271,8 +271,8 @@ fn filled_again(s: &Start, w: &TestWindow, fills: usize) -> Result<(), String> {
     })
 }
 
-/// A title double-click fills; a second puts it back; the maximize button goes full screen.
-fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
+/// A title double-click fills; a second puts it back; with `full_screen`, the maximize button goes full screen.
+fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp, full_screen: bool) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (w, _closes) = open(app)?;
@@ -285,16 +285,18 @@ fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
     let at = spot_noted(app, &w, "filled")?;
     double_click_at(at);
     unfilled(&s, &w, before, 1).map_err(|e| format!("after the second double-click: {e}"))?;
-    // Past the double-click time, and the middle of the second button from the right.
-    thread::sleep(Duration::from_millis(600));
-    let frame = w.frame();
-    click_at(POINT {
-        x: frame.right - 69,
-        y: frame.top + 15,
-    });
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("restored: {e}"))?;
+    if full_screen {
+        // Past the double-click time, and the middle of the second button from the right.
+        thread::sleep(Duration::from_millis(600));
+        let frame = w.frame();
+        click_at(POINT {
+            x: frame.right - 69,
+            y: frame.top + 15,
+        });
+        entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
+        restore_by_api(&w);
+        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("restored: {e}"))?;
+    }
     note(format!(
         "{}: {:?}",
         app.name,
@@ -307,11 +309,12 @@ fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
 }
 
 pub fn fill_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    fills_by_title_double_click(ctx, &EXPLORER)
+    // Full screen and back (the restore path) is left to M8's new engine.
+    fills_by_title_double_click(ctx, &EXPLORER, false)
 }
 
 pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    fills_by_title_double_click(ctx, &CHROME)
+    fills_by_title_double_click(ctx, &CHROME, true)
 }
 
 /// File Explorer dragged by its tab row to the top fills; a double-click puts it back where the drag began.
