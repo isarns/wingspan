@@ -17,9 +17,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostThreadMessageW, SM_REMOTESESSION, SetForegroundWindow,
-    SetTimer, WM_APP, WM_QUIT, WM_TIMER,
+    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SM_REMOTESESSION,
+    SetForegroundWindow, SetTimer, WM_APP, WM_QUIT, WM_TIMER,
 };
 use windows::core::w;
 
@@ -120,8 +120,8 @@ struct Main {
     /// The open overview's app filter (App Exposé).
     app: Option<String>,
     mode: Mode,
-    /// The foreground as it opened.
-    before: Hwnd,
+    /// The front app's exe as it last opened (`overview_spaces::exe_of`).
+    front: String,
 }
 
 thread_local! {
@@ -135,7 +135,7 @@ thread_local! {
             usable: false,
             app: None,
             mode: Mode::Mission,
-            before: 0,
+            front: String::new(),
         })
     };
 }
@@ -230,9 +230,12 @@ pub fn toggle(chord: Chord, by: &str) {
             return;
         }
         // The hovered card's app, else the one in front as it opened.
-        let hovered = HOVERED.load(Ordering::SeqCst);
-        let of = MAIN.with_borrow(|m| if hovered != 0 { hovered } else { m.before });
-        if let Some((app, snapshot)) = shown(mode, app_of(mode, of)) {
+        let app = match HOVERED.load(Ordering::SeqCst) {
+            0 => MAIN.with_borrow(|m| m.front.clone()),
+            hovered => overview_spaces::exe_of(hovered),
+        };
+        let app = (mode == Mode::AppWindows).then_some(app);
+        if let Some((app, snapshot)) = shown(mode, app) {
             let by = by.to_owned();
             send(Command::Switch {
                 mode,
@@ -246,13 +249,13 @@ pub fn toggle(chord: Chord, by: &str) {
     if !RUNNING.load(Ordering::SeqCst) {
         return;
     }
-    // SAFETY: plain query.
-    let front = unsafe { GetForegroundWindow() }.0 as Hwnd;
-    let Some((app, snapshot)) = shown(mode, app_of(mode, front)) else {
+    let front = front_app();
+    let app = (mode == Mode::AppWindows).then(|| front.clone());
+    let Some((app, snapshot)) = shown(mode, app) else {
         return;
     };
     OPEN.store(true, Ordering::SeqCst);
-    MAIN.with_borrow_mut(|m| m.before = front);
+    MAIN.with_borrow_mut(|m| m.front = front);
     send(Command::Open {
         mode,
         by: by.to_owned(),
@@ -261,9 +264,17 @@ pub fn toggle(chord: Chord, by: &str) {
     });
 }
 
-/// App windows' app: `hwnd`'s exe; none in Mission Control.
-fn app_of(mode: Mode, hwnd: Hwnd) -> Option<String> {
-    (mode == Mode::AppWindows).then(|| overview_spaces::exe_of(hwnd))
+/// The foreground window's app's exe; while wingspan's own window has it (an overview on its way out) or none does, the one in front at the last open.
+fn front_app() -> String {
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    // SAFETY: plain query into a u32 that outlives it; a stale handle leaves it 0.
+    unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
+    if front.is_invalid() || pid == std::process::id() {
+        return MAIN.with_borrow(|m| m.front.clone());
+    }
+    overview_spaces::exe_of(front.0 as Hwnd)
 }
 
 /// `mode` and `app` become the overview's: a fresh snapshot, and the app's exe file name for its log; none, and nothing changed, if the app has no windows.
@@ -854,6 +865,8 @@ impl Ui {
             windows.draw(&overview.scene(i));
         }
         let hovered = overview.hovered_card().map(|(_, hwnd)| hwnd);
+        // Stored before its line, so a chord sent once the line shows finds it.
+        HOVERED.store(hovered.unwrap_or(0), Ordering::SeqCst);
         if hovered != open.hovered
             && let Some(hwnd) = hovered
         {
@@ -861,7 +874,6 @@ impl Ui {
             log!("overview: {}", expose::hover_text(hwnd, title));
         }
         open.hovered = hovered;
-        HOVERED.store(hovered.unwrap_or(0), Ordering::SeqCst);
         let selected = overview.selected();
         if selected != open.selected
             && let Some(hwnd) = selected

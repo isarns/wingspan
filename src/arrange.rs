@@ -302,7 +302,8 @@ pub fn tiles(area: Rect, count: usize, scale: f32) -> (Rect, Vec<Rect>) {
         return (area, Vec::new());
     }
     let dip = |v: i32| (v as f32 * scale).round() as i32;
-    let (mut gap, mut w, h) = (dip(GAP_DIP), dip(TILE_W_DIP), dip(TILE_H_DIP));
+    let (mut gap, mut w) = (dip(GAP_DIP), dip(TILE_W_DIP));
+    let h = dip(TILE_H_DIP).min(height(area).max(0));
     let n = i32::try_from(count).unwrap_or(i32::MAX);
     let room = width(area).max(0);
     let line = |w: i32, gap: i32| i64::from(n) * i64::from(w) + i64::from(n - 1) * i64::from(gap);
@@ -675,6 +676,14 @@ pub(crate) mod tests {
         let (_, big) = tiles(area, 1, 1.5);
         assert_eq!((width(big[0]), height(big[0])), (240, 60));
         assert_eq!(tiles(area, 0, 1.0), (area, Vec::new()));
+        // An area lower than a tile: the tiles fill it, and none is left above.
+        let low = r(0, 100, 1024, 130);
+        let (above, short) = tiles(low, 2, 1.0);
+        for t in &short {
+            assert!(inside(*t, low), "{t:?}");
+            assert_eq!(height(*t), 30);
+        }
+        assert_eq!(above.bottom, low.top);
     }
 
     #[test]

@@ -140,11 +140,11 @@ fn run(call: Call, of: &Snapshot) -> Result<(), SpacesError> {
     }
 }
 
-/// Un-minimized without waiting on its app, then given the foreground: the one change App windows makes itself.
+/// Un-minimized without waiting on its app, then given the foreground: the one change App windows makes itself; one restored meanwhile (say from the taskbar) keeps its state.
 fn restore(hwnd: Hwnd) -> Result<(), String> {
     let h = HWND(hwnd as *mut _);
-    // SAFETY: plain call; async, so a hung app cannot hold wingspan up.
-    if !unsafe { ShowWindowAsync(h, SW_RESTORE) }.as_bool() {
+    // SAFETY: plain queries; async, so a hung app cannot hold wingspan up.
+    if unsafe { IsIconic(h).as_bool() && !ShowWindowAsync(h, SW_RESTORE).as_bool() } {
         return Err(format!(
             "ShowWindowAsync: {}",
             windows::core::Error::from_win32()
