@@ -299,7 +299,7 @@ impl ScreenWindows {
         self.motion.aim(Part::Bar, level(0), level(-bar), now);
     }
 
-    /// Closing: every card shown here flies to its window's `frame`, the backdrop fades out and the bar rises `bar`; `raise`'s card draws on top.
+    /// Closing: every card shown here flies to its window's `frame`, the backdrop fades out and the bar rises `bar`; `raise`'s card draws on top, unless the close is instant.
     pub fn leave(
         &mut self,
         bar: i32,
@@ -314,6 +314,10 @@ impl ScreenWindows {
             if let Some(to) = frame(window) {
                 moves |= self.motion.aim(Part::Card(window), to, to, now);
             }
+        }
+        // Nothing flies in an instant close: a raise or a redraw would only be DWM work before the windows go.
+        if self.motion.instant() {
+            return moves;
         }
         if let Some(window) = raise {
             self.raise(window);

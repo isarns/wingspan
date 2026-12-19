@@ -1199,6 +1199,11 @@ impl Motion {
         self.instant = instant;
     }
 
+    /// Every change lands at once.
+    pub fn instant(&self) -> bool {
+        self.instant
+    }
+
     /// Where `part` shows at `now`; none if it never had a target.
     pub fn at(&self, part: Part, now: u32) -> Option<Rect> {
         let path = self.paths.iter().find(|p| p.0 == part)?;
