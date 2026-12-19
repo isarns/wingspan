@@ -7,6 +7,7 @@ pub mod cloak;
 pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
+pub mod expose;
 #[cfg(windows)]
 pub mod fill;
 #[cfg(windows)]

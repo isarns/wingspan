@@ -1,0 +1,1412 @@
+//! Mission Control's state machine (spec M10): input and snapshots in, asks out; pure.
+
+use crate::arrange::{
+    self, Bar, GAP_DIP, STRIP_DIP, ScreenView, Snapshot, SpaceKind, SpaceView, WindowView, mini,
+    spread, windows_area,
+};
+use crate::motion::Rect;
+
+/// How far the pointer moves from a press before it drags (Windows' default `SM_CXDRAG`).
+pub const DRAG_PX: i32 = 4;
+/// How long the pointer rests on a desktop's preview before its close button shows.
+pub const CLOSE_AFTER_MS: u32 = 500;
+/// A close button's side.
+pub const CLOSE_DIP: i32 = 18;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Mission,
+    AppWindows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Esc,
+    Space,
+    Return,
+    Left,
+    Right,
+    Up,
+    Down,
+    Tab,
+    BackTab,
+    Alt(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Move(i32, i32),
+    Press(i32, i32),
+    Release(i32, i32),
+    Key(Key),
+    Tick(u32),
+    Snapshot(Snapshot),
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    Show {
+        screen: usize,
+        space: usize,
+    },
+    Activate {
+        hwnd: isize,
+        screen: usize,
+        space: usize,
+    },
+    Restore {
+        hwnd: isize,
+    },
+    MoveWindow {
+        hwnd: isize,
+        screen: usize,
+        space: usize,
+    },
+    NewSpace {
+        screen: usize,
+        with: Option<isize>,
+    },
+    RemoveSpace {
+        screen: usize,
+        space: usize,
+    },
+    Reorder {
+        screen: usize,
+        from: usize,
+        to: usize,
+    },
+    LeaveFullScreen {
+        hwnd: isize,
+    },
+    NextApp {
+        back: bool,
+    },
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Card { screen: usize, hwnd: isize },
+    Preview { screen: usize, space: usize },
+    CloseButton { screen: usize, space: usize },
+    Plus { screen: usize },
+    Strip { screen: usize },
+    Tile { screen: usize, hwnd: isize },
+    Wallpaper { screen: usize },
+}
+
+/// One screen's overview: what `hit` reads and the chrome draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenLayout {
+    /// The Spaces bar; none in App windows.
+    pub bar: Option<Bar>,
+    /// Where the cards are spread.
+    pub area: Rect,
+    /// The laid-out windows, in the snapshot's (z) order.
+    pub cards: Vec<(isize, Rect)>,
+    /// One list per bar preview, filled only while the bar is expanded.
+    pub minis: Vec<Vec<(isize, Rect)>>,
+    pub tiles: Vec<(isize, Rect)>,
+    /// The screen's work area, which its overview covers.
+    pub work: Rect,
+    /// DPI / 96.
+    pub scale: f32,
+}
+
+/// The pointer's button: up, pressed (it may still click), or dragging a card or a preview.
+#[derive(Debug, Clone, Copy)]
+enum Press {
+    Up,
+    Down {
+        at: (i32, i32),
+        on: Option<Target>,
+    },
+    Card {
+        screen: usize,
+        hwnd: isize,
+        at: (i32, i32),
+        grab: Rect,
+    },
+    Preview {
+        screen: usize,
+        space: usize,
+    },
+}
+
+/// The preview the pointer rests on; `since` is the first tick after it got there.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    screen: usize,
+    space: usize,
+    since: Option<u32>,
+}
+
+pub struct Overview {
+    mode: Mode,
+    snapshot: Snapshot,
+    layouts: Vec<ScreenLayout>,
+    expanded: Vec<bool>,
+    pointer: Option<(i32, i32)>,
+    hover: Option<Target>,
+    press: Press,
+    rest: Option<Rest>,
+    now: u32,
+    alt: bool,
+    closes: Vec<(usize, usize)>,
+    enlarged: Option<isize>,
+    selected: Option<isize>,
+}
+
+impl Overview {
+    pub fn open(mode: Mode, snapshot: Snapshot) -> Overview {
+        let layouts = snapshot.screens.iter().map(|s| lay_out(mode, s, false));
+        Overview {
+            mode,
+            layouts: layouts.collect(),
+            expanded: vec![false; snapshot.screens.len()],
+            snapshot,
+            pointer: None,
+            hover: None,
+            press: Press::Up,
+            rest: None,
+            now: 0,
+            alt: false,
+            closes: Vec::new(),
+            enlarged: None,
+            selected: None,
+        }
+    }
+
+    pub fn step(&mut self, input: Input) -> Vec<Ask> {
+        let asks = match input {
+            Input::Move(x, y) => {
+                self.point(x, y);
+                self.drag_from(x, y);
+                Vec::new()
+            }
+            Input::Press(x, y) => {
+                self.point(x, y);
+                self.press = Press::Down {
+                    at: (x, y),
+                    on: self.hover,
+                };
+                Vec::new()
+            }
+            Input::Release(x, y) => {
+                self.point(x, y);
+                self.release(x, y)
+            }
+            Input::Key(key) => self.key(key),
+            Input::Tick(ms) => {
+                self.now = ms;
+                if let Some(rest) = &mut self.rest {
+                    rest.since.get_or_insert(ms);
+                }
+                Vec::new()
+            }
+            Input::Snapshot(snapshot) => {
+                self.reload(snapshot);
+                Vec::new()
+            }
+            Input::Lost => vec![Ask::Close],
+        };
+        self.settle();
+        asks
+    }
+
+    pub fn layouts(&self) -> &[ScreenLayout] {
+        &self.layouts
+    }
+
+    pub fn hover(&self) -> Option<Target> {
+        self.hover
+    }
+
+    /// The dragged card where the pointer has it.
+    pub fn dragged(&self) -> Option<(isize, Rect)> {
+        let (Press::Card { hwnd, at, grab, .. }, Some((x, y))) = (self.press, self.pointer) else {
+            return None;
+        };
+        let (dx, dy) = (x - at.0, y - at.1);
+        let moved = Rect {
+            left: grab.left + dx,
+            top: grab.top + dy,
+            right: grab.right + dx,
+            bottom: grab.bottom + dy,
+        };
+        Some((hwnd, moved))
+    }
+
+    /// The window `Space` enlarged (Quick Look), and where it shows.
+    pub fn enlarged(&self) -> Option<(isize, Rect)> {
+        let hwnd = self.enlarged?;
+        let (layout, card) = self
+            .layouts
+            .iter()
+            .find_map(|l| Some((l, l.cards.iter().find(|c| c.0 == hwnd)?.1)))?;
+        let spaces = self.snapshot.screens.iter().flat_map(|s| &s.spaces);
+        let frame = spaces
+            .flat_map(|s| &s.windows)
+            .find(|w| w.hwnd == hwnd)?
+            .frame;
+        Some((hwnd, quick_look(frame, card, layout.area)))
+    }
+
+    /// The `(screen, space)` previews whose close button shows.
+    pub fn close_buttons(&self) -> &[(usize, usize)] {
+        &self.closes
+    }
+
+    pub fn selected(&self) -> Option<isize> {
+        self.selected
+    }
+
+    pub fn expanded(&self, screen: usize) -> bool {
+        self.expanded.get(screen).copied().unwrap_or(false)
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    fn point(&mut self, x: i32, y: i32) {
+        self.pointer = Some((x, y));
+        self.settle();
+    }
+
+    fn dragging(&self) -> bool {
+        matches!(self.press, Press::Card { .. } | Press::Preview { .. })
+    }
+
+    fn card(&self, screen: usize, hwnd: isize) -> Option<Rect> {
+        let cards = &self.layouts.get(screen)?.cards;
+        cards.iter().find(|c| c.0 == hwnd).map(|c| c.1)
+    }
+
+    fn space(&self, screen: usize, space: usize) -> Option<&SpaceView> {
+        self.snapshot.screens.get(screen)?.spaces.get(space)
+    }
+
+    fn shown(&self, screen: usize) -> Option<usize> {
+        self.snapshot.screens.get(screen).map(|s| s.shown)
+    }
+
+    /// Bars, hover and close buttons brought in line with the pointer and the press.
+    fn settle(&mut self) {
+        for i in 0..self.layouts.len() {
+            let want = self.wants_bar(i);
+            if want != self.expanded[i] {
+                self.expanded[i] = want;
+                self.layouts[i] = lay_out(self.mode, &self.snapshot.screens[i], want);
+            }
+        }
+        self.hover = self.under_pointer();
+        let resting = match self.hover {
+            Some(Target::Preview { screen, space } | Target::CloseButton { screen, space }) => {
+                Some((screen, space))
+            }
+            _ => None,
+        };
+        if resting != self.rest.map(|r| (r.screen, r.space)) {
+            self.rest = resting.map(|(screen, space)| Rest {
+                screen,
+                space,
+                since: None,
+            });
+        }
+        self.closes = self.wanted_closes();
+        self.hover = self.under_pointer();
+    }
+
+    fn under_pointer(&self) -> Option<Target> {
+        let (x, y) = self.pointer?;
+        hit(&self.layouts, &self.closes, x, y)
+    }
+
+    /// Out while the pointer is on it or a drag holds it; a card dragged near the top opens it.
+    fn wants_bar(&self, i: usize) -> bool {
+        let l = &self.layouts[i];
+        let (Some(bar), Some((x, y))) = (&l.bar, self.pointer) else {
+            return false;
+        };
+        let near_top = matches!(self.press, Press::Card { .. })
+            && contains(l.work, x, y)
+            && y < l.work.top + 2 * dip(STRIP_DIP, l.scale);
+        contains(bar.strip, x, y) || near_top || (self.expanded[i] && self.dragging())
+    }
+
+    /// `Alt` shows every eligible button, a rest of `CLOSE_AFTER_MS` one; a drag shows none.
+    fn wanted_closes(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if self.dragging() {
+            return out;
+        }
+        let rested = self
+            .rest
+            .filter(|r| {
+                r.since
+                    .is_some_and(|t| self.now.saturating_sub(t) >= CLOSE_AFTER_MS)
+            })
+            .map(|r| (r.screen, r.space));
+        for (i, screen) in self.snapshot.screens.iter().enumerate() {
+            if !self.expanded(i) {
+                continue;
+            }
+            let desktops = screen.spaces.iter().filter(|s| s.kind == SpaceKind::Normal);
+            let desktops = desktops.count();
+            for (j, space) in screen.spaces.iter().enumerate() {
+                // Not the screen's last desktop; a full-screen space always gets its exit button.
+                let eligible = space.kind != SpaceKind::Normal || desktops > 1;
+                if eligible && (self.alt || rested == Some((i, j))) {
+                    out.push((i, j));
+                }
+            }
+        }
+        out
+    }
+
+    fn drag_from(&mut self, x: i32, y: i32) {
+        let Press::Down { at, on } = self.press else {
+            return;
+        };
+        if (x - at.0).abs() <= DRAG_PX && (y - at.1).abs() <= DRAG_PX {
+            return;
+        }
+        // Past the drag distance a press no longer clicks.
+        self.press = match on {
+            Some(Target::Card { screen, hwnd }) if self.mode == Mode::Mission => {
+                let grab = self.card(screen, hwnd);
+                grab.map_or(Press::Up, |grab| Press::Card {
+                    screen,
+                    hwnd,
+                    at,
+                    grab,
+                })
+            }
+            Some(Target::Preview { screen, space }) => Press::Preview { screen, space },
+            _ => Press::Up,
+        };
+    }
+
+    fn release(&mut self, x: i32, y: i32) -> Vec<Ask> {
+        // A drop over a close button lands on its preview.
+        let on = hit(&self.layouts, &[], x, y);
+        match std::mem::replace(&mut self.press, Press::Up) {
+            Press::Up => Vec::new(),
+            Press::Down { on: pressed, .. } => pressed.map(|t| self.click(t)).unwrap_or_default(),
+            Press::Card { screen, hwnd, .. } => self.drop_card(screen, hwnd, on),
+            Press::Preview { screen, space } => match on {
+                Some(Target::Preview {
+                    screen: s,
+                    space: to,
+                }) if s == screen && to != space => {
+                    vec![Ask::Reorder {
+                        screen,
+                        from: space,
+                        to,
+                    }]
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    fn click(&self, target: Target) -> Vec<Ask> {
+        match target {
+            Target::Card { screen, hwnd } => self.activate(screen, hwnd),
+            Target::Preview { screen, space } if self.space(screen, space).is_some() => {
+                vec![Ask::Show { screen, space }, Ask::Close]
+            }
+            Target::CloseButton { screen, space } if self.closes.contains(&(screen, space)) => {
+                match self.space(screen, space).map(|s| &s.kind) {
+                    Some(SpaceKind::Normal) => vec![Ask::RemoveSpace { screen, space }],
+                    Some(&SpaceKind::FullScreen { hwnd }) => vec![Ask::LeaveFullScreen { hwnd }],
+                    None => Vec::new(),
+                }
+            }
+            Target::Plus { screen } => {
+                let bar = self.layouts.get(screen).and_then(|l| l.bar.as_ref());
+                let plus = bar.is_some_and(|b| b.plus.is_some());
+                let ask = Ask::NewSpace { screen, with: None };
+                plus.then_some(ask).into_iter().collect()
+            }
+            Target::Wallpaper { .. } => vec![Ask::Close],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Activates a laid-out window and closes; a window that is gone only closes.
+    fn activate(&self, screen: usize, hwnd: isize) -> Vec<Ask> {
+        let view = self.snapshot.screens.get(screen);
+        let view = view.filter(|_| self.card(screen, hwnd).is_some());
+        let space = view.and_then(|v| match self.mode {
+            Mode::Mission => Some(v.shown),
+            Mode::AppWindows => v
+                .spaces
+                .iter()
+                .position(|s| s.windows.iter().any(|w| w.hwnd == hwnd)),
+        });
+        let activate = space.map(|space| Ask::Activate {
+            hwnd,
+            screen,
+            space,
+        });
+        activate.into_iter().chain([Ask::Close]).collect()
+    }
+
+    fn drop_card(&self, from: usize, hwnd: isize, on: Option<Target>) -> Vec<Ask> {
+        let ask = match on {
+            Some(Target::Preview { screen, space }) => {
+                // A full-screen space would be Split View, which is dropped.
+                let normal = self
+                    .space(screen, space)
+                    .is_some_and(|s| s.kind == SpaceKind::Normal);
+                let home = screen == from && self.shown(from) == Some(space);
+                (normal && !home).then_some(Ask::MoveWindow {
+                    hwnd,
+                    screen,
+                    space,
+                })
+            }
+            Some(Target::Plus { screen }) => Some(Ask::NewSpace {
+                screen,
+                with: Some(hwnd),
+            }),
+            Some(Target::Wallpaper { screen } | Target::Card { screen, .. }) if screen != from => {
+                let space = self.shown(screen);
+                space.map(|space| Ask::MoveWindow {
+                    hwnd,
+                    screen,
+                    space,
+                })
+            }
+            _ => None,
+        };
+        ask.into_iter().collect()
+    }
+
+    fn key(&mut self, key: Key) -> Vec<Ask> {
+        match key {
+            Key::Esc if self.dragging() => self.press = Press::Up,
+            Key::Esc => return vec![Ask::Close],
+            Key::Alt(down) => self.alt = down,
+            Key::Space => {
+                let hovered = match self.hover {
+                    Some(Target::Card { hwnd, .. }) => Some(hwnd),
+                    _ => None,
+                };
+                self.enlarged = match self.enlarged {
+                    Some(_) => None,
+                    None => hovered.or(self.selected),
+                };
+            }
+            _ if self.mode == Mode::Mission => {}
+            Key::Return => {
+                let screen = |h| {
+                    self.layouts
+                        .iter()
+                        .position(|l| l.cards.iter().any(|c| c.0 == h))
+                };
+                let found = self.selected.and_then(|h| Some((screen(h)?, h)));
+                return found.map(|(s, h)| self.activate(s, h)).unwrap_or_default();
+            }
+            Key::Tab | Key::BackTab => {
+                return vec![Ask::NextApp {
+                    back: key == Key::BackTab,
+                }];
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down => self.select(key),
+        }
+        Vec::new()
+    }
+
+    /// The first arrow picks the frontmost window; later ones the nearest that way, if any.
+    fn select(&mut self, arrow: Key) {
+        let cards: Vec<(isize, Rect)> = self
+            .layouts
+            .iter()
+            .flat_map(|l| l.cards.iter().copied())
+            .collect();
+        self.selected = match cards.iter().find(|c| Some(c.0) == self.selected) {
+            Some(&(_, from)) => nearest(from, arrow, &cards).or(self.selected),
+            None => cards.first().map(|c| c.0),
+        };
+    }
+
+    fn reload(&mut self, snapshot: Snapshot) {
+        self.expanded.resize(snapshot.screens.len(), false);
+        self.snapshot = snapshot;
+        let screens = self.snapshot.screens.iter().zip(&self.expanded);
+        self.layouts = screens.map(|(s, &e)| lay_out(self.mode, s, e)).collect();
+        let laid_out = |h: isize| {
+            self.layouts
+                .iter()
+                .any(|l| l.cards.iter().any(|c| c.0 == h))
+        };
+        self.selected = self.selected.filter(|&h| laid_out(h));
+        self.enlarged = self.enlarged.filter(|&h| laid_out(h));
+        let gone = match self.press {
+            Press::Card { screen, hwnd, .. } => self.card(screen, hwnd).is_none(),
+            Press::Preview { screen, space } => self.space(screen, space).is_none(),
+            _ => false,
+        };
+        if gone {
+            self.press = Press::Up;
+        }
+    }
+}
+
+fn width(a: Rect) -> i32 {
+    a.right - a.left
+}
+
+fn height(a: Rect) -> i32 {
+    a.bottom - a.top
+}
+
+fn centre(a: Rect) -> (i32, i32) {
+    ((a.left + a.right) / 2, (a.top + a.bottom) / 2)
+}
+
+fn contains(a: Rect, x: i32, y: i32) -> bool {
+    x >= a.left && x < a.right && y >= a.top && y < a.bottom
+}
+
+fn dip(v: i32, scale: f32) -> i32 {
+    (v as f32 * scale).round() as i32
+}
+
+/// One screen's layout: the bar (Mission only), the cards below it, the minis when expanded.
+fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
+    let (work, scale) = (screen.work, screen.scale);
+    let bar = (mode == Mode::Mission)
+        .then(|| arrange::bar(work, screen.monitor, screen.spaces.len(), expanded, scale));
+    let area = area_below(screen, bar.as_ref());
+    let spaces: &[SpaceView] = match mode {
+        Mode::Mission => screen
+            .spaces
+            .get(screen.shown)
+            .map(std::slice::from_ref)
+            .unwrap_or_default(),
+        Mode::AppWindows => &screen.spaces,
+    };
+    let windows: Vec<&WindowView> = spaces
+        .iter()
+        .flat_map(|s| &s.windows)
+        .filter(|w| !w.minimized)
+        .collect();
+    let frames: Vec<Rect> = windows.iter().map(|w| w.frame).collect();
+    let spots = spread(area, &frames, dip(GAP_DIP, scale));
+    let cards = windows.iter().map(|w| w.hwnd).zip(spots).collect();
+    let previews = bar
+        .iter()
+        .flat_map(|b| b.previews.iter().zip(&screen.spaces));
+    let minis = previews.map(|(&preview, space)| {
+        let windows = space.windows.iter().filter(|w| expanded && !w.minimized);
+        windows
+            .map(|w| (w.hwnd, mini(w.frame, screen.monitor, preview)))
+            .collect()
+    });
+    ScreenLayout {
+        minis: minis.collect(),
+        bar,
+        area,
+        cards,
+        tiles: Vec::new(),
+        work,
+        scale,
+    }
+}
+
+/// Where the cards go: below the bar, or below the work area's top when there is none.
+fn area_below(screen: &ScreenView, bar: Option<&Bar>) -> Rect {
+    let top = bar.map_or(screen.work.top, |b| b.bottom);
+    windows_area(screen.work, top, screen.scale)
+}
+
+/// Quick Look: the frame's size (fit to `area`, aspect kept), centred on `card`, inside `area`.
+fn quick_look(frame: Rect, card: Rect, area: Rect) -> Rect {
+    let fit = |have: i32, room: i32| f64::from(room) / f64::from(have.max(1));
+    let k = fit(width(frame), width(area))
+        .min(fit(height(frame), height(area)))
+        .min(1.0);
+    let size = |v: i32| (f64::from(v) * k).round() as i32;
+    let (w, h) = (size(width(frame)), size(height(frame)));
+    let (cx, cy) = centre(card);
+    let left = (cx - w / 2).min(area.right - w).max(area.left);
+    let top = (cy - h / 2).min(area.bottom - h).max(area.top);
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// A preview's close button: a `CLOSE_DIP` square centred on the preview's top-left corner.
+pub fn close_rect(preview: Rect, scale: f32) -> Rect {
+    let size = dip(CLOSE_DIP, scale);
+    let (left, top) = (preview.left - size / 2, preview.top - size / 2);
+    Rect {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
+/// What is at `(x, y)`: a listed close button wins over its preview; wallpaper fills the rest.
+pub fn hit(
+    layouts: &[ScreenLayout],
+    close_buttons: &[(usize, usize)],
+    x: i32,
+    y: i32,
+) -> Option<Target> {
+    let (screen, l) = layouts
+        .iter()
+        .enumerate()
+        .find(|(_, l)| contains(l.work, x, y))?;
+    let on = |a: &Rect| contains(*a, x, y);
+    if let Some(bar) = &l.bar {
+        let button = close_buttons.iter().find(|&&(s, space)| {
+            s == screen
+                && bar
+                    .previews
+                    .get(space)
+                    .is_some_and(|&p| on(&close_rect(p, l.scale)))
+        });
+        if let Some(&(_, space)) = button {
+            return Some(Target::CloseButton { screen, space });
+        }
+        if bar.plus.as_ref().is_some_and(on) {
+            return Some(Target::Plus { screen });
+        }
+        let preview = bar
+            .previews
+            .iter()
+            .zip(&bar.labels)
+            .position(|(p, n)| on(p) || on(n));
+        if let Some(space) = preview {
+            return Some(Target::Preview { screen, space });
+        }
+        if on(&bar.strip) {
+            return Some(Target::Strip { screen });
+        }
+    }
+    let under = |list: &[(isize, Rect)]| list.iter().find(|c| on(&c.1)).map(|c| c.0);
+    if let Some(hwnd) = under(&l.tiles) {
+        return Some(Target::Tile { screen, hwnd });
+    }
+    if let Some(hwnd) = under(&l.cards) {
+        return Some(Target::Card { screen, hwnd });
+    }
+    Some(Target::Wallpaper { screen })
+}
+
+/// The window whose centre is closest to `from`'s within ±45° of the arrow's direction.
+pub fn nearest(from: Rect, toward: Key, among: &[(isize, Rect)]) -> Option<isize> {
+    let (fx, fy) = centre(from);
+    let candidates = among.iter().filter_map(|&(hwnd, r)| {
+        let (cx, cy) = centre(r);
+        let (dx, dy) = (i64::from(cx - fx), i64::from(cy - fy));
+        let (along, across) = match toward {
+            Key::Right => (dx, dy),
+            Key::Left => (-dx, dy),
+            Key::Down => (dy, dx),
+            Key::Up => (-dy, dx),
+            _ => return None,
+        };
+        (along > 0 && across.abs() <= along).then_some((dx * dx + dy * dy, hwnd))
+    });
+    candidates.min_by_key(|&(d, _)| d).map(|(_, hwnd)| hwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arrange::MAX_SPACES;
+    use crate::arrange::tests::{full, normal};
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+    fn window(hwnd: isize, frame: Rect) -> WindowView {
+        WindowView {
+            hwnd,
+            frame,
+            title: format!("window {hwnd}"),
+            app: "App".into(),
+            exe: String::new(),
+            minimized: false,
+        }
+    }
+    /// One desktop on `work`, with a 48-pixel taskbar under it.
+    fn screen(device: &str, work: Rect, windows: Vec<WindowView>) -> ScreenView {
+        ScreenView {
+            device: device.into(),
+            monitor: Rect {
+                bottom: work.bottom + 48,
+                ..work
+            },
+            work,
+            scale: 1.0,
+            spaces: vec![SpaceView {
+                id: 0,
+                kind: SpaceKind::Normal,
+                windows,
+            }],
+            shown: 0,
+        }
+    }
+    fn two_screens() -> Snapshot {
+        Snapshot {
+            generation: 1,
+            screens: vec![
+                screen(
+                    r"\\.\DISPLAY1",
+                    r(0, 0, 1024, 720),
+                    vec![
+                        window(1, r(60, 100, 460, 400)),
+                        window(2, r(520, 140, 960, 480)),
+                    ],
+                ),
+                screen(
+                    r"\\.\DISPLAY2",
+                    r(-1024, 0, 0, 720),
+                    vec![window(3, r(-900, 120, -300, 520))],
+                ),
+            ],
+        }
+    }
+    fn with_spaces(mut snap: Snapshot, screen: usize, extra: &[SpaceView]) -> Snapshot {
+        snap.screens[screen].spaces.extend_from_slice(extra);
+        snap
+    }
+    fn with_n_spaces(mut snap: Snapshot, screen: usize, n: usize) -> Snapshot {
+        let spaces = &mut snap.screens[screen].spaces;
+        while spaces.len() < n {
+            spaces.push(normal(100 + spaces.len() as u64));
+        }
+        snap
+    }
+    fn without(mut snap: Snapshot, hwnd: isize) -> Snapshot {
+        for space in snap.screens.iter_mut().flat_map(|s| &mut s.spaces) {
+            space.windows.retain(|w| w.hwnd != hwnd);
+        }
+        snap
+    }
+    fn frame_of(o: &Overview, hwnd: isize) -> Rect {
+        let spaces = o.snapshot().screens.iter().flat_map(|s| &s.spaces);
+        let mut windows = spaces.flat_map(|s| &s.windows);
+        windows.find(|w| w.hwnd == hwnd).unwrap().frame
+    }
+    fn screen_of(o: &Overview, hwnd: isize) -> usize {
+        let holds = |s: &ScreenView| {
+            s.spaces
+                .iter()
+                .flat_map(|s| &s.windows)
+                .any(|w| w.hwnd == hwnd)
+        };
+        o.snapshot().screens.iter().position(holds).unwrap()
+    }
+    fn screen_of_target(t: Target) -> usize {
+        match t {
+            Target::Card { screen, .. }
+            | Target::Preview { screen, .. }
+            | Target::CloseButton { screen, .. }
+            | Target::Plus { screen }
+            | Target::Strip { screen }
+            | Target::Tile { screen, .. }
+            | Target::Wallpaper { screen } => screen,
+        }
+    }
+    /// A point that `hit` reads as `t`: the centre of its rect, else the first such point in it.
+    fn centre_of(o: &Overview, t: Target) -> (i32, i32) {
+        let l = &o.layouts()[screen_of_target(t)];
+        let bar = || l.bar.clone().unwrap();
+        let find =
+            |list: &[(isize, Rect)], hwnd: isize| list.iter().find(|c| c.0 == hwnd).unwrap().1;
+        let rect = match t {
+            Target::Card { hwnd, .. } => find(&l.cards, hwnd),
+            Target::Preview { space, .. } => bar().previews[space],
+            Target::CloseButton { space, .. } => close_rect(bar().previews[space], l.scale),
+            Target::Plus { .. } => bar().plus.unwrap(),
+            Target::Strip { .. } => bar().strip,
+            Target::Tile { hwnd, .. } => find(&l.tiles, hwnd),
+            Target::Wallpaper { .. } => l.area,
+        };
+        let hits = |&(x, y): &(i32, i32)| hit(o.layouts(), o.close_buttons(), x, y) == Some(t);
+        let centre = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        let ys = (rect.top..rect.bottom).step_by(2);
+        let mut all = ys.flat_map(|y| (rect.left..rect.right).step_by(2).map(move |x| (x, y)));
+        Some(centre)
+            .filter(hits)
+            .or_else(|| all.find(hits))
+            .unwrap()
+    }
+    fn empty_point(o: &Overview, screen: usize) -> (i32, i32) {
+        centre_of(o, Target::Wallpaper { screen })
+    }
+    fn hover(o: &mut Overview, t: Target) {
+        let (x, y) = centre_of(o, t);
+        o.step(Input::Move(x, y));
+        assert_eq!(o.hover(), Some(t));
+    }
+    fn expand(o: &mut Overview, screen: usize) {
+        hover(o, Target::Strip { screen });
+        assert!(o.expanded(screen));
+    }
+    fn click(o: &mut Overview, t: Target) -> Vec<Ask> {
+        let (x, y) = centre_of(o, t);
+        let mut asks = o.step(Input::Move(x, y));
+        asks.extend(o.step(Input::Press(x, y)));
+        asks.extend(o.step(Input::Release(x, y)));
+        asks
+    }
+    fn start_drag(o: &mut Overview, hwnd: isize) {
+        let (x, y) = centre_of(
+            o,
+            Target::Card {
+                screen: screen_of(o, hwnd),
+                hwnd,
+            },
+        );
+        assert!(o.step(Input::Press(x, y)).is_empty());
+        assert!(o.step(Input::Move(x + DRAG_PX + 1, y)).is_empty());
+        assert_eq!(o.dragged().map(|d| d.0), Some(hwnd));
+    }
+    /// Drags `hwnd` up to the bar of the target's screen, then onto the target, and releases.
+    fn drag(snap: Snapshot, hwnd: isize, target: Target) -> Vec<Ask> {
+        let mut o = Overview::open(Mode::Mission, snap);
+        start_drag(&mut o, hwnd);
+        let screen = screen_of_target(target);
+        let work = o.layouts()[screen].work;
+        let mut asks = o.step(Input::Move(
+            (work.left + work.right) / 2,
+            work.top + STRIP_DIP,
+        ));
+        assert!(o.expanded(screen));
+        let (x, y) = centre_of(&o, target);
+        asks.extend(o.step(Input::Move(x, y)));
+        asks.extend(o.step(Input::Release(x, y)));
+        asks
+    }
+    fn drag_preview(o: &mut Overview, screen: usize, from: usize, to: usize) -> Vec<Ask> {
+        let (x, y) = centre_of(
+            o,
+            Target::Preview {
+                screen,
+                space: from,
+            },
+        );
+        let mut asks = o.step(Input::Move(x, y));
+        asks.extend(o.step(Input::Press(x, y)));
+        asks.extend(o.step(Input::Move(x + DRAG_PX + 1, y)));
+        let (x, y) = centre_of(o, Target::Preview { screen, space: to });
+        asks.extend(o.step(Input::Move(x, y)));
+        asks.extend(o.step(Input::Release(x, y)));
+        asks
+    }
+
+    #[test]
+    fn press_release_on_card_activates_then_closes() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        let (x, y) = centre_of(&o, Target::Card { screen: 0, hwnd: 2 });
+        assert!(o.step(Input::Press(x, y)).is_empty());
+        assert_eq!(
+            o.step(Input::Release(x + 2, y)),
+            [
+                Ask::Activate {
+                    hwnd: 2,
+                    screen: 0,
+                    space: 0
+                },
+                Ask::Close
+            ]
+        );
+    }
+
+    #[test]
+    fn wallpaper_esc_and_lost_close() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        let (x, y) = empty_point(&o, 0);
+        o.step(Input::Press(x, y));
+        assert_eq!(o.step(Input::Release(x, y)), [Ask::Close]);
+        assert_eq!(
+            Overview::open(Mode::Mission, two_screens()).step(Input::Key(Key::Esc)),
+            [Ask::Close]
+        );
+        assert_eq!(
+            Overview::open(Mode::Mission, two_screens()).step(Input::Lost),
+            [Ask::Close]
+        );
+    }
+
+    #[test]
+    fn strip_expands_and_leaving_collapses() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        assert!(!o.expanded(0));
+        let (x, y) = centre_of(&o, Target::Strip { screen: 0 });
+        o.step(Input::Move(x, y));
+        assert!(o.expanded(0) && !o.expanded(1));
+        o.step(Input::Move(x, 600));
+        assert!(!o.expanded(0));
+    }
+
+    #[test]
+    fn drags_move_add_and_refuse() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7), full(8, 9, "Notepad")]);
+        // Drop on Desktop 2's preview.
+        assert_eq!(
+            drag(
+                snap.clone(),
+                2,
+                Target::Preview {
+                    screen: 0,
+                    space: 1
+                }
+            ),
+            [Ask::MoveWindow {
+                hwnd: 2,
+                screen: 0,
+                space: 1
+            }]
+        );
+        // Drop on the other screen's windows area.
+        assert_eq!(
+            drag(snap.clone(), 2, Target::Wallpaper { screen: 1 }),
+            [Ask::MoveWindow {
+                hwnd: 2,
+                screen: 1,
+                space: 0
+            }]
+        );
+        assert_eq!(
+            drag(snap.clone(), 2, Target::Plus { screen: 0 }),
+            [Ask::NewSpace {
+                screen: 0,
+                with: Some(2)
+            }]
+        );
+        // Split View is dropped.
+        assert!(
+            drag(
+                snap.clone(),
+                2,
+                Target::Preview {
+                    screen: 0,
+                    space: 2
+                }
+            )
+            .is_empty()
+        );
+        // Back to its own screen's wallpaper: springs back.
+        assert!(drag(snap, 2, Target::Wallpaper { screen: 0 }).is_empty());
+    }
+
+    #[test]
+    fn esc_during_drag_cancels_then_closes() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        start_drag(&mut o, 2);
+        assert!(o.step(Input::Key(Key::Esc)).is_empty());
+        assert!(o.dragged().is_none());
+        assert_eq!(o.step(Input::Key(Key::Esc)), [Ask::Close]);
+    }
+
+    #[test]
+    fn close_button_after_half_a_second_not_on_last_desktop() {
+        let mut o = Overview::open(Mode::Mission, with_spaces(two_screens(), 0, &[normal(7)]));
+        expand(&mut o, 0);
+        hover(
+            &mut o,
+            Target::Preview {
+                screen: 0,
+                space: 1,
+            },
+        );
+        o.step(Input::Tick(1000)); // the hover timer starts here
+        o.step(Input::Tick(1499));
+        assert!(o.close_buttons().is_empty());
+        o.step(Input::Tick(1500));
+        assert_eq!(o.close_buttons(), [(0, 1)]);
+        assert_eq!(
+            click(
+                &mut o,
+                Target::CloseButton {
+                    screen: 0,
+                    space: 1
+                }
+            ),
+            [Ask::RemoveSpace {
+                screen: 0,
+                space: 1
+            }]
+        );
+        let mut lone = Overview::open(Mode::Mission, two_screens());
+        expand(&mut lone, 0);
+        hover(
+            &mut lone,
+            Target::Preview {
+                screen: 0,
+                space: 0,
+            },
+        );
+        lone.step(Input::Tick(5000));
+        assert!(lone.close_buttons().is_empty());
+    }
+
+    #[test]
+    fn alt_shows_every_close_button_and_fullscreen_gets_exit() {
+        let mut o = Overview::open(
+            Mode::Mission,
+            with_spaces(two_screens(), 0, &[normal(7), full(8, 9, "Notepad")]),
+        );
+        expand(&mut o, 0);
+        o.step(Input::Key(Key::Alt(true)));
+        assert_eq!(o.close_buttons(), [(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(
+            click(
+                &mut o,
+                Target::CloseButton {
+                    screen: 0,
+                    space: 2
+                }
+            ),
+            [Ask::LeaveFullScreen { hwnd: 9 }]
+        );
+    }
+
+    #[test]
+    fn bar_clicks_and_reorder() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        expand(&mut o, 0);
+        assert_eq!(
+            click(
+                &mut o,
+                Target::Preview {
+                    screen: 0,
+                    space: 1
+                }
+            ),
+            [
+                Ask::Show {
+                    screen: 0,
+                    space: 1
+                },
+                Ask::Close
+            ]
+        );
+        let mut o = Overview::open(Mode::Mission, snap);
+        expand(&mut o, 0);
+        assert_eq!(
+            click(&mut o, Target::Plus { screen: 0 }),
+            [Ask::NewSpace {
+                screen: 0,
+                with: None
+            }]
+        );
+        assert_eq!(
+            drag_preview(&mut o, 0, 1, 0),
+            [Ask::Reorder {
+                screen: 0,
+                from: 1,
+                to: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn space_enlarges_and_arrows_do_nothing_in_mission() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        hover(&mut o, Target::Card { screen: 0, hwnd: 1 });
+        o.step(Input::Key(Key::Space));
+        let (hwnd, at) = o.enlarged().unwrap();
+        assert_eq!(
+            (hwnd, width(at)),
+            (1, width(frame_of(&o, 1)).min(width(o.layouts()[0].area)))
+        );
+        o.step(Input::Key(Key::Space));
+        assert!(o.enlarged().is_none());
+        assert!(o.step(Input::Key(Key::Right)).is_empty());
+        assert!(o.selected().is_none());
+    }
+
+    #[test]
+    fn app_windows_select_and_return() {
+        let mut o = Overview::open(Mode::AppWindows, two_screens());
+        assert!(o.layouts()[0].bar.is_none());
+        o.step(Input::Key(Key::Right));
+        let first = o.selected().unwrap();
+        o.step(Input::Key(Key::Right));
+        assert_ne!(o.selected(), Some(first));
+        let s = o.selected().unwrap();
+        assert_eq!(
+            o.step(Input::Key(Key::Return)),
+            [
+                Ask::Activate {
+                    hwnd: s,
+                    screen: screen_of(&o, s),
+                    space: 0
+                },
+                Ask::Close
+            ]
+        );
+        assert_eq!(
+            Overview::open(Mode::AppWindows, two_screens()).step(Input::Key(Key::Tab)),
+            [Ask::NextApp { back: false }]
+        );
+    }
+
+    #[test]
+    fn click_on_gone_window_only_closes() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        let (x, y) = centre_of(&o, Target::Card { screen: 0, hwnd: 2 });
+        o.step(Input::Press(x, y));
+        o.step(Input::Snapshot(without(two_screens(), 2)));
+        assert_eq!(o.step(Input::Release(x, y)), [Ask::Close]);
+        assert!(o.layouts()[0].cards.iter().all(|&(h, _)| h != 2));
+    }
+
+    #[test]
+    fn plus_is_gone_at_sixteen() {
+        let mut o = Overview::open(Mode::Mission, with_n_spaces(two_screens(), 0, MAX_SPACES));
+        expand(&mut o, 0);
+        assert!(o.layouts()[0].bar.as_ref().unwrap().plus.is_none());
+    }
+
+    #[test]
+    fn last_desktop_has_no_close_button_beside_full_screen() {
+        let snap = with_spaces(two_screens(), 0, &[full(8, 9, "Notepad")]);
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        expand(&mut o, 0);
+        o.step(Input::Key(Key::Alt(true)));
+        assert_eq!(o.close_buttons(), [(0, 1)]);
+        o.step(Input::Key(Key::Alt(false)));
+        assert!(o.close_buttons().is_empty());
+        let mut o = Overview::open(Mode::Mission, snap);
+        expand(&mut o, 0);
+        hover(
+            &mut o,
+            Target::Preview {
+                screen: 0,
+                space: 0,
+            },
+        );
+        o.step(Input::Tick(0));
+        o.step(Input::Tick(5000));
+        assert!(o.close_buttons().is_empty());
+    }
+
+    #[test]
+    fn close_button_wins_over_its_preview_and_stays_while_on_it() {
+        let mut o = Overview::open(Mode::Mission, with_spaces(two_screens(), 0, &[normal(7)]));
+        expand(&mut o, 0);
+        let p = o.layouts()[0].bar.as_ref().unwrap().previews[1];
+        let corner = (p.left + 2, p.top + 2);
+        assert_eq!(
+            hit(o.layouts(), &[], corner.0, corner.1),
+            Some(Target::Preview {
+                screen: 0,
+                space: 1
+            })
+        );
+        assert_eq!(
+            hit(o.layouts(), &[(0, 1)], corner.0, corner.1),
+            Some(Target::CloseButton {
+                screen: 0,
+                space: 1
+            })
+        );
+        hover(
+            &mut o,
+            Target::Preview {
+                screen: 0,
+                space: 1,
+            },
+        );
+        o.step(Input::Tick(0));
+        o.step(Input::Tick(CLOSE_AFTER_MS));
+        // Just outside the preview, still on the button.
+        o.step(Input::Move(p.left - 2, p.top - 2));
+        assert_eq!(o.close_buttons(), [(0, 1)]);
+        hover(
+            &mut o,
+            Target::Preview {
+                screen: 0,
+                space: 0,
+            },
+        );
+        assert!(o.close_buttons().is_empty());
+    }
+
+    #[test]
+    fn card_drops_move_to_another_screen_never_home() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        let moved = [Ask::MoveWindow {
+            hwnd: 2,
+            screen: 1,
+            space: 0,
+        }];
+        assert_eq!(
+            drag(snap.clone(), 2, Target::Card { screen: 1, hwnd: 3 }),
+            moved
+        );
+        assert!(drag(snap.clone(), 2, Target::Card { screen: 0, hwnd: 1 }).is_empty());
+        assert!(
+            drag(
+                snap,
+                2,
+                Target::Preview {
+                    screen: 0,
+                    space: 0
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn app_windows_cards_do_not_drag() {
+        let mut o = Overview::open(Mode::AppWindows, two_screens());
+        let (x, y) = centre_of(&o, Target::Card { screen: 0, hwnd: 2 });
+        o.step(Input::Press(x, y));
+        o.step(Input::Move(x + 200, y));
+        assert!(o.dragged().is_none());
+        assert!(o.step(Input::Release(x + 200, y)).is_empty());
+    }
+
+    #[test]
+    fn a_preview_dropped_off_its_screens_previews_does_nothing() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        for elsewhere in [
+            Target::Wallpaper { screen: 0 },
+            Target::Preview {
+                screen: 1,
+                space: 0,
+            },
+        ] {
+            let mut o = Overview::open(Mode::Mission, snap.clone());
+            expand(&mut o, 0);
+            let (x, y) = centre_of(
+                &o,
+                Target::Preview {
+                    screen: 0,
+                    space: 1,
+                },
+            );
+            o.step(Input::Press(x, y));
+            o.step(Input::Move(x, y + DRAG_PX + 1));
+            let (x, y) = centre_of(&o, elsewhere);
+            o.step(Input::Move(x, y));
+            assert!(o.step(Input::Release(x, y)).is_empty(), "{elsewhere:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_holds_the_bar_till_release_and_shows_no_close_buttons() {
+        let mut o = Overview::open(Mode::Mission, with_spaces(two_screens(), 0, &[normal(7)]));
+        o.step(Input::Key(Key::Alt(true)));
+        start_drag(&mut o, 2);
+        o.step(Input::Move(512, STRIP_DIP));
+        assert!(o.expanded(0) && o.close_buttons().is_empty());
+        let (x, y) = empty_point(&o, 0);
+        o.step(Input::Move(x, y));
+        assert!(o.expanded(0));
+        o.step(Input::Release(x, y));
+        assert!(!o.expanded(0));
+    }
+
+    #[test]
+    fn snapshot_drops_a_gone_drag_selection_and_quick_look() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        start_drag(&mut o, 2);
+        o.step(Input::Snapshot(without(two_screens(), 2)));
+        assert!(o.dragged().is_none());
+        let (x, y) = empty_point(&o, 1);
+        assert!(o.step(Input::Release(x, y)).is_empty());
+        let mut o = Overview::open(Mode::AppWindows, two_screens());
+        assert!(o.step(Input::Tick(10)).is_empty());
+        o.step(Input::Key(Key::Down));
+        assert_eq!(o.selected(), Some(1));
+        o.step(Input::Snapshot(without(two_screens(), 1)));
+        assert!(o.selected().is_none());
+        assert!(o.step(Input::Key(Key::Return)).is_empty());
+        hover(&mut o, Target::Card { screen: 0, hwnd: 2 });
+        o.step(Input::Key(Key::Space));
+        o.step(Input::Snapshot(without(two_screens(), 2)));
+        assert!(o.enlarged().is_none());
+        assert_ne!(o.hover(), Some(Target::Card { screen: 0, hwnd: 2 }));
+        o.step(Input::Snapshot(two_screens()));
+        hover(&mut o, Target::Card { screen: 0, hwnd: 2 });
+        o.step(Input::Key(Key::Space));
+        assert_eq!(o.enlarged().map(|e| e.0), Some(2));
+    }
+
+    #[test]
+    fn a_move_within_the_drag_distance_still_clicks() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        let (x, y) = centre_of(&o, Target::Card { screen: 0, hwnd: 1 });
+        o.step(Input::Press(x, y));
+        o.step(Input::Move(x + DRAG_PX, y - DRAG_PX));
+        assert!(o.dragged().is_none());
+        let activated = [
+            Ask::Activate {
+                hwnd: 1,
+                screen: 0,
+                space: 0,
+            },
+            Ask::Close,
+        ];
+        assert_eq!(o.step(Input::Release(x + DRAG_PX, y - DRAG_PX)), activated);
+    }
+
+    #[test]
+    fn hit_reads_labels_as_previews_and_the_margins_as_wallpaper() {
+        let mut o = Overview::open(Mode::Mission, two_screens());
+        expand(&mut o, 0);
+        let l = &o.layouts()[0];
+        let label = l.bar.as_ref().unwrap().labels[0];
+        let (x, y) = (
+            (label.left + label.right) / 2,
+            (label.top + label.bottom) / 2,
+        );
+        assert_eq!(
+            hit(o.layouts(), &[], x, y),
+            Some(Target::Preview {
+                screen: 0,
+                space: 0
+            })
+        );
+        let corner = (l.work.left + 1, l.work.bottom - 1);
+        assert_eq!(
+            hit(o.layouts(), &[], corner.0, corner.1),
+            Some(Target::Wallpaper { screen: 0 })
+        );
+        assert_eq!(hit(o.layouts(), &[], 0, 2000), None);
+    }
+
+    #[test]
+    fn nearest_looks_within_45_degrees() {
+        let at = |x: i32, y: i32| r(x - 10, y - 10, x + 10, y + 10);
+        let among = [
+            (1, at(100, 0)),
+            (2, at(50, 60)),
+            (3, at(0, -200)),
+            (4, at(-30, 20)),
+            (5, at(300, 10)),
+        ];
+        assert_eq!(nearest(at(0, 0), Key::Right, &among), Some(1));
+        assert_eq!(nearest(at(0, 0), Key::Down, &among), Some(2));
+        assert_eq!(nearest(at(0, 0), Key::Up, &among), Some(3));
+        assert_eq!(nearest(at(0, 0), Key::Left, &among), Some(4));
+        assert_eq!(nearest(at(0, 0), Key::Tab, &among), None);
+        assert_eq!(nearest(at(300, 10), Key::Right, &among), None);
+    }
+}

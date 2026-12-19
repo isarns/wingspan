@@ -376,7 +376,7 @@ pub fn listed(f: WindowFacts) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const AREA: Rect = Rect {
@@ -432,14 +432,14 @@ mod tests {
             })
             .collect()
     }
-    fn normal(id: u64) -> SpaceView {
+    pub(crate) fn normal(id: u64) -> SpaceView {
         SpaceView {
             id,
             kind: SpaceKind::Normal,
             windows: Vec::new(),
         }
     }
-    fn full(id: u64, hwnd: isize, app: &str) -> SpaceView {
+    pub(crate) fn full(id: u64, hwnd: isize, app: &str) -> SpaceView {
         let window = WindowView {
             hwnd,
             frame: r(0, 0, 100, 100),
