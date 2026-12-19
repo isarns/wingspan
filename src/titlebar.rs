@@ -29,10 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::decide::{
     Bounds, Caption, Concealment, PLACE_SETTLE, Placing, Verdict, alone_vertically, caption_of,
-    covers_most, fullscreen_window, journal_text, lowered, placed, within_a_pixel,
+    covers_most, fullscreen_window, journal_text, lowered, parse_journal, placed, recover_to,
+    within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
+use crate::layout::Hwnd;
 use crate::log;
 use crate::motion::Rect;
 use crate::settings;
@@ -92,8 +94,9 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// Reads the test flag once; nothing else is set up until a caption is hidden.
+/// Puts back what a crashed run left above its screen, then reads the test flag; nothing else is set up.
 pub fn start(window: HWND) {
+    recover();
     let test = std::env::var_os("WINGSPAN_TEST_TITLEBAR").is_some_and(|v| v == "1");
     STATE.with_borrow_mut(|s| {
         s.window = window;
@@ -113,8 +116,8 @@ pub fn stop() {
 }
 
 /// Places the window so its client is its screen: a system caption goes above it. Journaled first.
-pub fn conceal(hwnd: HWND, back: Bounds) -> Result<Caption, String> {
-    let key = hwnd.0 as isize;
+pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
+    let hwnd = HWND(key as *mut _);
     if let Some(held) = find(key) {
         return Ok(held.caption);
     }
@@ -196,8 +199,7 @@ pub fn conceal(hwnd: HWND, back: Bounds) -> Result<Caption, String> {
 }
 
 /// The caption back at `plain`, and the window no longer held; it may hide again (Ruling C).
-pub fn release(hwnd: HWND) {
-    let key = hwnd.0 as isize;
+pub fn release(key: Hwnd) {
     STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
     let watched = unwatch(key);
     let held = take(key);
@@ -210,8 +212,109 @@ pub fn release(hwnd: HWND) {
 }
 
 /// The window's rect is wingspan's to set while its caption is held.
-pub fn owns_geometry(hwnd: HWND) -> bool {
-    find(hwnd.0 as isize).is_some()
+pub fn owns_geometry(hwnd: Hwnd) -> bool {
+    find(hwnd).is_some()
+}
+
+/// M8's leave: no longer managed, left where it is; it may hide again (Ruling C).
+pub fn forget(key: Hwnd) {
+    STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
+    let watched = unwatch(key);
+    let held = take(key).is_some();
+    if held {
+        log!("caption letgo hwnd={key:#x} reason=forget");
+    }
+    if watched || held {
+        after_change();
+    }
+}
+
+/// Quit: every held caption back at `plain`, and a watched one still above its screen; never waits.
+pub fn release_all() {
+    let (held, watched) = STATE.with_borrow_mut(|s| {
+        s.fought.clear();
+        (std::mem::take(&mut s.held), std::mem::take(&mut s.watched))
+    });
+    for h in held.iter().filter(|h| exists(h.hwnd)) {
+        uncover(h.hwnd, h.plain, "quit");
+    }
+    for w in watched
+        .iter()
+        .filter(|w| reading(w.hwnd).is_some_and(|r| r.above()))
+    {
+        uncover(w.hwnd, w.plain, "quit");
+    }
+    // Also with nothing held: the journal goes, the events and the timer stop.
+    after_change();
+}
+
+/// After a crash, also from another process: each journaled window left as wingspan left it goes back.
+pub fn recover() {
+    let path = journal_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => return log!("caption journal: {e}"),
+    };
+    for entry in parse_journal(&text) {
+        let Some(r) = reading(entry.hwnd) else {
+            continue;
+        };
+        let Some(to) = recover_to(&entry, r.pid, r.window, r.frame_top, r.monitor_top) else {
+            continue;
+        };
+        let key = entry.hwnd;
+        match put_back(HWND(key as *mut _), to) {
+            Ok(()) => log!(
+                "caption recover hwnd={key:#x} to={},{},{},{}",
+                to.left,
+                to.top,
+                to.right,
+                to.bottom
+            ),
+            Err(e) => log!("caption recover hwnd={key:#x} failed: {e}"),
+        }
+    }
+    if let Err(e) = fs::remove_file(&path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log!("caption journal: {e}");
+    }
+}
+
+/// Screens changed: a caption whose screen changed, or that got a screen above or below it, comes back.
+pub fn on_display_change() {
+    let all = screens();
+    let keys: Vec<isize> = STATE.with_borrow(|s| s.held.iter().map(|h| h.hwnd).collect());
+    let mut changed = false;
+    for key in keys {
+        let Some(held) = find(key) else {
+            continue;
+        };
+        let hwnd = HWND(key as *mut _);
+        let screen = anim::monitor_of(hwnd).map(bounds);
+        let alone = match held.caption {
+            Caption::System { height } => alone_vertically(held.monitor, height, &all),
+            Caption::Own => true,
+        };
+        if screen == Some(held.monitor) && alone {
+            // A display change restarts the count; placed again if the client moved.
+            update(key, |h| {
+                h.tries = 0;
+                h.moved = true;
+            });
+            check(key);
+            continue;
+        }
+        if let Some(held) = take(key) {
+            uncover(key, display_target(&held, screen), "display");
+            changed = true;
+        }
+    }
+    if changed {
+        after_change();
+    }
+    arm();
 }
 
 /// `WM_TITLEBAR_TEST`, obeyed only when wingspan started with `WINGSPAN_TEST_TITLEBAR=1`.
@@ -219,13 +322,13 @@ pub fn on_test(wparam: WPARAM, lparam: LPARAM) {
     if !STATE.with_borrow(|s| s.test) {
         return;
     }
-    let hwnd = HWND(wparam.0 as *mut _);
+    let key = wparam.0 as isize;
     match lparam.0 {
-        0 => release(hwnd),
+        0 => release(key),
         1 => {
-            let _ = match window_rect(hwnd) {
-                Some(back) => conceal(hwnd, back),
-                None => skip(hwnd.0 as isize, "measure"),
+            let _ = match window_rect(HWND(key as *mut _)) {
+                Some(back) => conceal(key, back),
+                None => skip(key, "measure"),
             };
         }
         _ => {}
@@ -293,6 +396,72 @@ fn arm() {
             }
         }
     }
+}
+
+/// `plain` on its own unchanged screen; else where Windows left it, its caption lowered onto its screen (Ruling K).
+fn display_target(held: &Held, screen: Option<Bounds>) -> Bounds {
+    if screen == Some(held.monitor) {
+        return held.plain;
+    }
+    // A minimized or maximized window by its restore rect, so a restore lands on a screen.
+    match reading(held.hwnd) {
+        Some(r) if r.above() => lowered(r.window, r.monitor_top - r.frame_top),
+        Some(r) => r.window,
+        None => held.plain,
+    }
+}
+
+/// What a put-back is judged by: a minimized or maximized window by its restore rect.
+struct Reading {
+    pid: u32,
+    window: Bounds,
+    frame_top: i32,
+    monitor_top: i32,
+}
+
+impl Reading {
+    /// The caption is above its screen's top.
+    fn above(&self) -> bool {
+        self.frame_top < self.monitor_top
+    }
+}
+
+/// `None` if the window is gone or can't be read; needs no state.
+fn reading(key: isize) -> Option<Reading> {
+    let hwnd = HWND(key as *mut _);
+    if !exists(key) {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: plain queries; `pid` outlives them.
+    let by_placement = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool()
+    };
+    let (window, frame_top) = if by_placement {
+        // A minimized window has no frame to read; its restore rect's top stands for it.
+        let normal = restore_rect_of(hwnd)?;
+        (normal, normal.top)
+    } else {
+        let window = window_rect(hwnd)?;
+        (
+            window,
+            anim::frame_bounds(hwnd).map_or(window.top, |f| f.top),
+        )
+    };
+    // For a minimized window, the screen of its restore rect.
+    let monitor_top = anim::monitor_of(hwnd)?.top;
+    Some(Reading {
+        pid,
+        window,
+        frame_top,
+        monitor_top,
+    })
+}
+
+fn exists(key: isize) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsWindow(HWND(key as *mut _)) }.as_bool()
 }
 
 /// Logs why, returns it as the error.
@@ -548,8 +717,17 @@ fn check(key: isize) {
     if in_move_size(hwnd) {
         return let_go(key, "drag", None, true);
     }
-    // SAFETY: plain queries.
-    if unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
+    // SAFETY: plain query.
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        // Its restore rect becomes the caption-visible one, so a restore can't put the caption above.
+        if let Some(held) = take(key) {
+            uncover(key, held.plain, "maximized");
+            after_change();
+        }
+        return;
+    }
+    // SAFETY: plain query.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
         // Judged at its next move, not by the timer.
         return update(key, |h| h.moved = false);
     }
@@ -667,15 +845,7 @@ fn let_go(key: isize, reason: &str, to: Option<Bounds>, watch: bool) {
 
 /// The window to `to`, its caption on screen; a minimized or maximized one through its placement.
 fn uncover(key: isize, to: Bounds, reason: &str) {
-    let hwnd = HWND(key as *mut _);
-    // SAFETY: plain queries.
-    let by_placement = unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() };
-    let done = if by_placement {
-        restore_rect(hwnd, to)
-    } else {
-        place(hwnd, to, PUT_BACK)
-    };
-    match done {
+    match put_back(HWND(key as *mut _), to) {
         Ok(()) => log!(
             "caption uncover hwnd={key:#x} reason={reason} to={},{},{},{}",
             to.left,
@@ -684,6 +854,17 @@ fn uncover(key: isize, to: Bounds, reason: &str) {
             to.bottom
         ),
         Err(e) => log!("caption uncover hwnd={key:#x} reason={reason} failed: {e}"),
+    }
+}
+
+/// To `to` with the put-back flags; a minimized or maximized window through its placement.
+fn put_back(hwnd: HWND, to: Bounds) -> Result<(), String> {
+    // SAFETY: plain queries.
+    let by_placement = unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() };
+    if by_placement {
+        restore_rect(hwnd, to)
+    } else {
+        place(hwnd, to, PUT_BACK)
     }
 }
 
@@ -744,6 +925,24 @@ fn restore_rect(hwnd: HWND, to: Bounds) -> Result<(), String> {
     placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     // SAFETY: plain call; `placement` outlives it.
     unsafe { SetWindowPlacement(hwnd, &placement) }.map_err(|e| format!("SetWindowPlacement: {e}"))
+}
+
+/// Its restore rect, on screen.
+fn restore_rect_of(hwnd: HWND) -> Option<Bounds> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query; `placement` outlives it.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let (dx, dy) = workspace_offset();
+    let r = placement.rcNormalPosition;
+    Some(Bounds {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    })
 }
 
 /// `WINDOWPLACEMENT` is in workspace coordinates: screen ones less the primary monitor's taskbar.

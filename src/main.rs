@@ -378,6 +378,8 @@ mod window {
                 if wingspan::update::puts_off_quit() {
                     return LRESULT(0);
                 }
+                // Every hidden caption back on screen first; it never waits, and again is a no-op.
+                wingspan::titlebar::release_all();
                 if wingspan::watch::shutdown() {
                     let handing_over = wingspan::update::hands_over_at_quit();
                     // Ended before a hand-over (it must not hold the old exe); kept if windows are still listed.
@@ -509,6 +511,12 @@ mod window {
             wingspan::overview::WM_OVERVIEW => {
                 wingspan::overview::on_news();
                 LRESULT(0)
+            }
+            // A screen moved, resized, came or went: hidden captions are checked again.
+            WM_DISPLAYCHANGE => {
+                wingspan::titlebar::on_display_change();
+                // SAFETY: default handling, as for every other message.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             // Unlock and resume: both hooks are set again; a lock closes the overview.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
