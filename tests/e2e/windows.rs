@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_ESCAPE,
@@ -386,6 +387,40 @@ impl TestWindow {
         }
     }
 
+    /// Shown unactivated; maximized (so activated) `after` its show, then nudged for `moving`.
+    pub fn open_maximizing_after(title: &str, after: Duration, moving: Duration) -> TestWindow {
+        let (sent, received) = mpsc::channel();
+        let owned = title.to_owned();
+        let pump = thread::spawn(move || {
+            let created = create_window(&owned, SW_SHOWNOACTIVATE);
+            let hwnd = created.as_ref().ok().copied();
+            let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
+            let (Some(hwnd), Some(shown)) = (hwnd, SHOWING.get()) else {
+                return;
+            };
+            wait_past(shown, after);
+            // SAFETY: a call on this thread's own window.
+            let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+            say_since(hwnd, MAXIMIZED_AFTER_PROP, shown);
+            nudge_till(hwnd, shown, after + moving);
+            // SAFETY: a property of this thread's own window; a flag (non-null), no handle.
+            let _ = unsafe { SetPropW(hwnd, AWAKE_PROP, HANDLE(std::ptr::dangling_mut())) };
+            pump_messages();
+        });
+        let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
+            Ok(Ok(raw)) => HWND(raw as *mut _),
+            Ok(Err(e)) => panic!("open {title:?}: {e}"),
+            Err(e) => panic!("open {title:?}: {e}"),
+        };
+        TestWindow {
+            hwnd,
+            title: title.to_owned(),
+            app: test_app_name(),
+            appeared: Instant::now(),
+            owner: Some(Owner::Thread(pump)),
+        }
+    }
+
     /// Shown unactivated, maximized `after` later (spun), then sunk and its thread busy for `busy`.
     pub fn open_busy_after_maximize(title: &str, after: Duration, busy: Duration) -> TestWindow {
         let (sent, received) = mpsc::channel();
@@ -509,9 +544,25 @@ impl TestWindow {
 
     /// As the helper measured it, from before showing to after maximizing: at least what we see.
     pub fn maximized_after(&self) -> Option<Duration> {
+        self.said_since(MAXIMIZED_AFTER_PROP)
+    }
+
+    /// A window of [`TestWindow::open_maximizing_after`]: its last nudge, after it began to show.
+    pub fn moved_until(&self) -> Option<Duration> {
+        self.said_since(MOVED_UNTIL_PROP)
+    }
+
+    /// What [`say_since`] put in `prop`.
+    fn said_since(&self, prop: PCWSTR) -> Option<Duration> {
         // SAFETY: plain query; a window property is readable from any process.
-        let value = unsafe { GetPropW(self.hwnd, MAXIMIZED_AFTER_PROP) }.0 as u64;
+        let value = unsafe { GetPropW(self.hwnd, prop) }.0 as u64;
         (value != 0).then(|| Duration::from_micros(value - 1))
+    }
+
+    /// No input (a paused wingspan's mouse hook would hold it): works while the driver is in front.
+    pub fn set_foreground(&self) -> bool {
+        // SAFETY: plain call; a refusal changes nothing.
+        unsafe { SetForegroundWindow(self.hwnd) }.as_bool()
     }
 
     /// What the maximize button does.
@@ -774,7 +825,7 @@ impl TestWindow {
         rect
     }
 
-    /// A window of [`TestWindow::open_busy_after_maximize`] is busy no longer.
+    /// Its thread pumps again: busy no longer, or its steps after showing are over.
     pub fn awake(&self) -> bool {
         // SAFETY: plain query.
         !unsafe { GetPropW(self.hwnd, AWAKE_PROP) }.0.is_null()
@@ -984,6 +1035,10 @@ static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
 static SHOWN: OnceLock<Instant> = OnceLock::new();
 /// Where a helper says when it maximized: µs since it began showing, plus 1 (0: not yet).
 const MAXIMIZED_AFTER_PROP: PCWSTR = w!("e2e-maximized-after-us");
+/// Where a nudged window says when it last moved, as [`MAXIMIZED_AFTER_PROP`] does.
+const MOVED_UNTIL_PROP: PCWSTR = w!("e2e-moved-until-us");
+/// How often [`nudge_till`] moves a window: as an app settling its layout.
+const NUDGE_EVERY: Duration = Duration::from_millis(100);
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
 /// The helper's timers: foreground then maximize; with `--self-activate`, foreground then close.
@@ -1042,6 +1097,111 @@ fn maximize_soon(hwnd: HWND, after: Duration) {
     // SAFETY: a call on this thread's own window.
     let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
     say_maximized(hwnd);
+}
+
+/// Until `after` past `shown`: spun if short (timed), slept if longer (timing does not matter).
+fn wait_past(shown: Instant, after: Duration) {
+    let left = after.saturating_sub(shown.elapsed());
+    if left <= SPIN_UP_TO {
+        spin_for(left);
+    } else {
+        thread::sleep(left);
+    }
+}
+
+/// A pixel down and back, every [`NUDGE_EVERY`], till `till` past `shown`; maximized all along.
+fn nudge_till(hwnd: HWND, shown: Instant, till: Duration) {
+    let mut rect = RECT::default();
+    // SAFETY: plain query on this thread's own window; `rect` outlives it.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return;
+    }
+    let mut down = false;
+    while shown.elapsed() < till || down {
+        thread::sleep(NUDGE_EVERY);
+        down = !down;
+        // SAFETY: a move of this thread's own window; `SetWindowPos` keeps it maximized.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND::default(),
+                rect.left,
+                rect.top + i32::from(down),
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            )
+        };
+        say_since(hwnd, MOVED_UNTIL_PROP, shown);
+    }
+}
+
+/// Puts the µs since `shown`, plus 1 (0: not yet), in the window's property `prop`.
+fn say_since(hwnd: HWND, prop: PCWSTR, shown: Instant) {
+    let us = shown.elapsed().as_micros() as usize;
+    // SAFETY: a property of this thread's own window; the value is a number, not a handle.
+    let _ = unsafe { SetPropW(hwnd, prop, HANDLE((us + 1) as *mut _)) };
+}
+
+// Pauses and resumes every thread of a process at once; ntdll's, not in the `windows` crate.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+/// A whole process paused, as a stalled guest holds it; resumed when dropped, even in a panic.
+pub struct Suspended {
+    /// `None` once resumed.
+    process: Option<HANDLE>,
+    since: Instant,
+}
+
+impl Suspended {
+    /// Every thread of process `pid` paused at once (`NtSuspendProcess`).
+    pub fn process(pid: u32) -> Result<Suspended, String> {
+        // SAFETY: plain call; the handle is closed by `go_on`, or below.
+        let process = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) }
+            .map_err(|e| format!("open process {pid} to pause it: {e}"))?;
+        // SAFETY: a process handle with the right to pause it.
+        let status = unsafe { NtSuspendProcess(process) };
+        if status < 0 {
+            // SAFETY: the handle opened above.
+            let _ = unsafe { CloseHandle(process) };
+            return Err(format!("pause process {pid}: NTSTATUS {status:#010x}"));
+        }
+        Ok(Suspended {
+            process: Some(process),
+            since: Instant::now(),
+        })
+    }
+
+    /// Going on now; how long it was paused.
+    pub fn resume(mut self) -> Result<Duration, String> {
+        let held = self.since.elapsed();
+        match self.go_on() {
+            status if status < 0 => Err(format!("resume: NTSTATUS {status:#010x}")),
+            _ => Ok(held),
+        }
+    }
+
+    fn go_on(&mut self) -> i32 {
+        let Some(process) = self.process.take() else {
+            return 0;
+        };
+        // SAFETY: the handle `process` opened and paused; closed last.
+        unsafe {
+            let status = NtResumeProcess(process);
+            let _ = CloseHandle(process);
+            status
+        }
+    }
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        self.go_on();
+    }
 }
 
 /// Says how long after it began to show its window it maximized ([`TestWindow::maximized_after`]).
@@ -1299,6 +1459,7 @@ extern "system" fn test_window_proc(
         // SAFETY: plain calls on the window's own thread; removing a missing property does nothing.
         unsafe {
             let _ = RemovePropW(hwnd, MAXIMIZED_AFTER_PROP);
+            let _ = RemovePropW(hwnd, MOVED_UNTIL_PROP);
             let _ = RemovePropW(hwnd, REMAXIMIZED_PROP);
             let _ = RemovePropW(hwnd, AWAKE_PROP);
             PostQuitMessage(0);

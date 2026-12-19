@@ -28,9 +28,9 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Back, Bounds, FILL_SETTLE, Facts, Gesture, Trigger, decide, is_fullscreen,
-    just_filled, maximized_late, may_request_focus, opening_at, spends_gesture, stale_gesture,
-    ticks_ago, trigger_for, was_maximized_after,
+    Above, Action, Back, Bounds, FILL_SETTLE, Facts, Gesture, Trigger, decide, earliest,
+    is_fullscreen, just_filled, maximized_late, may_request_focus, opening_at, spends_gesture,
+    stale_gesture, ticks_ago, trigger_for, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -179,6 +179,8 @@ struct State {
 struct Seen {
     destroyed: bool,
     first: Instant,
+    /// The first location change: within the grace of `first`, a window found maximized opened so.
+    moved_first: Option<Instant>,
     /// The last location change: a maximize the turn finds happened by then (cloaks come later).
     moved: Option<Instant>,
 }
@@ -189,6 +191,7 @@ impl Seen {
         Seen {
             destroyed: false,
             first: Instant::now(),
+            moved_first: None,
             moved: None,
         }
     }
@@ -791,6 +794,7 @@ fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant) {
     let seen = Seen {
         destroyed,
         first: at,
+        moved_first: moved,
         moved,
     };
     if exclusive(|| handle(hwnd, seen)) {
@@ -801,6 +805,7 @@ fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant) {
         Some((_, queued)) => {
             queued.destroyed |= destroyed;
             queued.first = queued.first.min(at);
+            queued.moved_first = earliest(queued.moved_first, moved);
             queued.moved = queued.moved.max(moved);
         }
         None => s.queue.push_back((key, seen)),
@@ -1119,8 +1124,8 @@ fn handle(hwnd: HWND, seen: Seen) {
         if !destroyed && counts(hwnd) {
             let mut first = WindowState::first_sight(hwnd, Some(seen.first));
             let maximized_at = seen.moved.unwrap_or(seen.first);
-            // Shown, then maximized past its grace while wingspan was held up: that maximize.
-            let late = maximized_late(read(hwnd, false).maximized, seen.first, maximized_at);
+            // Shown, then first moved past its grace while wingspan was held up: that maximize.
+            let late = maximized_late(read(hwnd, false).maximized, seen.first, seen.moved_first);
             first.was_maximized &= !late;
             STATE.with_borrow_mut(|s| s.windows.insert(key, first.clone()));
             if late {

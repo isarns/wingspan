@@ -322,9 +322,17 @@ pub fn just_filled(
     })
 }
 
-/// First seen maximized, by a turn whose events span more than [`OPEN_GRACE`]: wingspan was held up.
-pub fn maximized_late(maximized: bool, first: Instant, last: Instant) -> bool {
-    maximized && opening_at(first, last).is_none()
+/// First seen maximized and first moved past [`OPEN_GRACE`]: maximized by hand while held up.
+pub fn maximized_late(maximized: bool, first: Instant, moved_first: Option<Instant>) -> bool {
+    maximized && moved_first.is_some_and(|moved| opening_at(first, moved).is_none())
+}
+
+/// The earlier of two moves; unlike `Option::min`, a move wins over none.
+pub fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1049,16 +1057,56 @@ mod tests {
     }
 
     #[test]
-    fn maximized_late_needs_a_turn_spanning_the_grace() {
+    fn maximized_late_needs_a_first_move_past_the_grace() {
         let t = Instant::now();
         let ms = Duration::from_millis;
-        // Opened maximized: one event, or a few close together.
-        assert!(!maximized_late(true, t, t));
-        assert!(!maximized_late(true, t, t + ms(999)));
+        // Opened maximized: one event, or a first move close after it.
+        assert!(!maximized_late(true, t, None));
+        assert!(!maximized_late(true, t, Some(t)));
+        assert!(!maximized_late(true, t, Some(t + ms(999))));
         // Shown, then maximized by hand while wingspan was held up.
-        assert!(maximized_late(true, t, t + ms(1000)));
-        assert!(maximized_late(true, t, t + ms(1500)));
-        assert!(!maximized_late(false, t, t + ms(1500)));
+        assert!(maximized_late(true, t, Some(t + ms(1000))));
+        assert!(maximized_late(true, t, Some(t + ms(1500))));
+        assert!(!maximized_late(false, t, Some(t + ms(1500))));
+    }
+
+    /// A held-up turn's location changes, merged as the watcher merges them: (first, last).
+    fn turn(moves: &[Instant]) -> (Option<Instant>, Option<Instant>) {
+        moves.iter().fold((None, None), |(first, last), &at| {
+            (earliest(first, Some(at)), last.max(Some(at)))
+        })
+    }
+
+    #[test]
+    fn a_held_up_turn_is_judged_by_its_first_move() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // Shown at t, maximized at 0.2 s, the app still moving it at 1.4 s: opened maximized.
+        let (first, last) = turn(&[t + ms(200), t + ms(800), t + ms(1400)]);
+        assert_eq!(first, Some(t + ms(200)));
+        assert_eq!(last, Some(t + ms(1400)));
+        assert!(!maximized_late(true, t, first));
+        // Queued out of order (a stale stamp counts as now): still the earliest.
+        let (first, _) = turn(&[t + ms(1400), t + ms(200)]);
+        assert!(!maximized_late(true, t, first));
+        // Shown, first moved at 1.3 s: maximized by hand while wingspan was held up.
+        let (first, _) = turn(&[t + ms(1300), t + ms(1600)]);
+        assert!(maximized_late(true, t, first));
+        // A turn with one event: as before.
+        assert!(!maximized_late(true, t, turn(&[]).0));
+        assert!(!maximized_late(true, t, turn(&[t]).0));
+        assert!(maximized_late(true, t, turn(&[t + ms(1300)]).0));
+    }
+
+    #[test]
+    fn earliest_keeps_a_move_over_none() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(earliest(None, None), None);
+        assert_eq!(earliest(None, Some(t)), Some(t));
+        assert_eq!(earliest(Some(t), None), Some(t));
+        assert_eq!(earliest(Some(t + ms(5)), Some(t)), Some(t));
+        assert_eq!(earliest(Some(t), Some(t + ms(5))), Some(t));
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
