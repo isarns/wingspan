@@ -154,20 +154,23 @@ pub fn spread(area: Rect, frames: &[Rect], gap: i32) -> Vec<Rect> {
     out
 }
 
-/// The Mac's names: "Desktop" when alone, else "Desktop 1, 2, …" with a full-screen space named for its app.
+/// The Mac's names: "Desktop" when it is the only desktop, else "Desktop 1, 2, …" with a full-screen space named for its app.
 pub fn space_labels(spaces: &[SpaceView]) -> Vec<String> {
-    if let [only] = spaces
-        && only.kind == SpaceKind::Normal
-    {
-        return vec!["Desktop".to_string()];
-    }
+    let desktops = spaces
+        .iter()
+        .filter(|s| s.kind == SpaceKind::Normal)
+        .count();
     let mut number = 0;
     spaces
         .iter()
         .map(|space| match space.kind {
             SpaceKind::Normal => {
                 number += 1;
-                format!("Desktop {number}")
+                if desktops == 1 {
+                    "Desktop".to_string()
+                } else {
+                    format!("Desktop {number}")
+                }
             }
             SpaceKind::FullScreen { hwnd } => space
                 .windows
@@ -507,6 +510,10 @@ mod tests {
     #[test]
     fn labels_follow_the_mac() {
         assert_eq!(space_labels(&[normal(0)]), ["Desktop"]);
+        assert_eq!(
+            space_labels(&[normal(0), full(1, 9, "Notepad")]),
+            ["Desktop", "Notepad"]
+        );
         assert_eq!(
             space_labels(&[normal(0), normal(1)]),
             ["Desktop 1", "Desktop 2"]
