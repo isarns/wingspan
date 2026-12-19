@@ -1,6 +1,7 @@
 #[cfg(windows)]
 pub mod anim;
 pub mod arrange;
+pub mod arrival;
 pub mod autostart;
 #[cfg(windows)]
 pub mod chrome;
@@ -9,6 +10,7 @@ pub mod cloak;
 pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
+pub mod dock;
 pub mod expose;
 #[cfg(windows)]
 pub mod fill;

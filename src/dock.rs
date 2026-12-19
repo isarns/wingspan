@@ -1,0 +1,240 @@
+//! The taskbar on a full-screen screen, as the Mac's Dock behaves: reveal, shell surfaces, journal; pure.
+
+use crate::decide::Bounds;
+use std::time::{Duration, Instant};
+
+/// How long the pointer must rest on the bottom row before the taskbar shows.
+pub const DWELL: Duration = Duration::from_millis(500);
+/// How long the pointer must be away before the taskbar goes again.
+pub const HIDE_AFTER: Duration = Duration::from_millis(300);
+/// How often the pointer is polled while a screen is hidden.
+pub const POLL: Duration = Duration::from_millis(30);
+
+/// Where a screen's taskbar is in its reveal cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reveal {
+    #[default]
+    Hidden,
+    Dwelling(Instant),
+    Shown,
+    Leaving(Instant),
+}
+
+/// What to do to the taskbar now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Show,
+    Hide,
+}
+
+/// Whether the point is on the monitor's last pixel row.
+pub fn at_bottom_edge(x: i32, y: i32, monitor: Bounds) -> bool {
+    inside(x, y, monitor) && y == monitor.bottom - 1
+}
+
+/// Whether the point is in the area; right and bottom are exclusive.
+pub fn inside(x: i32, y: i32, area: Bounds) -> bool {
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+/// One poll of the reveal cycle: the next state and any change to make.
+pub fn step(state: Reveal, at_edge: bool, keep: bool, now: Instant) -> (Reveal, Option<Change>) {
+    match state {
+        Reveal::Hidden if at_edge => (Reveal::Dwelling(now), None),
+        Reveal::Hidden => (Reveal::Hidden, None),
+        Reveal::Dwelling(_) if !at_edge => (Reveal::Hidden, None),
+        Reveal::Dwelling(t) if now.saturating_duration_since(t) >= DWELL => {
+            (Reveal::Shown, Some(Change::Show))
+        }
+        Reveal::Dwelling(t) => (Reveal::Dwelling(t), None),
+        Reveal::Shown if at_edge || keep => (Reveal::Shown, None),
+        Reveal::Shown => (Reveal::Leaving(now), None),
+        Reveal::Leaving(_) if at_edge || keep => (Reveal::Shown, None),
+        Reveal::Leaving(t) if now.saturating_duration_since(t) >= HIDE_AFTER => {
+            (Reveal::Hidden, Some(Change::Hide))
+        }
+        Reveal::Leaving(t) => (Reveal::Leaving(t), None),
+    }
+}
+
+/// Whether a foreground window is a shell surface opened from the taskbar.
+pub fn keeps_taskbar(exe: &str, class: &str) -> bool {
+    let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    if [
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "ShellExperienceHost.exe",
+    ]
+    .iter()
+    .any(|e| is(exe, e))
+    {
+        return true;
+    }
+    is(exe, "explorer.exe")
+        && [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+        ]
+        .iter()
+        .any(|c| is(class, c))
+}
+
+/// A window wingspan has marked as full screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marked {
+    pub hwnd: isize,
+    pub pid: u32,
+}
+
+/// The journal line written before a mark.
+pub fn journal_line(m: Marked) -> String {
+    format!("mark {:#x} {}", m.hwnd, m.pid)
+}
+
+/// Every well-formed `mark 0x<hex> <decimal>` line; anything else is skipped.
+pub fn parse_journal(text: &str) -> Vec<Marked> {
+    text.lines().filter_map(parse_line).collect()
+}
+
+fn parse_line(line: &str) -> Option<Marked> {
+    let mut parts = line.split(' ');
+    let (mark, hwnd, pid) = (parts.next()?, parts.next()?, parts.next()?);
+    if mark != "mark" || parts.next().is_some() {
+        return None;
+    }
+    let hwnd = isize::from_str_radix(hwnd.strip_prefix("0x")?, 16).ok()?;
+    let pid = pid.parse().ok()?;
+    Some(Marked { hwnd, pid })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bottom_edge_is_the_last_row_only() {
+        let primary = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 768,
+        };
+        let left = Bounds {
+            left: -1024,
+            top: 0,
+            right: 0,
+            bottom: 768,
+        };
+        assert!(at_bottom_edge(512, 767, primary));
+        assert!(!at_bottom_edge(512, 766, primary));
+        assert!(!at_bottom_edge(1024, 767, primary)); // right is exclusive
+        assert!(!at_bottom_edge(512, 768, primary)); // a screen below's top row
+        assert!(at_bottom_edge(-1, 767, left));
+        assert!(!at_bottom_edge(0, 767, left));
+    }
+
+    #[test]
+    fn reveal_needs_a_dwell() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(
+            step(Reveal::Hidden, true, false, t),
+            (Reveal::Dwelling(t), None)
+        );
+        assert_eq!(
+            step(Reveal::Dwelling(t), true, false, t + ms(499)),
+            (Reveal::Dwelling(t), None)
+        );
+        assert_eq!(
+            step(Reveal::Dwelling(t), true, false, t + ms(500)),
+            (Reveal::Shown, Some(Change::Show))
+        );
+        assert_eq!(
+            step(Reveal::Dwelling(t), false, false, t + ms(400)),
+            (Reveal::Hidden, None)
+        );
+        // Over the hidden taskbar's place but not at the edge: nothing.
+        assert_eq!(step(Reveal::Hidden, false, true, t), (Reveal::Hidden, None));
+    }
+
+    #[test]
+    fn reveal_goes_after_the_pointer_leaves() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(step(Reveal::Shown, false, true, t), (Reveal::Shown, None));
+        assert_eq!(step(Reveal::Shown, true, false, t), (Reveal::Shown, None)); // the edge row is the taskbar's
+        assert_eq!(
+            step(Reveal::Shown, false, false, t),
+            (Reveal::Leaving(t), None)
+        );
+        assert_eq!(
+            step(Reveal::Leaving(t), false, false, t + ms(299)),
+            (Reveal::Leaving(t), None)
+        );
+        assert_eq!(
+            step(Reveal::Leaving(t), false, true, t + ms(200)),
+            (Reveal::Shown, None)
+        );
+        assert_eq!(
+            step(Reveal::Leaving(t), false, false, t + ms(300)),
+            (Reveal::Hidden, Some(Change::Hide))
+        );
+    }
+
+    #[test]
+    fn shell_surfaces_keep_the_taskbar() {
+        for (exe, class) in [
+            ("StartMenuExperienceHost.exe", "Windows.UI.Core.CoreWindow"),
+            ("searchhost.exe", "Windows.UI.Core.CoreWindow"),
+            ("ShellExperienceHost.exe", "Windows.UI.Core.CoreWindow"),
+            ("explorer.exe", "Shell_TrayWnd"),
+            ("explorer.exe", "Shell_SecondaryTrayWnd"),
+            ("explorer.exe", "TopLevelWindowForOverflowXamlIsland"),
+            ("explorer.exe", "NotifyIconOverflowWindow"),
+        ] {
+            assert!(keeps_taskbar(exe, class), "{exe} {class}");
+        }
+        for (exe, class) in [
+            ("explorer.exe", "CabinetWClass"),
+            ("notepad.exe", "Notepad"),
+            ("", ""),
+        ] {
+            assert!(!keeps_taskbar(exe, class), "{exe} {class}");
+        }
+    }
+
+    #[test]
+    fn journal_round_trips_and_skips_bad_lines() {
+        let a = Marked {
+            hwnd: 0x1a2b,
+            pid: 4321,
+        };
+        let b = Marked { hwnd: 0x10, pid: 7 };
+        assert_eq!(journal_line(a), "mark 0x1a2b 4321");
+        let text = format!(
+            "{}\r\nmark zz 1\nmark 0x10\nlower 0x5\n\n{}\n",
+            journal_line(a),
+            journal_line(b)
+        );
+        assert_eq!(parse_journal(&text), vec![a, b]);
+        assert_eq!(parse_journal(""), vec![]);
+    }
+
+    #[test]
+    fn inside_excludes_right_and_bottom() {
+        let area = Bounds {
+            left: 10,
+            top: 20,
+            right: 30,
+            bottom: 40,
+        };
+        assert!(inside(10, 20, area));
+        assert!(inside(29, 39, area));
+        assert!(!inside(30, 39, area));
+        assert!(!inside(29, 40, area));
+        assert!(!inside(9, 20, area));
+        assert!(!inside(10, 19, area));
+    }
+}
