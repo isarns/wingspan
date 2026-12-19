@@ -271,15 +271,29 @@ fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
     .all(|(x, y)| x.abs_diff(*y) <= slack)
 }
 
+/// [`near`], but the right and bottom edges may also fall up to `short` px inside.
+fn near_short(frame: RECT, work: RECT, short: i32) -> bool {
+    let within = |edge: i32, want: i32, inside: i32| (want - inside - 1..=want + 1).contains(&edge);
+    within(frame.left, work.left, 0)
+        && within(frame.top, work.top, 0)
+        && within(frame.right, work.right, short)
+        && within(frame.bottom, work.bottom, short)
+}
+
 /// A normal window whose frame is `work`, on home, no desktop added, filled once.
 pub fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
+    filled_short(s, w, work, 0)
+}
+
+/// [`filled`] for an app that sizes itself in steps: right and bottom up to `short` px inside.
+fn filled_short(s: &Start, w: &TestWindow, work: RECT, short: i32) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");
         let frame = w.frame();
         ensure!(
-            near(frame, work),
-            "the window's frame is {frame:?}, want the work area {work:?}"
+            near_short(frame, work, short),
+            "the window's frame is {frame:?}, want the work area {work:?} (right, bottom up to {short} px inside)"
         );
         ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
         at_start(s)?;
@@ -382,6 +396,93 @@ pub fn fill_by_drag_toggles_back(ctx: &Ctx) -> Result<(), String> {
     filled(&s, &w, w.work_area()).map_err(|e| format!("after the drag: {e}"))?;
     w.double_click_title();
     unfilled(&s, &w, before, 0).map_err(|e| format!("after the double-click: {e}"))?;
+    finish(&s)
+}
+
+/// A `--custom-frame` helper (as Terminal, Chrome): DWM must measure it unlike a standard frame.
+fn open_custom_frame(title: &str, flags: &[&str]) -> Result<TestWindow, String> {
+    let w = TestWindow::open_helper(
+        title,
+        &Helper {
+            flags,
+            ..Helper::default()
+        },
+    );
+    let (rect, frame) = (w.rect(), w.frame());
+    let insets = [
+        frame.left - rect.left,
+        frame.top - rect.top,
+        rect.right - frame.right,
+        rect.bottom - frame.bottom,
+    ];
+    note(format!(
+        "{title}: window {rect:?}, frame {frame:?}, frame inside it by {insets:?} (l, t, r, b)"
+    ));
+    // A standard frame: invisible borders left, right and bottom, as wide, none at the top.
+    let standard =
+        insets[0] > 0 && insets[1] == 0 && insets[2] == insets[0] && insets[3] == insets[0];
+    ensure!(
+        w.custom_frame() && !standard,
+        "set-up: DWM measures the custom frame as a standard one: window {rect:?}, frame {frame:?}"
+    );
+    Ok(w)
+}
+
+/// What a custom-frame Fill failure needs: the frames, the work area, and the window's log lines.
+fn fill_story(w: &TestWindow, work: RECT) -> String {
+    let id = log_id(w);
+    let lines: Vec<String> = log_lines()
+        .into_iter()
+        .filter(|line| line.split(' ').any(|token| token == id))
+        .collect();
+    format!(
+        "; frame {:?}, window {:?}, work area {work:?}, maximized {}; its log lines: {lines:?}",
+        w.frame(),
+        w.rect(),
+        w.is_maximized()
+    )
+}
+
+/// A custom-frame window dragged to the top is filled; a double-click puts it back where it was.
+pub fn fill_by_drag_borderless_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = open_custom_frame("e2e fill drag borderless", &["--custom-frame"])?;
+    let (before, work) = (w.frame(), w.work_area());
+    w.drag_to_top();
+    filled(&s, &w, work).map_err(|e| format!("after the drag: {e}{}", fill_story(&w, work)))?;
+    w.double_click_title();
+    unfilled(&s, &w, before, 0)
+        .map_err(|e| format!("after the double-click: {e}{}", fill_story(&w, work)))?;
+    finish(&s)
+}
+
+/// The stepped window's steps: 1024 × 720 (the VM's work area) is no multiple of them.
+const SIZE_STEP: i32 = 7;
+
+/// In steps (a terminal's cells) its Fill lands a few pixels short of the work area: still filled.
+pub fn fill_by_drag_borderless_stepped_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let step = SIZE_STEP.to_string();
+    let w = open_custom_frame(
+        "e2e fill drag stepped",
+        &["--custom-frame", "--size-step", &step],
+    )?;
+    let (before, work) = (w.frame(), w.work_area());
+    w.drag_to_top();
+    filled_short(&s, &w, work, SIZE_STEP - 1)
+        .map_err(|e| format!("after the drag: {e}{}", fill_story(&w, work)))?;
+    // What the flag is for: DWM measures the filled window off the work area.
+    let frame = w.frame();
+    ensure!(
+        !near(frame, work),
+        "set-up: filled exactly to the work area {work:?}, so nothing off it to test"
+    );
+    note(format!("filled at {frame:?}, the work area is {work:?}"));
+    w.double_click_title();
+    unfilled(&s, &w, before, 0)
+        .map_err(|e| format!("after the double-click: {e}{}", fill_story(&w, work)))?;
     finish(&s)
 }
 

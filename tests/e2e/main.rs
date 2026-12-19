@@ -114,6 +114,14 @@ mod driver {
         ("fill_by_drag_to_top", fill_by_drag_to_top),
         ("fill_toggles_back", fill_toggles_back),
         ("fill_by_drag_toggles_back", fill_by_drag_toggles_back),
+        (
+            "fill_by_drag_borderless_toggles_back",
+            fill_by_drag_borderless_toggles_back,
+        ),
+        (
+            "fill_by_drag_borderless_stepped_toggles_back",
+            fill_by_drag_borderless_stepped_toggles_back,
+        ),
         ("fill_slow_app", fill_slow_app),
         ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
         ("fill_on_left_screen", fill_on_left_screen),

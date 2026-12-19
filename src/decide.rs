@@ -148,19 +148,41 @@ pub enum Plan {
     Back(Back),
 }
 
-/// `before`: its frame now, if known; `fresh`: how to come back from here ([`back_to`]).
+/// `filled`: wingspan's flag ([`filled_still`]); `before`: its frame now; `fresh`: [`back_to`].
 pub fn fill_plan(
+    filled: bool,
     before: Option<Bounds>,
     work: Bounds,
     fresh: Option<Back>,
     remembered: Option<Back>,
 ) -> Plan {
-    if before == Some(work) {
+    // The frame test stays for a window its app sized to the work area itself (M7.1-R6).
+    if filled || before == Some(work) {
         // Already filled: back to where it was, as a double-click does on the Mac.
         remembered.map_or(Plan::Fill(work, None), Plan::Back)
     } else {
         Plan::Fill(work, fresh.or(remembered))
     }
+}
+
+/// The filled flag survives while the frame is within a pixel of `target` or `settled`, or unknown.
+pub fn filled_still(
+    flag: bool,
+    frame: Option<Bounds>,
+    target: Bounds,
+    settled: Option<Bounds>,
+) -> bool {
+    flag && frame.is_none_or(|frame| {
+        within_a_pixel(frame, target) || settled.is_some_and(|at| within_a_pixel(frame, at))
+    })
+}
+
+/// A Fill settles this long at most, by the clock: a held-up wingspan sees only old event times.
+pub const SETTLE_CAP: Duration = FILL_SETTLE.saturating_mul(2);
+
+/// The one correction after a Fill: off by more than a pixel, `age` (by the clock) under the cap.
+pub fn correct_wanted(frame: Bounds, target: Bounds, age: Duration) -> bool {
+    age < SETTLE_CAP && !within_a_pixel(frame, target)
 }
 
 /// Opened or dragged: its normal place, which Windows set from before the drag; else its frame.
@@ -1151,31 +1173,125 @@ mod tests {
         let normal = Back::Placement(rect(150, 80, 960, 700));
         let before = Some(rect(200, 100, 1000, 700));
         assert_eq!(
-            fill_plan(before, work, Some(small), None),
+            fill_plan(false, before, work, Some(small), None),
             Plan::Fill(work, Some(small))
         );
         assert_eq!(
-            fill_plan(Some(work), work, None, Some(small)),
+            fill_plan(false, Some(work), work, None, Some(small)),
             Plan::Back(small)
         );
         assert_eq!(
-            fill_plan(Some(work), work, None, Some(normal)),
+            fill_plan(false, Some(work), work, None, Some(normal)),
             Plan::Back(normal)
         );
         assert_eq!(
-            fill_plan(Some(work), work, None, None),
+            fill_plan(false, Some(work), work, None, None),
             Plan::Fill(work, None)
         );
         // Opened maximized: its normal place.
         assert_eq!(
-            fill_plan(None, work, Some(normal), None),
+            fill_plan(false, None, work, Some(normal), None),
             Plan::Fill(work, Some(normal))
         );
         // Nothing new to remember: the old place stays.
         assert_eq!(
-            fill_plan(before, work, None, Some(normal)),
+            fill_plan(false, before, work, None, Some(normal)),
             Plan::Fill(work, Some(normal))
         );
+    }
+
+    #[test]
+    fn fill_plan_knows_a_filled_window_by_its_flag() {
+        let work = rect(0, 0, 1024, 720);
+        let normal = Back::Placement(rect(150, 80, 960, 700));
+        let small = Back::Frame(rect(200, 100, 1000, 700));
+        // A custom frame DWM measures 6 px off the work area: filled by wingspan, so back.
+        let off = Some(rect(0, 0, 1024, 714));
+        assert_eq!(
+            fill_plan(true, off, work, Some(small), Some(normal)),
+            Plan::Back(normal)
+        );
+        // Not filled by wingspan, at a frame off the work area: filled, as before.
+        assert_eq!(
+            fill_plan(false, off, work, Some(small), Some(normal)),
+            Plan::Fill(work, Some(small))
+        );
+        // Sized to the work area by its app (no flag): still put back, as today.
+        assert_eq!(
+            fill_plan(false, Some(work), work, Some(small), Some(normal)),
+            Plan::Back(normal)
+        );
+        // Filled, frame unknown: back; nothing remembered: filled again.
+        assert_eq!(
+            fill_plan(true, None, work, None, Some(small)),
+            Plan::Back(small)
+        );
+        assert_eq!(
+            fill_plan(true, off, work, None, None),
+            Plan::Fill(work, None)
+        );
+    }
+
+    #[test]
+    fn filled_still_while_at_its_target_or_where_it_settled() {
+        let work = rect(0, 0, 1024, 720);
+        let settled = rect(0, 0, 1022, 714);
+        // At the target, within a pixel (DPI rounding).
+        assert!(filled_still(true, Some(work), work, None));
+        assert!(filled_still(true, Some(rect(-1, 1, 1023, 721)), work, None));
+        // Where DWM said it settled (a custom frame, or an app sizing itself in steps).
+        assert!(filled_still(true, Some(settled), work, Some(settled)));
+        assert!(filled_still(
+            true,
+            Some(rect(1, 0, 1023, 715)),
+            work,
+            Some(settled)
+        ));
+        // Unknown frame: kept.
+        assert!(filled_still(true, None, work, Some(settled)));
+        // Moved or resized elsewhere: no longer filled.
+        assert!(!filled_still(true, Some(settled), work, None));
+        assert!(!filled_still(
+            true,
+            Some(rect(0, 0, 1024, 718)),
+            work,
+            Some(settled)
+        ));
+        assert!(!filled_still(
+            true,
+            Some(rect(200, 100, 1000, 700)),
+            work,
+            Some(settled)
+        ));
+        // Never set, never kept.
+        assert!(!filled_still(false, Some(work), work, Some(work)));
+        assert!(!filled_still(false, None, work, None));
+    }
+
+    #[test]
+    fn correct_wanted_only_off_target_and_before_the_cap() {
+        let target = rect(0, 0, 1024, 720);
+        let soon = Duration::from_millis(50);
+        // Off by more than a pixel, soon after the Fill: corrected.
+        assert!(correct_wanted(rect(-8, 0, 1032, 728), target, soon));
+        assert!(correct_wanted(rect(0, 0, 1024, 722), target, soon));
+        // Within a pixel: nothing to correct (DPI rounding).
+        assert!(!correct_wanted(target, target, soon));
+        assert!(!correct_wanted(rect(1, -1, 1023, 721), target, soon));
+        // By the clock, not event times: past 2 × FILL_SETTLE, never.
+        let cap = FILL_SETTLE * 2;
+        assert_eq!(SETTLE_CAP, cap);
+        assert!(correct_wanted(
+            rect(-8, 0, 1032, 728),
+            target,
+            cap - Duration::from_millis(1)
+        ));
+        assert!(!correct_wanted(rect(-8, 0, 1032, 728), target, cap));
+        assert!(!correct_wanted(
+            rect(-8, 0, 1032, 728),
+            target,
+            Duration::from_secs(30)
+        ));
     }
 
     #[test]
@@ -1308,7 +1424,7 @@ mod tests {
             bottom: 600,
         };
         assert_eq!(
-            fill_plan(Some(before), work2, None, None),
+            fill_plan(false, Some(before), work2, None, None),
             Plan::Fill(work2, None)
         );
     }

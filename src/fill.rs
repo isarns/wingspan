@@ -35,7 +35,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
-use crate::anim;
 use crate::decide::{
     Back, Bounds, Click, Gesture, Plan, back_to, fill_plan, frame_to_window, gesture_on, hook_lost,
     is_double_click, note_gesture, rearm, standard_frame, window_for, within_a_pixel,
@@ -393,11 +392,13 @@ fn ours(window: HWND) -> bool {
     }
 }
 
-/// What [`apply`] asked for: `to` for the log, the frame to [`correct`] to, and how to come back.
+/// What [`apply`] asked for: `to` for the log, the frame to [`correct`] to, how to come back.
 pub struct Applied {
     pub to: Rect,
     pub settle: Option<Rect>,
     pub remember: Option<Back>,
+    /// Filled (not put back): the window's filled flag from now on (M7.1-R6).
+    pub filled: bool,
 }
 
 /// Asks, never waits: normal in its work area, or back as `remembered` says ([`fill_plan`]).
@@ -406,6 +407,7 @@ pub fn apply(
     before: Option<Rect>,
     remembered: Option<Back>,
     by_placement: bool,
+    filled: bool,
 ) -> Result<Applied, String> {
     // SAFETY: plain query.
     if !unsafe { IsZoomed(hwnd) }.as_bool() {
@@ -449,7 +451,8 @@ pub fn apply(
             -dy,
         )
     };
-    let (window, settle, remember) = match fill_plan(snapped, work, fresh, remembered) {
+    let plan = fill_plan(filled, snapped, work, fresh, remembered);
+    let (window, settle, remember) = match plan {
         // Its own place again, exactly: nothing to correct.
         Plan::Back(Back::Placement(place)) => (place, None, None),
         Plan::Back(Back::Frame(frame)) => (framed(frame), Some(frame), None),
@@ -467,18 +470,13 @@ pub fn apply(
         to: rect(settle.unwrap_or_else(|| shift(window, dx, dy))),
         settle: settle.map(rect),
         remember,
+        filled: matches!(plan, Plan::Fill(..)),
     })
 }
 
-/// The Fill seen done: borders guessed wrong leave the frame off; one posted move fixes it.
-pub fn correct(hwnd: HWND, target: Rect) {
-    let target = bounds(target);
-    let Some(frame) = anim::frame_bounds(hwnd).map(bounds) else {
-        return;
-    };
-    if frame == target {
-        return;
-    }
+/// The Fill seen done at `frame`: borders guessed wrong leave it off; one posted move fixes it.
+pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
+    let (target, frame) = (bounds(target), bounds(frame));
     let mut window = RECT::default();
     // SAFETY: plain queries; `window` outlives them. An app that maximized again keeps that.
     let movable = unsafe { !IsZoomed(hwnd).as_bool() && GetWindowRect(hwnd, &mut window).is_ok() };
@@ -546,7 +544,7 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
         .then_some(info)
 }
 
-fn bounds(r: Rect) -> Bounds {
+pub(crate) fn bounds(r: Rect) -> Bounds {
     Bounds {
         left: r.left,
         top: r.top,

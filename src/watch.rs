@@ -28,9 +28,9 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Back, Bounds, FILL_SETTLE, Facts, Gesture, Trigger, decide, earliest,
-    is_fullscreen, just_filled, maximized_late, may_request_focus, opening_at, spends_gesture,
-    stale_gesture, ticks_ago, trigger_for, was_maximized_after,
+    Above, Action, Back, Bounds, FILL_SETTLE, Facts, Gesture, SETTLE_CAP, Trigger, correct_wanted,
+    decide, earliest, filled_still, is_fullscreen, just_filled, maximized_late, may_request_focus,
+    opening_at, spends_gesture, stale_gesture, ticks_ago, trigger_for, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -62,10 +62,28 @@ struct WindowState {
     filled: Option<Back>,
     /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
     filled_at: Option<Instant>,
-    /// The frame its last Fill asked for, till [`settle_fill`] lets it go.
+    /// The frame its last Fill asked for: kept while that Fill settles and while it stays filled.
     fill_target: Option<Rect>,
+    /// How far its last Fill has settled ([`settle_fill`]).
+    settle: Settle,
+    /// wingspan filled it and has not seen it elsewhere since (M7.1-R6): a Fill puts it back.
+    filled_now: bool,
+    /// The frame DWM reported once its last Fill settled: it is still filled there.
+    fill_settled: Option<Rect>,
     /// When a turn last saw its maximized state change: Fill gestures before are spent.
     gesture_spent: Option<Instant>,
+}
+
+/// A Fill on its way: [`settle_fill`] corrects it once, then notes the frame it settled at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Settle {
+    /// Settled, or no Fill: nothing more to do.
+    #[default]
+    Done,
+    /// Asked for, not yet seen normal.
+    Landing,
+    /// Corrected once: the next other frame DWM reports is where it settled.
+    Corrected,
 }
 
 impl WindowState {
@@ -92,6 +110,9 @@ impl WindowState {
             filled: None,
             filled_at: None,
             fill_target: None,
+            settle: Settle::Done,
+            filled_now: false,
+            fill_settled: None,
             gesture_spent: None,
         }
     }
@@ -106,18 +127,22 @@ pub struct Frames {
     pub maximized: Option<Rect>,
 }
 
-/// Where DWM does not say, the frame seen before stays.
-fn frames_after(hwnd: HWND, known: Frames, now: &Now, tracked: bool) -> Frames {
+/// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
+fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
     let shown = !now.gone && !now.minimized && !now.fullscreen;
-    let restored = if shown && !now.maximized {
-        anim::frame_bounds(hwnd).or(known.restored)
-    } else {
-        known.restored
+    shown.then(|| anim::frame_bounds(hwnd)).flatten()
+}
+
+/// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`].
+fn frames_after(known: Frames, now: &Now, frame: Option<Rect>, tracked: bool) -> Frames {
+    let restored = match frame {
+        Some(frame) if !now.maximized => Some(frame),
+        _ => known.restored,
     };
-    let maximized = match (tracked, shown && now.maximized) {
+    let maximized = match (tracked, frame) {
         (false, _) => None,
-        (true, true) => anim::frame_bounds(hwnd).or(known.maximized),
-        (true, false) => known.maximized,
+        (true, Some(frame)) if now.maximized => Some(frame),
+        (true, _) => known.maximized,
     };
     Frames {
         restored,
@@ -1149,9 +1174,7 @@ fn handle(hwnd: HWND, seen: Seen) {
     }
 
     let mut now = read(hwnd, destroyed);
-    if let Some(target) = known.fill_target {
-        known.fill_target = settle_fill(hwnd, target, &known, &now, seen.first);
-    }
+    settle_fill(hwnd, &mut known, &now, seen.first);
     if now.maximized && !known.was_maximized {
         seen_recently(known.exe.as_deref(), known.above);
     }
@@ -1267,15 +1290,30 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
     let known = &mut pending.known;
     // Opened or dragged: a later Fill puts back the place Windows holds, not a frame seen meanwhile.
     let before = if opened { None } else { known.frames.restored };
-    match fill::apply(hwnd, before, known.filled, opened || dragged) {
+    match fill::apply(
+        hwnd,
+        before,
+        known.filled,
+        opened || dragged,
+        known.filled_now,
+    ) {
         Ok(fill::Applied {
             to,
             settle,
             remember,
+            filled,
         }) => {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
             known.fill_target = settle;
+            known.settle = if settle.is_some() {
+                Settle::Landing
+            } else {
+                Settle::Done
+            };
+            // Set by a Fill, cleared by a put-back; `record` clears it once seen elsewhere.
+            known.filled_now = filled;
+            known.fill_settled = None;
             pending.now = read(hwnd, false);
             log!(
                 "fill hwnd={key:#x} app={} to={},{},{},{}",
@@ -1346,26 +1384,49 @@ fn fill_existing() {
     }
 }
 
-/// Kept till the Fill is seen done (one correction then), maximized again or [`FILL_SETTLE`] over.
-fn settle_fill(
-    hwnd: HWND,
-    target: Rect,
-    known: &WindowState,
-    now: &Now,
-    happened: Instant,
-) -> Option<Rect> {
-    let over = known
-        .filled_at
-        .is_none_or(|at| happened.saturating_duration_since(at) >= FILL_SETTLE);
+/// One correction when seen normal, then where it settled; over by [`FILL_SETTLE`], [`SETTLE_CAP`].
+fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant) {
+    let (Some(target), Some(filled_at)) = (known.fill_target, known.filled_at) else {
+        known.settle = Settle::Done;
+        return;
+    };
+    if known.settle == Settle::Done {
+        return;
+    }
+    let age = filled_at.elapsed();
+    let over = happened.saturating_duration_since(filled_at) >= FILL_SETTLE || age >= SETTLE_CAP;
     if over || now.gone || now.minimized || now.fullscreen {
-        return None;
+        known.settle = Settle::Done;
+        return;
     }
     if now.maximized {
-        // Seen normal since, it is maximized again (the fight); else the Fill is still on its way.
-        return known.was_maximized.then_some(target);
+        // Not yet seen normal, it is still on its way; else it is maximized again (the fight).
+        let landing = known.settle == Settle::Landing && known.was_maximized;
+        if !landing {
+            known.settle = Settle::Done;
+        }
+        return;
     }
-    fill::correct(hwnd, target);
-    None
+    let Some(frame) = anim::frame_bounds(hwnd) else {
+        return;
+    };
+    match known.settle {
+        Settle::Landing => {
+            known.fill_settled = Some(frame);
+            known.settle = if correct_wanted(fill::bounds(frame), fill::bounds(target), age) {
+                fill::correct(hwnd, target, frame);
+                Settle::Corrected
+            } else {
+                Settle::Done
+            };
+        }
+        Settle::Corrected if known.fill_settled != Some(frame) => {
+            known.fill_settled = Some(frame);
+            known.settle = Settle::Done;
+        }
+        // The same frame: the correction is still on its way.
+        Settle::Corrected | Settle::Done => {}
+    }
 }
 
 /// What an animated action needs to be under way, before it has a window to record.
@@ -1410,7 +1471,9 @@ fn record(pending: Pending, outcome: Outcome) {
         entered,
         postponed,
     } = outcome;
-    let frames = frames_after(hwnd, known.frames, &now, tracked.is_some());
+    let frame = frame_now(hwnd, &now);
+    let frames = frames_after(known.frames, &now, frame, tracked.is_some());
+    let filled_now = still_filled(&known, &now, frame);
     let left = known.tracked.is_some() && tracked.is_none();
     let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
@@ -1445,6 +1508,9 @@ fn record(pending: Pending, outcome: Outcome) {
                     filled: known.filled,
                     filled_at: known.filled_at,
                     fill_target: known.fill_target,
+                    settle: known.settle,
+                    filled_now,
+                    fill_settled: known.fill_settled,
                     gesture_spent: known.gesture_spent,
                 },
             );
@@ -1461,6 +1527,23 @@ fn record(pending: Pending, outcome: Outcome) {
         // Explorer crashed on a move 3 ms after a leave removed a desktop: a whole delay again.
         start_reorder_timer();
     }
+}
+
+/// The filled flag after a turn: cleared once seen maximized, minimized, gone, or normal elsewhere.
+fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
+    let Some(target) = known.fill_target else {
+        return false;
+    };
+    // While the Fill settles, it is maximized or at a frame not yet corrected on its way there.
+    let settling = known.settle != Settle::Done;
+    let flag = known.filled_now && !now.gone && !now.minimized && (settling || !now.maximized);
+    let frame = frame.filter(|_| !settling && !now.maximized);
+    filled_still(
+        flag,
+        frame.map(fill::bounds),
+        fill::bounds(target),
+        known.fill_settled.map(fill::bounds),
+    )
 }
 
 fn listed(known: &WindowState) -> bool {
