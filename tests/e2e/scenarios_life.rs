@@ -4,11 +4,11 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::GUID;
 use wingspan::decide::own_desktop_name;
-use wingspan::layout::Hidden;
+use wingspan::layout::{Entry, Hidden};
 use wingspan::settings::Animation;
 
 use crate::checks::*;
@@ -41,6 +41,41 @@ pub fn lines_starting(start: &str) -> Vec<String> {
         .into_iter()
         .filter(|l| l.starts_with(start))
         .collect()
+}
+
+/// How many windows the next start's replay must show: the journal's hidden entries, by their own
+/// pid, still hidden (a `Cloak` entry the cloak no longer hides is skipped). A full-screen entry is
+/// maximized back, not shown, so it does not count (as in `show all: <why>: <n> shown, <m> maximized`).
+pub fn to_show(listed: &[Entry]) -> usize {
+    listed
+        .iter()
+        .filter(|e| {
+            let hwnd = HWND(e.hwnd as *mut _);
+            window_pid(hwnd) == e.pid
+                && match e.hidden {
+                    Some(Hidden::Cloak) => hidden_by_shell(hwnd),
+                    Some(Hidden::Minimize) => true,
+                    None => false,
+                }
+        })
+        .count()
+}
+
+/// The one `start: journal: <n> shown` line, and its `n`.
+pub fn journal_shown() -> Result<(String, usize), String> {
+    let replayed = lines_starting("start: journal: ");
+    let [line] = &replayed[..] else {
+        return Err(format!(
+            "want one `start: journal: <n> shown` line: {:?}",
+            log_lines()
+        ));
+    };
+    let n = line
+        .strip_prefix("start: journal: ")
+        .and_then(|rest| rest.strip_suffix(" shown"))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("want `start: journal: <n> shown`: {line:?}"))?;
+    Ok((line.clone(), n))
 }
 
 /// Creates a desktop (at the end of the row) named `name`.
@@ -544,15 +579,27 @@ pub fn quit_from_full_screen_space(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Back from a full screen after a restart: maximized restoring to `old`, or filled by rule 7.
+/// Maximized back from a full screen, restoring to `old` (its window rect before full screen).
+pub fn maximized_back(name: &str, w: &TestWindow, old: RECT) -> Result<(), String> {
+    ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+    ensure!(
+        w.is_maximized(),
+        "{name} is not maximized (frame {:?})",
+        w.frame()
+    );
+    let normal = w.normal_rect();
+    ensure!(
+        near(normal, old),
+        "{name} restores to {normal:?}, want {old:?} as before full screen"
+    );
+    Ok(())
+}
+
+/// Back from a full screen after another process's start: [`maximized_back`], or filled by rule 7.
 pub fn back_from_full(name: &str, w: &TestWindow, old: RECT) -> Result<&'static str, String> {
     ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
     if w.is_maximized() {
-        let normal = w.normal_rect();
-        ensure!(
-            near(normal, old),
-            "{name} restores to {normal:?}, want {old:?} as before full screen"
-        );
+        maximized_back(name, w, old)?;
         return Ok("maximized");
     }
     let (frame, work) = (w.frame(), w.work_area());
@@ -586,22 +633,23 @@ pub fn kill_then_restart_shows_every_window(ctx: &Ctx) -> Result<(), String> {
             && full_entry.is_some_and(|e| e.full.is_some()),
         "the journal does not list the home window cloaked and the window full screen: {listed:?}"
     );
+    let want = to_show(&listed);
 
     // The same folders: the journal is in the killed wingspan's LOCALAPPDATA.
     let _again = App::start_again(&ctx.app);
-    let state = settles(|| {
+    // Ruling P14: the replay maximizes it back and rule 7 leaves it so; never filled.
+    settles(|| {
         at_start(&s)?;
         ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
-        back_from_full("the window", &w, old)
+        maximized_back("the window", &w, old)
     })
     .map_err(|e| format!("after the next start: {e}"))?;
-    let replayed = lines_starting("start: journal: ");
+    let (line, shown) = journal_shown()?;
     ensure!(
-        replayed.len() == 1,
-        "want one `start: journal: <n> shown` line: {:?}",
-        log_lines()
+        shown == want,
+        "`{line}`, want {want} shown: the journal's windows still cloaked at the kill ({listed:?})"
     );
-    note(format!("{}; the window {state}", replayed[0]));
+    note(line);
     still_enters(&s, &w).map_err(|e| format!("after the next start: {e}"))?;
     finish(&s)
 }
@@ -845,10 +893,17 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
             patient(TIMEOUT)
         )
     })?;
-    let cloaked: Vec<&TestWindow> = homes.iter().filter(|w| hidden_by_shell(w.hwnd())).collect();
+    // Every test window, A too: whichever two the engine hid, the journal must list them.
+    let cloaked: Vec<&TestWindow> = homes
+        .iter()
+        .chain([&a])
+        .filter(|w| hidden_by_shell(w.hwnd()))
+        .collect();
     ensure!(
-        !cloaked.is_empty(),
-        "set-up: wingspan died with no window cloaked: {:?}",
+        cloaked.len() == 2,
+        "wingspan died after its second cloak with {} test windows cloaked ({:?}), want 2: {:?}",
+        cloaked.len(),
+        cloaked.iter().map(|w| w.title()).collect::<Vec<_>>(),
         log_tail(10)
     );
     let listed = journal();
@@ -860,6 +915,7 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
             w.title()
         );
     }
+    let want = to_show(&listed);
 
     set_die_after_cloak(None);
     let _again = App::start_again(&ctx.app);
@@ -870,24 +926,16 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after the next start: {e}"))?;
-    let replayed = lines_starting("start: journal: ");
-    let shown: usize = replayed
-        .first()
-        .and_then(|l| l.strip_prefix("start: journal: "))
-        .and_then(|rest| rest.split(' ').next())
-        .and_then(|n| n.parse().ok())
-        .ok_or_else(|| format!("no `start: journal: <n> shown` line: {:?}", log_lines()))?;
+    let (line, shown) = journal_shown()?;
     ensure!(
-        shown >= cloaked.len(),
-        "{} shown at the start, but {} were cloaked",
-        shown,
-        cloaked.len()
+        shown == want,
+        "`{line}`, want {want} shown: the journal's windows still cloaked at the death ({listed:?})"
     );
     note(format!(
         "died {} ms after the enter with {} cloaked; {}",
         died.as_millis(),
         cloaked.len(),
-        replayed[0]
+        line
     ));
     finish(&s)
 }

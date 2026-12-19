@@ -881,9 +881,9 @@ pub fn leave_by_api(w: &TestWindow) {
         .rev()
         .find(|(h, _)| *h == w.hwnd().0 as isize)
         .map(|&(_, at)| at);
-    if let Some(at) = seen {
-        thread::sleep((FILL_SETTLE + SETTLE_MARGIN).saturating_sub(at.elapsed()));
-    }
+    // Not entered through `full_screen` (e.g. a set-up undone): wait the whole settle from now.
+    let since = seen.map_or(Duration::ZERO, |at| at.elapsed());
+    thread::sleep((FILL_SETTLE + SETTLE_MARGIN).saturating_sub(since));
     w.show(SW_MAXIMIZE);
 }
 

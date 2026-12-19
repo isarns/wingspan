@@ -1691,11 +1691,7 @@ pub fn background_leave_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
     let ended = settles(|| {
         left_by(&id, "moved")?;
         ensure!(hidden_by_shell(a.hwnd()), "A is shown");
-        let (width, height) = size_of_rect(a.frame());
-        ensure!(
-            width.abs_diff(800) <= 1 && height.abs_diff(600) <= 1,
-            "A is {width}x{height}, want 800x600"
-        );
+        shrunk_to_800x600(&a)?;
         ensure!(
             foreground() == b.hwnd(),
             "the focus moved (foreground: {})",
@@ -1726,14 +1722,20 @@ pub fn background_leave_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
         left_by(&log_id(&b), "toggle")?;
         ensure!(!is_cloaked(a.hwnd()), "A is still cloaked");
         ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
-        let (width, height) = size_of_rect(a.frame());
-        ensure!(
-            width.abs_diff(800) <= 1 && height.abs_diff(600) <= 1,
-            "A is {width}x{height}, want 800x600"
-        );
+        shrunk_to_800x600(&a)?;
         Ok(())
     })?;
     finish(&s)
+}
+
+/// A at the size its helper gave it: `SetWindowPos` 800x600 sets the window rect, not the frame.
+fn shrunk_to_800x600(a: &TestWindow) -> Result<(), String> {
+    let (width, height) = size_of_rect(a.rect());
+    ensure!(
+        width.abs_diff(800) <= 1 && height.abs_diff(600) <= 1,
+        "A's window rect is {width}x{height}, want 800x600"
+    );
+    Ok(())
 }
 
 /// Later than wingspan may still ask for the focus, sooner than a person usually reacts.
