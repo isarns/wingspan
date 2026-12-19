@@ -402,6 +402,7 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     go_to(s.home);
     let b = TestWindow::open("e2e quit B");
     let with_a = desktops();
+    // `open` waited past its opening grace: a maximize by hand, however late wingspan sees it.
     maximize_by_api(&b);
     entered(&b, s.home, &with_a).map_err(|e| format!("B: {e}"))?;
 

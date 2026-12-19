@@ -36,8 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos,
     SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
-    WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_SIZE, WM_SYSCOMMAND,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -897,7 +898,12 @@ pub struct HelperFlags {
     pub self_activate: bool,
     /// `--remaximize-ms <n>`: maximizes again, once, if restored within `n` ms of a maximize.
     pub remaximize: Option<Duration>,
+    /// `--slow-double-click-ms <n>`: busy for `n` ms before a title-bar double-click maximizes it.
+    pub slow_double_click: Option<Duration>,
 }
+
+/// `--slow-double-click-ms`, in this helper process (0: not given).
+static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `--remaximize-ms`, in this helper process (0: not given).
 static REMAXIMIZE_MS: AtomicU64 = AtomicU64::new(0);
@@ -990,6 +996,9 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
     if let Some(within) = flags.remaximize {
         REMAXIMIZE_MS.store(within.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+    if let Some(busy) = flags.slow_double_click {
+        SLOW_DOUBLE_CLICK_MS.store(busy.as_millis() as u64, Ordering::Relaxed);
     }
     let show = if flags.show_maximized {
         SW_SHOWMAXIMIZED
@@ -1254,6 +1263,11 @@ extern "system" fn test_window_proc(
                 _ => {}
             }
         });
+    }
+    if msg == WM_NCLBUTTONDBLCLK && wparam.0 == HTCAPTION as usize {
+        // A busy app: the maximize comes this long after the double-click.
+        let busy = SLOW_DOUBLE_CLICK_MS.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(busy));
     }
     if msg == REMAXIMIZE {
         // SAFETY: calls on this thread's own window; the property is a flag (non-null), no handle.

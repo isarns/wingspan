@@ -432,7 +432,8 @@ pub fn opens_maximized_fills(ctx: &Ctx) -> Result<(), String> {
     );
     let own = framed(FIRST_PLACE, &w);
     w.double_click_title();
-    unfilled(&s, &w, own).map_err(|e| format!("after a double-click: {e}"))?;
+    // Its own place exactly, as Windows held it.
+    unfilled(&s, &w, own, 0).map_err(|e| format!("after a double-click: {e}"))?;
     note(format!(
         "put back at {:?}, its own frame {own:?}",
         w.frame()
