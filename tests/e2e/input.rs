@@ -142,6 +142,46 @@ pub fn drag_holding(
     outcome
 }
 
+/// `steps` evenly spaced points after `from`, the last one `to`.
+pub fn steps(from: POINT, to: POINT, steps: i32) -> Vec<POINT> {
+    (1..=steps)
+        .map(|step| POINT {
+            x: from.x + (to.x - from.x) * step / steps,
+            y: from.y + (to.y - from.y) * step / steps,
+        })
+        .collect()
+}
+
+/// Press at `from`, `still`, `still_held`, `path` a `step` apart, `held`; then let go where it is.
+pub fn drag_path(
+    from: POINT,
+    still: Duration,
+    path: &[POINT],
+    step: Duration,
+    still_held: impl FnOnce() -> Result<(), String>,
+    held: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    send(&[mouse_at(from, MOUSE_EVENT_FLAGS(0))], "drag");
+    thread::sleep(Duration::from_millis(50));
+    send(&[mouse_at(from, MOUSEEVENTF_LEFTDOWN)], "drag");
+    thread::sleep(still);
+    let mut outcome = still_held();
+    for &at in path {
+        if outcome.is_err() {
+            break;
+        }
+        if !try_send(&[mouse_at(at, MOUSE_EVENT_FLAGS(0))]) {
+            outcome = Err("SendInput refused a move".to_owned());
+            break;
+        }
+        thread::sleep(step);
+    }
+    let outcome = outcome.and_then(|()| held());
+    // Where the pointer is: `held` may have moved it on.
+    send(&[mouse(MOUSEEVENTF_LEFTUP)], "drag");
+    outcome
+}
+
 pub fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if [

@@ -42,6 +42,8 @@ mod scenarios_autostart;
 #[cfg(windows)]
 mod scenarios_core;
 #[cfg(windows)]
+mod scenarios_drag;
+#[cfg(windows)]
 mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
@@ -82,6 +84,7 @@ mod driver {
     use crate::scenarios_apps::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
+    use crate::scenarios_drag::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
@@ -156,6 +159,41 @@ mod driver {
         (
             "fill_chrome_by_title_double_click",
             fill_chrome_by_title_double_click,
+        ),
+        (
+            "fill_drag_away_gives_back_its_size",
+            fill_drag_away_gives_back_its_size,
+        ),
+        (
+            "fill_drag_away_keeps_pointer_fraction",
+            fill_drag_away_keeps_pointer_fraction,
+        ),
+        (
+            "fill_click_on_title_keeps_it_filled",
+            fill_click_on_title_keeps_it_filled,
+        ),
+        (
+            "fill_drag_away_after_drag_to_top",
+            fill_drag_away_after_drag_to_top,
+        ),
+        ("fill_drag_away_custom_frame", fill_drag_away_custom_frame),
+        (
+            "fill_drag_away_then_top_fills_again",
+            fill_drag_away_then_top_fills_again,
+        ),
+        (
+            "fill_drag_away_unknown_size_moves_as_before",
+            fill_drag_away_unknown_size_moves_as_before,
+        ),
+        ("fill_drag_away_second_screen", fill_drag_away_second_screen),
+        (
+            "fill_drag_away_held_press_moves_as_before",
+            fill_drag_away_held_press_moves_as_before,
+        ),
+        ("fill_drag_away_slow_start", fill_drag_away_slow_start),
+        (
+            "fill_click_with_small_move_keeps_it_filled",
+            fill_click_with_small_move_keeps_it_filled,
         ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),

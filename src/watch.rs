@@ -29,9 +29,9 @@ use windows::core::GUID;
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
     Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP,
-    Trigger, correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled,
+    Trigger, arm_with, correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled,
     maximized_late, may_request_focus, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
-    ticks_ago, trigger_for, was_maximized_after,
+    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -63,7 +63,7 @@ struct WindowState {
     filled: Option<Back>,
     /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
     filled_at: Option<Instant>,
-    /// The frame its last Fill asked for: kept while that Fill settles and while it stays filled.
+    /// The frame its last Fill asked for; kept (stale) once the flag clears: "filled" is `filled_now`.
     fill_target: Option<Rect>,
     /// How far its last Fill has settled ([`settle_fill`]).
     settle: Settle,
@@ -201,6 +201,8 @@ struct State {
     /// The animation thread, started when `animation = mac` was first in force ([`set_settings`]).
     animator: Option<Rc<Animator>>,
     watchdog_set: bool,
+    /// Windows the hook dragged away ([`on_dragged`]): their next turn forgets their Fill first.
+    dragged: Vec<isize>,
 }
 
 /// A turn's events: when the first happened (later ones are often ours), and if one said destroyed.
@@ -436,7 +438,88 @@ pub fn set_settings(settings: &Settings) {
         } else {
             TrayState::Paused
         });
+        arm_filled();
     }
+}
+
+/// Paused, no drag gives a size back (stock Windows); on again, every filled window is armed.
+fn arm_filled() {
+    let (enabled, filled) = STATE.with_borrow(|s| {
+        let filled: Vec<(isize, WindowState)> = s
+            .windows
+            .iter()
+            .filter(|(_, w)| w.filled_now)
+            .map(|(&key, w)| (key, w.clone()))
+            .collect();
+        (s.settings.enabled, filled)
+    });
+    if !enabled {
+        fill::disarm_all();
+        return;
+    }
+    for (key, known) in filled {
+        let hwnd = HWND(key as *mut _);
+        let now = read_known(hwnd, false, &known);
+        arm_if_filled(
+            hwnd,
+            known.filled_now,
+            &now,
+            frame_now(hwnd, &now),
+            known.filled,
+        );
+    }
+}
+
+/// The hook may drag it away while it is filled, normal and shown, and wingspan is on (M7.1-R1).
+fn arm_if_filled(hwnd: HWND, filled: bool, now: &Now, frame: Option<Rect>, back: Option<Back>) {
+    let enabled = STATE.with_borrow(|s| s.settings.enabled);
+    match arm_with(filled, now.maximized, frame.is_some(), enabled, back) {
+        Some(back) => fill::arm(hwnd, back),
+        None => fill::disarm(hwnd),
+    }
+}
+
+/// The hook gave a filled window its size back as its title was dragged (M7.1-R1).
+pub fn on_dragged(window: usize, frame: isize) {
+    let hwnd = HWND(window as *mut _);
+    let key = hwnd.0 as isize;
+    let to = unpack_frame(frame as i64);
+    fill::disarm(hwnd);
+    log!(
+        "fill: dragged away hwnd={key:#x} to={},{},{},{}",
+        to.left,
+        to.top,
+        to.right,
+        to.bottom
+    );
+    let ready = STATE.with_borrow_mut(|s| {
+        let ready = s.phase == Phase::Ready;
+        if ready && !s.dragged.contains(&key) {
+            s.dragged.push(key);
+        }
+        ready
+    });
+    // Before or after its resize's own turn: either way this turn ends with its Fill forgotten.
+    if ready {
+        take_turn(hwnd, Seen::now());
+    }
+}
+
+/// Dragged away ([`on_dragged`]): no longer filled, nothing to come back to, before the turn reads it.
+fn forget_dragged(key: isize) {
+    STATE.with_borrow_mut(|s| {
+        let Some(at) = s.dragged.iter().position(|&k| k == key) else {
+            return;
+        };
+        s.dragged.swap_remove(at);
+        if let Some(w) = s.windows.get_mut(&key) {
+            w.filled_now = false;
+            w.filled = None;
+            w.fill_target = None;
+            w.settle = Settle::Done;
+            w.fill_settled = None;
+        }
+    });
 }
 
 /// Most recent first, each once ignoring case, at most [`settings::RECENT_MAX`]; in memory only.
@@ -523,10 +606,12 @@ pub fn stop() {
     stop_probe();
     stop_watchdog();
     stop_hit_timer();
+    fill::disarm_all();
     let animator = STATE.with_borrow_mut(|s| {
         s.phase = Phase::Stopped;
         s.queue.clear();
         s.waiting.clear();
+        s.dragged.clear();
         s.animator.take()
     });
     if let Some(animator) = animator {
@@ -1278,6 +1363,7 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 fn handle(hwnd: HWND, seen: Seen) {
     let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
+    forget_dragged(key);
     let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
             let mut first = WindowState::first_sight(hwnd, Some(seen.first));
@@ -1609,6 +1695,7 @@ fn record(pending: Pending, outcome: Outcome) {
     let frame = frame_now(hwnd, &now);
     let frames = frames_after(known.frames, &now, frame, tracked.is_some());
     let filled_now = still_filled(&known, &now, frame);
+    arm_if_filled(hwnd, filled_now, &now, frame, known.filled);
     let left = known.tracked.is_some() && tracked.is_none();
     let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {

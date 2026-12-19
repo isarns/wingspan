@@ -270,6 +270,12 @@ pub fn frame_to_window(target: Bounds, window: Bounds, frame: Bounds) -> Bounds 
 
 /// Window rect framing `target`: borders from a `measured` (window, frame), else a standard frame's.
 pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i32) -> Bounds {
+    let (window, frame) = borders(measured, border);
+    frame_to_window(target, window, frame)
+}
+
+/// A (window, frame) pair whose difference is the borders: `measured` if believable, else standard.
+fn borders(measured: Option<(Bounds, Bounds)>, border: i32) -> (Bounds, Bounds) {
     // `border` on every side but the caption's.
     let standard = (
         Bounds {
@@ -286,7 +292,7 @@ pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i3
         },
     );
     // A pair from two places (its normal place from before a drag, its frame after) is no border.
-    let (window, frame) = measured
+    measured
         .filter(|(window, frame)| {
             [
                 frame.left - window.left,
@@ -297,8 +303,7 @@ pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i3
             .iter()
             .all(|edge| (0..=2 * border).contains(edge))
         })
-        .unwrap_or(standard);
-    frame_to_window(target, window, frame)
+        .unwrap_or(standard)
 }
 
 /// A window rect's frame, standard borders assumed: [`window_for`] with no measure, undone.
@@ -352,6 +357,107 @@ pub fn drag_away(
         right: left + w,
         bottom: top + h,
     })
+}
+
+/// [`remembered_size`], a placement less the window's own borders (`measured`: window, frame).
+pub fn remembered_size_framed(back: Back, measured: (Bounds, Bounds), border: i32) -> (i32, i32) {
+    let Back::Placement(p) = back else {
+        return remembered_size(back, border);
+    };
+    // A custom frame has no borders: the standard guess would shrink it at every round trip.
+    let (window, frame) = borders(Some(measured), border);
+    let across = (frame.left - window.left) + (window.right - frame.right);
+    let down = (frame.top - window.top) + (window.bottom - frame.bottom);
+    (p.right - p.left - across, p.bottom - p.top - down)
+}
+
+/// A filled window the mouse hook may drag away (M7.1-R1), as the main thread last saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Armed {
+    pub window: isize,
+    /// Its visible frame, filled.
+    pub filled: Bounds,
+    /// Its window rect, read with `filled`: the two give its borders ([`window_for`]).
+    pub rect: Bounds,
+    /// The visible size its Fill remembers ([`remembered_size_framed`]).
+    pub remembered: (i32, i32),
+    /// Its standard border, for a pair [`window_for`] does not believe.
+    pub border: i32,
+    pub monitor: Bounds,
+    pub work: Bounds,
+}
+
+/// The hook arms a window filled, normal and shown, with a size to give back, while wingspan is on.
+pub fn arm_with(
+    filled: bool,
+    maximized: bool,
+    shown: bool,
+    enabled: bool,
+    back: Option<Back>,
+) -> Option<Back> {
+    back.filter(|_| filled && !maximized && shown && enabled)
+}
+
+/// Moved past half the drag size (`SM_CXDRAG`, `SM_CYDRAG`) from the press: a drag, not a click.
+pub fn past_drag_rect(press: (i32, i32), at: (i32, i32), width: i32, height: i32) -> bool {
+    at.0.abs_diff(press.0) > (width / 2).unsigned_abs()
+        || at.1.abs_diff(press.1) > (height / 2).unsigned_abs()
+}
+
+/// The first drag move came within `wait` ms of the press (tick times, which wrap).
+pub fn drag_in_time(pressed_ms: u32, moved_ms: u32, wait: u32) -> bool {
+    moved_ms.wrapping_sub(pressed_ms) <= wait
+}
+
+/// A caption press (`caption` answered so), not maximized, its thread not yet in its move loop.
+pub fn may_drag_away(caption: Option<bool>, zoomed: bool, looping: Option<bool>) -> bool {
+    // A loop running already (a held press) puts the full size back at its next move (C21).
+    caption == Some(true) && !zoomed && looping == Some(false)
+}
+
+/// The frame and window rect for a drag from `press` (M7.1-R1); `None`: leave the window as it is.
+pub fn drag_away_rects(
+    armed: &Armed,
+    rect_now: Bounds,
+    press: (i32, i32),
+) -> Option<(Bounds, Bounds)> {
+    // Moved or sized since it was armed: no longer filled as wingspan saw it.
+    if !within_a_pixel(rect_now, armed.rect) {
+        return None;
+    }
+    let frame = drag_away(
+        armed.filled,
+        armed.remembered,
+        press,
+        armed.monitor,
+        armed.work,
+    )?;
+    // A remembered size of at least the work area: nothing to resize.
+    if within_a_pixel(frame, armed.filled) {
+        return None;
+    }
+    let window = window_for(frame, Some((armed.rect, armed.filled)), armed.border);
+    Some((frame, window))
+}
+
+/// A frame in one 64-bit message parameter: four 16-bit edges, as `MAKELPARAM` packs a point.
+pub fn pack_frame(b: Bounds) -> i64 {
+    let edge = |value: i32, shift: u32| {
+        let cut = value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        i64::from(cut as u16) << shift
+    };
+    edge(b.left, 0) | edge(b.top, 16) | edge(b.right, 32) | edge(b.bottom, 48)
+}
+
+/// [`pack_frame`], undone.
+pub fn unpack_frame(packed: i64) -> Bounds {
+    let edge = |shift: u32| i32::from((packed >> shift) as u16 as i16);
+    Bounds {
+        left: edge(0),
+        top: edge(16),
+        right: edge(32),
+        bottom: edge(48),
+    }
 }
 
 /// A maximize this soon after first sight is the app restoring state ("Opens filled"): filled.
@@ -815,6 +921,192 @@ mod tests {
         // A placement is a window rect: its frame has no side/bottom borders.
         let p = Back::Placement(rect(100, 100, 516, 408));
         assert_eq!(remembered_size(p, 8), (400, 300));
+    }
+
+    #[test]
+    fn remembered_size_framed_takes_the_windows_own_borders() {
+        // A custom frame (Terminal, Chrome): its window rect is its frame.
+        let custom = (rect(0, 0, 1024, 720), rect(0, 0, 1024, 720));
+        let p = Back::Placement(rect(100, 100, 500, 400));
+        assert_eq!(remembered_size_framed(p, custom, 8), (400, 300));
+        // A standard frame: 7 px left, right and bottom, as measured.
+        let plain = (rect(-7, 0, 1031, 727), rect(0, 0, 1024, 720));
+        let p = Back::Placement(rect(100, 100, 514, 407));
+        assert_eq!(remembered_size_framed(p, plain, 8), (400, 300));
+        // A pair that is no border (measured at two places): the standard guess.
+        let astray = (rect(-300, 0, 1031, 727), rect(0, 0, 1024, 720));
+        let p = Back::Placement(rect(100, 100, 516, 408));
+        assert_eq!(remembered_size_framed(p, astray, 8), (400, 300));
+        // A frame is a frame, whatever the borders.
+        let f = Back::Frame(rect(10, 20, 410, 320));
+        assert_eq!(remembered_size_framed(f, custom, 8), (400, 300));
+        assert_eq!(remembered_size_framed(f, plain, 8), (400, 300));
+    }
+
+    #[test]
+    fn past_drag_rect_is_a_move_past_half_the_drag_size() {
+        let press = (400, 15);
+        // SM_CXDRAG = SM_CYDRAG = 4: 2 px either way is still a click.
+        for (x, y) in [
+            (400, 15),
+            (402, 15),
+            (398, 15),
+            (400, 17),
+            (400, 13),
+            (402, 17),
+        ] {
+            assert!(!past_drag_rect(press, (x, y), 4, 4), "({x}, {y})");
+        }
+        for (x, y) in [(403, 15), (397, 15), (400, 18), (400, 12), (550, 215)] {
+            assert!(past_drag_rect(press, (x, y), 4, 4), "({x}, {y})");
+        }
+        // Each axis by its own size.
+        assert!(!past_drag_rect(press, (404, 15), 8, 2));
+        assert!(past_drag_rect(press, (400, 17), 8, 2));
+        // At negative coordinates (a screen left of the primary).
+        assert!(!past_drag_rect((-600, 15), (-602, 15), 4, 4));
+        assert!(past_drag_rect((-600, 15), (-603, 15), 4, 4));
+        // Far apart, no overflow.
+        assert!(past_drag_rect((i32::MIN, 0), (i32::MAX, 0), 4, 4));
+    }
+
+    #[test]
+    fn drag_in_time_is_within_the_wait_on_the_tick_clock() {
+        assert!(drag_in_time(1000, 1000, 500));
+        assert!(drag_in_time(1000, 1500, 500));
+        assert!(!drag_in_time(1000, 1501, 500));
+        // Across the wrap of the 49.7-day tick count.
+        assert!(drag_in_time(u32::MAX - 100, 200, 500));
+        assert!(!drag_in_time(u32::MAX - 100, 400, 500));
+    }
+
+    #[test]
+    fn may_drag_away_only_a_caption_press_before_the_move_loop() {
+        assert!(may_drag_away(Some(true), false, Some(false)));
+        // Not yet answered, or not the caption: unknown means nothing (C2).
+        assert!(!may_drag_away(None, false, Some(false)));
+        assert!(!may_drag_away(Some(false), false, Some(false)));
+        // Maximized meanwhile: Windows' own drag gives it back.
+        assert!(!may_drag_away(Some(true), true, Some(false)));
+        // A held press: the loop runs already and would undo the resize (C21).
+        assert!(!may_drag_away(Some(true), false, Some(true)));
+        assert!(!may_drag_away(Some(true), false, None));
+    }
+
+    /// A plain window filled to a 1024 × 720 work area: 7 px borders left, right and bottom.
+    fn armed_plain() -> Armed {
+        Armed {
+            window: 0x1234,
+            filled: rect(0, 0, 1024, 720),
+            rect: rect(-7, 0, 1031, 727),
+            remembered: (626, 413),
+            border: 8,
+            monitor: rect(0, 0, 1024, 768),
+            work: rect(0, 0, 1024, 720),
+        }
+    }
+
+    #[test]
+    fn drag_away_rects_give_the_frame_and_its_window() {
+        let armed = armed_plain();
+        // Middle of the title: 313 px of the 626 left of the pointer.
+        let (frame, window) = drag_away_rects(&armed, armed.rect, (512, 15)).unwrap();
+        assert_eq!(frame, rect(199, 0, 825, 413));
+        assert_eq!(window, rect(192, 0, 832, 420));
+        // A custom frame: its window is its frame.
+        let custom = Armed {
+            rect: armed.filled,
+            ..armed
+        };
+        let (frame, window) = drag_away_rects(&custom, custom.rect, (512, 15)).unwrap();
+        assert_eq!(frame, rect(199, 0, 825, 413));
+        assert_eq!(window, frame);
+        // On a screen left of the primary.
+        let left = Armed {
+            filled: rect(-1024, 0, 0, 728),
+            rect: rect(-1031, 0, 7, 735),
+            monitor: rect(-1024, 0, 0, 768),
+            work: rect(-1024, 0, 0, 728),
+            ..armed
+        };
+        let (frame, window) = drag_away_rects(&left, left.rect, (-512, 15)).unwrap();
+        assert_eq!(frame, rect(-825, 0, -199, 413));
+        assert_eq!(window, rect(-832, 0, -192, 420));
+    }
+
+    #[test]
+    fn drag_away_rects_leave_a_window_moved_since_it_was_armed() {
+        let armed = armed_plain();
+        let moved = Bounds {
+            left: armed.rect.left + 40,
+            right: armed.rect.right + 40,
+            ..armed.rect
+        };
+        assert_eq!(drag_away_rects(&armed, moved, (512, 15)), None);
+        // DPI rounding: a pixel off is the same place.
+        let rounded = Bounds {
+            right: armed.rect.right + 1,
+            ..armed.rect
+        };
+        assert!(drag_away_rects(&armed, rounded, (512, 15)).is_some());
+    }
+
+    #[test]
+    fn drag_away_rects_leave_a_window_with_nothing_to_resize() {
+        // At least the work area on both sides: cut to it, which is where it is.
+        let big = Armed {
+            remembered: (1500, 900),
+            ..armed_plain()
+        };
+        assert_eq!(drag_away_rects(&big, big.rect, (512, 15)), None);
+        // Within a pixel of the work area.
+        let same = Armed {
+            remembered: (1023, 721),
+            ..armed_plain()
+        };
+        assert_eq!(drag_away_rects(&same, same.rect, (512, 15)), None);
+        // Too wide only: still a resize, to the work area's width.
+        let wide = Armed {
+            remembered: (1500, 413),
+            ..armed_plain()
+        };
+        let (frame, _) = drag_away_rects(&wide, wide.rect, (512, 15)).unwrap();
+        assert_eq!(frame, rect(0, 0, 1024, 413));
+    }
+
+    #[test]
+    fn arm_with_needs_a_filled_normal_shown_window_and_its_size() {
+        let back = Some(Back::Frame(rect(160, 120, 786, 533)));
+        assert_eq!(arm_with(true, false, true, true, back), back);
+        // Not filled (moved, put back, never filled by wingspan).
+        assert_eq!(arm_with(false, false, true, true, back), None);
+        // Maximized: Windows' own drag gives it back.
+        assert_eq!(arm_with(true, true, true, true, back), None);
+        // Minimized, hidden, gone, or DWM does not say where it is.
+        assert_eq!(arm_with(true, false, false, true, back), None);
+        // Paused: stock Windows.
+        assert_eq!(arm_with(true, false, true, false, back), None);
+        // No size to give back (filled at start with no normal place of its own).
+        assert_eq!(arm_with(true, false, true, true, None), None);
+    }
+
+    #[test]
+    fn a_frame_packs_into_one_message_parameter() {
+        for frame in [
+            rect(199, 0, 825, 413),
+            rect(-825, 0, -199, 413),
+            rect(-1024, -300, 0, 0),
+            rect(i32::from(i16::MIN), -1, i32::from(i16::MAX), 32000),
+        ] {
+            assert_eq!(unpack_frame(pack_frame(frame)), frame);
+        }
+        // Past 16 bits (no screen is that big): each edge is cut, never wrapped.
+        let huge = rect(-40000, 0, 40000, 70000);
+        let edge = (i32::from(i16::MIN), i32::from(i16::MAX));
+        assert_eq!(
+            unpack_frame(pack_frame(huge)),
+            rect(edge.0, 0, edge.1, edge.1)
+        );
     }
 
     #[test]

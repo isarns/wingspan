@@ -35,22 +35,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GA_PARENT, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND,
-    InSendMessageEx, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
-    WindowFromPoint,
+    GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetPropW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
+    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED,
+    SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW,
+    SetCursorPos, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -731,6 +731,49 @@ impl TestWindow {
         };
         self.expect_at(point, Some(HTCAPTION), "caption");
         point
+    }
+
+    /// A point on the caption `fraction` of the way across the title bar, checked to be caption.
+    pub fn caption_point_at(&self, fraction: f64) -> POINT {
+        let (bar, y) = if self.custom_frame() {
+            let rect = self.rect();
+            (rect, rect.top + CUSTOM_CAPTION / 2)
+        } else {
+            let bar = self.title_bar().rcTitleBar;
+            (bar, (bar.top + bar.bottom) / 2)
+        };
+        let point = POINT {
+            x: bar.left + (f64::from(bar.right - bar.left) * fraction).round() as i32,
+            y,
+        };
+        self.expect_at(point, Some(HTCAPTION), "caption");
+        point
+    }
+
+    /// Its thread is in a move or size loop: Windows' wait to tell a click from a drag is over.
+    pub fn in_move_loop(&self) -> bool {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries; `gui` outlives them.
+        unsafe {
+            let thread = GetWindowThreadProcessId(self.hwnd, None);
+            thread != 0
+                && GetGUIThreadInfo(thread, &mut gui).is_ok()
+                && gui.flags.0 & GUI_INMOVESIZE.0 != 0
+        }
+    }
+
+    /// Placed (not activated) so that its visible frame is `frame`, its borders measured as it is.
+    pub fn place_frame(&self, frame: RECT) {
+        let (rect, now) = (self.rect(), self.frame());
+        self.place(
+            frame.left - (now.left - rect.left),
+            frame.top - (now.top - rect.top),
+            (frame.right - frame.left) + (now.left - rect.left) + (rect.right - now.right),
+            (frame.bottom - frame.top) + (now.top - rect.top) + (rect.bottom - now.bottom),
+        );
     }
 
     /// The middle of the maximize button.

@@ -270,7 +270,7 @@ fn bounds(r: RECT) -> Bounds {
 }
 
 /// Each edge within `slack` pixels.
-fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
+pub fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
     [
         (a.left, b.left),
         (a.top, b.top),
@@ -339,7 +339,7 @@ fn left_screen() -> Option<RECT> {
 }
 
 /// A test window moved onto the left screen; with one screen, a set-up failure.
-fn open_on_left_screen(title: &str) -> Result<(TestWindow, RECT), String> {
+pub fn open_on_left_screen(title: &str) -> Result<(TestWindow, RECT), String> {
     let work = left_screen().ok_or("set-up: no screen left of the primary")?;
     let w = TestWindow::open(title);
     w.place(work.left + 160, work.top + 120, 640, 420);
@@ -401,7 +401,7 @@ pub fn fill_by_drag_toggles_back(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// A `--custom-frame` helper (as Terminal, Chrome): DWM must measure it unlike a standard frame.
-fn open_custom_frame(title: &str, flags: &[&str]) -> Result<TestWindow, String> {
+pub fn open_custom_frame(title: &str, flags: &[&str]) -> Result<TestWindow, String> {
     let w = TestWindow::open_helper(
         title,
         &Helper {
@@ -430,7 +430,7 @@ fn open_custom_frame(title: &str, flags: &[&str]) -> Result<TestWindow, String> 
 }
 
 /// What a custom-frame Fill failure needs: the frames, the work area, and the window's log lines.
-fn fill_story(w: &TestWindow, work: RECT) -> String {
+pub fn fill_story(w: &TestWindow, work: RECT) -> String {
     let id = log_id(w);
     let lines: Vec<String> = log_lines()
         .into_iter()

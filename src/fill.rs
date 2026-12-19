@@ -1,7 +1,7 @@
 //! Fill: which maximize a Fill gesture asked for (a mouse hook), and filling a maximized window.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -26,19 +26,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
-    MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SM_CXDOUBLECLK, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDOUBLECLK, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageCallbackW, SetTimer,
-    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_POWERBROADCAST,
-    WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK,
-    WindowFromPoint,
+    MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYDOUBLECLK, SM_CYDRAG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageCallbackW, SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
+use crate::anim;
 use crate::decide::{
-    Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, fill_plan, frame_to_window,
-    gesture_on, hit_pending_on, hook_lost, is_double_click, note_gesture, rearm, resolve,
-    standard_frame, window_for, within_a_pixel,
+    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, drag_away_rects,
+    drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on, hook_lost,
+    is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect, rearm,
+    remembered_size_framed, resolve, standard_frame, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -61,12 +63,40 @@ const CHECK_MS: u32 = 3000;
 /// Posted to the hook thread: set the hook again; `wParam` says why ([`AGAIN`]).
 const WM_SET_AGAIN: u32 = WM_APP + 7;
 
+/// Posted to wingspan's window by a drag-away (M7.1-R1): `wParam` the window, `lParam` its frame.
+pub const WM_FILL_DRAG: u32 = WM_APP + 8;
+
+/// Filled windows the hook may drag away, as the main thread last saw them ([`arm`]); taken on use.
+static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
+
+/// wingspan's window, for [`WM_FILL_DRAG`].
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+
 /// Why the hook is set again, as `WM_SET_AGAIN`'s `wParam` gives it.
 const AGAIN: [&str; 3] = [
     "lost; set again",
     "set again after unlock",
     "set again after resume",
 ];
+
+/// What a caption hit-test is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// A title-bar double-click: a Fill gesture, which a maximize may wait for ([`hit_pending`]).
+    DoubleClick,
+    /// A press on an armed window: a drag of its caption gives its size back ([`moved`]).
+    Press,
+}
+
+impl Ask {
+    /// What an answer too late, or none, means, for the log.
+    fn missed(self) -> &'static str {
+        match self {
+            Ask::DoubleClick => "no Fill",
+            Ask::Press => "no drag-away",
+        }
+    }
+}
 
 /// A caption hit-test on its way: asked of the window under the pointer, then of its root (R21).
 struct Ticket {
@@ -77,8 +107,25 @@ struct Ticket {
     /// The root is the window under the pointer: its one answer is the child's.
     same_window: bool,
     hits: Hits,
-    /// Called with `window` and `asked` once the answers say caption.
-    then: fn(HWND, Instant),
+    ask: Ask,
+}
+
+/// A left-button press on an armed window, kept on the hook thread till its first drag move.
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    /// Its hit-test's [`Ticket`].
+    ticket: usize,
+    /// The root window pressed on.
+    window: HWND,
+    at: POINT,
+    /// The press's tick time (`MSLLHOOKSTRUCT::time`).
+    at_ms: u32,
+    /// `SM_CXDRAG` and `SM_CYDRAG` at the press.
+    drag: (i32, i32),
+    /// The double-click time: about when Windows' click-or-drag wait ends by itself.
+    wait: u32,
+    /// Its hit-test's answer: `Some(true)` caption; `None` none yet.
+    caption: Option<bool>,
 }
 
 thread_local! {
@@ -90,10 +137,13 @@ thread_local! {
     static TICKETS: RefCell<Vec<Ticket>> = const { RefCell::new(Vec::new()) };
     /// On the hook thread: the next ticket's id.
     static NEXT_TICKET: Cell<usize> = const { Cell::new(0) };
+    /// On the hook thread: the press on an armed window, till its button is let go or it drags.
+    static PRESSED_ARMED: Cell<Option<Press>> = const { Cell::new(None) };
 }
 
 /// Without the hook every maximize is full screen (today's behaviour); a failure is logged once.
 pub fn start(window: HWND) {
+    MAIN.store(window.0 as isize, Ordering::Relaxed);
     if std::env::var_os("WINGSPAN_TEST_NO_FILL_HOOK").is_some_and(|v| v == "1") {
         log!("fill: hook unavailable: WINGSPAN_TEST_NO_FILL_HOOK is set");
         return;
@@ -119,6 +169,7 @@ pub fn start(window: HWND) {
 }
 
 pub fn stop() {
+    disarm_all();
     let Some((id, handle)) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
@@ -172,6 +223,46 @@ pub fn on_session(message: u32, wparam: usize) {
 pub fn closing(window: HWND) {
     // SAFETY: plain call; it fails harmlessly if the window never asked.
     let _ = unsafe { WTSUnRegisterSessionNotification(window) };
+}
+
+/// The hook may drag `hwnd` away now (M7.1-R1): filled where it is, with `back` to give its size.
+pub fn arm(hwnd: HWND, back: Back) {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries; `rect` outlives them. Read together with the frame: they give the borders.
+    let read = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    let filled = anim::frame_bounds(hwnd).map(bounds);
+    // SAFETY: plain query.
+    let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    let (Some(filled), Some(monitor), true) = (filled, monitor, read) else {
+        disarm(hwnd);
+        return;
+    };
+    let (rect, border) = (from_win(rect), border(hwnd));
+    let entry = Armed {
+        window: hwnd.0 as isize,
+        filled,
+        rect,
+        remembered: remembered_size_framed(back, (rect, filled), border),
+        border,
+        monitor: from_win(monitor.rcMonitor),
+        work: from_win(monitor.rcWork),
+    };
+    let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+    armed.retain(|a| a.window != entry.window);
+    armed.push(entry);
+}
+
+/// Not filled any more (or gone): a drag of `hwnd` moves it as it is.
+pub fn disarm(hwnd: HWND) {
+    ARMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|a| a.window != hwnd.0 as isize);
+}
+
+/// Paused, stopped or quitting: no drag gives any window its size back.
+pub fn disarm_all() {
+    ARMED.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// Sends its thread id once the hook is set (or why not), then pumps until `WM_QUIT`.
@@ -305,7 +396,12 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         match wparam.0 as u32 {
             WM_LBUTTONDOWN => pressed(event),
-            WM_LBUTTONUP => released(event.pt),
+            WM_MOUSEMOVE => moved(event),
+            WM_LBUTTONUP => {
+                // Let go before a drag: only a click, which changes nothing (M7.1-R1).
+                PRESSED_ARMED.set(None);
+                released(event.pt);
+            }
             _ => {}
         }
     }
@@ -320,6 +416,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     let under = unsafe { WindowFromPoint(at) };
     // SAFETY: plain query.
     let window = unsafe { GetAncestor(under, GA_ROOT) };
+    PRESSED_ARMED.set(None);
     if window.is_invalid() || ours(window) {
         PRESSED.set(None);
         return;
@@ -332,9 +429,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
         y: at.y,
         window: window.0 as isize,
     };
-    let Some(first) = PRESSED.replace(Some(click)) else {
-        return;
-    };
+    let first = PRESSED.replace(Some(click));
     // SAFETY: plain queries.
     let (limit, width, height) = unsafe {
         (
@@ -343,7 +438,11 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
             GetSystemMetrics(SM_CYDOUBLECLK),
         )
     };
-    if !is_double_click(first, click, limit, width, height) {
+    if !first.is_some_and(|first| is_double_click(first, click, limit, width, height)) {
+        // A double-click's second press is Windows' maximize, never a drag-away.
+        if is_armed(window) {
+            pressed_armed(under, window, at, event.time);
+        }
         return;
     }
     // A third press starts a new pair, as in Windows.
@@ -352,22 +451,54 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
-    ask_caption(under, window, at, title_double_click);
+    ask_caption(next_ticket(), under, window, at, Ask::DoubleClick);
 }
 
-fn title_double_click(window: HWND, at: Instant) {
-    note(Gesture::TitleDoubleClick, window, at);
+fn is_armed(window: HWND) -> bool {
+    ARMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|a| a.window == window.0 as isize)
+}
+
+/// Only noted, and its hit-test asked: nothing changes unless it becomes a drag ([`moved`]).
+fn pressed_armed(under: HWND, window: HWND, at: POINT, at_ms: u32) {
+    let ticket = next_ticket();
+    // SAFETY: plain queries.
+    let (drag, wait) = unsafe {
+        (
+            (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)),
+            GetDoubleClickTime(),
+        )
+    };
+    // Before the ask: a send that fails is answered at once.
+    PRESSED_ARMED.set(Some(Press {
+        ticket,
+        window,
+        at,
+        at_ms,
+        drag,
+        wait,
+        caption: None,
+    }));
+    ask_caption(ticket, under, window, at, Ask::Press);
+}
+
+fn next_ticket() -> usize {
+    NEXT_TICKET.replace(NEXT_TICKET.get().wrapping_add(1))
 }
 
 /// Asks `under`, then `window` (its root), if `at` is on a caption; never waits ([`answered`]).
-fn ask_caption(under: HWND, window: HWND, at: POINT, then: fn(HWND, Instant)) {
-    let id = NEXT_TICKET.replace(NEXT_TICKET.get().wrapping_add(1));
+fn ask_caption(id: usize, under: HWND, window: HWND, at: POINT, ask: Ask) {
     let same_window = under == window;
     let asked = Instant::now();
-    ASKED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((id, window.0 as isize, asked));
+    if ask == Ask::DoubleClick {
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, window.0 as isize, asked));
+    }
     TICKETS.with_borrow_mut(|tickets| {
         tickets.push(Ticket {
             id,
@@ -375,7 +506,7 @@ fn ask_caption(under: HWND, window: HWND, at: POINT, then: fn(HWND, Instant)) {
             asked,
             same_window,
             hits: Hits::default(),
-            then,
+            ask,
         });
     });
     // The window under the pointer first: Explorer's title bar is a child; only it says caption.
@@ -443,12 +574,19 @@ fn answered(id: usize, root: bool, hit: Hit) {
     };
     if late {
         log!(
-            "fill: hit-test on hwnd={:#x} answered after {} ms; no Fill",
+            "fill: hit-test on hwnd={:#x} answered after {} ms; {}",
             ticket.window.0 as isize,
-            ticket.asked.elapsed().as_millis()
+            ticket.asked.elapsed().as_millis(),
+            ticket.ask.missed()
         );
-    } else if caption {
-        (ticket.then)(ticket.window, ticket.asked);
+    } else {
+        match ticket.ask {
+            Ask::DoubleClick if caption => {
+                note(Gesture::TitleDoubleClick, ticket.window, ticket.asked);
+            }
+            Ask::DoubleClick => {}
+            Ask::Press => press_answered(ticket.id, caption),
+        }
     }
     // Only now: a main thread that saw it open sees its gesture too ([`hit_pending`]).
     forget(ticket.id);
@@ -461,18 +599,19 @@ fn drop_unanswered() {
         tickets.retain_mut(|t| {
             let keep = t.asked.elapsed() < HIT_LIFE;
             if !keep {
-                old.push((t.id, t.window, t.asked));
+                old.push((t.id, t.window, t.asked, t.ask));
             }
             keep
         });
         old
     });
-    for (id, window, asked) in old {
+    for (id, window, asked, ask) in old {
         forget(id);
         log!(
-            "fill: hit-test on hwnd={:#x} unanswered after {} ms; no Fill",
+            "fill: hit-test on hwnd={:#x} unanswered after {} ms; {}",
             window.0 as isize,
-            asked.elapsed().as_millis()
+            asked.elapsed().as_millis(),
+            ask.missed()
         );
     }
 }
@@ -495,22 +634,108 @@ fn released(at: POINT) {
     if !at_top {
         return;
     }
+    // SAFETY: plain queries.
+    let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
+    if let Some(window) = move_loop(thread).flatten()
+        && !window.is_invalid()
+        && !ours(window)
+    {
+        note(Gesture::DragToTop, window, Instant::now());
+    }
+}
+
+/// The root window `thread`'s move or size loop is on: `Some(None)` no loop; `None` not known.
+fn move_loop(thread: u32) -> Option<Option<HWND>> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain queries; `gui` outlives them.
-    let moving = unsafe {
-        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
-    } && gui.flags.0 & GUI_INMOVESIZE.0 != 0;
-    if !moving {
+    // SAFETY: plain query; `gui` outlives it.
+    if thread == 0 || unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_err() {
+        return None;
+    }
+    let moving = gui.flags.0 & GUI_INMOVESIZE.0 != 0;
+    // SAFETY: plain query.
+    Some(moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
+}
+
+/// The armed press's hit-test answered; a later press has its own ticket, so this one is ignored.
+fn press_answered(ticket: usize, caption: bool) {
+    if let Some(press) = PRESSED_ARMED.get().filter(|p| p.ticket == ticket) {
+        PRESSED_ARMED.set(Some(Press {
+            caption: Some(caption),
+            ..press
+        }));
+    }
+}
+
+/// The first move past the drag rectangle: a caption drag of an armed window gets its size back.
+fn moved(event: &MSLLHOOKSTRUCT) {
+    let Some(press) = PRESSED_ARMED.get() else {
+        return;
+    };
+    let (from, at) = ((press.at.x, press.at.y), (event.pt.x, event.pt.y));
+    if !past_drag_rect(from, at, press.drag.0, press.drag.1) {
         return;
     }
-    // SAFETY: plain query.
-    let window = unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) };
-    if !window.is_invalid() && !ours(window) {
-        note(Gesture::DragToTop, window, Instant::now());
+    // Once per press, whatever comes of it.
+    PRESSED_ARMED.set(None);
+    // Late: Windows' wait is over (a held press, C21), or the button was let go unseen (UAC).
+    if press.caption != Some(true) || !drag_in_time(press.at_ms, event.time, press.wait) {
+        return;
+    }
+    let window = press.window;
+    // SAFETY: plain queries.
+    let (zoomed, thread) = unsafe {
+        (
+            IsZoomed(window).as_bool(),
+            GetWindowThreadProcessId(window, None),
+        )
+    };
+    let looping = move_loop(thread).map(|on| on == Some(window));
+    if !may_drag_away(press.caption, zoomed, looping) {
+        return;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+        return;
+    }
+    let rects = {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = armed.iter().position(|a| a.window == window.0 as isize) else {
+            return;
+        };
+        let rects = drag_away_rects(&armed[at], from_win(rect), from);
+        if rects.is_some() {
+            // Fires once: the main thread arms it again only if it is filled again.
+            armed.swap_remove(at);
+        }
+        rects
+    };
+    let Some((frame, to)) = rects else {
+        return;
+    };
+    // Before the move loop starts, which keeps the press point and moves the new size (V2c).
+    // SAFETY: plain call; posted to the window's thread, so the hook never waits on the app.
+    let placed = unsafe {
+        SetWindowPos(
+            window,
+            HWND::default(),
+            to.left,
+            to.top,
+            to.right - to.left,
+            to.bottom - to.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    }
+    .is_ok();
+    if placed {
+        let main = HWND(MAIN.load(Ordering::Relaxed) as *mut _);
+        // A 64-bit lParam (x64 only) holds the frame; the main thread forgets the Fill.
+        let frame = LPARAM(pack_frame(frame) as isize);
+        // SAFETY: posting to wingspan's window; a failure leaves the Fill to the flag's rules.
+        let _ = unsafe { PostMessageW(main, WM_FILL_DRAG, WPARAM(window.0 as usize), frame) };
     }
 }
 
