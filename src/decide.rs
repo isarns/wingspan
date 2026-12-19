@@ -428,6 +428,13 @@ pub fn hook_lost(armed: &mut bool, moved: bool, saw: bool) -> bool {
     lost
 }
 
+/// After a loss: a failed re-set leaves it armed, so the next check tries again.
+pub fn rearm(armed: &mut bool, lost: bool, reset_ok: bool) {
+    if lost && !reset_ok {
+        *armed = true;
+    }
+}
+
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
 pub fn ticks_ago(now: u32, then: u32) -> Duration {
     Duration::from_millis(u64::from(now.wrapping_sub(then)))
@@ -1009,6 +1016,25 @@ mod tests {
         // An event seen arms it again.
         assert!(!hook_lost(&mut armed, false, true));
         assert!(hook_lost(&mut armed, true, false));
+    }
+
+    #[test]
+    fn a_failed_reset_is_tried_again_at_the_next_check() {
+        let mut armed = true;
+        assert!(hook_lost(&mut armed, true, false));
+        rearm(&mut armed, true, false);
+        assert!(hook_lost(&mut armed, true, false));
+        rearm(&mut armed, true, false);
+        assert!(hook_lost(&mut armed, true, false));
+        // It worked: disarmed till an event is seen.
+        rearm(&mut armed, true, true);
+        assert!(!hook_lost(&mut armed, true, false));
+        assert!(!hook_lost(&mut armed, false, true));
+        assert!(hook_lost(&mut armed, true, false));
+        // Not lost: nothing changes.
+        let mut idle = false;
+        rearm(&mut idle, false, false);
+        assert!(!idle);
     }
 
     #[test]

@@ -688,6 +688,51 @@ pub fn hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Two failed re-sets cost two more checks (3 s each) before the third works.
+const HOOK_RETRIES: Duration = Duration::from_secs(25);
+
+/// A re-set that fails is tried again at every check, with one `failed` line, until it works.
+pub fn hook_reset_is_retried(ctx: &Ctx) -> Result<(), String> {
+    set_fill_hook_lost(true);
+    set_fill_hook_fail_sets(2);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e hook retried");
+    let r = w.rect();
+    let spots = [
+        POINT {
+            x: (r.left + r.right) / 2 - 60,
+            y: (r.top + r.bottom) / 2,
+        },
+        POINT {
+            x: (r.left + r.right) / 2 + 60,
+            y: (r.top + r.bottom) / 2 + 30,
+        },
+    ];
+    let mut moves = 0usize;
+    ensure!(
+        wait_until(HOOK_RETRIES, || {
+            move_to(spots[moves % 2]);
+            moves += 1;
+            thread::sleep(Duration::from_millis(100));
+            !lines_starting("fill: hook set again after").is_empty()
+        }),
+        "no `fill: hook set again after N tries` line while the pointer moved: {:?}",
+        log_lines()
+    );
+    let failed: Vec<String> = log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("fill: hook ") && l.contains(": failed"))
+        .collect();
+    ensure!(
+        failed.len() == 1,
+        "want one `failed` line for the run of failures, found {failed:?}"
+    );
+    w.double_click_title();
+    filled(&s, &w, w.work_area()).map_err(|e| format!("after the hook was set again: {e}"))?;
+    finish(&s)
+}
+
 /// Over three of wingspan's checks: pointer moves its hook never sees.
 const UNSEEN_MOVES: Duration = Duration::from_secs(10);
 

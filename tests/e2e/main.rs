@@ -140,6 +140,7 @@ mod driver {
         ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),
+        ("hook_reset_is_retried", hook_reset_is_retried),
         (
             "unseen_moves_set_the_hook_again_once",
             unseen_moves_set_the_hook_again_once,
@@ -983,6 +984,7 @@ mod driver {
         set_update_url(None);
         set_no_fill_hook(false);
         set_fill_hook_lost(false);
+        set_fill_hook_fail_sets(0);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1344,6 +1346,14 @@ mod driver {
         FILL_HOOK_LOST.store(on, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_FILL_HOOK_FAIL_SETS=N` to the wingspans the scenario starts (0: none).
+    static FILL_HOOK_FAIL_SETS: AtomicU32 = AtomicU32::new(0);
+
+    /// Until the scenario ends: the first `n` re-sets of wingspan's mouse hook fail.
+    pub fn set_fill_hook_fail_sets(n: u32) {
+        FILL_HOOK_FAIL_SETS.store(n, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1383,6 +1393,10 @@ mod driver {
         } else {
             command.env_remove("WINGSPAN_TEST_FILL_HOOK_LOST");
         }
+        match FILL_HOOK_FAIL_SETS.load(Ordering::Relaxed) {
+            0 => command.env_remove("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS"),
+            n => command.env("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS", n.to_string()),
+        };
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

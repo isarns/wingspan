@@ -1,6 +1,7 @@
 //! Fill: which maximize a Fill gesture asked for (a mouse hook), and filling a maximized window.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -37,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::decide::{
     Back, Bounds, Click, Gesture, Plan, back_to, fill_plan, frame_to_window, gesture_on, hook_lost,
-    is_double_click, note_gesture, standard_frame, window_for, within_a_pixel,
+    is_double_click, note_gesture, rearm, standard_frame, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -155,6 +156,7 @@ fn run(sent: Sender<Result<u32, String>>) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
     }
+    let mut tries = 0u32;
     let mut hook = match set_hook() {
         Ok(hook) => hook,
         Err(e) => {
@@ -187,11 +189,17 @@ fn run(sent: Sender<Result<u32, String>>) {
                 let now = cursor_at();
                 let moved = now.is_some() && was.is_some() && now != was;
                 was = now;
-                if hook_lost(&mut armed, moved, saw) {
-                    hook = set_again(hook, AGAIN[0]);
+                let lost = hook_lost(&mut armed, moved, saw);
+                if lost {
+                    let (new, ok) = set_again(hook, AGAIN[0], &mut tries);
+                    hook = new;
+                    rearm(&mut armed, lost, ok);
                 }
             }
-            WM_SET_AGAIN => hook = set_again(hook, AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0])),
+            WM_SET_AGAIN => {
+                let why = AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0]);
+                hook = set_again(hook, why, &mut tries).0;
+            }
             _ => {}
         }
     };
@@ -203,6 +211,9 @@ fn run(sent: Sender<Result<u32, String>>) {
 }
 
 fn set_hook() -> Result<HHOOK, String> {
+    if let Some(e) = test_failure() {
+        return Err(e);
+    }
     // SAFETY: plain calls; `on_mouse` matches HOOKPROC and lives as long as the exe.
     unsafe {
         GetModuleHandleW(None).and_then(|module| {
@@ -212,20 +223,42 @@ fn set_hook() -> Result<HHOOK, String> {
     .map_err(|e| format!("SetWindowsHookExW: {e}"))
 }
 
+/// Test only: with `WINGSPAN_TEST_FILL_HOOK_FAIL_SETS=N`, the N calls after the first fail.
+fn test_failure() -> Option<String> {
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let fails: u32 = std::env::var("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS")
+        .ok()?
+        .parse()
+        .ok()?;
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    (1..=fails)
+        .contains(&call)
+        .then(|| "SetWindowsHookExW: test failure".to_string())
+}
+
 /// A new hook first, so none is missing meanwhile; then the old one goes, if Windows left it.
-fn set_again(old: HHOOK, why: &str) -> HHOOK {
+fn set_again(old: HHOOK, why: &str, tries: &mut u32) -> (HHOOK, bool) {
     match set_hook() {
         Ok(new) => {
             if new != old {
                 // SAFETY: the hook this thread set; removed by Windows already, this fails.
                 let _ = unsafe { UnhookWindowsHookEx(old) };
             }
-            log!("fill: hook {why}");
-            new
+            if *tries == 0 {
+                log!("fill: hook {why}");
+            } else {
+                log!("fill: hook set again after {} tries", *tries + 1);
+            }
+            *tries = 0;
+            (new, true)
         }
         Err(e) => {
-            log!("fill: hook {why}: failed: {e}");
-            old
+            // Said once per run of failures.
+            if *tries == 0 {
+                log!("fill: hook {why}: failed: {e}");
+            }
+            *tries += 1;
+            (old, false)
         }
     }
 }
