@@ -5,6 +5,8 @@ pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
 #[cfg(windows)]
+pub mod fill;
+#[cfg(windows)]
 pub mod flyout;
 #[cfg(windows)]
 pub mod http;

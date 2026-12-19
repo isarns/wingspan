@@ -17,7 +17,7 @@ fn run() -> u32 {
         GetThreadDpiAwarenessContext,
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
-    use wingspan::{log, tray, update, watch};
+    use wingspan::{fill, log, tray, update, watch};
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
@@ -91,6 +91,7 @@ fn run() -> u32 {
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
         autostart::set_window(window);
+        fill::start(window);
         watch::start(window, login);
         tray::install(window);
         update::start(window);
@@ -106,6 +107,7 @@ fn run() -> u32 {
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
     watch::stop();
+    fill::stop();
     // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
         if let Some(busy) = update::holds_start_at_login() {
@@ -232,8 +234,8 @@ mod window {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
-        WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST,
+        WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
 
@@ -333,6 +335,7 @@ mod window {
             }
             WM_DESTROY => {
                 wingspan::tray::remove();
+                wingspan::fill::closing(hwnd);
                 // SAFETY: plain call on the window's thread.
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
@@ -360,6 +363,12 @@ mod window {
             wingspan::anim::WM_ANIM => {
                 wingspan::watch::on_anim(wparam.0, lparam.0);
                 LRESULT(0)
+            }
+            // Unlock and resume: the mouse hook is set again; then the default handling.
+            WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
+                wingspan::fill::on_session(msg, wparam.0);
+                // SAFETY: default handling, as for every other message.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             // SAFETY: default handling for every other message.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

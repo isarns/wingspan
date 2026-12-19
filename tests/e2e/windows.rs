@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, ClientToScreen, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow,
@@ -24,18 +26,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_F11, VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
-    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
-    GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_TOP,
-    IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos,
-    SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
-    WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_PARENT,
+    GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
+    HWND_BOTTOM, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -56,6 +59,68 @@ fn class_name(hwnd: HWND) -> String {
     // SAFETY: the buffer's length is passed along with it.
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
     String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
+}
+
+/// One window under a point: its class and its `WM_NCHITTEST` answer (`None`: no answer).
+pub struct Hit {
+    pub window: HWND,
+    pub class: String,
+    pub hit: Option<isize>,
+}
+
+/// From the window under `point` up to its root, each asked as wingspan asks, `wait_ms` at most.
+pub fn hit_chain(point: POINT, wait_ms: u32) -> Vec<Hit> {
+    // MAKELPARAM(x, y), as wingspan sends it.
+    let lparam = ((u32::from(point.y as u16) << 16) | u32::from(point.x as u16)) as isize;
+    // SAFETY: plain queries.
+    let (mut window, root) = unsafe {
+        let under = WindowFromPoint(point);
+        (under, GetAncestor(under, GA_ROOT))
+    };
+    let mut chain = Vec::new();
+    while !window.is_invalid() && chain.len() < 8 {
+        let mut hit = 0usize;
+        // SAFETY: plain call; `hit` outlives it.
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_NCHITTEST,
+                WPARAM(0),
+                LPARAM(lparam),
+                SMTO_ABORTIFHUNG,
+                wait_ms,
+                Some(&mut hit),
+            )
+        };
+        chain.push(Hit {
+            window,
+            class: class_name(window),
+            hit: (answered.0 != 0).then_some(hit as isize),
+        });
+        if window == root {
+            break;
+        }
+        // SAFETY: plain query.
+        window = unsafe { GetAncestor(window, GA_PARENT) };
+    }
+    chain
+}
+
+/// A [`hit_chain`] for a note, the window under the point first.
+pub fn chain_text(chain: &[Hit]) -> String {
+    let named = |hit: Option<isize>| match hit {
+        None => "no answer".to_owned(),
+        Some(-1) => "HTTRANSPARENT".to_owned(),
+        Some(1) => "HTCLIENT".to_owned(),
+        Some(2) => "HTCAPTION".to_owned(),
+        Some(9) => "HTMAXBUTTON".to_owned(),
+        Some(n) => n.to_string(),
+    };
+    chain
+        .iter()
+        .map(|h| format!("{:#x} {:?} {}", h.window.0 as usize, h.class, named(h.hit)))
+        .collect::<Vec<_>>()
+        .join(" < ")
 }
 
 pub fn foreground() -> HWND {
@@ -305,6 +370,54 @@ impl TestWindow {
                     }
                 }
             }
+            pump_messages();
+        });
+        let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
+            Ok(Ok(raw)) => HWND(raw as *mut _),
+            Ok(Err(e)) => panic!("open {title:?}: {e}"),
+            Err(e) => panic!("open {title:?}: {e}"),
+        };
+        TestWindow {
+            hwnd,
+            title: title.to_owned(),
+            app: test_app_name(),
+            appeared: Instant::now(),
+            owner: Some(Owner::Thread(pump)),
+        }
+    }
+
+    /// Shown unactivated, maximized `after` later (spun), then sunk and its thread busy for `busy`.
+    pub fn open_busy_after_maximize(title: &str, after: Duration, busy: Duration) -> TestWindow {
+        let (sent, received) = mpsc::channel();
+        let owned = title.to_owned();
+        let pump = thread::spawn(move || {
+            let created = create_window(&owned, SW_HIDE);
+            let hwnd = created.as_ref().ok().copied();
+            let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
+            let Some(hwnd) = hwnd else {
+                return;
+            };
+            // Created hidden, so wingspan's first sight is the show, not the slower creation.
+            thread::sleep(HIDDEN_FOR);
+            // SAFETY: calls on this thread's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                spin_for(after);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            // Messages sent to it now wait.
+            thread::sleep(busy);
+            // SAFETY: a property of this thread's own window; a flag (non-null), no handle.
+            let _ = unsafe { SetPropW(hwnd, AWAKE_PROP, HANDLE(std::ptr::dangling_mut())) };
             pump_messages();
         });
         let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
@@ -619,6 +732,15 @@ impl TestWindow {
 
     /// The edge of the window's monitor.
     pub fn monitor(&self) -> RECT {
+        self.monitor_info().rcMonitor
+    }
+
+    /// Its monitor less the taskbar: where a filled window's frame goes.
+    pub fn work_area(&self) -> RECT {
+        self.monitor_info().rcWork
+    }
+
+    fn monitor_info(&self) -> MONITORINFO {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -633,7 +755,35 @@ impl TestWindow {
         if !found.as_bool() {
             panic!("monitor of {:?}: not found", self.title);
         }
-        info.rcMonitor
+        info
+    }
+
+    /// Its visible frame as DWM draws it, without the invisible resize borders.
+    pub fn frame(&self) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: plain query into a RECT that outlives it.
+        unsafe {
+            DwmGetWindowAttribute(
+                self.hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+        }
+        .unwrap_or_else(|e| panic!("frame of {:?}: {e}", self.title));
+        rect
+    }
+
+    /// A window of [`TestWindow::open_busy_after_maximize`] is busy no longer.
+    pub fn awake(&self) -> bool {
+        // SAFETY: plain query.
+        !unsafe { GetPropW(self.hwnd, AWAKE_PROP) }.0.is_null()
+    }
+
+    /// A `--remaximize-ms` helper says it maximized its window again.
+    pub fn remaximized(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, REMAXIMIZED_PROP) }.0.is_null()
     }
 
     /// Panics unless this window has the keyboard focus, so keys sent next reach it.
@@ -808,7 +958,25 @@ pub struct HelperFlags {
     pub fullscreen_toggle: bool,
     /// `--self-activate`: an elevated helper the driver cannot send input to; self-focus, close.
     pub self_activate: bool,
+    /// `--remaximize-ms <n>`: maximizes again, once, if restored within `n` ms of a maximize.
+    pub remaximize: Option<Duration>,
+    /// `--slow-double-click-ms <n>`: busy for `n` ms before a title-bar double-click maximizes it.
+    pub slow_double_click: Option<Duration>,
 }
+
+/// `--slow-double-click-ms`, in this helper process (0: not given).
+static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `--remaximize-ms`, in this helper process (0: not given).
+static REMAXIMIZE_MS: AtomicU64 = AtomicU64::new(0);
+/// The helper fought a restore already (it does so once).
+static REMAXIMIZED: AtomicBool = AtomicBool::new(false);
+/// Where a `--remaximize-ms` helper says it maximized again (non-zero: it did).
+const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
+/// Where a window of [`TestWindow::open_busy_after_maximize`] says it is busy no longer.
+const AWAKE_PROP: PCWSTR = w!("e2e-awake");
+/// Long enough for wingspan to pass over a hidden window's creation.
+const HIDDEN_FOR: Duration = Duration::from_millis(300);
 
 /// `--maximize-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
@@ -831,6 +999,8 @@ const SELF_ACTIVATE_EVERY: Duration = Duration::from_millis(50);
 const RESTORE_AND_MAXIMIZE: u32 = WM_APP + 1;
 /// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
 const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
+/// Posted by a `--remaximize-ms` helper to itself: maximize again.
+const REMAXIMIZE: u32 = WM_APP + 3;
 
 /// What [`TestWindow::restore_and_maximize`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]
@@ -886,6 +1056,12 @@ fn say_maximized(hwnd: HWND) {
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
+    if let Some(within) = flags.remaximize {
+        REMAXIMIZE_MS.store(within.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+    if let Some(busy) = flags.slow_double_click {
+        SLOW_DOUBLE_CLICK_MS.store(busy.as_millis() as u64, Ordering::Relaxed);
+    }
     let show = if flags.show_maximized {
         SW_SHOWMAXIMIZED
     } else {
@@ -1046,6 +1222,14 @@ fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     create_window_of(TEST_CLASS, title, show)
 }
 
+/// A process's first test window's normal rect; each next one steps right and down.
+pub const FIRST_PLACE: RECT = RECT {
+    left: 160,
+    top: 120,
+    right: 800,
+    bottom: 540,
+};
+
 /// [`create_window`] with the static window class `class`, registered on first use.
 fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
     static OFFSET: AtomicI32 = AtomicI32::new(0);
@@ -1068,10 +1252,10 @@ fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result
             class,
             &HSTRING::from(title),
             WS_OVERLAPPEDWINDOW,
-            160 + 40 * step,
-            120 + 30 * step,
-            640,
-            420,
+            FIRST_PLACE.left + 40 * step,
+            FIRST_PLACE.top + 30 * step,
+            FIRST_PLACE.right - FIRST_PLACE.left,
+            FIRST_PLACE.bottom - FIRST_PLACE.top,
             HWND::default(),
             None,
             instance,
@@ -1081,6 +1265,16 @@ fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result
         SHOWING.set(Some(Instant::now()));
         let _ = ShowWindow(hwnd, show);
         Ok(hwnd)
+    }
+}
+
+/// `--remaximize-ms`: posted, so the maximize comes once the restore is over, as an app's would.
+fn fight_restore(hwnd: HWND, maximized: Option<Instant>, restored: Instant) {
+    let within = Duration::from_millis(REMAXIMIZE_MS.load(Ordering::Relaxed));
+    let soon = maximized.is_some_and(|at| restored.duration_since(at) <= within);
+    if !within.is_zero() && soon && !REMAXIMIZED.swap(true, Ordering::Relaxed) {
+        // SAFETY: posting to this thread's own window.
+        let _ = unsafe { PostMessageW(hwnd, REMAXIMIZE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -1105,6 +1299,8 @@ extern "system" fn test_window_proc(
         // SAFETY: plain calls on the window's own thread; removing a missing property does nothing.
         unsafe {
             let _ = RemovePropW(hwnd, MAXIMIZED_AFTER_PROP);
+            let _ = RemovePropW(hwnd, REMAXIMIZED_PROP);
+            let _ = RemovePropW(hwnd, AWAKE_PROP);
             PostQuitMessage(0);
         }
         return LRESULT(0);
@@ -1121,11 +1317,27 @@ extern "system" fn test_window_proc(
         SIZED.with(|sized| {
             let (restored, maximized) = sized.get();
             match wparam.0 as u32 {
-                SIZE_RESTORED => sized.set((Some(now), maximized)),
+                SIZE_RESTORED => {
+                    sized.set((Some(now), maximized));
+                    fight_restore(hwnd, maximized, now);
+                }
                 SIZE_MAXIMIZED => sized.set((restored, Some(now))),
                 _ => {}
             }
         });
+    }
+    if msg == WM_NCLBUTTONDBLCLK && wparam.0 == HTCAPTION as usize {
+        // A busy app: the maximize comes this long after the double-click.
+        let busy = SLOW_DOUBLE_CLICK_MS.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(busy));
+    }
+    if msg == REMAXIMIZE {
+        // SAFETY: calls on this thread's own window; the property is a flag (non-null), no handle.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            let _ = SetPropW(hwnd, REMAXIMIZED_PROP, HANDLE(std::ptr::dangling_mut()));
+        }
+        return LRESULT(0);
     }
     if msg == RESTORE_AND_MAXIMIZE {
         SIZED.set((None, None));

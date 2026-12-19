@@ -440,7 +440,7 @@ pub fn first_run_yes_enables(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// wingspan quits first (rule 8), then starts the installed copy, which leaves the window alone.
+/// wingspan quits first (rule 8), then starts the installed copy, which fills the window.
 pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
     let s = Start::now();
@@ -470,7 +470,7 @@ pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
         left.is_some() && started > left,
         "want the window sent home (rule 8), then the installed copy started: {lines:?}"
     );
-    settles(|| all_home_maximized(&s, &[("the window", &w)]))
+    settles(|| all_home_filled(&s, &[("the window", &w)]))
         .map_err(|e| format!("after the hand-over: {e}"))?;
     note(handed.join("; "));
     app.quit();

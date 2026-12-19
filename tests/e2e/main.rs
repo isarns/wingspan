@@ -36,6 +36,8 @@ mod input;
 #[cfg(windows)]
 mod scenarios_anim;
 #[cfg(windows)]
+mod scenarios_apps;
+#[cfg(windows)]
 mod scenarios_autostart;
 #[cfg(windows)]
 mod scenarios_core;
@@ -77,6 +79,7 @@ mod driver {
     use crate::checks::*;
     use crate::input::*;
     use crate::scenarios_anim::*;
+    use crate::scenarios_apps::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_life::*;
@@ -106,12 +109,41 @@ mod driver {
         ("driver_controls_windows", driver_controls_windows),
         ("maximize_by_api_enters", maximize_by_api_enters),
         ("maximize_by_win_up", maximize_by_win_up),
-        (
-            "maximize_by_title_double_click",
-            maximize_by_title_double_click,
-        ),
+        ("fill_by_title_double_click", fill_by_title_double_click),
         ("maximize_by_button_click", maximize_by_button_click),
-        ("maximize_by_drag_to_top", maximize_by_drag_to_top),
+        ("fill_by_drag_to_top", fill_by_drag_to_top),
+        ("fill_toggles_back", fill_toggles_back),
+        ("fill_by_drag_toggles_back", fill_by_drag_toggles_back),
+        ("fill_slow_app", fill_slow_app),
+        ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
+        ("fill_on_left_screen", fill_on_left_screen),
+        (
+            "fill_by_drag_to_top_on_left_screen",
+            fill_by_drag_to_top_on_left_screen,
+        ),
+        ("filled_then_button_enters", filled_then_button_enters),
+        (
+            "filled_then_quick_button_enters",
+            filled_then_quick_button_enters,
+        ),
+        ("fill_fight_is_left_alone", fill_fight_is_left_alone),
+        ("fill_busy_app_does_not_block", fill_busy_app_does_not_block),
+        ("fill_paused_is_stock", fill_paused_is_stock),
+        (
+            "fill_explorer_by_title_double_click",
+            fill_explorer_by_title_double_click,
+        ),
+        ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
+        (
+            "fill_chrome_by_title_double_click",
+            fill_chrome_by_title_double_click,
+        ),
+        ("hook_failure_falls_back", hook_failure_falls_back),
+        ("hook_lost_is_set_again", hook_lost_is_set_again),
+        (
+            "unseen_moves_set_the_hook_again_once",
+            unseen_moves_set_the_hook_again_once,
+        ),
         ("restore_returns_home", restore_returns_home),
         ("restore_by_win_down", restore_by_win_down),
         (
@@ -212,13 +244,15 @@ mod driver {
         ("own_deleted_forgets", own_deleted_forgets),
         ("moved_off_own_forgets", moved_off_own_forgets),
         ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
+        ("opens_maximized_fills", opens_maximized_fills),
+        ("maximized_at_start_is_filled", maximized_at_start_is_filled),
         (
-            "opens_maximized_is_left_alone",
-            opens_maximized_is_left_alone,
+            "opens_maximized_excluded_stays",
+            opens_maximized_excluded_stays,
         ),
         (
-            "maximize_right_after_open_is_left_alone",
-            maximize_right_after_open_is_left_alone,
+            "maximize_right_after_open_fills",
+            maximize_right_after_open_fills,
         ),
         ("maximize_later_enters", maximize_later_enters),
         (
@@ -229,6 +263,10 @@ mod driver {
         ("paused_still_leaves", paused_still_leaves),
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
         ("store_app_is_itself", store_app_is_itself),
+        (
+            "store_app_opens_maximized_excluded_stays",
+            store_app_opens_maximized_excluded_stays,
+        ),
         (
             "exclusion_applies_without_restart",
             exclusion_applies_without_restart,
@@ -387,8 +425,8 @@ mod driver {
         ),
         ("quit_during_animation", quit_during_animation),
         (
-            "open_maximized_during_animation_is_left_alone",
-            open_maximized_during_animation_is_left_alone,
+            "open_maximized_during_animation_fills",
+            open_maximized_during_animation_fills,
         ),
         ("check_finds_newer", check_finds_newer),
         ("check_up_to_date", check_up_to_date),
@@ -537,6 +575,28 @@ mod driver {
                         Err(_) => {
                             return Err(format!(
                                 "--maximize-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
+                "--remaximize-ms" => {
+                    let ms = value(&mut args, "--remaximize-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => options.helper.remaximize = Some(Duration::from_millis(ms)),
+                        Err(_) => {
+                            return Err(format!("--remaximize-ms needs milliseconds, not {ms:?}"));
+                        }
+                    }
+                }
+                "--slow-double-click-ms" => {
+                    let ms = value(&mut args, "--slow-double-click-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => {
+                            options.helper.slow_double_click = Some(Duration::from_millis(ms));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "--slow-double-click-ms needs milliseconds, not {ms:?}"
                             ));
                         }
                     }
@@ -917,6 +977,8 @@ mod driver {
         // From here on the log is that of the wingspan this scenario starts.
         *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
         set_update_url(None);
+        set_no_fill_hook(false);
+        set_fill_hook_lost(false);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1262,6 +1324,22 @@ mod driver {
         *UPDATE_URL.lock().unwrap_or_else(PoisonError::into_inner) = url;
     }
 
+    /// Gives `WINGSPAN_TEST_NO_FILL_HOOK=1` to the wingspans the scenario starts ([`set_no_fill_hook`]).
+    static NO_FILL_HOOK: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan starts as if its mouse hook could not be set.
+    pub fn set_no_fill_hook(on: bool) {
+        NO_FILL_HOOK.store(on, Ordering::Relaxed);
+    }
+
+    /// Gives `WINGSPAN_TEST_FILL_HOOK_LOST=1` to the wingspans the scenario starts.
+    static FILL_HOOK_LOST: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: Windows removes wingspan's mouse hook right after it is set.
+    pub fn set_fill_hook_lost(on: bool) {
+        FILL_HOOK_LOST.store(on, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1291,6 +1369,16 @@ mod driver {
             Some(url) => command.env("WINGSPAN_UPDATE_URL", url),
             None => command.env_remove("WINGSPAN_UPDATE_URL"),
         };
+        if NO_FILL_HOOK.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_FILL_HOOK", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_FILL_HOOK");
+        }
+        if FILL_HOOK_LOST.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_FILL_HOOK_LOST", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_FILL_HOOK_LOST");
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
