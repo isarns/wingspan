@@ -9,6 +9,9 @@ pub const MARGIN_DIP: i32 = 48;
 pub const STRIP_DIP: i32 = 32;
 pub const LABEL_DIP: i32 = 22;
 pub const PLUS_DIP: i32 = 40;
+/// A minimized window's tile in App windows.
+pub const TILE_W_DIP: i32 = 160;
+pub const TILE_H_DIP: i32 = 40;
 /// A preview's height as a share of the work area's height.
 pub const PREVIEW_SHARE: f32 = 0.12;
 /// A collapsed label's width (a click target).
@@ -291,6 +294,60 @@ pub fn windows_area(work: Rect, bar_bottom: i32, scale: f32) -> Rect {
         right: work.right - margin,
         bottom: work.bottom - margin,
     }
+}
+
+/// The area left above, and a bottom row of `count` tiles, centred, `GAP_DIP` apart, each `TILE_W_DIP` by `TILE_H_DIP`; a row too wide narrows its tiles and gaps alike.
+pub fn tiles(area: Rect, count: usize, scale: f32) -> (Rect, Vec<Rect>) {
+    if count == 0 {
+        return (area, Vec::new());
+    }
+    let dip = |v: i32| (v as f32 * scale).round() as i32;
+    let (mut gap, mut w, h) = (dip(GAP_DIP), dip(TILE_W_DIP), dip(TILE_H_DIP));
+    let n = i32::try_from(count).unwrap_or(i32::MAX);
+    let room = width(area).max(0);
+    let line = |w: i32, gap: i32| i64::from(n) * i64::from(w) + i64::from(n - 1) * i64::from(gap);
+    if line(w, gap) > i64::from(room) {
+        // The gaps shrink by the row's share; the tiles take what is left, rounded down.
+        gap = (i64::from(gap) * i64::from(room) / line(w, gap)) as i32;
+        w = ((i64::from(room) - i64::from(n - 1) * i64::from(gap)) / i64::from(n)) as i32;
+    }
+    let mut left = area.left + (room - line(w, gap) as i32) / 2;
+    let top = area.bottom - h;
+    let row = (0..count).map(|_| {
+        let tile = Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: area.bottom,
+        };
+        left += w + gap;
+        tile
+    });
+    let row: Vec<Rect> = row.collect();
+    let above = Rect {
+        bottom: (top - dip(GAP_DIP)).max(area.top),
+        ..area
+    };
+    (above, row)
+}
+
+/// The app after `current` (before it if `back`), wrapping, among the apps in the order of their frontmost window; `windows` are `(exe, in a full-screen space)` front to back, and an app with only full-screen windows is skipped.
+pub fn app_after(windows: &[(String, bool)], current: &str, back: bool) -> Option<String> {
+    let mut apps: Vec<&str> = Vec::new();
+    for (exe, _) in windows {
+        let shown = windows.iter().any(|(e, full)| e == exe && !full);
+        if !exe.is_empty() && shown && !apps.contains(&exe.as_str()) {
+            apps.push(exe);
+        }
+    }
+    let n = apps.len();
+    let next = match apps.iter().position(|a| *a == current) {
+        Some(i) if back => apps.get((i + n - 1) % n),
+        Some(i) => apps.get((i + 1) % n),
+        None if back => apps.last(),
+        None => apps.first(),
+    };
+    next.filter(|a| **a != current).map(|a| (*a).to_owned())
 }
 
 /// A window's place inside a space preview.
@@ -583,6 +640,69 @@ pub(crate) mod tests {
             land_on(r(0, 0, 2000, 900), r(0, 0, 2560, 1400), r(-1024, 0, 0, 720)),
             r(-1024, 0, 0, 720)
         );
+    }
+
+    #[test]
+    fn tiles_sit_in_a_bottom_row_and_fit() {
+        let area = r(0, 100, 1024, 700);
+        let (above, three) = tiles(area, 3, 1.0);
+        assert_eq!(three.len(), 3);
+        for (i, t) in three.iter().enumerate() {
+            assert_eq!((width(*t), height(*t)), (TILE_W_DIP, TILE_H_DIP));
+            assert_eq!(t.top, three[0].top);
+            assert_eq!(t.bottom, area.bottom);
+            assert!(inside(*t, area), "{t:?}");
+            if let Some(next) = three.get(i + 1) {
+                assert_eq!(next.left - t.right, GAP_DIP);
+            }
+        }
+        // Centred.
+        assert_eq!(three[0].left - area.left, area.right - three[2].right);
+        assert!(above.bottom <= three[0].top - GAP_DIP);
+        assert_eq!((above.left, above.top, above.right), (0, 100, 1024));
+        let (above, many) = tiles(area, 40, 1.0);
+        assert_eq!(many.len(), 40);
+        for (i, t) in many.iter().enumerate() {
+            assert!(inside(*t, area), "{t:?}");
+            assert!(width(*t) > 0 && width(*t) < TILE_W_DIP);
+            assert_eq!(t.top, many[0].top);
+            for u in &many[i + 1..] {
+                assert!(apart(*t, *u, 1), "{t:?} {u:?}");
+            }
+        }
+        assert!(above.bottom < many[0].top);
+        // At 1.5 they are half as big again.
+        let (_, big) = tiles(area, 1, 1.5);
+        assert_eq!((width(big[0]), height(big[0])), (240, 60));
+        assert_eq!(tiles(area, 0, 1.0), (area, Vec::new()));
+    }
+
+    #[test]
+    fn app_after_follows_the_front_windows_and_skips_full_screen() {
+        let w = |exe: &str, full: bool| (exe.to_owned(), full);
+        let windows = [
+            w("a.exe", false),
+            w("b.exe", false),
+            w("a.exe", false),
+            w("f.exe", true),
+            w("c.exe", false),
+            w("", false),
+        ];
+        let after = |current: &str, back: bool| app_after(&windows, current, back);
+        assert_eq!(after("a.exe", false).as_deref(), Some("b.exe"));
+        assert_eq!(after("b.exe", false).as_deref(), Some("c.exe"));
+        // It wraps, and Shift+Tab goes back.
+        assert_eq!(after("c.exe", false).as_deref(), Some("a.exe"));
+        assert_eq!(after("a.exe", true).as_deref(), Some("c.exe"));
+        // An app gone from the list starts again from the front (or the back).
+        assert_eq!(after("gone.exe", false).as_deref(), Some("a.exe"));
+        assert_eq!(after("gone.exe", true).as_deref(), Some("c.exe"));
+        // A full-screen window does not hide an app that has others.
+        let mixed = [w("a.exe", false), w("f.exe", true), w("f.exe", false)];
+        assert_eq!(app_after(&mixed, "a.exe", false).as_deref(), Some("f.exe"));
+        // Alone, there is no other app.
+        assert_eq!(app_after(&[w("a.exe", false)], "a.exe", false), None);
+        assert_eq!(app_after(&[], "a.exe", false), None);
     }
 
     #[test]

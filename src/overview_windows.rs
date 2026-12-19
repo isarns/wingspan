@@ -293,6 +293,12 @@ impl ScreenWindows {
         faded || dropped
     }
 
+    /// Switched to Mission Control: the bar, `bar` high, drops in from above its place.
+    pub fn drop_bar(&mut self, bar: i32, now: u32) {
+        self.motion.snap(Part::Bar, level(-bar), now);
+        self.motion.aim(Part::Bar, level(0), level(-bar), now);
+    }
+
     /// Closing: every card shown here flies to its window's `frame`, the backdrop fades out and the bar rises `bar`; `raise`'s card draws on top.
     pub fn leave(
         &mut self,

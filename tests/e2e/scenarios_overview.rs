@@ -12,7 +12,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LWIN, VK_MENU, VK_SPACE, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
@@ -145,6 +146,8 @@ pub fn win_ctrl_up_down_are_taken(ctx: &Ctx) -> Result<(), String> {
         !w.is_maximized() && !w.is_minimized(),
         "the keys reached the window"
     );
+    // Win+Ctrl+Down switched the open overview to App windows: Esc closes it.
+    close_with_esc()?;
     finish(&s)
 }
 
@@ -1485,16 +1488,21 @@ fn darkened(rgb: u32, alpha: f32) -> u32 {
     })
 }
 
-/// `Space` for the overview, sent only while a cards window has the keyboard: never typed into another app.
+/// `Space` for the overview (see [`press_for_overview`]).
 fn press_space() -> Result<(), String> {
+    press_for_overview(VK_SPACE, "Space")
+}
+
+/// `vk` for the overview, sent only while a cards window has the keyboard: never typed into another app.
+fn press_for_overview(vk: VIRTUAL_KEY, name: &str) -> Result<(), String> {
     let cards = overview_windows(CARDS_CLASS);
     let front = foreground();
     ensure!(
         cards.iter().any(|c| c.0 == front),
-        "no cards window has the keyboard ({} has it), so Space was not sent",
+        "no cards window has the keyboard ({} has it), so {name} was not sent",
         foreground_text()
     );
-    chord(&[VK_SPACE]);
+    chord(&[vk]);
     Ok(())
 }
 
@@ -2241,6 +2249,360 @@ pub fn overview_follows_a_new_window(ctx: &Ctx) -> Result<(), String> {
     let lines = close_lines();
     ensure!(lines.len() == closes, "the overview closed: {lines:?}");
     close_with_esc()?;
+    finish(&s)
+}
+
+/// App B of the App windows scenarios: a renamed copy of the driver, which is app A.
+const OTHER_APP: &str = "e2e-other.exe";
+
+fn open_other(title: &str) -> TestWindow {
+    let exe = renamed_driver(OTHER_APP);
+    TestWindow::open_helper(
+        title,
+        &Helper {
+            exe: Some(&exe),
+            ..Helper::default()
+        },
+    )
+}
+
+/// The driver's exe file name, lowercased, as wingspan names App windows' app.
+fn own_app() -> String {
+    let exe = std::env::current_exe().ok();
+    let name = exe.as_deref().and_then(|p| p.file_name());
+    name.map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| panic!("the driver's own exe name"))
+}
+
+/// What a switch, or an open, to App windows of `app` logs.
+fn app_windows_line(app: &str, by: &str) -> String {
+    let n = screens().len();
+    format!("overview: open mode=app-windows app={app} by={by} screens={n}")
+}
+
+fn mission_line(by: &str) -> String {
+    let n = screens().len();
+    format!("overview: open mode=mission by={by} screens={n}")
+}
+
+fn last_open_line() -> String {
+    let lines = log_lines();
+    let open = lines
+        .into_iter()
+        .rfind(|l| l.starts_with("overview: open "));
+    open.unwrap_or_default()
+}
+
+/// `w` has the foreground within `TIMEOUT`.
+fn in_front(w: &TestWindow) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(
+            foreground() == w.hwnd(),
+            "set-up: {} is not in front: {}",
+            hex(w.hwnd()),
+            foreground_text()
+        );
+        Ok(())
+    })
+}
+
+/// Every screen's latest cards are exactly `want`'s windows.
+fn only_cards(want: &[&TestWindow]) -> Result<Vec<(HWND, RECT)>, String> {
+    let mut cards = Vec::new();
+    for (device, _, _) in screens() {
+        cards.extend(overview_cards_now(&device)?);
+    }
+    let mut have: Vec<usize> = cards.iter().map(|c| c.0.0 as usize).collect();
+    let mut wanted: Vec<usize> = want.iter().map(|w| w.hwnd().0 as usize).collect();
+    have.sort_unstable();
+    wanted.sort_unstable();
+    let names: Vec<String> = want.iter().map(|w| hex(w.hwnd())).collect();
+    ensure!(
+        have == wanted,
+        "cards {cards:?}, want only {}",
+        names.join(" ")
+    );
+    Ok(cards)
+}
+
+/// Win+Ctrl+Down, settled as [`overview_opened`] has it: App windows of `app`.
+fn open_app_windows(app: &str) -> Result<bool, String> {
+    let ours = overview_opened(|| {
+        chord(&[VK_LWIN, VK_CONTROL, VK_DOWN]);
+        Ok(())
+    })?;
+    let (opened, want) = (last_open_line(), app_windows_line(app, "keys"));
+    ensure!(opened == want, "opened with `{opened}`, want `{want}`");
+    Ok(ours)
+}
+
+/// `press` switches the open overview: a new `open` line, `want`, in the same windows, its cards landed.
+fn switched(press: impl FnOnce() -> Result<(), String>, want: &str) -> Result<(), String> {
+    let cards_windows = || {
+        let mut all: Vec<usize> = overview_windows(CARDS_CLASS)
+            .iter()
+            .map(|w| w.0.0 as usize)
+            .collect();
+        all.sort_unstable();
+        all
+    };
+    let windows = cards_windows();
+    let (opens, closes) = (open_count(), close_lines().len());
+    press()?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            open_count() > opens,
+            "no new `overview: open` line; log tail: {:?}",
+            log_tail(8)
+        );
+        let opened = last_open_line();
+        ensure!(opened == want, "switched with `{opened}`, want `{want}`");
+        Ok(())
+    })?;
+    wait_for(TIMEOUT, open_landed)?;
+    let now = cards_windows();
+    ensure!(
+        now == windows,
+        "the cards windows {now:?} are not the ones before the switch {windows:?}"
+    );
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    Ok(())
+}
+
+/// A chord for [`switched`].
+fn keys(vks: &'static [VIRTUAL_KEY]) -> impl FnOnce() -> Result<(), String> {
+    move || {
+        chord(vks);
+        Ok(())
+    }
+}
+
+/// The last `select` line since the open names `w`, within `TIMEOUT`.
+fn selected_is(w: &TestWindow) -> Result<(), String> {
+    let want = format!("overview: select hwnd={}", hex(w.hwnd()));
+    wait_for(TIMEOUT, || {
+        let lines = since_open("overview: select ");
+        ensure!(
+            lines.last() == Some(&want),
+            "select lines {lines:?}, want the last to be `{want}`"
+        );
+        Ok(())
+    })
+}
+
+/// `overview: tile screen=<device> hwnd=<0x…> at=<rect>` lines since the last open.
+fn tiles_since_open() -> Vec<(String, HWND, RECT)> {
+    let tile = |line: &str| {
+        let rest = line.strip_prefix("overview: tile ")?;
+        let field = |name: &str| rest.split(' ').find_map(|w| w.strip_prefix(name));
+        let hwnd = field("hwnd=")?.strip_prefix("0x")?;
+        let hwnd = usize::from_str_radix(hwnd, 16).ok()?;
+        let screen = field("screen=")?.to_owned();
+        Some((screen, HWND(hwnd as *mut _), rect(field("at=")?)?))
+    };
+    let lines = since_open("overview: tile ");
+    lines.iter().filter_map(|l| tile(l)).collect()
+}
+
+/// Win+Ctrl+Down shows only the front app's windows, with no bar; pressed again, it closes.
+pub fn app_windows_shows_one_app(ctx: &Ctx) -> Result<(), String> {
+    let ((_, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let _b = open_other("e2e app windows b");
+    let a1 = TestWindow::open("e2e app windows a1");
+    let a2 = TestWindow::open("e2e app windows a2");
+    in_front(&a2)?;
+    park(work1);
+    open_app_windows(&own_app())?;
+    wait_for(TIMEOUT, || only_cards(&[&a1, &a2]))?;
+    holds(OBSERVE, || {
+        only_cards(&[&a1, &a2])?;
+        let bars = since_open("overview: bar ");
+        ensure!(bars.is_empty(), "App windows has a bar: {bars:?}");
+        Ok(())
+    })?;
+    shoot("app-windows");
+    let closes = close_lines().len();
+    chord(&[VK_LWIN, VK_CONTROL, VK_DOWN]);
+    closed("toggle", closes)?;
+    finish(&s)
+}
+
+/// The first arrow picks the front window and Left the one beside it, each logged; Return brings the pick to the front and closes.
+pub fn app_windows_keys(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let at = |quarters: i32| POINT {
+        x: work1.left + wide * quarters / 4,
+        y: work1.top + tall / 2,
+    };
+    let left = coloured("e2e app keys left", 0xFF00FF, at(1), (360, 260))?;
+    let right = coloured("e2e app keys right", 0x00C0C0, at(3), (360, 260))?;
+    in_front(&right)?;
+    park(work1);
+    let ours = open_app_windows(&own_app())?;
+    ensure!(
+        ours,
+        "no cards window took the foreground ({}), so the keys cannot reach the overview",
+        foreground_text()
+    );
+    let cards = wait_for(TIMEOUT, || only_cards(&[&left, &right]))?;
+    let (l, r) = (card_of(&cards, &left), card_of(&cards, &right));
+    let (l, r) = (l.unwrap_or_default(), r.unwrap_or_default());
+    ensure!(
+        l.right <= r.left,
+        "set-up: the left window's card {l:?} is not left of the right one's {r:?}"
+    );
+    press_for_overview(VK_RIGHT, "Right")?;
+    selected_is(&right)?;
+    press_for_overview(VK_LEFT, "Left")?;
+    selected_is(&left)?;
+    let closes = close_lines().len();
+    press_for_overview(VK_RETURN, "Return")?;
+    closed("card", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            foreground() == left.hwnd(),
+            "{} has the foreground, not the picked window {}",
+            foreground_text(),
+            hex(left.hwnd())
+        );
+        Ok(())
+    })?;
+    asked_ok(&format!(
+        "overview: ask activate hwnd={} screen={d1} space=0",
+        hex(left.hwnd())
+    ))?;
+    finish(&s)
+}
+
+/// Tab shows the next app's windows in a fresh layout, in the same overview windows.
+pub fn app_windows_tab_next_app(ctx: &Ctx) -> Result<(), String> {
+    let ((_, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = open_other("e2e app tab b");
+    let a = TestWindow::open("e2e app tab a");
+    in_front(&a)?;
+    park(work1);
+    let ours = open_app_windows(&own_app())?;
+    ensure!(
+        ours,
+        "no cards window took the foreground ({}), so Tab cannot reach the overview",
+        foreground_text()
+    );
+    wait_for(TIMEOUT, || only_cards(&[&a]))?;
+    let want = app_windows_line(OTHER_APP, "next-app");
+    switched(|| press_for_overview(VK_TAB, "Tab"), &want)?;
+    wait_for(TIMEOUT, || only_cards(&[&b]))?;
+    asked_ok("overview: ask next-app back=false")?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A minimized window gets a tile in the bottom row; a click on it restores the window and brings it to the front.
+pub fn app_windows_minimized_row(ctx: &Ctx) -> Result<(), String> {
+    let ((_, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let shown = TestWindow::open("e2e app row shown");
+    let gone = TestWindow::open("e2e app row minimized");
+    gone.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || gone.is_minimized()),
+        "set-up: the window did not minimize"
+    );
+    if foreground() != shown.hwnd() {
+        shown.activate();
+    }
+    in_front(&shown)?;
+    park(work1);
+    open_app_windows(&own_app())?;
+    let tile = wait_for(TIMEOUT, || {
+        let tiles = tiles_since_open();
+        let found = tiles.iter().find(|t| t.1 == gone.hwnd()).map(|t| t.2);
+        found.ok_or_else(|| {
+            format!(
+                "no tile line for the minimized window {}: {tiles:?}",
+                hex(gone.hwnd())
+            )
+        })
+    })?;
+    wait_for(TIMEOUT, || only_cards(&[&shown]))?;
+    shoot("app-windows-tiles");
+    let closes = close_lines().len();
+    click_at(centre(tile));
+    closed("tile", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(!gone.is_minimized(), "the tile's window is still minimized");
+        ensure!(
+            foreground() == gone.hwnd(),
+            "{} has the foreground, not the restored window {}",
+            foreground_text(),
+            hex(gone.hwnd())
+        );
+        Ok(())
+    })?;
+    asked_ok(&format!("overview: ask restore hwnd={}", hex(gone.hwnd())))?;
+    finish(&s)
+}
+
+/// In the same windows: Win+Ctrl+Down switches Mission Control to App windows (the front app's, or the hovered card's), Win+Tab and Win+Ctrl+Up back.
+pub fn app_windows_switch_with_mission(ctx: &Ctx) -> Result<(), String> {
+    let ((_, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = open_other("e2e app switch b");
+    let a = TestWindow::open("e2e app switch a");
+    in_front(&a)?;
+    park(work1);
+    open_overview()?;
+    // B's card, once Mission Control lays out both windows.
+    let both = || {
+        let devices = screens().into_iter().map(|s| s.0);
+        let cards: Vec<(HWND, RECT)> = devices.flat_map(|d| overview_cards(&d)).collect();
+        let (ca, cb) = (card_of(&cards, &a), card_of(&cards, &b));
+        ensure!(
+            ca.is_some() && cb.is_some(),
+            "Mission Control lacks A {} or B {}: {cards:?}",
+            hex(a.hwnd()),
+            hex(b.hwnd())
+        );
+        Ok(cb.unwrap_or_default())
+    };
+    wait_for(TIMEOUT, both)?;
+    let own = own_app();
+    let down: &'static [VIRTUAL_KEY] = &[VK_LWIN, VK_CONTROL, VK_DOWN];
+    switched(keys(down), &app_windows_line(&own, "keys"))?;
+    wait_for(TIMEOUT, || only_cards(&[&a]))?;
+    switched(keys(&[VK_LWIN, VK_TAB]), &mission_line("keys"))?;
+    wait_for(TIMEOUT, both)?;
+    wait_for(TIMEOUT, || {
+        let bars = since_open("overview: bar ");
+        ensure!(!bars.is_empty(), "Mission Control again, with no bar line");
+        Ok(())
+    })?;
+    switched(keys(down), &app_windows_line(&own, "keys"))?;
+    switched(keys(&[VK_LWIN, VK_CONTROL, VK_UP]), &mission_line("keys"))?;
+    // The pointer on B's card: App windows shows B's app.
+    let card = wait_for(TIMEOUT, both)?;
+    move_to(centre(card));
+    let hovered = hover_line(&b, "e2e app switch b");
+    wait_for(TIMEOUT, || {
+        let lines = since_open("overview: hover ");
+        ensure!(lines.contains(&hovered), "no `{hovered}` line: {lines:?}");
+        Ok(())
+    })?;
+    switched(keys(down), &app_windows_line(OTHER_APP, "keys"))?;
+    wait_for(TIMEOUT, || only_cards(&[&b]))?;
+    park(work1);
+    let closes = close_lines().len();
+    chord(down);
+    closed("toggle", closes)?;
     finish(&s)
 }
 

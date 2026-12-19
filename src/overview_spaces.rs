@@ -12,8 +12,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetShellWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic,
-    IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::anim;
@@ -24,6 +24,7 @@ use crate::expose::{self, Ask, Call};
 use crate::layout::{How, Hwnd, Kind, Screen, ScreenId, SpaceId, SpacesError};
 use crate::log;
 use crate::motion::Rect;
+use crate::overview;
 
 // Task 11 makes this `crate::spaces` and deletes `fake`.
 use fake as spaces;
@@ -75,9 +76,28 @@ pub fn snapshot(app: Option<&str>, generation: u64) -> Snapshot {
     }
 }
 
-/// Logs the ask, then makes its calls of `spaces` in order, stopping at the first refused; indices are `of`'s.
+/// The app after `current_exe` (before it if `back`) by the z-order of each app's frontmost listed window; one whose windows are all full-screen spaces is skipped.
+pub fn next_app(current_exe: &str, back: bool) -> Option<String> {
+    let mut known: Vec<(Hwnd, bool)> = Vec::new();
+    for screen in spaces::screens() {
+        for space in spaces::list(&screen.id) {
+            let full = space.kind != Kind::Normal;
+            known.extend(space.windows.iter().map(|&h| (h, full)));
+        }
+    }
+    let front_to_back = z_order().into_iter().filter_map(|h| {
+        let &(_, full) = known.iter().find(|k| k.0 == h)?;
+        Some((exe_of(h), full))
+    });
+    arrange::app_after(&front_to_back.collect::<Vec<_>>(), current_exe, back)
+}
+
+/// Logs the ask, then makes its calls of `spaces` in order, stopping at the first refused; indices are `of`'s. A restore is App windows' own.
 pub fn apply(ask: &Ask, of: &Snapshot) -> Result<(), String> {
     log!("overview: {}", expose::ask_text(ask, of));
+    if let Ask::Restore { hwnd } = *ask {
+        return restore(hwnd);
+    }
     for call in expose::calls(ask, of)? {
         run(call, of).map_err(|e| format!("{e:?}"))?;
     }
@@ -120,6 +140,22 @@ fn run(call: Call, of: &Snapshot) -> Result<(), SpacesError> {
     }
 }
 
+/// Un-minimized without waiting on its app, then given the foreground: the one change App windows makes itself.
+fn restore(hwnd: Hwnd) -> Result<(), String> {
+    let h = HWND(hwnd as *mut _);
+    // SAFETY: plain call; async, so a hung app cannot hold wingspan up.
+    if !unsafe { ShowWindowAsync(h, SW_RESTORE) }.as_bool() {
+        return Err(format!(
+            "ShowWindowAsync: {}",
+            windows::core::Error::from_win32()
+        ));
+    }
+    if !overview::focus(h) {
+        return Err("restored, but not given the foreground".to_owned());
+    }
+    Ok(())
+}
+
 /// Into that space; to another screen the window itself goes first, to the same place in that screen's work area.
 fn move_window(
     hwnd: Hwnd,
@@ -155,16 +191,27 @@ thread_local! {
     static APPS: RefCell<HashMap<Hwnd, (String, String)>> = RefCell::new(HashMap::new());
 }
 
-fn view(hwnd: Hwnd) -> WindowView {
-    let h = HWND(hwnd as *mut _);
-    let (app, exe) = APPS.with_borrow_mut(|apps| {
+/// The window's `(app, exe)`, read once.
+fn app_of(hwnd: Hwnd) -> (String, String) {
+    APPS.with_borrow_mut(|apps| {
         apps.entry(hwnd)
             .or_insert_with(|| {
+                let h = HWND(hwnd as *mut _);
                 let exe = desktops::exe_path(h).unwrap_or_default().to_lowercase();
                 (desktops::app_name(h), exe)
             })
             .clone()
-    });
+    })
+}
+
+/// The window's app process's full path, lowercased, as [`snapshot`] filters by; empty if unknown.
+pub fn exe_of(hwnd: Hwnd) -> String {
+    app_of(hwnd).1
+}
+
+fn view(hwnd: Hwnd) -> WindowView {
+    let h = HWND(hwnd as *mut _);
+    let (app, exe) = app_of(hwnd);
     WindowView {
         hwnd,
         frame: frame(h),

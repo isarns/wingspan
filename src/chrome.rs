@@ -1,4 +1,4 @@
-//! One screen's overview chrome: the bar's labels, its "+", the shown preview's border, the close buttons and the hovered card's ring and title, drawn with per-pixel alpha over the cards window; it takes no input.
+//! One screen's overview chrome: the bar's labels, its "+", the shown preview's border, the close buttons, the hovered card's ring and title, and App windows' tiles, drawn with per-pixel alpha over the cards window; it takes no input.
 
 use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM,
@@ -270,6 +270,28 @@ impl Chrome {
                     let (a, b) = (point(x - arm, y + arm), point(x + arm, y - arm));
                     rt.DrawLine(a, b, &brush, line, none);
                 }
+            }
+            for (at, title) in &scene.tiles {
+                // A minimized window's tile: the title pill's look, its title cut to fit.
+                let tile = self.local(*at, 0.0);
+                let round = D2D1_ROUNDED_RECT {
+                    rect: tile,
+                    radiusX: dip(PLUS_RADIUS_DIP),
+                    radiusY: dip(PLUS_RADIUS_DIP),
+                };
+                ink(0, PILL_ALPHA);
+                rt.FillRoundedRectangle(&round, &brush);
+                let left = tile.left + dip(PILL_PAD_DIP);
+                let right = (tile.right - dip(PILL_PAD_DIP)).max(left);
+                let text = D2D_RECT_F {
+                    left,
+                    right,
+                    ..tile
+                };
+                let wide: Vec<u16> = title.encode_utf16().collect();
+                let (clip, natural) = (D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                ink(WHITE, 1.0);
+                rt.DrawText(&wide, &self.regular, &text, &brush, clip, natural);
             }
             if let Some(card) = scene.ring {
                 let width = dip(RING_DIP);

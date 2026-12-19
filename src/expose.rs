@@ -164,6 +164,8 @@ pub struct Scene {
     pub ring: Option<Rect>,
     /// Its title, in a pill centred in this band under it ([`title_band`]).
     pub title: Option<(Rect, String)>,
+    /// App windows: each minimized window's tile and its title.
+    pub tiles: Vec<(Rect, String)>,
 }
 
 /// What a screen's cards window shows besides its resting cards, each list back to front.
@@ -343,6 +345,10 @@ impl Overview {
         &self.layouts
     }
 
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     pub fn hover(&self) -> Option<Target> {
         self.hover
     }
@@ -518,8 +524,12 @@ impl Overview {
             let buttons = self.buttons(screen);
             scene.close = buttons.iter().map(|b| (b.at, b.exit)).collect();
         }
-        let hovered = self.hovered_card().filter(|h| h.0 == screen);
-        let shown = hovered.and_then(|(_, hwnd)| match self.enlarged() {
+        // The hovered card, wherever it is; else the arrows' pick.
+        let ringed = match self.hovered_card() {
+            Some((s, hwnd)) => (s == screen).then_some(hwnd),
+            None => self.selected.filter(|_| !self.dragging()),
+        };
+        let shown = ringed.and_then(|hwnd| match self.enlarged() {
             Some((h, at)) if h == hwnd => Some((hwnd, at)),
             _ => Some((hwnd, self.card(screen, hwnd)?)),
         });
@@ -529,6 +539,16 @@ impl Overview {
             let title = title.filter(|t| !t.is_empty());
             scene.title = title.map(|t| (title_band(at, layout.work, layout.scale), t));
         }
+        scene.tiles = layout
+            .tiles
+            .iter()
+            .map(|&(hwnd, at)| {
+                let w = self.window(hwnd);
+                let title = w.map(|w| w.title.as_str()).filter(|t| !t.is_empty());
+                let name = title.or(w.map(|w| w.app.as_str())).unwrap_or_default();
+                (at, name.to_owned())
+            })
+            .collect();
         scene
     }
 
@@ -762,7 +782,8 @@ impl Overview {
                 plus.then_some(ask).into_iter().collect()
             }
             Target::Wallpaper { .. } => vec![Ask::Close],
-            _ => Vec::new(),
+            Target::Tile { hwnd, .. } => vec![Ask::Restore { hwnd }, Ask::Close],
+            Target::Strip { .. } | Target::CloseButton { .. } => Vec::new(),
         }
     }
 
@@ -954,11 +975,17 @@ fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
             .unwrap_or_default(),
         Mode::AppWindows => &screen.spaces,
     };
-    let windows: Vec<&WindowView> = spaces
+    let (minimized, windows): (Vec<&WindowView>, Vec<&WindowView>) = spaces
         .iter()
         .flat_map(|s| &s.windows)
-        .filter(|w| !w.minimized)
-        .collect();
+        .partition(|w| w.minimized);
+    // App windows tiles its minimized ones along the bottom; Mission Control leaves them out.
+    let minimized = if mode == Mode::AppWindows {
+        minimized
+    } else {
+        Vec::new()
+    };
+    let (area, tiles) = arrange::tiles(area, minimized.len(), scale);
     let frames: Vec<Rect> = windows.iter().map(|w| w.frame).collect();
     let spots = spread(area, &frames, dip(GAP_DIP, scale));
     let cards = windows.iter().map(|w| w.hwnd).zip(spots).collect();
@@ -974,7 +1001,7 @@ fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
         bar,
         area,
         cards,
-        tiles: Vec::new(),
+        tiles: minimized.iter().map(|w| w.hwnd).zip(tiles).collect(),
         work,
         scale,
     }
@@ -1236,6 +1263,31 @@ pub fn cards_text(device: &str, n: usize) -> String {
     format!("cards screen={device} n={n}")
 }
 
+/// What an open, or a switch in the same windows, logs: `open mode=<mission|app-windows> [app=<exe file name>] by=<by> screens=<n>`.
+pub fn open_text(mode: Mode, app: Option<&str>, by: &str, screens: usize) -> String {
+    let word = match mode {
+        Mode::Mission => "mission",
+        Mode::AppWindows => "app-windows",
+    };
+    let app = app.map_or_else(String::new, |a| format!(" app={a}"));
+    format!("open mode={word}{app} by={by} screens={screens}")
+}
+
+/// A lowercased exe path's file name.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// What a minimized window's tile logs: `tile screen=<device> hwnd=<0x…> at=<rect>`.
+pub fn tile_text(device: &str, hwnd: isize, at: Rect) -> String {
+    format!("tile screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
+}
+
+/// What an arrow key's pick logs: `select hwnd=<0x…>`.
+pub fn select_text(hwnd: isize) -> String {
+    format!("select hwnd={hwnd:#x}")
+}
+
 /// What a laid-out card logs: `card screen=<device> hwnd=<0x…> at=<rect>`.
 pub fn card_text(device: &str, hwnd: isize, at: Rect) -> String {
     format!("card screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
@@ -1351,7 +1403,7 @@ pub fn calls(ask: &Ask, of: &Snapshot) -> Result<Vec<Call>, String> {
             to,
         },
         Ask::LeaveFullScreen { hwnd } => Call::LeaveFullScreen { hwnd },
-        // Tasks 10 and 12: App Exposé's restore and next app.
+        // App windows' own: `overview_spaces` restores, `overview` takes the next app.
         Ask::Restore { .. } | Ask::NextApp { .. } | Ask::Close => return Ok(Vec::new()),
     };
     Ok(vec![call])
@@ -1965,6 +2017,82 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    fn minimized(mut snap: Snapshot, hwnd: isize) -> Snapshot {
+        let spaces = snap.screens.iter_mut().flat_map(|s| &mut s.spaces);
+        for w in spaces.flat_map(|s| &mut s.windows) {
+            w.minimized |= w.hwnd == hwnd;
+        }
+        snap
+    }
+
+    #[test]
+    fn app_windows_lays_minimized_windows_on_tiles_and_a_click_restores() {
+        let snap = minimized(two_screens(), 1);
+        let mut o = Overview::open(Mode::AppWindows, snap.clone());
+        let (area, tiles) = arrange::tiles(area_below(&snap.screens[0], None), 1, 1.0);
+        let l = &o.layouts()[0];
+        assert_eq!(l.cards.iter().map(|c| c.0).collect::<Vec<_>>(), [2]);
+        assert_eq!(l.tiles, [(1, tiles[0])]);
+        assert_eq!(l.area, area);
+        assert!(l.cards.iter().all(|c| c.1.bottom <= area.bottom));
+        assert!(o.layouts()[1].tiles.is_empty());
+        assert_eq!(o.scene(0).tiles, [(tiles[0], "window 1".to_owned())]);
+        // A tile is no card: arrows never pick it.
+        o.step(Input::Key(Key::Down));
+        assert_eq!(o.selected(), Some(2));
+        assert_eq!(
+            click(&mut o, Target::Tile { screen: 0, hwnd: 1 }),
+            [Ask::Restore { hwnd: 1 }, Ask::Close]
+        );
+        // A title-less window's tile shows its app.
+        let mut untitled = minimized(two_screens(), 1);
+        untitled.screens[0].spaces[0].windows[0].title = String::new();
+        let o = Overview::open(Mode::AppWindows, untitled);
+        assert_eq!(o.scene(0).tiles[0].1, "App");
+        // Mission Control leaves them out, as before.
+        let m = Overview::open(Mode::Mission, minimized(two_screens(), 1));
+        assert!(m.layouts()[0].tiles.is_empty() && m.scene(0).tiles.is_empty());
+    }
+
+    #[test]
+    fn a_selected_card_is_ringed_while_none_is_hovered() {
+        let mut o = Overview::open(Mode::AppWindows, two_screens());
+        o.step(Input::Key(Key::Right));
+        assert_eq!(o.selected(), Some(1));
+        let (card, work) = (o.layouts()[0].cards[0].1, o.layouts()[0].work);
+        let scene = o.scene(0);
+        assert_eq!(scene.ring, Some(card));
+        let band = title_band(card, work, 1.0);
+        assert_eq!(scene.title, Some((band, "window 1".to_owned())));
+        // A hovered card wins, on whichever screen it is.
+        hover(&mut o, Target::Card { screen: 1, hwnd: 3 });
+        assert!(o.scene(0).ring.is_none());
+        assert_eq!(o.scene(1).ring, Some(o.layouts()[1].cards[0].1));
+        assert_eq!(o.mode(), Mode::AppWindows);
+    }
+
+    #[test]
+    fn open_tile_and_select_lines() {
+        assert_eq!(
+            open_text(Mode::Mission, None, "keys", 2),
+            "open mode=mission by=keys screens=2"
+        );
+        assert_eq!(
+            open_text(Mode::AppWindows, Some("e2e-other.exe"), "next-app", 1),
+            "open mode=app-windows app=e2e-other.exe by=next-app screens=1"
+        );
+        assert_eq!(
+            file_name(r"c:\ws\m10-overview\e2e-other.exe"),
+            "e2e-other.exe"
+        );
+        assert_eq!(file_name("notepad.exe"), "notepad.exe");
+        assert_eq!(
+            tile_text(r"\\.\DISPLAY1", 0xabc, r(1, 2, 3, 4)),
+            r"tile screen=\\.\DISPLAY1 hwnd=0xabc at=1,2,3,4"
+        );
+        assert_eq!(select_text(0xabc), "select hwnd=0xabc");
     }
 
     #[test]

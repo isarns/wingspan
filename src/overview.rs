@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ pub use crate::chrome::CHROME_CLASS;
 use crate::decide::may_request_focus;
 use crate::expose::{self, Ask, BarLine, Input, Key, Mode, Overview};
 use crate::keys;
+use crate::layout::Hwnd;
 use crate::layout::SpaceId;
 use crate::log;
 use crate::motion::Rect;
@@ -71,12 +72,23 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// `animation` is not off; Windows' own effects are read at each open and close.
 static ANIMATE: AtomicBool = AtomicBool::new(false);
+/// The card under the pointer (0: none), for a switch to App windows.
+static HOVERED: AtomicIsize = AtomicIsize::new(0);
 
 /// The main thread's asks of the overview thread.
 enum Command {
+    /// `app`: App windows' exe file name.
     Open {
         mode: Mode,
         by: String,
+        app: Option<String>,
+        snapshot: Snapshot,
+    },
+    /// The open overview shows `mode` in the same windows.
+    Switch {
+        mode: Mode,
+        by: String,
+        app: Option<String>,
         snapshot: Snapshot,
     },
     Snapshot(Snapshot),
@@ -107,6 +119,9 @@ struct Main {
     usable: bool,
     /// The open overview's app filter (App Exposé).
     app: Option<String>,
+    mode: Mode,
+    /// The foreground as it opened.
+    before: Hwnd,
 }
 
 thread_local! {
@@ -119,6 +134,8 @@ thread_local! {
             sent: VecDeque::new(),
             usable: false,
             app: None,
+            mode: Mode::Mission,
+            before: 0,
         })
     };
 }
@@ -195,13 +212,9 @@ fn rearm() {
     keys::arm(triggers::OVERVIEW_CHORDS, armed());
 }
 
-/// `by`: `keys` (wingspan's keyboard hook) or `task-view` (Task View replaced).
+/// `by`: `keys` (wingspan's keyboard hook) or `task-view` (Task View replaced). Its own mode's chord closes the open overview, the other one switches it; App windows opens on the front app's windows.
 pub fn toggle(chord: Chord, by: &str) {
     log!("overview: asked chord={} by={by}", triggers::word(chord));
-    if OPEN.load(Ordering::SeqCst) {
-        close_now("toggle");
-        return;
-    }
     let mode = match chord {
         Chord::Mission => Mode::Mission,
         Chord::AppWindows => Mode::AppWindows,
@@ -211,17 +224,88 @@ pub fn toggle(chord: Chord, by: &str) {
             return;
         }
     };
+    if OPEN.load(Ordering::SeqCst) {
+        if MAIN.with_borrow(|m| m.mode) == mode {
+            close_now("toggle");
+            return;
+        }
+        // The hovered card's app, else the one in front as it opened.
+        let hovered = HOVERED.load(Ordering::SeqCst);
+        let of = MAIN.with_borrow(|m| if hovered != 0 { hovered } else { m.before });
+        if let Some((app, snapshot)) = shown(mode, app_of(mode, of)) {
+            let by = by.to_owned();
+            send(Command::Switch {
+                mode,
+                by,
+                app,
+                snapshot,
+            });
+        }
+        return;
+    }
     if !RUNNING.load(Ordering::SeqCst) {
         return;
     }
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() }.0 as Hwnd;
+    let Some((app, snapshot)) = shown(mode, app_of(mode, front)) else {
+        return;
+    };
     OPEN.store(true, Ordering::SeqCst);
-    MAIN.with_borrow_mut(|m| m.app = None);
-    let snapshot = fresh();
+    MAIN.with_borrow_mut(|m| m.before = front);
     send(Command::Open {
         mode,
         by: by.to_owned(),
+        app,
         snapshot,
     });
+}
+
+/// App windows' app: `hwnd`'s exe; none in Mission Control.
+fn app_of(mode: Mode, hwnd: Hwnd) -> Option<String> {
+    (mode == Mode::AppWindows).then(|| overview_spaces::exe_of(hwnd))
+}
+
+/// `mode` and `app` become the overview's: a fresh snapshot, and the app's exe file name for its log; none, and nothing changed, if the app has no windows.
+fn shown(mode: Mode, app: Option<String>) -> Option<(Option<String>, Snapshot)> {
+    let was = MAIN.with_borrow_mut(|m| {
+        let was = (m.mode, m.app.clone());
+        (m.mode, m.app) = (mode, app.clone());
+        was
+    });
+    let snapshot = fresh();
+    let Some(app) = app else {
+        return Some((None, snapshot));
+    };
+    let name = expose::file_name(&app);
+    let mut spaces = snapshot.screens.iter().flat_map(|s| &s.spaces);
+    if name.is_empty() || !spaces.any(|s| !s.windows.is_empty()) {
+        let name = if name.is_empty() { "?" } else { name };
+        log!("overview: app windows: none for {name}");
+        MAIN.with_borrow_mut(|m| (m.mode, m.app) = was);
+        return None;
+    }
+    Some((Some(name.to_owned()), snapshot))
+}
+
+/// Tab's next app (Shift+Tab's previous) in the open App windows.
+fn next_app(back: bool) {
+    let app = MAIN.with_borrow(|m| m.app.clone().filter(|_| m.mode == Mode::AppWindows));
+    let Some(app) = app.filter(|_| OPEN.load(Ordering::SeqCst)) else {
+        return;
+    };
+    let Some(next) = overview_spaces::next_app(&app, back) else {
+        log!("overview: next app: none");
+        return;
+    };
+    if let Some((app, snapshot)) = shown(Mode::AppWindows, Some(next)) {
+        send(Command::Switch {
+            mode: Mode::AppWindows,
+            by: "next-app".to_owned(),
+            app,
+            snapshot,
+        });
+    }
 }
 
 /// The hook's `Esc`, taken the whole time the overview is open.
@@ -278,6 +362,9 @@ pub fn on_news() {
                         for ask in &asks {
                             if let Err(e) = overview_spaces::apply(ask, &of) {
                                 log!("overview: {}", expose::failed_text(ask, &of, &e));
+                            }
+                            if let Ask::NextApp { back } = *ask {
+                                next_app(back);
                             }
                         }
                     }
@@ -415,13 +502,16 @@ struct Open {
     refreshing: bool,
     /// Per screen, the cards last placed and logged; none before the first, so even no cards log once.
     placed: Vec<Option<Vec<(isize, Rect)>>>,
+    /// Per screen, App windows' tiles as last logged.
+    tiles: Vec<Option<Vec<(isize, Rect)>>>,
     /// Per screen, the bar as last logged.
     bars: Vec<Option<BarLine>>,
     /// Per screen, the spaces whose close button showed at the last look.
     buttons: Vec<Vec<SpaceId>>,
-    /// The card under the pointer, and the enlarged one, as last logged.
+    /// The card under the pointer, the enlarged one and the arrows' pick, as last logged.
     hovered: Option<isize>,
     enlarged: Option<(isize, Rect)>,
+    selected: Option<isize>,
     /// An animation (open, close, a new layout) is under way; its end logs the `frames` line.
     animating: bool,
     /// The shown windows at the last look, to tell a new one.
@@ -485,7 +575,18 @@ impl Ui {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Open { mode, by, snapshot } => self.open(mode, &by, snapshot),
+            Command::Open {
+                mode,
+                by,
+                app,
+                snapshot,
+            } => self.open(mode, &by, app.as_deref(), snapshot),
+            Command::Switch {
+                mode,
+                by,
+                app,
+                snapshot,
+            } => self.switch(mode, &by, app.as_deref(), snapshot),
             Command::Snapshot(snapshot) => {
                 let Some(open) = &mut self.open else {
                     return;
@@ -553,7 +654,7 @@ impl Ui {
         }
     }
 
-    fn open(&mut self, mode: Mode, by: &str, snapshot: Snapshot) {
+    fn open(&mut self, mode: Mode, by: &str, app: Option<&str>, snapshot: Snapshot) {
         self.close(None, None, true);
         if snapshot.screens.is_empty() {
             OPEN.store(false, Ordering::SeqCst);
@@ -580,17 +681,14 @@ impl Ui {
                 }
             }
         }
-        let word = match mode {
-            Mode::Mission => "mission",
-            Mode::AppWindows => "app-windows",
-        };
         SHOWN.store(true, Ordering::SeqCst);
-        log!("overview: open mode={word} by={by} screens={}", made.len());
+        log!("overview: {}", expose::open_text(mode, app, by, made.len()));
         // The hook takes Esc the whole time it is open: one path, whoever has the foreground.
         keys::take_escape(true);
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![None; made.len()];
+        let tiles = vec![None; made.len()];
         let bars = vec![None; made.len()];
         let buttons = vec![Vec::new(); made.len()];
         let mut open = Open {
@@ -603,10 +701,12 @@ impl Ui {
             before: HWND::default(),
             refreshing: false,
             placed,
+            tiles,
             bars,
             buttons,
             hovered: None,
             enlarged: None,
+            selected: None,
             animating: false,
             seen: Vec::new(),
         };
@@ -665,6 +765,41 @@ impl Ui {
         self.tell(News::Unavailable);
     }
 
+    /// The open overview shows `mode` in its windows: its state anew, every line logged again, and each card flying to its new place; App windows' bar goes at once, Mission Control's drops in.
+    fn switch(&mut self, mode: Mode, by: &str, app: Option<&str>, snapshot: Snapshot) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if made_for(&snapshot) != open.made_for {
+            self.close(Some("display"), None, true);
+            return;
+        }
+        log!(
+            "overview: {}",
+            expose::open_text(mode, app, by, open.screens.len())
+        );
+        let from = open.overview.mode();
+        open.overview = Overview::open(mode, snapshot);
+        open.refreshing = false;
+        open.placed.fill(None);
+        open.tiles.fill(None);
+        open.bars.fill(None);
+        open.buttons.iter_mut().for_each(Vec::clear);
+        (open.hovered, open.enlarged, open.selected) = (None, None, None);
+        // Moved or not, it ends with a frames line, as an open does.
+        open.begin();
+        if from == Mode::AppWindows && mode == Mode::Mission {
+            let now = open.now();
+            for i in 0..open.screens.len() {
+                let bar = open.bar(i);
+                if let Some(windows) = open.screens.get_mut(i) {
+                    windows.drop_bar(bar, now);
+                }
+            }
+        }
+        self.place();
+    }
+
     /// Thumbnails and chrome follow the layouts; a screen's cards and bar are logged each time they change, a close button as it shows, a hovered or enlarged card as it does.
     fn place(&mut self) {
         let Some(open) = &mut self.open else {
@@ -676,8 +811,9 @@ impl Ui {
         let mut moves = false;
         let screens = open.screens.iter_mut().zip(&mut open.placed);
         let screens = screens.zip(&mut open.bars).zip(&mut open.buttons);
-        let screens = screens.zip(&open.made_for);
-        for (i, ((((windows, placed), logged), shown), (device, _))) in screens.enumerate() {
+        let screens = screens.zip(&mut open.tiles).zip(&open.made_for);
+        for (i, (((((windows, placed), logged), shown), tiles), (device, _))) in screens.enumerate()
+        {
             let Some(layout) = overview.layouts().get(i) else {
                 continue;
             };
@@ -690,6 +826,12 @@ impl Ui {
                     log!("overview: {}", expose::card_text(device, hwnd, at));
                 }
                 *placed = Some(layout.cards.clone());
+            }
+            if tiles.as_ref() != Some(&layout.tiles) {
+                for &(hwnd, at) in &layout.tiles {
+                    log!("overview: {}", expose::tile_text(device, hwnd, at));
+                }
+                *tiles = Some(layout.tiles.clone());
             }
             // Registered in this order, which is DWM's from bottom to top; a new card flies in from its window.
             let stack = overview.stack(i);
@@ -719,6 +861,14 @@ impl Ui {
             log!("overview: {}", expose::hover_text(hwnd, title));
         }
         open.hovered = hovered;
+        HOVERED.store(hovered.unwrap_or(0), Ordering::SeqCst);
+        let selected = overview.selected();
+        if selected != open.selected
+            && let Some(hwnd) = selected
+        {
+            log!("overview: {}", expose::select_text(hwnd));
+        }
+        open.selected = selected;
         let enlarged = overview.enlarged();
         if enlarged != open.enlarged
             && let Some((hwnd, at)) = enlarged
@@ -752,6 +902,7 @@ impl Ui {
             _ => None,
         });
         let preview = rest.iter().any(|a| matches!(a, Ask::Show { .. }));
+        let tile = rest.iter().any(|a| matches!(a, Ask::Restore { .. }));
         if !rest.is_empty() {
             self.tell(News::Asks {
                 generation,
@@ -765,9 +916,10 @@ impl Ui {
             // While the overview still has the foreground to give.
             focus(HWND(hwnd as *mut _));
         }
-        let by = match (card, preview) {
-            (Some(_), _) => "card",
-            (None, true) => "preview",
+        let by = match (card, preview, tile) {
+            (Some(_), _, _) => "card",
+            (None, true, _) => "preview",
+            (None, false, true) => "tile",
             _ => by,
         };
         self.close(Some(by), card, false);
@@ -806,6 +958,10 @@ impl Ui {
                     frame.is_some_and(|f| f != overview_spaces::frame(h))
                 };
                 gone || moved()
+            }) || l.tiles.iter().any(|&(hwnd, _)| {
+                let h = HWND(hwnd as *mut _);
+                // SAFETY: plain queries; a stale handle answers false.
+                unsafe { !IsWindow(h).as_bool() || !IsIconic(h).as_bool() }
             })
         });
         // A window shown since the last look, which Alt+Tab lists, wants a card too.
@@ -845,6 +1001,7 @@ impl Ui {
         let Some(mut open) = self.open.take() else {
             return;
         };
+        HOVERED.store(0, Ordering::SeqCst);
         if let Some(by) = by
             && OPEN.swap(false, Ordering::SeqCst)
         {
@@ -930,7 +1087,7 @@ fn pointer_screen(screens: &[(String, Rect)]) -> Option<usize> {
 }
 
 /// As `watch` asks: each retry after an empty mouse event, since Windows gives the foreground to the last input's sender.
-fn focus(hwnd: HWND) -> bool {
+pub(crate) fn focus(hwnd: HWND) -> bool {
     let asked = Instant::now();
     let mut requests = 0;
     loop {
