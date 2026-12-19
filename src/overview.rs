@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, GetSysColor};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, INPUT, INPUT_MOUSE, LASTINPUTINFO, SendInput,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
@@ -26,7 +29,7 @@ use windows::core::w;
 use crate::anim;
 use crate::arrange::Snapshot;
 pub use crate::chrome::CHROME_CLASS;
-use crate::decide::may_request_focus;
+use crate::decide::{lost_foreground, may_ask_foreground, ticks_after};
 use crate::expose::{self, Ask, BarLine, Input, Key, Mode, Overview};
 use crate::keys;
 use crate::layout::Hwnd;
@@ -52,6 +55,9 @@ const CLOSE_WITHIN: Duration = Duration::from_millis(250);
 
 /// How long a stop waits for the thread to end.
 const STOP_WITHIN: Duration = Duration::from_millis(250);
+
+/// The chord's own key-ups come just after the open: input this soon after it is not someone going elsewhere.
+const INPUT_GRACE_MS: u32 = 100;
 
 /// The pause between two foreground requests, as `watch` makes them.
 const FOCUS_GAP: Duration = Duration::from_millis(20);
@@ -505,10 +511,14 @@ struct Open {
     made_for: Vec<(String, Rect)>,
     opened: Instant,
     timer: usize,
-    /// One of its windows has the foreground, or had it.
+    /// One of its windows had the foreground, as `GetForegroundWindow` said; never from `WM_ACTIVATEAPP` alone.
     foreground: bool,
-    /// The foreground at open, for an overview that has not had it.
+    /// The foreground at open, for an overview that has not had it; a later one that came with no input replaces it.
     before: HWND,
+    /// Input counts only after this (`GetTickCount`): the last look at the foreground, and never within [`INPUT_GRACE_MS`] of the open.
+    checked: u32,
+    /// The last look saw input that moved nothing: it still counts at the next.
+    pending: bool,
     /// A refresh was asked for and its snapshot has not come.
     refreshing: bool,
     /// Per screen, the cards last placed and logged; none before the first, so even no cards log once.
@@ -530,6 +540,10 @@ struct Open {
 }
 
 impl Open {
+    fn owns(&self, hwnd: HWND) -> bool {
+        self.screens.iter().any(|s| s.owns(hwnd))
+    }
+
     /// Ms since it opened: the clock its motion runs on.
     fn now(&self) -> u32 {
         u32::try_from(self.opened.elapsed().as_millis()).unwrap_or(u32::MAX)
@@ -710,6 +724,8 @@ impl Ui {
             timer,
             foreground: false,
             before: HWND::default(),
+            checked: 0,
+            pending: false,
             refreshing: false,
             placed,
             tiles,
@@ -760,11 +776,16 @@ impl Ui {
         let target = pointer_screen(&open.made_for)
             .and_then(|i| open.screens.get(i))
             .map(ScreenWindows::cards);
-        if target.is_some_and(focus) {
-            open.foreground = true;
-        } else {
+        // No ask after a close or quit that came meanwhile.
+        if let Some(target) = target {
+            focus_while(target, || OPEN.load(Ordering::SeqCst));
+        }
+        open.foreground = open.owns(front());
+        if !open.foreground {
             log!("overview: no foreground");
         }
+        // SAFETY: plain query.
+        open.checked = unsafe { GetTickCount() }.wrapping_add(INPUT_GRACE_MS);
     }
 
     /// Not opened, and never again: the chords go back to Windows.
@@ -941,12 +962,19 @@ impl Ui {
         while let Some(event) = screens::next_event() {
             match event {
                 Event::Input(input) => self.input(input),
+                // A refused SetForegroundWindow can still activate a window in its own queue: Windows is asked.
                 Event::Active(true) => {
-                    if let Some(open) = &mut self.open {
+                    if let Some(open) = &mut self.open
+                        && open.owns(front())
+                    {
                         open.foreground = true;
                     }
                 }
-                Event::Active(false) => self.input(Input::Lost),
+                Event::Active(false) => {
+                    if self.lost() {
+                        self.input(Input::Lost);
+                    }
+                }
             }
         }
     }
@@ -989,13 +1017,7 @@ impl Ui {
             // Seen once a refresh is on its way for it; till then each tick looks again.
             open.seen.extend(listed);
         }
-        // SAFETY: plain query.
-        let now = unsafe { GetForegroundWindow() };
-        let ours = open.screens.iter().any(|s| s.owns(now));
-        if ours {
-            open.foreground = true;
-        }
-        let lost = !ours && !now.is_invalid() && (open.foreground || now != open.before);
+        let lost = self.lost();
         if refresh {
             self.tell(News::Refresh);
         }
@@ -1003,6 +1025,41 @@ impl Ui {
         if lost {
             self.input(Input::Lost);
         }
+    }
+
+    /// Another window has the foreground: one the overview had, or (never had) one that came with input this look or the last.
+    fn lost(&mut self) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        let now = front();
+        let ours = open.owns(now);
+        if ours {
+            open.foreground = true;
+        }
+        // SAFETY: plain query; taken first, so input that comes meanwhile counts at the next look too.
+        let looked = unsafe { GetTickCount() };
+        let mut last = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        // SAFETY: plain query into a struct whose size says so.
+        let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
+        let input_since = known && ticks_after(last.dwTime, open.checked);
+        if ticks_after(looked, open.checked) {
+            open.checked = looked;
+        }
+        let mut before = open.before.0 as isize;
+        let lost = lost_foreground(
+            ours,
+            open.foreground,
+            now.0 as isize,
+            &mut before,
+            &mut open.pending,
+            input_since,
+        );
+        open.before = HWND(before as *mut _);
+        lost
     }
 
     /// `by`: the overview closed itself and logs it here; `None`: the main thread closed it. The cards fly home from where they show, `raise`'s on top; `instant` (a quit, a lock, a display change, a new open): in one frame, and a close under way ends too.
@@ -1098,34 +1155,44 @@ fn pointer_screen(screens: &[(String, Rect)]) -> Option<usize> {
     found.or((!screens.is_empty()).then_some(0))
 }
 
-/// As `watch` asks: each retry after an empty mouse event, since Windows gives the foreground to the last input's sender.
+/// [`focus_while`] with nothing to stop it: still three asks at most.
 pub(crate) fn focus(hwnd: HWND) -> bool {
-    let asked = Instant::now();
-    let mut requests = 0;
+    focus_while(hwnd, || true)
+}
+
+/// Windows lets the last input's sender take the foreground: an empty mouse event before each ask, up to three asks, each after the first only while nobody else took it; none once `still` is false.
+fn focus_while(hwnd: HWND, still: impl Fn() -> bool) -> bool {
+    let found = front();
+    let mut asked = 0;
     loop {
-        // SAFETY: plain queries.
-        let (now, there) = unsafe { (GetForegroundWindow(), IsWindow(hwnd).as_bool()) };
+        let now = front();
         if now == hwnd {
             return true;
         }
-        if !there || !may_request_focus(requests, asked.elapsed()) {
+        // SAFETY: plain query.
+        let there = unsafe { IsWindow(hwnd) }.as_bool();
+        if !there || !still() || !may_ask_foreground(asked, now.0 as isize, found.0 as isize) {
             return false;
         }
+        let empty = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
         // SAFETY: plain calls; a refusal leaves the foreground as it was.
         let granted = unsafe {
-            if requests > 0 {
-                let empty = INPUT {
-                    r#type: INPUT_MOUSE,
-                    ..Default::default()
-                };
-                SendInput(&[empty], size_of::<INPUT>() as i32);
-            }
+            SendInput(&[empty], size_of::<INPUT>() as i32);
             SetForegroundWindow(hwnd).as_bool()
         };
-        requests += 1;
+        asked += 1;
         if granted {
             return true;
         }
         thread::sleep(FOCUS_GAP);
     }
+}
+
+/// The foreground window now.
+fn front() -> HWND {
+    // SAFETY: plain query.
+    unsafe { GetForegroundWindow() }
 }

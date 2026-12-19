@@ -801,7 +801,7 @@ pub fn ticks_ago(now: u32, then: u32) -> Duration {
     Duration::from_millis(u64::from(now.wrapping_sub(then)))
 }
 
-/// At most this many foreground requests after a desktop switch (see [`may_request_focus`]).
+/// At most this many foreground requests in a row: after a desktop switch ([`may_request_focus`]) or by the overview ([`may_ask_foreground`]).
 pub const FOCUS_REQUESTS: u32 = 3;
 
 /// Foreground requests stop this long after a desktop switch.
@@ -824,6 +824,44 @@ pub enum FocusStep {
 /// Any ask, the first (0) too, unlocks first (P34): a retry often misses [`FOCUS_BUDGET`] on a slow machine.
 pub fn ask_steps(_asked: u32) -> &'static [FocusStep] {
     &[FocusStep::Unlock, FocusStep::Ask]
+}
+
+/// The overview's own foreground asks: three at most, and after the first only while the foreground is still the window it found.
+pub fn may_ask_foreground(asked: u32, front: isize, found: isize) -> bool {
+    asked < FOCUS_REQUESTS && (asked == 0 || front == found)
+}
+
+/// The open overview lost the foreground to `front`: it had it, or (never had it) it left `before` with input this look or the last; a move without input becomes `before`.
+pub fn lost_foreground(
+    ours: bool,
+    had: bool,
+    front: isize,
+    before: &mut isize,
+    pending: &mut bool,
+    input_since: bool,
+) -> bool {
+    // A switch can land a look after its key or click, so that input counts once more.
+    let input = input_since || *pending;
+    *pending = input_since;
+    if ours || front == 0 {
+        return false;
+    }
+    if had {
+        return true;
+    }
+    if front == *before {
+        return false;
+    }
+    if input {
+        return true;
+    }
+    *before = front;
+    false
+}
+
+/// `last` comes after `since`, both on the `GetTickCount` clock, across its wrap.
+pub fn ticks_after(last: u32, since: u32) -> bool {
+    (last.wrapping_sub(since) as i32) > 0
 }
 
 /// Ends each desktop name wingspan gave (before M8), read when old desktops are folded in; invisible in Task View.
@@ -2903,6 +2941,143 @@ mod tests {
                 "retry {asked}"
             );
         }
+    }
+
+    #[test]
+    fn overview_asks_for_the_foreground_while_nobody_else_took_it() {
+        assert!(
+            may_ask_foreground(0, 5, 7),
+            "the first ask, whoever is in front"
+        );
+        assert!(may_ask_foreground(1, 7, 7));
+        assert!(may_ask_foreground(2, 7, 7));
+        assert!(!may_ask_foreground(3, 7, 7), "three asks are the most");
+        assert!(
+            !may_ask_foreground(1, 9, 7),
+            "the user went elsewhere: never taken back"
+        );
+        assert!(!may_ask_foreground(1, 0, 7));
+    }
+
+    #[test]
+    fn overview_lost_the_foreground_only_to_another_window() {
+        let lost = |ours, had, front, before: isize, input| {
+            let (mut before, mut pending) = (before, false);
+            lost_foreground(ours, had, front, &mut before, &mut pending, input)
+        };
+        // Had it: any other window in front loses it.
+        assert!(lost(false, true, 9, 7, false));
+        assert!(lost(false, true, 7, 7, false));
+        assert!(!lost(true, true, 3, 7, true), "ours in front");
+        assert!(!lost(false, true, 0, 7, true), "nothing in front");
+        // Never had it: only a move away from the window at open, with input since the last look.
+        assert!(lost(false, false, 9, 7, true));
+        assert!(
+            !lost(false, false, 9, 7, false),
+            "a late activation with no input"
+        );
+        assert!(
+            !lost(false, false, 7, 7, true),
+            "the window at open still in front"
+        );
+        assert!(!lost(false, false, 0, 7, true));
+    }
+
+    #[test]
+    fn a_late_activation_without_input_becomes_the_new_window_at_open() {
+        let (mut before, mut pending) = (7, false);
+        // An app comes forward by itself: no close, and it is the window to leave from now on.
+        assert!(!lost_foreground(
+            false,
+            false,
+            9,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert_eq!(before, 9);
+        // Input later, with that app still in front (a mouse move): still open.
+        assert!(!lost_foreground(
+            false,
+            false,
+            9,
+            &mut before,
+            &mut pending,
+            true
+        ));
+        assert_eq!(before, 9);
+        // Then Alt+Tab to another window, with input: closed.
+        assert!(lost_foreground(
+            false,
+            false,
+            4,
+            &mut before,
+            &mut pending,
+            true
+        ));
+        // Had it: never moved, whatever came.
+        let (mut before, mut pending) = (7, false);
+        assert!(lost_foreground(
+            false,
+            true,
+            9,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert_eq!(before, 7);
+    }
+
+    #[test]
+    fn input_one_look_before_the_switch_still_closes() {
+        let (mut before, mut pending) = (7, false);
+        let mut look =
+            |front, input| lost_foreground(false, false, front, &mut before, &mut pending, input);
+        // A click while the window at open is still in front, the switch shows at the next look with no new input.
+        assert!(!look(7, true));
+        assert!(look(9, false));
+        // Nothing in front between the two (mid-switch) does not use the input up.
+        let (mut before, mut pending) = (7, false);
+        let mut look =
+            |front, input| lost_foreground(false, false, front, &mut before, &mut pending, input);
+        assert!(!look(0, true));
+        assert!(look(9, false));
+        // Input two looks before a move is old: the move becomes the new window at open.
+        let (mut before, mut pending) = (7, false);
+        assert!(!lost_foreground(
+            false,
+            false,
+            7,
+            &mut before,
+            &mut pending,
+            true
+        ));
+        assert!(!lost_foreground(
+            false,
+            false,
+            7,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert!(!lost_foreground(
+            false,
+            false,
+            9,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert_eq!(before, 9);
+    }
+
+    #[test]
+    fn ticks_after_crosses_the_wrap() {
+        assert!(ticks_after(101, 100));
+        assert!(!ticks_after(100, 100));
+        assert!(!ticks_after(99, 100));
+        assert!(ticks_after(5, u32::MAX - 5), "after the wrap");
+        assert!(!ticks_after(u32::MAX - 5, 5), "before the wrap");
     }
 
     #[test]
