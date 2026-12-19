@@ -502,20 +502,11 @@ pub fn overview_opens_on_every_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (pink, teal, amber) = (0xFF00FF, 0x00C0C0, 0xFFC000);
-    let a = TestWindow::open_helper(
-        "e2e overview a",
-        &Helper {
-            flags: &["--colour", "FF00FF"],
-            ..Helper::default()
-        },
-    );
-    let b = TestWindow::open_helper(
-        "e2e overview b",
-        &Helper {
-            flags: &["--colour", "00C0C0"],
-            ..Helper::default()
-        },
-    );
+    // All the driver's own: a window opened while another process has the foreground shows behind it, where a click cannot reach.
+    let a = TestWindow::open("e2e overview a");
+    a.paint(pink);
+    let b = TestWindow::open("e2e overview b");
+    b.paint(teal);
     let (c, _) = open_on_left_screen("e2e overview c")?;
     c.paint(amber);
     let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
@@ -621,11 +612,18 @@ pub fn overview_opens_on_every_screen(ctx: &Ctx) -> Result<(), String> {
 pub fn overview_closes_every_way(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let other = TestWindow::open_in_process("e2e overview close other");
+    // The driver's window first: the helper, started by the foreground process, may come in front; the other way round it may not.
     let w = TestWindow::open("e2e overview close");
+    let other = TestWindow::open_in_process("e2e overview close other");
+    let work = w.work_area();
+    // Side by side, then W in front: the window at open is not the one that grabs the foreground in the last round.
+    let (wide, tall) = (work.right - work.left, work.bottom - work.top);
+    let (top, width, height) = (work.top + tall / 4, wide * 3 / 8, tall / 2);
+    w.place(work.left + wide / 16, top, width, height);
+    other.place(work.left + wide * 9 / 16, top, width, height);
+    w.activate();
     let all = [&other, &w];
     let before = rects(&all);
-    let work = w.work_area();
     // Below the cards' margin, far from the Spaces strip at the top: wallpaper.
     let wallpaper = POINT {
         x: work.left + 12,
@@ -747,8 +745,9 @@ fn left_clean(windows: &[&TestWindow], before: &[(HWND, RECT)]) -> Result<(), St
 pub fn quit_while_overview_open(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
-    let a = TestWindow::open_in_process("e2e overview quit a");
+    // The driver's window before the helper (see `overview_closes_every_way`).
     let b = TestWindow::open("e2e overview quit b");
+    let a = TestWindow::open_in_process("e2e overview quit a");
     let all = [&a, &b];
     let before = rects(&all);
     open_overview()?;
@@ -774,8 +773,9 @@ pub fn quit_while_overview_open(ctx: &Ctx) -> Result<(), String> {
 pub fn killed_while_overview_open(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
-    let a = TestWindow::open_in_process("e2e overview killed a");
+    // The driver's window before the helper (see `overview_closes_every_way`).
     let b = TestWindow::open("e2e overview killed b");
+    let a = TestWindow::open_in_process("e2e overview killed a");
     let all = [&a, &b];
     let before = rects(&all);
     open_overview()?;
@@ -1761,6 +1761,10 @@ pub fn card_drag_to_fullscreen_refused(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let pink = 0xFF00FF;
+    // The driver's window before the helper (see `overview_closes_every_way`).
+    let (a, _) = open_on_left_screen("e2e drag refused")?;
+    a.paint(pink);
+    shows(a.client_middle(), pink, "set-up: A")?;
     let full = TestWindow::open_helper(
         "e2e drag full screen",
         &Helper {
@@ -1779,9 +1783,6 @@ pub fn card_drag_to_fullscreen_refused(ctx: &Ctx) -> Result<(), String> {
         "set-up: the helper {:?} does not cover {d1}'s monitor {monitor1:?}",
         full.rect()
     );
-    let (a, _) = open_on_left_screen("e2e drag refused")?;
-    a.paint(pink);
-    shows(a.client_middle(), pink, "set-up: A")?;
     park(work2);
     open_overview()?;
     let app = test_app_name();
