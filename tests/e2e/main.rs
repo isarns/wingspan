@@ -407,8 +407,8 @@ mod driver {
             handover_replaces_older_installed_copy,
         ),
         (
-            "login_start_leaves_opening_windows_alone",
-            login_start_leaves_opening_windows_alone,
+            "login_start_does_not_enter_opening_windows",
+            login_start_does_not_enter_opening_windows,
         ),
         (
             "animated_enter_matches_instant",

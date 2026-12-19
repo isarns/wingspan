@@ -1627,6 +1627,42 @@ mod tests {
     }
 
     #[test]
+    fn window_for_edge_cases() {
+        let target = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 728,
+        };
+        let at = |left, top, right, bottom| Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        // No border: a standard frame is the target itself; a measure with no border is exact.
+        assert_eq!(window_for(target, None, 0), target);
+        let same = at(100, 100, 500, 400);
+        assert_eq!(window_for(target, Some((same, same)), 0), target);
+        // A window whose frame is its rect has no border: exact, whatever `border` says.
+        let window = at(100, 100, 500, 400);
+        assert_eq!(window_for(target, Some((window, window)), 8), target);
+        // A negative edge (the frame outside the window on the left) is no border.
+        let outside_left = at(95, 100, 492, 392);
+        let standard = at(-8, 0, 1032, 736);
+        assert_eq!(
+            window_for(target, Some((window, outside_left)), 8),
+            standard
+        );
+        // A frame outside its rect on every side is no border.
+        let outside = at(90, 90, 510, 410);
+        assert_eq!(window_for(target, Some((window, outside)), 8), standard);
+        // More than twice the border on one edge is no border.
+        let wide = at(120, 100, 492, 392);
+        assert_eq!(window_for(target, Some((window, wide)), 8), standard);
+    }
+
+    #[test]
     fn standard_frame_undoes_window_for() {
         let window = Bounds {
             left: 160,

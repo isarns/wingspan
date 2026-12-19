@@ -1264,6 +1264,13 @@ fn read_known(hwnd: HWND, destroyed: bool, known: &WindowState) -> Now {
     now
 }
 
+/// A Store app's frame names its app once the app is in it.
+fn named(hwnd: HWND, known: &mut WindowState) {
+    if known.exe.is_none() {
+        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    }
+}
+
 /// A second look before a leave: browsers restore an instant before F11 or a re-maximize.
 pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 
@@ -1294,9 +1301,8 @@ fn handle(hwnd: HWND, seen: Seen) {
         }
         return;
     };
-    if known.exe.is_none() && !destroyed {
-        // A Store app's frame names its app once the app is in it.
-        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    if !destroyed {
+        named(hwnd, &mut known);
     }
 
     let mut now = read_known(hwnd, destroyed, &known);
@@ -1468,10 +1474,7 @@ fn fill_first_seen(
     why: &str,
     since: Option<Duration>,
 ) {
-    if known.exe.is_none() {
-        // A Store app's frame names its app once the app is in it.
-        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
-    }
+    named(hwnd, &mut known);
     let now = read(hwnd, false);
     let key = hwnd.0 as isize;
     if now.maximized && !now.minimized && !now.gone {

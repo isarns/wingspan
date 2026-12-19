@@ -12,7 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::GUID;
 use wingspan::decide::{
-    FILL_SETTLE, GESTURE_WINDOW, HIT_LIFE, is_own_desktop_name, own_desktop_name,
+    Bounds, FILL_SETTLE, GESTURE_WINDOW, HIT_LIFE, is_own_desktop_name, own_desktop_name,
+    within_a_pixel,
 };
 use wingspan::settings::Animation;
 
@@ -256,7 +257,16 @@ pub fn maximize_by_win_up(ctx: &Ctx) -> Result<(), String> {
 
 /// Each edge within a pixel (DPI rounding).
 pub fn near(a: RECT, b: RECT) -> bool {
-    near_by(a, b, 1)
+    within_a_pixel(bounds(a), bounds(b))
+}
+
+fn bounds(r: RECT) -> Bounds {
+    Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
 }
 
 /// Each edge within `slack` pixels.

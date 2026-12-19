@@ -192,8 +192,7 @@ fn run(sent: Sender<Result<u32, String>>) {
         }
     };
     if std::env::var_os("WINGSPAN_TEST_FILL_HOOK_LOST").is_some_and(|v| v == "1") {
-        // As Windows removes a hook that took too long: without a word.
-        // SAFETY: the hook this thread set.
+        // SAFETY: the hook this thread set; removed as Windows removes a slow one, without a word.
         let _ = unsafe { UnhookWindowsHookEx(hook) };
     }
     // SAFETY: plain call; a thread timer: its `WM_TIMER` comes to this loop.
@@ -202,8 +201,7 @@ fn run(sent: Sender<Result<u32, String>>) {
     let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
     let mut was = cursor_at();
     let mut armed = true;
-    // The hook is called from inside GetMessageW.
-    // SAFETY: `msg` outlives each call.
+    // SAFETY: `msg` outlives each call; the hook is called from inside GetMessageW.
     let ended = loop {
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             0 => break None,
@@ -350,8 +348,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     }
     // A third press starts a new pair, as in Windows.
     PRESSED.set(None);
-    // There a double-click restores: no Fill to note. A full-screen one has no caption (M7.1-R3).
-    // SAFETY: plain query.
+    // SAFETY: plain query; zoomed, a double-click restores (no Fill), and full-screen has no caption (M7.1-R3).
     if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
