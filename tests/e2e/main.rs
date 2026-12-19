@@ -296,6 +296,11 @@ mod driver {
         ),
         ("quit_while_overview_open", quit_while_overview_open),
         ("killed_while_overview_open", killed_while_overview_open),
+        ("bar_collapsed_then_expanded", bar_collapsed_then_expanded),
+        (
+            "bar_is_per_screen_and_lists_fullscreen_by_app",
+            bar_is_per_screen_and_lists_fullscreen_by_app,
+        ),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),

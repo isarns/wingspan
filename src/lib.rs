@@ -3,6 +3,8 @@ pub mod anim;
 pub mod arrange;
 pub mod autostart;
 #[cfg(windows)]
+pub mod chrome;
+#[cfg(windows)]
 pub mod cloak;
 pub mod decide;
 #[cfg(windows)]

@@ -32,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::expose::{Input, Key};
+use crate::chrome::{Chrome, Scene};
+use crate::expose::{Input, Key, Mini, Source};
 use crate::log;
 use crate::motion::Rect;
 
@@ -102,19 +103,33 @@ pub fn register() -> Result<(), String> {
 
 type WndProc = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
-/// One screen's pair; dropping it unregisters every thumbnail and destroys both windows.
+/// One screen's windows; dropping it unregisters every thumbnail and destroys them all.
 pub struct ScreenWindows {
     work: Rect,
     backdrop: HWND,
     cards: HWND,
+    /// The shell's desktop window, which the wallpaper and the bar's previews show.
+    shell: Option<HWND>,
     wallpaper: Option<isize>,
     /// `(window, thumbnail)` per card shown.
     thumbs: Vec<(isize, isize)>,
+    /// The bar previews' thumbnails as last placed, and theirs.
+    minis: Vec<Mini>,
+    mini_thumbs: Vec<isize>,
+    /// Labels and buttons over the cards; none if it could not be made.
+    chrome: Option<Chrome>,
+    /// What the chrome last drew.
+    scene: Option<Scene>,
 }
 
 impl ScreenWindows {
-    /// Hidden until [`ScreenWindows::show`]; `colour` is a `COLORREF`, `shell` the wallpaper's window.
-    pub fn create(work: Rect, colour: u32, shell: Option<HWND>) -> Result<ScreenWindows, String> {
+    /// Hidden until [`ScreenWindows::show`]; `scale` is DPI / 96, `colour` a `COLORREF`, `shell` the wallpaper's window.
+    pub fn create(
+        work: Rect,
+        scale: f32,
+        colour: u32,
+        shell: Option<HWND>,
+    ) -> Result<ScreenWindows, String> {
         COLOUR.set(colour);
         let backdrop = create(
             BACKDROP_CLASS,
@@ -126,8 +141,13 @@ impl ScreenWindows {
             work,
             backdrop,
             cards: HWND::default(),
+            shell,
             wallpaper: None,
             thumbs: Vec::new(),
+            minis: Vec::new(),
+            mini_thumbs: Vec::new(),
+            chrome: None,
+            scene: None,
         };
         made.cards = create(
             CARDS_CLASS,
@@ -136,10 +156,14 @@ impl ScreenWindows {
         )
         .map_err(|e| format!("the cards window: {e}"))?;
         if let Some(shell) = shell {
-            made.wallpaper = wallpaper(backdrop, shell, work)
+            let size = work.relative_to(work);
+            made.wallpaper = thumbnail(backdrop, shell, work, size)
                 .inspect_err(|e| log!("overview: no wallpaper thumbnail: {e}; its colour only"))
                 .ok();
         }
+        made.chrome = Chrome::new(made.cards, work, scale)
+            .inspect_err(|e| log!("overview: no chrome: {e}"))
+            .ok();
         Ok(made)
     }
 
@@ -167,7 +191,57 @@ impl ScreenWindows {
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
-        hwnd == self.cards || hwnd == self.backdrop
+        let chrome = self.chrome.as_ref().map(Chrome::window);
+        hwnd == self.cards || hwnd == self.backdrop || chrome == Some(hwnd)
+    }
+
+    /// The bar previews' thumbnails, registered back to front when they change; none while it is collapsed.
+    pub fn place_minis(&mut self, previews: &[Vec<Mini>]) {
+        let minis: Vec<Mini> = previews.iter().flatten().copied().collect();
+        if minis == self.minis {
+            return;
+        }
+        self.unregister_minis();
+        for mini in &minis {
+            let source = match mini.of {
+                Source::Desktop => match self.shell {
+                    Some(shell) => shell,
+                    None => continue,
+                },
+                Source::Window(hwnd) => HWND(hwnd as *mut _),
+            };
+            match thumbnail(
+                self.cards,
+                source,
+                mini.from,
+                mini.at.relative_to(self.work),
+            ) {
+                Ok(thumb) => self.mini_thumbs.push(thumb),
+                Err(e) => log!(
+                    "overview: no preview thumbnail of {:#x}: {e}",
+                    source.0 as usize
+                ),
+            }
+        }
+        self.minis = minis;
+    }
+
+    fn unregister_minis(&mut self) {
+        for thumb in self.mini_thumbs.drain(..) {
+            // SAFETY: a thumbnail of ours, unregistered once.
+            let _ = unsafe { DwmUnregisterThumbnail(thumb) };
+        }
+    }
+
+    /// The chrome draws `scene` if it differs from what it last drew.
+    pub fn draw(&mut self, scene: &Scene) {
+        if self.scene.as_ref() == Some(scene) {
+            return;
+        }
+        if let Some(chrome) = &mut self.chrome {
+            chrome.draw(scene);
+        }
+        self.scene = Some(scene.clone());
     }
 
     /// One live thumbnail per card, at the card's rect; a window DWM refuses gets none.
@@ -216,6 +290,9 @@ impl ScreenWindows {
 
 impl Drop for ScreenWindows {
     fn drop(&mut self) {
+        self.unregister_minis();
+        // Before its owner, the cards window.
+        self.chrome = None;
         // SAFETY: thumbnails and windows of this thread, each let go of once.
         unsafe {
             for (_, thumb) in self.thumbs.drain(..) {
@@ -264,33 +341,27 @@ fn create(
     }
 }
 
-/// The shell's desktop window as a live thumbnail: the part under `work`, filling the backdrop.
-fn wallpaper(backdrop: HWND, shell: HWND, work: Rect) -> Result<isize, String> {
+/// A live thumbnail on `on`: the part `from` (virtual-screen pixels) of `source`, drawn at `at` (`on`'s client pixels).
+fn thumbnail(on: HWND, source: HWND, from: Rect, at: Rect) -> Result<isize, String> {
     let mut origin = RECT::default();
     // SAFETY: plain query into a RECT that outlives it.
-    unsafe { GetWindowRect(shell, &mut origin) }.map_err(|e| format!("its rect: {e}"))?;
+    unsafe { GetWindowRect(source, &mut origin) }.map_err(|e| format!("its rect: {e}"))?;
     let origin = Rect {
         left: origin.left,
         top: origin.top,
         right: origin.right,
         bottom: origin.bottom,
     };
-    // SAFETY: plain call.
-    let thumb = unsafe { DwmRegisterThumbnail(backdrop, shell) }.map_err(|e| e.to_string())?;
-    let size = Rect {
-        left: 0,
-        top: 0,
-        right: work.right - work.left,
-        bottom: work.bottom - work.top,
-    };
+    // SAFETY: plain call; the source may be gone, then DWM refuses.
+    let thumb = unsafe { DwmRegisterThumbnail(on, source) }.map_err(|e| e.to_string())?;
     let props = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION
             | DWM_TNP_RECTSOURCE
             | DWM_TNP_VISIBLE
             | DWM_TNP_OPACITY
             | DWM_TNP_SOURCECLIENTAREAONLY,
-        rcDestination: to_rect(size),
-        rcSource: to_rect(work.relative_to(origin)),
+        rcDestination: to_rect(at),
+        rcSource: to_rect(from.relative_to(origin)),
         opacity: 255,
         fVisible: TRUE,
         fSourceClientAreaOnly: false.into(),

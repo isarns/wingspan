@@ -106,13 +106,50 @@ pub struct ScreenLayout {
     pub area: Rect,
     /// The laid-out windows, in the snapshot's (z) order.
     pub cards: Vec<(isize, Rect)>,
-    /// One list per bar preview, filled only while the bar is expanded.
-    pub minis: Vec<Vec<(isize, Rect)>>,
+    /// One list per bar preview, back to front ([`minis`]), filled only while the bar is expanded.
+    pub minis: Vec<Vec<Mini>>,
     pub tiles: Vec<(isize, Rect)>,
     /// The screen's work area, which its overview covers.
     pub work: Rect,
     /// DPI / 96.
     pub scale: f32,
+}
+
+/// What a bar preview's live thumbnail shows: the desktop (the shell's window) or a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Desktop,
+    Window(isize),
+}
+
+/// A live thumbnail in a bar preview: the part `from` (virtual-screen pixels) of `of`, drawn at `at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mini {
+    pub of: Source,
+    pub from: Rect,
+    pub at: Rect,
+}
+
+/// What a screen's `overview: bar` line says ([`bar_text`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarLine {
+    pub expanded: bool,
+    pub shown: usize,
+    pub labels: Vec<String>,
+    pub ids: Vec<SpaceId>,
+    /// The collapsed bar's are its labels.
+    pub previews: Vec<Rect>,
+    pub plus: Option<Rect>,
+}
+
+/// What a screen's chrome draws, in virtual-screen pixels.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scene {
+    /// Each space's name where its label goes, and whether its screen shows it.
+    pub labels: Vec<(Rect, String, bool)>,
+    pub plus: Option<Rect>,
+    /// The expanded bar's shown preview, framed in the accent colour.
+    pub border: Option<Rect>,
 }
 
 /// The pointer's button: up, pressed (it may still click), or dragging a card or a preview.
@@ -272,6 +309,42 @@ impl Overview {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// The screen's bar as its log line says it; none in App windows.
+    pub fn bar_line(&self, screen: usize) -> Option<BarLine> {
+        let bar = self.layouts.get(screen)?.bar.as_ref()?;
+        let view = self.snapshot.screens.get(screen)?;
+        Some(BarLine {
+            expanded: self.expanded(screen),
+            shown: view.shown,
+            labels: arrange::space_labels(&view.spaces),
+            ids: view.spaces.iter().map(|s| s.id).collect(),
+            previews: bar.previews.clone(),
+            plus: bar.plus,
+        })
+    }
+
+    /// What the screen's chrome draws: the labels, the shown one marked; expanded, the "+" and the shown preview's border.
+    pub fn scene(&self, screen: usize) -> Scene {
+        let (Some(layout), Some(view)) =
+            (self.layouts.get(screen), self.snapshot.screens.get(screen))
+        else {
+            return Scene::default();
+        };
+        let Some(bar) = &layout.bar else {
+            return Scene::default();
+        };
+        let names = arrange::space_labels(&view.spaces);
+        let labels = bar.labels.iter().zip(names).enumerate();
+        let border = bar.previews.get(view.shown).copied();
+        Scene {
+            labels: labels
+                .map(|(i, (&at, name))| (at, name, i == view.shown))
+                .collect(),
+            plus: bar.plus,
+            border: border.filter(|_| self.expanded(screen)),
+        }
     }
 
     fn point(&mut self, x: i32, y: i32) {
@@ -649,11 +722,9 @@ fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
     let previews = bar
         .iter()
         .flat_map(|b| b.previews.iter().zip(&screen.spaces));
-    let minis = previews.map(|(&preview, space)| {
-        let windows = space.windows.iter().filter(|w| expanded && !w.minimized);
-        windows
-            .map(|w| (w.hwnd, mini(w.frame, screen.monitor, preview)))
-            .collect()
+    let minis = previews.map(|(&preview, space)| match expanded {
+        true => minis(space, screen.monitor, preview),
+        false => Vec::new(),
     });
     ScreenLayout {
         minis: minis.collect(),
@@ -664,6 +735,42 @@ fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
         work,
         scale,
     }
+}
+
+/// A preview's thumbnails, back to front: the desktop, then each window cut to the monitor; a full-screen space only its window, filling it.
+pub fn minis(space: &SpaceView, monitor: Rect, preview: Rect) -> Vec<Mini> {
+    if let Kind::FullScreen(hwnd) = space.kind {
+        let of = Source::Window(hwnd);
+        return vec![Mini {
+            of,
+            from: monitor,
+            at: preview,
+        }];
+    }
+    let desktop = Mini {
+        of: Source::Desktop,
+        from: monitor,
+        at: preview,
+    };
+    let windows = space.windows.iter().rev().filter(|w| !w.minimized);
+    let windows = windows.filter_map(|w| {
+        let from = intersect(w.frame, monitor)?;
+        let at = intersect(mini(from, monitor, preview), preview)?;
+        let of = Source::Window(w.hwnd);
+        Some(Mini { of, from, at })
+    });
+    std::iter::once(desktop).chain(windows).collect()
+}
+
+/// Where `a` and `b` overlap; none if they do not.
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let r = Rect {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
 }
 
 /// Where the cards go: below the bar, or below the work area's top when there is none.
@@ -759,6 +866,21 @@ pub fn rect_text(r: Rect) -> String {
 /// What a laid-out card logs: `card screen=<device> hwnd=<0x…> at=<rect>`.
 pub fn card_text(device: &str, hwnd: isize, at: Rect) -> String {
     format!("card screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
+}
+
+/// What a bar logs: `bar screen=<device> expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none>`.
+pub fn bar_text(device: &str, bar: &BarLine) -> String {
+    let previews: Vec<String> = bar.previews.iter().map(|&r| rect_text(r)).collect();
+    let ids: Vec<String> = bar.ids.iter().map(|id| id.0.to_string()).collect();
+    let plus = bar.plus.map_or_else(|| "none".to_owned(), rect_text);
+    format!(
+        "bar screen={device} expanded={} shown={} labels={} ids={} previews={} plus={plus}",
+        bar.expanded,
+        bar.shown,
+        bar.labels.join("|"),
+        ids.join("|"),
+        previews.join(";"),
+    )
 }
 
 /// What an ask logs: `ask <word> <field>=<value> …`; screens by device, spaces by index.
@@ -1605,6 +1727,132 @@ mod tests {
         assert_eq!(
             click(&mut o, Target::Card { screen: 1, hwnd: 9 }),
             activated
+        );
+    }
+
+    #[test]
+    fn minis_stack_the_desktop_then_windows_back_to_front() {
+        let monitor = r(0, 0, 1024, 768);
+        let preview = r(100, 10, 228, 106);
+        let mut minimized = window(4, r(0, 0, 100, 100));
+        minimized.minimized = true;
+        let space = SpaceView {
+            id: SpaceId(0),
+            kind: Kind::Normal,
+            windows: vec![
+                window(1, r(0, 0, 512, 384)),
+                window(2, r(512, 384, 1024, 768)),
+                // Half on the screen to the left.
+                window(3, r(-200, 100, 200, 300)),
+                minimized,
+            ],
+        };
+        let got = minis(&space, monitor, preview);
+        let of: Vec<Source> = got.iter().map(|m| m.of).collect();
+        let windows = [3, 2, 1].map(Source::Window);
+        assert_eq!(of[0], Source::Desktop);
+        assert_eq!(of[1..], windows);
+        assert_eq!((got[0].from, got[0].at), (monitor, preview));
+        assert_eq!(
+            (got[3].from, got[3].at),
+            (r(0, 0, 512, 384), r(100, 10, 164, 58))
+        );
+        // Cut to its monitor, so it stays inside its preview.
+        assert_eq!(got[1].from, r(0, 100, 200, 300));
+        let inside = |a: Rect| {
+            a.left >= preview.left
+                && a.top >= preview.top
+                && a.right <= preview.right
+                && a.bottom <= preview.bottom
+        };
+        assert!(got.iter().all(|m| inside(m.at)), "{got:?}");
+        let whole = Mini {
+            of: Source::Window(9),
+            from: monitor,
+            at: preview,
+        };
+        assert_eq!(minis(&full(8, 9, "Notepad"), monitor, preview), [whole]);
+    }
+
+    #[test]
+    fn only_the_expanded_bar_has_minis() {
+        let mut o = Overview::open(Mode::Mission, with_spaces(two_screens(), 0, &[normal(7)]));
+        assert!(o.layouts()[0].minis.iter().all(Vec::is_empty));
+        expand(&mut o, 0);
+        let l = &o.layouts()[0];
+        let previews = &l.bar.as_ref().unwrap().previews;
+        let of = |i: usize| l.minis[i].iter().map(|m| m.of).collect::<Vec<_>>();
+        assert_eq!(l.minis.len(), 2);
+        assert_eq!(
+            of(0),
+            [Source::Desktop, Source::Window(2), Source::Window(1)]
+        );
+        assert_eq!(of(1), [Source::Desktop]);
+        assert_eq!(l.minis[1][0].at, previews[1]);
+        assert!(o.layouts()[1].minis.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn bar_line_and_scene_follow_the_bar() {
+        let mut snap = with_spaces(two_screens(), 1, &[full(8, 9, "Notepad")]);
+        snap.screens[1].shown = 1;
+        let mut o = Overview::open(Mode::Mission, snap);
+        let line = o.bar_line(1).unwrap();
+        let bar = o.layouts()[1].bar.clone().unwrap();
+        assert_eq!((line.expanded, line.shown, line.plus), (false, 1, None));
+        assert_eq!(line.labels, ["Desktop", "Notepad"]);
+        assert_eq!(line.ids, [SpaceId(0), SpaceId(8)]);
+        assert_eq!(line.previews, bar.labels);
+        let scene = o.scene(1);
+        let names = [("Desktop", false), ("Notepad", true)];
+        let want: Vec<(Rect, String, bool)> = bar
+            .labels
+            .iter()
+            .zip(names)
+            .map(|(&at, (name, shown))| (at, name.to_owned(), shown))
+            .collect();
+        assert_eq!(scene.labels, want);
+        assert_eq!((scene.plus, scene.border), (None, None));
+        expand(&mut o, 1);
+        let line = o.bar_line(1).unwrap();
+        let bar = o.layouts()[1].bar.clone().unwrap();
+        assert!(line.expanded && line.plus.is_some());
+        assert_eq!(line.previews, bar.previews);
+        let scene = o.scene(1);
+        assert_eq!(scene.plus, bar.plus);
+        assert_eq!(scene.border, Some(bar.previews[1]));
+        assert_eq!(scene.labels[1], (bar.labels[1], "Notepad".to_owned(), true));
+        assert!(!o.bar_line(0).unwrap().expanded);
+        let apps = Overview::open(Mode::AppWindows, two_screens());
+        assert_eq!(apps.bar_line(0), None);
+        assert_eq!(apps.scene(0), Scene::default());
+    }
+
+    #[test]
+    fn bar_texts() {
+        let expanded = BarLine {
+            expanded: true,
+            shown: 1,
+            labels: vec!["Desktop".into(), "Notepad".into()],
+            ids: vec![SpaceId(3), SpaceId(8)],
+            previews: vec![r(-900, 12, -785, 98), r(-761, 12, -646, 98)],
+            plus: Some(r(-64, 35, -24, 75)),
+        };
+        assert_eq!(
+            bar_text(r"\\.\DISPLAY2", &expanded),
+            r"bar screen=\\.\DISPLAY2 expanded=true shown=1 labels=Desktop|Notepad ids=3|8 previews=-900,12,-785,98;-761,12,-646,98 plus=-64,35,-24,75"
+        );
+        let collapsed = BarLine {
+            expanded: false,
+            shown: 0,
+            labels: vec!["Desktop".into()],
+            ids: vec![SpaceId(0)],
+            previews: vec![r(464, 5, 560, 27)],
+            plus: None,
+        };
+        assert_eq!(
+            bar_text(r"\\.\DISPLAY1", &collapsed),
+            r"bar screen=\\.\DISPLAY1 expanded=false shown=0 labels=Desktop ids=0 previews=464,5,560,27 plus=none"
         );
     }
 

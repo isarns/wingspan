@@ -1151,28 +1151,92 @@ pub fn overview_cards(device: &str) -> Vec<(HWND, RECT)> {
         let hwnd = hwnd
             .strip_prefix("0x")
             .and_then(|h| usize::from_str_radix(h, 16).ok());
-        let at: Vec<i32> = at.split(',').filter_map(|v| v.parse().ok()).collect();
-        let (Some(hwnd), &[left, top, right, bottom]) = (hwnd, at.as_slice()) else {
+        let (Some(hwnd), Some(at)) = (hwnd, rect(at)) else {
             continue;
         };
         if screen != device {
             continue;
         }
-        let card = (
-            HWND(hwnd as *mut _),
-            RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
-        );
+        let card = (HWND(hwnd as *mut _), at);
         match cards.iter_mut().find(|c| c.0 == card.0) {
             Some(known) => *known = card,
             None => cards.push(card),
         }
     }
     cards
+}
+
+/// A screen's Spaces bar as wingspan logged it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub expanded: bool,
+    pub shown: usize,
+    pub labels: Vec<String>,
+    pub ids: Vec<u64>,
+    /// The collapsed bar's are its labels.
+    pub previews: Vec<RECT>,
+    pub plus: Option<RECT>,
+}
+
+/// The latest `overview: bar` line wingspan logged for `device` since its last `overview: open`.
+pub fn overview_bar(device: &str) -> Result<Bar, String> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let prefix = format!("overview: bar screen={device} ");
+    let line = lines[from..]
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .ok_or_else(|| format!("no `{prefix}…` line since the last open"))?;
+    parse_bar(line).ok_or_else(|| format!("unreadable bar line: {line:?}"))
+}
+
+/// `expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none>`; a label may hold spaces.
+fn parse_bar(line: &str) -> Option<Bar> {
+    let rest = line.strip_prefix("expanded=")?;
+    let (expanded, rest) = rest.split_once(" shown=")?;
+    let (shown, rest) = rest.split_once(" labels=")?;
+    let (labels, rest) = rest.rsplit_once(" ids=")?;
+    let (ids, rest) = rest.split_once(" previews=")?;
+    let (previews, plus) = rest.split_once(" plus=")?;
+    let list = |text: &str, by: char| -> Vec<String> {
+        let parts = text.split(by).map(str::to_owned);
+        parts.filter(|p| !p.is_empty()).collect()
+    };
+    let ids: Option<Vec<u64>> = list(ids, '|').iter().map(|id| id.parse().ok()).collect();
+    let previews: Option<Vec<RECT>> = list(previews, ';').iter().map(|r| rect(r)).collect();
+    let plus = match plus {
+        "none" => None,
+        r => Some(rect(r)?),
+    };
+    Some(Bar {
+        expanded: expanded.parse().ok()?,
+        shown: shown.parse().ok()?,
+        labels: list(labels, '|'),
+        ids: ids?,
+        previews: previews?,
+        plus,
+    })
+}
+
+/// `l,t,r,b`, as every log line gives a rect.
+fn rect(text: &str) -> Option<RECT> {
+    let v: Vec<i32> = text
+        .split(',')
+        .map(|v| v.parse().ok())
+        .collect::<Option<_>>()?;
+    let &[left, top, right, bottom] = v.as_slice() else {
+        return None;
+    };
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
 }
 
 /// `--shoot <dir>`: where [`shoot`] saves the virtual screen.

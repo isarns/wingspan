@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::arrange::Snapshot;
+pub use crate::chrome::CHROME_CLASS;
 use crate::decide::may_request_focus;
-use crate::expose::{self, Ask, Input, Key, Mode, Overview};
+use crate::expose::{self, Ask, BarLine, Input, Key, Mode, Overview};
 use crate::keys;
 use crate::log;
 use crate::motion::Rect;
@@ -382,6 +383,8 @@ struct Open {
     refreshing: bool,
     /// Per screen, the cards last placed and logged.
     placed: Vec<Vec<(isize, Rect)>>,
+    /// Per screen, the bar as last logged.
+    bars: Vec<Option<BarLine>>,
 }
 
 impl Ui {
@@ -429,7 +432,7 @@ impl Ui {
         }
         let mut made = Vec::new();
         for screen in &snapshot.screens {
-            match ScreenWindows::create(screen.work, colour, shell) {
+            match ScreenWindows::create(screen.work, screen.scale, colour, shell) {
                 Ok(windows) => made.push(windows),
                 Err(e) => {
                     drop(made);
@@ -454,6 +457,7 @@ impl Ui {
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![Vec::new(); made.len()];
+        let bars = vec![None; made.len()];
         self.open = Some(Open {
             made_for: made_for(&snapshot),
             overview: Overview::open(mode, snapshot),
@@ -464,6 +468,7 @@ impl Ui {
             before,
             refreshing: false,
             placed,
+            bars,
         });
         self.place();
         if !OPEN.load(Ordering::SeqCst) {
@@ -493,24 +498,34 @@ impl Ui {
         self.tell(News::Unavailable);
     }
 
-    /// Thumbnails follow the layouts; a screen's cards are logged each time they change.
+    /// Thumbnails and chrome follow the layouts; a screen's cards and bar are logged each time they change.
     fn place(&mut self) {
         let Some(open) = &mut self.open else {
             return;
         };
-        let layouts = open.overview.layouts();
+        let overview = &open.overview;
         let screens = open.screens.iter_mut().zip(&mut open.placed);
-        for ((layout, (windows, placed)), (device, _)) in
-            layouts.iter().zip(screens).zip(&open.made_for)
-        {
-            if layout.cards == *placed {
+        let screens = screens.zip(&mut open.bars).zip(&open.made_for);
+        for (i, (((windows, placed), logged), (device, _))) in screens.enumerate() {
+            let Some(layout) = overview.layouts().get(i) else {
                 continue;
+            };
+            if layout.cards != *placed {
+                windows.place(&layout.cards);
+                for &(hwnd, at) in &layout.cards {
+                    log!("overview: {}", expose::card_text(device, hwnd, at));
+                }
+                placed.clone_from(&layout.cards);
             }
-            windows.place(&layout.cards);
-            for &(hwnd, at) in &layout.cards {
-                log!("overview: {}", expose::card_text(device, hwnd, at));
+            windows.place_minis(&layout.minis);
+            let bar = overview.bar_line(i);
+            if bar != *logged {
+                if let Some(bar) = &bar {
+                    log!("overview: {}", expose::bar_text(device, bar));
+                }
+                *logged = bar;
             }
-            placed.clone_from(&layout.cards);
+            windows.draw(&overview.scene(i));
         }
     }
 

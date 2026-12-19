@@ -12,7 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_SESSION_UNLOCK,
 };
 use wingspan::anim::WATCHDOG;
-use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS};
+use wingspan::arrange;
+use wingspan::motion::Rect;
+use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
 use wingspan::settings::Settings;
 
 use crate::checks::*;
@@ -367,7 +369,7 @@ fn closed(by: &str, closes_before: usize) -> Result<(), String> {
 }
 
 fn no_overview_windows() -> Result<(), String> {
-    for class in [CARDS_CLASS, BACKDROP_CLASS] {
+    for class in [CARDS_CLASS, BACKDROP_CLASS, CHROME_CLASS] {
         let left = overview_windows(class);
         ensure!(left.is_empty(), "overview windows left: {left:?}");
     }
@@ -720,5 +722,152 @@ pub fn killed_while_overview_open(ctx: &Ctx) -> Result<(), String> {
     open_overview()?;
     app.kill();
     left_clean(&all, &before)?;
+    finish(&s)
+}
+
+fn to_rect(r: RECT) -> Rect {
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn from_rect(r: Rect) -> RECT {
+    RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// The latest bar line of `device` reads as `what` within `TIMEOUT`.
+fn bar_is(device: &str, what: &str, check: impl Fn(&Bar) -> bool) -> Result<Bar, String> {
+    wait_for(TIMEOUT, || {
+        let bar = overview_bar(device)?;
+        ensure!(check(&bar), "{device}'s bar is not {what}: {bar:?}");
+        Ok(bar)
+    })
+}
+
+/// The middle of a collapsed strip: the work area's middle, as high as its labels.
+fn strip_middle(work: RECT, collapsed: &Bar) -> Result<POINT, String> {
+    let label = collapsed.previews.first().ok_or("the bar has no label")?;
+    Ok(POINT {
+        x: (work.left + work.right) / 2,
+        y: (label.top + label.bottom) / 2,
+    })
+}
+
+/// `at` shows `rgb` within `TIMEOUT`; `what` says what lies there.
+fn shows(at: POINT, rgb: u32, what: &str) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let seen = colour_at(at);
+        ensure!(
+            near(seen, rgb),
+            "{what} shows {seen:06x} at {at:?}, want {rgb:06x}"
+        );
+        Ok(())
+    })
+}
+
+/// Collapsed at open, a strip of names; the pointer on it opens live previews and a "+"; off it, it collapses.
+pub fn bar_collapsed_then_expanded(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let pink = 0xFF00FF;
+    let a = TestWindow::open_helper(
+        "e2e bar a",
+        &Helper {
+            flags: &["--colour", "FF00FF"],
+            ..Helper::default()
+        },
+    );
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    // Low and to the left: its mini lies away from the pointer on the strip.
+    a.place(
+        work1.left + wide / 8,
+        work1.top + tall / 2,
+        wide * 3 / 8,
+        tall * 3 / 8,
+    );
+    shows(a.client_middle(), pink, "set-up: A")?;
+    // Far from the strip, so the open does not find the pointer on it.
+    move_to(POINT {
+        x: work1.left + wide / 2,
+        y: work1.bottom - 12,
+    });
+    open_overview()?;
+    let collapsed = bar_is(&d1, "collapsed with one Desktop", |b| {
+        !b.expanded && b.labels == ["Desktop"] && b.plus.is_none()
+    })?;
+    move_to(strip_middle(work1, &collapsed)?);
+    let expanded = bar_is(&d1, "expanded with one preview and a +", |b| {
+        b.expanded && b.previews.len() == 1 && b.plus.is_some()
+    })?;
+    let preview = to_rect(expanded.previews[0]);
+    let mini = arrange::mini(to_rect(a.frame()), to_rect(a.monitor()), preview);
+    let what = format!("A's mini {mini:?} in the preview {preview:?}");
+    shows(centre(from_rect(mini)), pink, &what)?;
+    shoot("expanded");
+    move_to(centre(work1));
+    bar_is(&d1, "collapsed again", |b| !b.expanded && b.plus.is_none())?;
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
+    finish(&s)
+}
+
+/// One bar per screen; a window covering its screen is a full-screen space there, named for its app, its preview its picture.
+pub fn bar_is_per_screen_and_lists_fullscreen_by_app(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let all = screens();
+    let monitor2 = all.iter().find(|s| s.0 == d2).map(|s| s.1);
+    let monitor2 = monitor2.ok_or_else(|| format!("set-up: no {d2} in {all:?}"))?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let teal = 0x00C0C0;
+    let full = TestWindow::open_helper(
+        "e2e bar full screen",
+        &Helper {
+            flags: &["--colour", "00C0C0"],
+            ..Helper::default()
+        },
+    );
+    full.place(
+        monitor2.left,
+        monitor2.top,
+        monitor2.right - monitor2.left,
+        monitor2.bottom - monitor2.top,
+    );
+    ensure!(
+        wait_until(TIMEOUT, || full.rect() == monitor2),
+        "set-up: the helper {:?} does not cover {d2}'s monitor {monitor2:?}",
+        full.rect()
+    );
+    shows(full.client_middle(), teal, "set-up: the helper")?;
+    move_to(POINT {
+        x: work1.left + 12,
+        y: work1.bottom - 12,
+    });
+    open_overview()?;
+    let app = test_app_name();
+    let want = ["Desktop", app.as_str()];
+    let two = bar_is(&d2, &want.join("|"), |b| b.labels == want)?;
+    bar_is(&d1, "Desktop", |b| b.labels == ["Desktop"])?;
+    move_to(strip_middle(work2, &two)?);
+    let two = bar_is(&d2, "expanded with two previews", |b| {
+        b.expanded && b.previews.len() == 2
+    })?;
+    let preview = two.previews[1];
+    let what = format!("{d2}'s full-screen preview {preview:?}");
+    shows(centre(preview), teal, &what)?;
+    shoot("bar");
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
     finish(&s)
 }
