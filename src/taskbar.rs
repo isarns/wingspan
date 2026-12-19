@@ -578,14 +578,10 @@ impl Worker {
         self.call(m.hwnd, true, "mark");
     }
 
+    /// The journal keeps the line till the unmark takes or the window is gone or reused.
     fn unmark(&mut self, hwnd: Hwnd) {
-        if is_window(hwnd) {
-            self.call(hwnd, false, "unmark");
-        }
         self.marked.retain(|m| m.hwnd != hwnd);
-        if let Err(e) = remove_line(&self.path, hwnd) {
-            self.failed("journal", &format!("{}: {e}", self.path.display()));
-        }
+        self.replay(|m| m.hwnd == hwnd, "unmark");
     }
 
     /// A reveal or a conceal: only on a window this worker journaled.
@@ -595,8 +591,18 @@ impl Worker {
         }
     }
 
-    /// Unmarks each line whose window still exists with that pid, then deletes the journal.
+    /// Unmarks each line whose window still exists with that pid; a line whose unmark failed stays for the next replay.
     fn recover(&mut self) -> usize {
+        self.marked.clear();
+        let n = self.replay(|_| true, "recover");
+        if n > 0 {
+            log!("taskbar: recovered n={n}");
+        }
+        n
+    }
+
+    /// Unmarks the journal's lines `which` picks and rewrites it with what stays.
+    fn replay(&mut self, which: impl Fn(Marked) -> bool, kind: &'static str) -> usize {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
@@ -605,24 +611,10 @@ impl Worker {
                 return 0;
             }
         };
-        let mut n = 0;
-        for m in dock::parse_journal(&text) {
-            if is_window(m.hwnd)
-                && window_pid(m.hwnd) == m.pid
-                && self.call(m.hwnd, false, "recover")
-            {
-                n += 1;
-            }
-        }
-        self.marked.clear();
-        match fs::remove_file(&self.path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                self.failed("journal", &format!("{}: {e}", self.path.display()));
-            }
-            _ => {}
-        }
-        if n > 0 {
-            log!("taskbar: recovered n={n}");
+        let lines = dock::parse_journal(&text);
+        let (n, kept) = dock::replay(&lines, which, live_pid, |m| self.call(m.hwnd, false, kind));
+        if let Err(e) = rewrite(&self.path, &kept) {
+            self.failed("journal", &format!("{}: {e}", self.path.display()));
         }
         n
     }
@@ -704,18 +696,19 @@ fn append(path: &Path, m: Marked) -> std::io::Result<()> {
 }
 
 /// Rewritten through a new file, or deleted once empty.
-fn remove_line(path: &Path, hwnd: Hwnd) -> std::io::Result<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let rest = dock::journal_without(&text, hwnd);
-    if rest.is_empty() {
-        return fs::remove_file(path);
+fn rewrite(path: &Path, lines: &[Marked]) -> std::io::Result<()> {
+    if lines.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
     }
+    let text: String = lines
+        .iter()
+        .map(|&m| dock::journal_line(m) + "\n")
+        .collect();
     let fresh = path.with_extension("journal.new");
-    fs::write(&fresh, rest)?;
+    fs::write(&fresh, text)?;
     fs::rename(&fresh, path)
 }
 
@@ -792,6 +785,11 @@ fn bounds(r: RECT) -> Bounds {
 
 fn handle_of(hwnd: Hwnd) -> HWND {
     HWND(hwnd as *mut c_void)
+}
+
+/// The pid of a window that still exists.
+fn live_pid(hwnd: Hwnd) -> Option<u32> {
+    is_window(hwnd).then(|| window_pid(hwnd))
 }
 
 fn is_window(hwnd: Hwnd) -> bool {

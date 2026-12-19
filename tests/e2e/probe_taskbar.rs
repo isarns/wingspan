@@ -1721,6 +1721,11 @@ impl Probe {
 
 /// `hide-and-exit` ends itself with this code, as a crash would end it.
 const HIDE_AND_EXIT_CODE: u32 = 7;
+/// The module's re-marks after `TaskbarCreated`: `tray::RETRY_EVERY` × `tray::RETRIES`.
+const REMARKS: Duration = Duration::from_secs(60);
+/// The longest GL9 waits for Explorer to settle after its restart.
+const SETTLE_LIMIT: Duration = Duration::from_secs(180);
+
 /// The glue probe's steps, in the order they print (GL9 needs the module running, GL8 stops it).
 const GLUE_STEPS: [&str; 9] = [
     "GL1", "GL2", "GL3", "GL4", "GL5", "GL6", "GL7", "GL9", "GL8",
@@ -2400,26 +2405,42 @@ impl Glue {
         let old = shell_pid();
         let restarting = thread::spawn(|| restart_shell().map(|back| back.to_string()));
         let device = self.screens[0].device.clone();
+        let mut created = None;
+        let seen = |created: &mut Option<Instant>| {
+            if created.is_none() && self.logged(line) > before {
+                *created = Some(Instant::now());
+            }
+        };
         let appeared = pumped_within(Instant::now(), Duration::from_secs(120), || {
+            seen(&mut created);
             shell_pid().is_some_and(|pid| Some(pid) != old) && taskbar_on(&device).is_some()
         });
-        // Lowered for good after the module marked again (a starting shell can leave its taskbar under A).
-        let back = Instant::now();
-        let (mut created, mut low) = (None, None);
-        while appeared.is_some() && low.is_none() && back.elapsed() < Duration::from_secs(60) {
-            let Some(t) = pumped_within(back, Duration::from_secs(60), || {
-                if created.is_none() && self.logged(line) > before {
-                    created = Some(back.elapsed().as_millis());
-                }
-                created.is_some() && self.lowered(0)
-            }) else {
+        let new_bar = Instant::now();
+        // `marked again` is when the module's 60 s of re-marks start; waited for till 60 s after Explorer settles.
+        let mut settled_at: Option<Instant> = None;
+        while appeared.is_some() && created.is_none() {
+            pump_for(Duration::from_millis(50));
+            seen(&mut created);
+            if settled_at.is_none()
+                && (restarting.is_finished() || new_bar.elapsed() > SETTLE_LIMIT)
+            {
+                settled_at = Some(Instant::now());
+            }
+            if settled_at.is_some_and(|t| t.elapsed() >= REMARKS) {
+                break;
+            }
+        }
+        // Lowered for good within 60 s of that line (a starting shell can leave its taskbar under A).
+        let mut low = None;
+        while let Some(c) = created.filter(|c| low.is_none() && c.elapsed() < REMARKS) {
+            let Some(t) = pumped_within(c, REMARKS, || self.lowered(0)) else {
                 break;
             };
             if pumped_breaks(OBSERVE, || self.lowered(0)).is_none() {
                 low = Some(t);
             }
         }
-        let until = Instant::now() + Duration::from_secs(180);
+        let until = new_bar + SETTLE_LIMIT;
         while !restarting.is_finished() && Instant::now() < until {
             pump_for(Duration::from_millis(50));
         }
@@ -2430,21 +2451,29 @@ impl Glue {
                 .and_then(|r| r)
                 .unwrap_or_else(|e| e)
         } else {
-            "the restart did not settle within 180 s".to_owned()
+            format!(
+                "the restart did not settle within {} s",
+                SETTLE_LIMIT.as_secs()
+            )
         };
         let after_settling = pumped_breaks(OBSERVE, || self.lowered(0));
         let again = self.logged(line) - before;
+        let line_at = created.map(|c| c.saturating_duration_since(new_bar).as_millis());
         ensure!(
             appeared.is_some(),
             "no new taskbar on {} within 120 s ({settled})",
             self.names[0]
         );
         ensure!(
+            created.is_some(),
+            "`{line}` not logged by 60 s after Explorer settled ({settled})",
+        );
+        ensure!(
             low.is_some(),
-            "{} not lowered (for {} ms) after `{line}` within 60 s of the new taskbar; the line came {} after it ({settled})",
+            "{} not lowered (for {} ms) within 60 s of `{line}`, which came {} after the new taskbar ({settled})",
             self.names[0],
             OBSERVE.as_millis(),
-            ms(created)
+            ms(line_at)
         );
         ensure!(
             after_settling.is_none(),
@@ -2454,9 +2483,9 @@ impl Glue {
         );
         ensure!(again == 1, "`{line}` logged {again} times, want once");
         Ok(format!(
-            "{settled}; new taskbar after {}; `marked again` {} and lowered again {} after it appeared (held {} ms, and again once settled); logged once",
+            "{settled}; new taskbar after {}; `marked again` {} after it; lowered again {} after that (held {} ms, and again once settled); logged once",
             ms(appeared),
-            ms(created),
+            ms(line_at),
             ms(low),
             OBSERVE.as_millis()
         ))

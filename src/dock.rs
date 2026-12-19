@@ -98,13 +98,29 @@ pub fn parse_journal(text: &str) -> Vec<Marked> {
     text.lines().filter_map(parse_line).collect()
 }
 
-/// The journal after an unmark: every other well-formed line, one per line.
-pub fn journal_without(text: &str, hwnd: isize) -> String {
-    parse_journal(text)
-        .into_iter()
-        .filter(|m| m.hwnd != hwnd)
-        .map(|m| journal_line(m) + "\n")
-        .collect()
+/// Unmarks the lines `which` picks: (unmarks that took, lines kept); a gone or reused window's line goes uncalled.
+pub fn replay(
+    lines: &[Marked],
+    which: impl Fn(Marked) -> bool,
+    pid_now: impl Fn(isize) -> Option<u32>,
+    mut unmark: impl FnMut(Marked) -> bool,
+) -> (usize, Vec<Marked>) {
+    let (mut took, mut kept, mut tried) = (0, Vec::new(), Vec::new());
+    for &m in lines {
+        if !which(m) {
+            kept.push(m);
+        } else if !tried.contains(&m) {
+            tried.push(m);
+            if pid_now(m.hwnd) == Some(m.pid) {
+                if unmark(m) {
+                    took += 1;
+                } else {
+                    kept.push(m);
+                }
+            }
+        }
+    }
+    (took, kept)
 }
 
 fn parse_line(line: &str) -> Option<Marked> {
@@ -232,14 +248,44 @@ mod tests {
     }
 
     #[test]
-    fn journal_without_drops_that_handle_only() {
-        let text = "mark 0x10 7\nmark 0x20 8\nbad\nmark 0x10 9\r\n";
-        assert_eq!(journal_without(text, 0x10), "mark 0x20 8\n");
-        assert_eq!(
-            journal_without(text, 0x30),
-            "mark 0x10 7\nmark 0x20 8\nmark 0x10 9\n"
+    fn replay_keeps_only_live_lines_whose_unmark_failed() {
+        let m = |hwnd, pid| Marked { hwnd, pid };
+        // 0x10 unmarks, 0x20 fails, 0x30 is gone, 0x40 is reused by pid 99, 0x50 is not picked.
+        let lines = [
+            m(0x10, 1),
+            m(0x20, 2),
+            m(0x30, 3),
+            m(0x40, 4),
+            m(0x50, 5),
+            m(0x20, 2),
+            m(0x10, 1),
+        ];
+        let pid_now = |hwnd| match hwnd {
+            0x30 => None,
+            0x40 => Some(99),
+            h => Some((h / 0x10) as u32),
+        };
+        let mut calls = Vec::new();
+        let (took, kept) = replay(
+            &lines,
+            |m| m.hwnd != 0x50,
+            pid_now,
+            |m| {
+                calls.push(m.hwnd);
+                m.hwnd != 0x20
+            },
         );
-        assert_eq!(journal_without("mark 0x10 7\n", 0x10), "");
+        assert_eq!(took, 1);
+        assert_eq!(kept, vec![m(0x20, 2), m(0x50, 5)]);
+        assert_eq!(calls, vec![0x10, 0x20]);
+        // An unmark of one window leaves every other line alone.
+        let (took, kept) = replay(&lines, |m| m.hwnd == 0x10, pid_now, |_| true);
+        assert_eq!(took, 1);
+        assert_eq!(
+            kept,
+            vec![m(0x20, 2), m(0x30, 3), m(0x40, 4), m(0x50, 5), m(0x20, 2)]
+        );
+        assert_eq!(replay(&[], |_| true, pid_now, |_| true), (0, vec![]));
     }
 
     #[test]
