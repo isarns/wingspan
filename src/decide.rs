@@ -177,12 +177,44 @@ pub fn filled_still(
     })
 }
 
+/// What a turn saw of a window wingspan may have filled, for [`filled_after`].
+#[derive(Debug, Clone, Copy)]
+pub struct FilledFacts {
+    /// The filled flag as the turn found it.
+    pub flag: bool,
+    /// Its Fill is on its way: not yet seen normal, or its one correction not yet seen.
+    pub settling: bool,
+    /// Since the Fill, by the clock: settling is over at [`SETTLE_CAP`].
+    pub age: Duration,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub gone: bool,
+    /// Its frame now, if DWM says.
+    pub frame: Option<Bounds>,
+    /// What its Fill asked for; `None`: no Fill to be filled by.
+    pub target: Option<Bounds>,
+    /// The frame DWM reported once its Fill settled.
+    pub settled: Option<Bounds>,
+}
+
+/// The flag after a turn: kept while the Fill settles unless minimized or gone; else [`filled_still`].
+pub fn filled_after(f: FilledFacts) -> bool {
+    let Some(target) = f.target else {
+        return false;
+    };
+    // Settling, it is maximized still or off target before its one correction: neither counts.
+    let settling = f.settling && f.age < SETTLE_CAP;
+    let flag = f.flag && !f.gone && !f.minimized && (settling || !f.maximized);
+    let frame = f.frame.filter(|_| !settling && !f.maximized);
+    filled_still(flag, frame, target, f.settled)
+}
+
 /// A Fill settles this long at most, by the clock: a held-up wingspan sees only old event times.
 pub const SETTLE_CAP: Duration = FILL_SETTLE.saturating_mul(2);
 
-/// The one correction after a Fill: off by more than a pixel, `age` (by the clock) under the cap.
+/// The one correction after a Fill: any frame off its target, `age` (by the clock) under the cap.
 pub fn correct_wanted(frame: Bounds, target: Bounds, age: Duration) -> bool {
-    age < SETTLE_CAP && !within_a_pixel(frame, target)
+    age < SETTLE_CAP && frame != target
 }
 
 /// Opened or dragged: its normal place, which Windows set from before the drag; else its frame.
@@ -1269,15 +1301,17 @@ mod tests {
     }
 
     #[test]
-    fn correct_wanted_only_off_target_and_before_the_cap() {
+    fn correct_wanted_off_target_and_before_the_cap() {
         let target = rect(0, 0, 1024, 720);
         let soon = Duration::from_millis(50);
-        // Off by more than a pixel, soon after the Fill: corrected.
+        // Off target, soon after the Fill: corrected.
         assert!(correct_wanted(rect(-8, 0, 1032, 728), target, soon));
         assert!(correct_wanted(rect(0, 0, 1024, 722), target, soon));
-        // Within a pixel: nothing to correct (DPI rounding).
+        // A pixel off (border guess 8, real 7) is corrected too: exact, as the owner's Mac.
+        assert!(correct_wanted(rect(-1, 0, 1025, 721), target, soon));
+        assert!(correct_wanted(rect(1, -1, 1023, 721), target, soon));
+        // On target: nothing to correct.
         assert!(!correct_wanted(target, target, soon));
-        assert!(!correct_wanted(rect(1, -1, 1023, 721), target, soon));
         // By the clock, not event times: past 2 × FILL_SETTLE, never.
         let cap = FILL_SETTLE * 2;
         assert_eq!(SETTLE_CAP, cap);
@@ -1292,6 +1326,94 @@ mod tests {
             target,
             Duration::from_secs(30)
         ));
+    }
+
+    #[test]
+    fn filled_after_keeps_the_flag_while_the_fill_settles() {
+        let work = rect(0, 0, 1024, 720);
+        let guessed = rect(-8, 0, 1032, 728); // before its one correction
+        let settled = rect(0, 0, 1022, 714);
+        let soon = Duration::from_millis(300);
+        let settling = FilledFacts {
+            flag: true,
+            settling: true,
+            age: soon,
+            maximized: false,
+            minimized: false,
+            gone: false,
+            frame: Some(guessed),
+            target: Some(work),
+            settled: Some(guessed),
+        };
+        let settled_at = |frame| FilledFacts {
+            settling: false,
+            frame: Some(frame),
+            settled: Some(settled),
+            ..settling
+        };
+        // Settling: maximized still (the Fill on its way), or off target before its correction.
+        assert!(filled_after(FilledFacts {
+            maximized: true,
+            frame: Some(rect(-8, -8, 1032, 728)),
+            ..settling
+        }));
+        assert!(filled_after(settling));
+        assert!(filled_after(FilledFacts {
+            settled: None,
+            ..settling
+        }));
+        // Settled: kept at the target or where it settled, or with the frame unknown.
+        assert!(filled_after(settled_at(settled)));
+        assert!(filled_after(settled_at(work)));
+        assert!(filled_after(FilledFacts {
+            frame: None,
+            ..settled_at(work)
+        }));
+        // Settled: elsewhere, or maximized, it is no longer filled.
+        assert!(!filled_after(settled_at(guessed)));
+        assert!(!filled_after(settled_at(rect(200, 100, 1000, 700))));
+        assert!(!filled_after(FilledFacts {
+            maximized: true,
+            ..settled_at(settled)
+        }));
+        // Past the clock cap it has settled, whatever the state says: off target, cleared.
+        let late = FilledFacts {
+            age: SETTLE_CAP,
+            settled: None,
+            ..settling
+        };
+        assert!(!filled_after(late));
+        assert!(!filled_after(FilledFacts {
+            maximized: true,
+            ..late
+        }));
+        assert!(filled_after(FilledFacts {
+            frame: Some(work),
+            ..late
+        }));
+        // A correction never seen by the cap: where it was corrected from is where it settled.
+        assert!(filled_after(FilledFacts {
+            settled: Some(guessed),
+            ..late
+        }));
+        // Minimized or gone, even while settling: cleared.
+        assert!(!filled_after(FilledFacts {
+            minimized: true,
+            ..settling
+        }));
+        assert!(!filled_after(FilledFacts {
+            gone: true,
+            ..settling
+        }));
+        // Never set, or no Fill to be filled by: not filled.
+        assert!(!filled_after(FilledFacts {
+            flag: false,
+            ..settling
+        }));
+        assert!(!filled_after(FilledFacts {
+            target: None,
+            ..settled_at(work)
+        }));
     }
 
     #[test]

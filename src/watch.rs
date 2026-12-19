@@ -28,9 +28,10 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Back, Bounds, FILL_SETTLE, Facts, Gesture, SETTLE_CAP, Trigger, correct_wanted,
-    decide, earliest, filled_still, is_fullscreen, just_filled, maximized_late, may_request_focus,
-    opening_at, spends_gesture, stale_gesture, ticks_ago, trigger_for, was_maximized_after,
+    Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, SETTLE_CAP, Trigger,
+    correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled, maximized_late,
+    may_request_focus, opening_at, spends_gesture, stale_gesture, ticks_ago, trigger_for,
+    was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -1529,21 +1530,19 @@ fn record(pending: Pending, outcome: Outcome) {
     }
 }
 
-/// The filled flag after a turn: cleared once seen maximized, minimized, gone, or normal elsewhere.
+/// The filled flag after a turn ([`filled_after`]), from what the turn saw.
 fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
-    let Some(target) = known.fill_target else {
-        return false;
-    };
-    // While the Fill settles, it is maximized or at a frame not yet corrected on its way there.
-    let settling = known.settle != Settle::Done;
-    let flag = known.filled_now && !now.gone && !now.minimized && (settling || !now.maximized);
-    let frame = frame.filter(|_| !settling && !now.maximized);
-    filled_still(
-        flag,
-        frame.map(fill::bounds),
-        fill::bounds(target),
-        known.fill_settled.map(fill::bounds),
-    )
+    filled_after(FilledFacts {
+        flag: known.filled_now,
+        settling: known.settle != Settle::Done,
+        age: known.filled_at.map_or(Duration::MAX, |at| at.elapsed()),
+        maximized: now.maximized,
+        minimized: now.minimized,
+        gone: now.gone,
+        frame: frame.map(fill::bounds),
+        target: known.fill_target.map(fill::bounds),
+        settled: known.fill_settled.map(fill::bounds),
+    })
 }
 
 fn listed(known: &WindowState) -> bool {
