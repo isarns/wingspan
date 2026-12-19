@@ -263,7 +263,7 @@ fn near(a: RECT, b: RECT) -> bool {
 }
 
 /// A normal window whose frame is `work`, on home, no desktop added, filled once.
-fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
+pub fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");

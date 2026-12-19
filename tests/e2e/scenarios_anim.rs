@@ -1806,8 +1806,8 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// B's grace is judged by when its maximize happened, not when its turn came behind A's enter.
-pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+/// B is filled: its grace is judged by when its maximize happened, not when its turn came.
+pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
@@ -1954,6 +1954,10 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
             line_of(&grace_prefix) > line_of(&entered),
             "B's maximize had its turn before A's enter was done: A's enter did not hold the turn"
         );
+        ensure!(
+            line_of(&format!("fill {b_id} ")) > line_of(&grace_prefix),
+            "B was not filled after its `opened maximized` line: {raw:?}"
+        );
         // B opened FIRST_SIGHT or more before A's maximize: its turn came this much later, or more.
         let turn = FIRST_SIGHT.as_millis() + u128::from(grace_ms.saturating_sub(began_ms));
         if turn <= (OPEN_GRACE + SIGHT_LAG).as_millis() {
@@ -1969,12 +1973,11 @@ pub fn open_maximized_during_animation_is_left_alone(ctx: &Ctx) -> Result<(), St
         } else {
             "on home"
         };
-        let b_maximized = b.is_maximized();
         drop(b);
         restore_by_api(&a);
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A restored: {e}"))?;
         Ok(Ok(format!(
-            "B maximized itself {b_after} ms after it began to show, while A's enter held the turn; its turn came {turn} ms or more after B opened; left alone {b_where}, maximized {b_maximized}; by the grace: {grace}"
+            "B maximized itself {b_after} ms after it began to show, while A's enter held the turn; its turn came {turn} ms or more after B opened; filled {b_where}; by the grace: {grace}"
         )))
     })?;
     note(note_of);

@@ -225,8 +225,8 @@ mod driver {
             opens_maximized_is_left_alone,
         ),
         (
-            "maximize_right_after_open_is_left_alone",
-            maximize_right_after_open_is_left_alone,
+            "maximize_right_after_open_fills",
+            maximize_right_after_open_fills,
         ),
         ("maximize_later_enters", maximize_later_enters),
         (
@@ -395,8 +395,8 @@ mod driver {
         ),
         ("quit_during_animation", quit_during_animation),
         (
-            "open_maximized_during_animation_is_left_alone",
-            open_maximized_during_animation_is_left_alone,
+            "open_maximized_during_animation_fills",
+            open_maximized_during_animation_fills,
         ),
         ("check_finds_newer", check_finds_newer),
         ("check_up_to_date", check_up_to_date),

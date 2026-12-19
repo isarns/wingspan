@@ -452,7 +452,7 @@ fn not_maximized(w: &TestWindow) -> Result<String, String> {
 }
 
 /// The helper times its own maximize; a guest stalling past the grace misses and retries.
-pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+pub fn maximize_right_after_open_fills(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (w, after) = set_up_tries(&s, || {
@@ -503,7 +503,7 @@ pub fn maximize_right_after_open_is_left_alone(ctx: &Ctx) -> Result<(), String> 
         "maximized itself {} ms after it began to show",
         after.as_millis()
     ));
-    left_alone(&s, &w, 0)?;
+    filled(&s, &w, w.work_area())?;
     still_enters(&s, &w)?;
     finish(&s)
 }
