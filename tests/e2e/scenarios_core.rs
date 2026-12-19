@@ -21,6 +21,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_anim::MAC;
 use crate::scenarios_life::lines_starting;
+use crate::taskbar::{left, primary, screens, shown, taskbar_on, topmost};
 use crate::windows::*;
 
 pub fn starts_and_quits(ctx: &Ctx) -> Result<(), String> {
@@ -190,6 +191,97 @@ pub fn driver_controls_windows(_: &Ctx) -> Result<(), String> {
         "reset did not go back to the first desktop"
     );
     ensure!(test_windows().is_empty(), "reset left test windows open");
+    Ok(())
+}
+
+/// The taskbar readers: both screens' taskbars, shown, then Explorer's own rule lowering one.
+pub fn driver_reads_taskbars(_: &Ctx) -> Result<(), String> {
+    let all = screens();
+    ensure!(all.len() == 2, "screens: {}, want 2: {all:?}", all.len());
+    let primary = primary().ok_or("no primary screen")?;
+    let left = left().ok_or("no screen holds (-512, 384)")?;
+    let main = taskbar_on(&primary.device)
+        .ok_or_else(|| format!("no taskbar on the primary {}", primary.device))?;
+    let side = taskbar_on(&left.device)
+        .ok_or_else(|| format!("no taskbar on the left screen {}", left.device))?;
+    ensure!(
+        main.class == "Shell_TrayWnd"
+            && side.class == "Shell_SecondaryTrayWnd"
+            && main.device == primary.device
+            && side.device == left.device,
+        "taskbars {:?} on {} and {:?} on {}, want Shell_TrayWnd on {} and Shell_SecondaryTrayWnd on {}",
+        main.class,
+        main.device,
+        side.class,
+        side.device,
+        primary.device,
+        left.device
+    );
+    let both_shown = || shown(&main) && shown(&side);
+    ensure!(
+        wait_until(TIMEOUT, both_shown),
+        "with no full-screen window: primary shown {}, left shown {}",
+        shown(&main),
+        shown(&side)
+    );
+
+    let exe = renamed_driver("e2e-probe-fs.exe");
+    let place = RECT {
+        left: left.work.left + 100,
+        top: left.work.top + 80,
+        right: left.work.left + 740,
+        bottom: left.work.top + 500,
+    };
+    let framed_flags = ["--frame", &frame_arg(place)];
+    let mut framed = TestWindow::open_helper(
+        "e2e reads taskbars framed",
+        &Helper {
+            exe: Some(&exe),
+            flags: &framed_flags,
+            no_wait: true,
+            ..Default::default()
+        },
+    );
+    ensure!(
+        framed.frame() == place,
+        "--frame {place:?}: the visible frame is {:?}",
+        framed.frame()
+    );
+    framed.close();
+
+    let full = primary.monitor;
+    let full_flags = ["--borderless", "--frame", &frame_arg(full)];
+    let mut fs = TestWindow::open_helper(
+        "e2e reads taskbars full",
+        &Helper {
+            exe: Some(&exe),
+            flags: &full_flags,
+            no_wait: true,
+            ..Default::default()
+        },
+    );
+    ensure!(
+        fs.rect() == full,
+        "--borderless --frame {full:?}: the window rect is {:?}",
+        fs.rect()
+    );
+    ensure!(
+        wait_until(TIMEOUT, || !shown(&main)),
+        "a full-screen window in front ({}), yet the primary taskbar is still shown (topmost {})",
+        foreground_text(),
+        topmost(&main)
+    );
+    ensure!(
+        shown(&side),
+        "a full-screen window on the primary lowered the left taskbar too"
+    );
+    fs.close();
+    ensure!(
+        wait_until(TIMEOUT, both_shown),
+        "after the full-screen window closed: primary shown {}, left shown {}",
+        shown(&main),
+        shown(&side)
+    );
     Ok(())
 }
 

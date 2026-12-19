@@ -36,6 +36,8 @@ mod frames;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod probe_taskbar;
+#[cfg(windows)]
 mod scenarios_anim;
 #[cfg(windows)]
 mod scenarios_apps;
@@ -61,6 +63,8 @@ mod scenarios_spaces;
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
+#[cfg(windows)]
+mod taskbar;
 #[cfg(windows)]
 mod windows;
 
@@ -103,7 +107,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | mark|unmark <hwnd>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -121,6 +125,7 @@ mod driver {
         ("second_copy_exits", second_copy_exits),
         ("marker_round_trip", marker_round_trip),
         ("driver_controls_windows", driver_controls_windows),
+        ("driver_reads_taskbars", driver_reads_taskbars),
         ("maximize_by_api_enters", maximize_by_api_enters),
         ("maximize_by_win_up", maximize_by_win_up),
         ("fill_by_title_double_click", fill_by_title_double_click),
@@ -1056,6 +1061,11 @@ mod driver {
                 }
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
+                "--borderless" => options.helper.borderless = true,
+                "--frame" => {
+                    let text = value(&mut args, "--frame", "<x>,<y>,<w>,<h>")?;
+                    options.helper.frame = Some(parse_frame(&text)?);
+                }
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
                 "--self-activate" => options.helper.self_activate = true,
                 "--self-close-after-ms" => {
@@ -1299,6 +1309,9 @@ mod driver {
 
     pub fn main() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "--probe-taskbar") {
+            return crate::probe_taskbar::run(&args[1..]);
+        }
         if args.is_empty() {
             println!("e2e: no --app given; nothing to run");
             println!("{USAGE}");
@@ -1528,7 +1541,7 @@ mod driver {
     }
 
     /// An earlier run's folders would mix with this run's: the error names each file still in use.
-    fn empty_scratch() -> Result<(), String> {
+    pub fn empty_scratch() -> Result<(), String> {
         let folder = scratch();
         let mut error = None;
         // A file only just let go of (an exe Windows still scans) can go a moment later.
@@ -1772,7 +1785,7 @@ mod driver {
     static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
     /// Keeps the last panic's message and place instead of printing it.
-    fn record_panics() {
+    pub fn record_panics() {
         panic::set_hook(Box::new(|info| {
             let message = info
                 .payload()
@@ -1789,7 +1802,7 @@ mod driver {
     }
 
     /// Runs `f`, turning a panic into an error.
-    fn guarded(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    pub fn guarded(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
             let message = PANIC.lock().unwrap_or_else(PoisonError::into_inner).take();
             Err(message.unwrap_or_else(|| "panicked".to_owned()))

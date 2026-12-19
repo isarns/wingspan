@@ -64,11 +64,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetCursorPos,
     SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE,
+    WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
@@ -1646,6 +1646,10 @@ pub struct HelperFlags {
     pub colour: Option<u32>,
     /// `--hang-after-ms <n>`: takes the foreground as it shows; its thread sleeps [`HANG_FOR`] `n` ms later.
     pub hang_after: Option<Duration>,
+    /// `--frame <x>,<y>,<w>,<h>`: the visible frame (DWM's extended frame bounds) is that rectangle.
+    pub frame: Option<RECT>,
+    /// `--borderless`: `WS_POPUP`, no caption and no frame; with `--frame`, its window rect.
+    pub borderless: bool,
     /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
     pub dpi: Option<Dpi>,
 }
@@ -1655,6 +1659,37 @@ pub struct HelperFlags {
 pub enum Dpi {
     Unaware,
     System,
+}
+
+/// `--frame`'s `<x>,<y>,<w>,<h>`, as a rectangle.
+pub fn parse_frame(text: &str) -> Result<RECT, String> {
+    let numbers: Vec<i32> = text
+        .split(',')
+        .map(|n| n.trim().parse())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("--frame needs <x>,<y>,<w>,<h>, not {text:?}"))?;
+    match numbers[..] {
+        [x, y, w, h] if w > 0 && h > 0 => Ok(RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }),
+        _ => Err(format!(
+            "--frame needs <x>,<y>,<w>,<h> with a positive size, not {text:?}"
+        )),
+    }
+}
+
+/// A rectangle as `--frame` takes it.
+pub fn frame_arg(r: RECT) -> String {
+    format!(
+        "{},{},{},{}",
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top
+    )
 }
 
 /// `--custom-frame`, in this helper process.
@@ -2217,7 +2252,6 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     } else {
         SW_SHOWNORMAL
     };
-    let owner = HWND(flags.owned_by.unwrap_or(0) as *mut _);
     if let Some(dpi) = flags.dpi {
         // SAFETY: plain call for this thread, before its window, which takes it on.
         unsafe {
@@ -2227,7 +2261,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
             })
         };
     }
-    match create_window_of(TEST_CLASS, title, show, owner) {
+    match create_helper_window(title, show, flags) {
         Ok(hwnd) => {
             if flags.custom_frame || flags.size_step.is_some() {
                 own_frame(hwnd, flags.custom_frame, captionless);
@@ -2526,6 +2560,69 @@ fn create_window_of(
     show: SHOW_WINDOW_CMD,
     owner: HWND,
 ) -> Result<HWND, String> {
+    create_window_styled(class, title, show, WS_OVERLAPPEDWINDOW, None, owner)
+}
+
+/// A `--window` helper's window: `--borderless` and `--frame` say its style and place.
+fn create_helper_window(
+    title: &str,
+    show: SHOW_WINDOW_CMD,
+    flags: &HelperFlags,
+) -> Result<HWND, String> {
+    let style = if flags.borderless {
+        WS_POPUP
+    } else {
+        WS_OVERLAPPEDWINDOW
+    };
+    let owner = HWND(flags.owned_by.unwrap_or(0) as *mut _);
+    let hwnd = create_window_styled(TEST_CLASS, title, show, style, flags.frame, owner)?;
+    if let Some(want) = flags.frame.filter(|_| !flags.borderless) {
+        fit_frame(hwnd, want);
+    }
+    Ok(hwnd)
+}
+
+/// Moves the window once by the measured difference between its visible frame and `want`.
+fn fit_frame(hwnd: HWND, want: RECT) {
+    let (mut window, mut frame) = (RECT::default(), RECT::default());
+    // SAFETY: calls on this thread's own window; both rectangles outlive them.
+    unsafe {
+        let measured = GetWindowRect(hwnd, &mut window).is_ok()
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut frame as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_ok();
+        if !measured {
+            return;
+        }
+        let left = want.left + window.left - frame.left;
+        let top = want.top + window.top - frame.top;
+        let right = want.right + window.right - frame.right;
+        let bottom = want.bottom + window.bottom - frame.bottom;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            left,
+            top,
+            right - left,
+            bottom - top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// [`create_window_of`] with `style`, at `place` (window rect) or the next stepped place.
+fn create_window_styled(
+    class: PCWSTR,
+    title: &str,
+    show: SHOW_WINDOW_CMD,
+    style: WINDOW_STYLE,
+    place: Option<RECT>,
+    owner: HWND,
+) -> Result<HWND, String> {
     static OFFSET: AtomicI32 = AtomicI32::new(0);
     // SAFETY: static class name; `test_window_proc` matches WNDPROC.
     unsafe {
@@ -2542,6 +2639,12 @@ fn create_window_of(
         RegisterClassW(&registration);
         let step = OFFSET.fetch_add(1, Ordering::Relaxed) % 8;
         let empty = EMPTY.load(Ordering::Relaxed);
+        let rect = place.unwrap_or(RECT {
+            left: FIRST_PLACE.left + 40 * step,
+            top: FIRST_PLACE.top + 30 * step,
+            right: FIRST_PLACE.right + 40 * step,
+            bottom: FIRST_PLACE.bottom + 30 * step,
+        });
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
@@ -2549,22 +2652,14 @@ fn create_window_of(
             if empty {
                 WS_POPUP
             } else if POPUP.load(Ordering::Relaxed) {
-                WS_OVERLAPPEDWINDOW | WS_POPUP
+                style | WS_POPUP
             } else {
-                WS_OVERLAPPEDWINDOW
+                style
             },
-            FIRST_PLACE.left + 40 * step,
-            FIRST_PLACE.top + 30 * step,
-            if empty {
-                0
-            } else {
-                FIRST_PLACE.right - FIRST_PLACE.left
-            },
-            if empty {
-                0
-            } else {
-                FIRST_PLACE.bottom - FIRST_PLACE.top
-            },
+            rect.left,
+            rect.top,
+            if empty { 0 } else { rect.right - rect.left },
+            if empty { 0 } else { rect.bottom - rect.top },
             owner,
             None,
             instance,
