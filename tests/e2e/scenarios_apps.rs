@@ -17,6 +17,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::*;
+use crate::scenarios_drag::dragged_away;
 use crate::windows::*;
 
 /// How to start a real app and know its top-level window.
@@ -159,6 +160,9 @@ fn answers(hwnd: HWND, wait_ms: u32) -> bool {
     }
     .0 != 0
 }
+
+/// Kept from the screen's right edge while dragging: there Snap would take the window.
+const EDGE_ROOM: i32 = 40;
 
 /// wingspan's hit-test time: a busy app's double-click is full screen by design.
 const QUICK_MS: u32 = 50;
@@ -337,5 +341,30 @@ pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
     let at = spot_noted(&EXPLORER, &w, "filled")?;
     double_click_at(at);
     unfilled(&s, &w, before, 0).map_err(|e| format!("after the double-click: {e}"))?;
+    finish(&s)
+}
+
+/// File Explorer filled, dragged away by its title row (a child that says HTCAPTION): its size back.
+pub fn fill_explorer_drag_away_gives_back_its_size(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&EXPLORER)?;
+    let id = log_id(&w);
+    let before = w.frame();
+    let at = spot_noted(&EXPLORER, &w, "normal")?;
+    let fills = logged("fill", &id).len();
+    double_click_at(at);
+    filled_again(&s, &w, fills).map_err(|e| format!("after the double-click: {e}"))?;
+    let at = spot_noted(&EXPLORER, &w, "filled")?;
+    // Down and right; its spot is near the buttons, so the right is cut to stay off the edge.
+    let by = (150.min(w.monitor().right - EDGE_ROOM - at.x), 150);
+    let want = (before.right - before.left, before.bottom - before.top);
+    note(format!(
+        "File Explorer: before the Fill {}, dragged from ({}, {}) by {by:?}",
+        rect_text(before),
+        at.x,
+        at.y
+    ));
+    dragged_away(&s, &w, at, by, want).map_err(|e| format!("dragged away: {e}"))?;
     finish(&s)
 }

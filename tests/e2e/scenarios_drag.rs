@@ -34,8 +34,8 @@ const SIZE_SLACK: i32 = 1;
 /// Where the pointer sits on the title bar (the gate's ±2 px).
 const POINTER_SLACK: i32 = 2;
 
-/// Moves after the size came back, each looked at: it keeps following the pointer.
-const FOLLOW: [(i32, i32); 4] = [(24, 18), (24, 18), (-30, 12), (-30, 12)];
+/// Moves after the size came back, each looked at; left first, never right of where the drag ended.
+const FOLLOW: [(i32, i32); 4] = [(-30, 12), (-30, 12), (24, 18), (24, 18)];
 
 /// A press then 1 px moves: past half of `SM_CXDRAG` (4) and its whole width.
 const SLOW_START_PX: i32 = 8;
@@ -251,6 +251,18 @@ fn drag_title<'a>(
 /// From `press` by `by`, as a user drags.
 fn away_path(press: POINT, by: (i32, i32)) -> Vec<POINT> {
     steps(press, plus(press, by), STEPS)
+}
+
+/// Its title dragged from `press` by `by`: at `want` on its grip, following; let go, dragged away once.
+pub fn dragged_away(
+    s: &Start,
+    w: &TestWindow,
+    press: POINT,
+    by: (i32, i32),
+    want: (i32, i32),
+) -> Result<(), String> {
+    let d = drag_title(w, press, &away_path(press, by), want, STILL, || Ok(()))?;
+    rests(s, &d, 1)
 }
 
 /// Let go: normal at the size it wants, on home, never entered; `dragged` drag-away lines.
