@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
@@ -38,6 +38,10 @@ const TICK_MS: u32 = 20;
 const FRONT_WITHIN: Duration = Duration::from_millis(1500);
 /// How long `Esc` may take to close it.
 const GONE_WITHIN: Duration = Duration::from_millis(1500);
+/// When a Task View still open gets its one more `Esc`.
+const ESC_AGAIN_AFTER: Duration = Duration::from_millis(500);
+/// Held, any of these would make `Esc` another chord (Win+Esc, Ctrl+Esc opens Start).
+const MODIFIERS: [VIRTUAL_KEY; 5] = [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU];
 /// The desktop's windows: the wallpaper and its icons.
 const DESKTOP_CLASSES: [&str; 2] = ["Progman", "WorkerW"];
 
@@ -87,8 +91,10 @@ struct Closing {
     replace: bool,
     /// When the desktop last took the foreground before it showed.
     desktop: Option<u32>,
-    /// When `Esc` went.
+    /// When the first `Esc` went.
     esc: Option<u32>,
+    /// The one more `Esc` went.
+    again: bool,
 }
 
 struct State {
@@ -115,6 +121,10 @@ thread_local! {
 
 /// On the main thread, which gets the events; without the hooks Task View stays Windows' own.
 pub fn start(window: HWND) {
+    if std::env::var_os("WINGSPAN_TEST_NO_TASK_VIEW").is_some_and(|v| v == "1") {
+        log!("taskview: off: WINGSPAN_TEST_NO_TASK_VIEW is set");
+        return;
+    }
     STATE.with_borrow_mut(|s| s.window = window);
     if get_window_band().is_none() {
         log!("taskview: no GetWindowBand; Task View is told by its title");
@@ -212,14 +222,18 @@ fn shown(hwnd: HWND, time: u32) {
             replace,
             desktop,
             esc: None,
+            again: false,
         });
         s.window
     });
     // SAFETY: plain call on wingspan's window, which routes the tick to `on_timer`.
-    let _ = unsafe { SetTimer(window, TIMER, TICK_MS, None) };
+    if unsafe { SetTimer(window, TIMER, TICK_MS, None) } == 0 {
+        let error = windows::core::Error::from_win32();
+        log!("taskview: SetTimer: {error}; only window events move it on");
+    }
 }
 
-/// `Esc` once Task View is in front; once it is gone, Mission Control (unless only closed).
+/// `Esc` once Task View is in front and no modifier is down, once more if it stays; once it is gone, Mission Control (unless only closed).
 fn step() {
     let Some(closing) = STATE.with_borrow(|s| s.closing) else {
         return;
@@ -228,21 +242,16 @@ fn step() {
     let (now, front) = unsafe { (GetTickCount(), GetForegroundWindow()) };
     let open = front == closing.hwnd && is_open(closing.hwnd);
     match closing.esc {
-        None if open => match escape() {
-            Ok(()) => STATE.with_borrow_mut(|s| {
-                if let Some(c) = &mut s.closing {
-                    c.esc = Some(now);
-                }
-            }),
-            Err(e) => {
-                finish(now);
-                log!("taskview: Esc refused: {e}; left alone");
-            }
-        },
+        None if open && !modifier_down() => esc(now, |c| c.esc = Some(now)),
         None if ticks_ago(now, closing.began) > FRONT_WITHIN => {
             finish(now);
+            let why = if open {
+                "a modifier still down"
+            } else {
+                "not in front"
+            };
             log!(
-                "taskview: not in front {} ms after it showed; left alone",
+                "taskview: {why} {} ms after it showed; left alone",
                 FRONT_WITHIN.as_millis()
             );
         }
@@ -258,8 +267,41 @@ fn step() {
                 GONE_WITHIN.as_millis()
             );
         }
+        Some(sent)
+            if !closing.again && ticks_ago(now, sent) > ESC_AGAIN_AFTER && !modifier_down() =>
+        {
+            log!(
+                "taskview: still open {} ms after Esc; Esc again",
+                ESC_AGAIN_AFTER.as_millis()
+            );
+            esc(now, |c| c.again = true);
+        }
         _ => {}
     }
+}
+
+/// Sends `Esc` and notes it with `sent`; if Windows refuses it, Task View is left alone.
+fn esc(now: u32, sent: impl FnOnce(&mut Closing)) {
+    match escape() {
+        Ok(()) => STATE.with_borrow_mut(|s| {
+            if let Some(c) = &mut s.closing {
+                sent(c);
+            }
+        }),
+        Err(e) => {
+            finish(now);
+            log!("taskview: Esc refused: {e}; left alone");
+        }
+    }
+}
+
+fn modifier_down() -> bool {
+    MODIFIERS.iter().any(|vk| {
+        // SAFETY: plain query.
+        let state = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
+        // The high bit means "down now".
+        state < 0
+    })
 }
 
 /// Closed by its `Esc`: Mission Control opens, unless only closing it was wanted.

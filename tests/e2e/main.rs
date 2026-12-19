@@ -1539,6 +1539,7 @@ mod driver {
         set_no_keeper(false);
         set_no_keys_hook(false);
         set_keys_hook_lost(false);
+        set_no_task_view(false);
         set_scenario(name);
         let outcome = guarded(|| {
             reset();
@@ -1976,6 +1977,14 @@ mod driver {
         NO_KEYS_HOOK.store(on, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_NO_TASK_VIEW=1` to the wingspans the scenario starts ([`set_no_task_view`]).
+    static NO_TASK_VIEW: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan leaves native Task View alone.
+    pub fn set_no_task_view(on: bool) {
+        NO_TASK_VIEW.store(on, Ordering::Relaxed);
+    }
+
     /// Gives `WINGSPAN_TEST_KEYS_HOOK_LOST=1` to the wingspans the scenario starts.
     static KEYS_HOOK_LOST: AtomicBool = AtomicBool::new(false);
 
@@ -2045,6 +2054,11 @@ mod driver {
             command.env("WINGSPAN_TEST_KEYS_HOOK_LOST", "1");
         } else {
             command.env_remove("WINGSPAN_TEST_KEYS_HOOK_LOST");
+        }
+        if NO_TASK_VIEW.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_TASK_VIEW", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_TASK_VIEW");
         }
         command
             .stdin(Stdio::null())
