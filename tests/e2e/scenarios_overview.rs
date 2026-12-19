@@ -212,7 +212,7 @@ const HOOK_CHECK: Duration = Duration::from_secs(10);
 /// Windows can remove the hook without a word: raw input unseen by it sets it again; so do unlock and resume.
 pub fn keys_hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
     set_keys_hook_lost(true);
-    // Session news reaches the keyboard hook without the Fill hook.
+    // Unlock and resume, posted to wingspan's window, reach the keyboard hook with no Fill hook.
     set_no_fill_hook(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();

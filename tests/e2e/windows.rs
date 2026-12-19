@@ -214,10 +214,11 @@ pub fn start_menu_open() -> bool {
     is_start_menu(window) && !is_cloaked(window)
 }
 
-/// Task View in front: Explorer's XAML host titled `Task View` (the VM is English), not cloaked.
+/// Task View in front: Explorer's XAML host titled `Task View` (the VM is English), shown.
 pub fn task_view_open() -> bool {
     let window = foreground();
-    is_task_view(window) && !is_cloaked(window)
+    // SAFETY: plain query. A closed host can stay in front, hidden or cloaked.
+    is_task_view(window) && unsafe { IsWindowVisible(window) }.as_bool() && !is_cloaked(window)
 }
 
 /// Whether `window` is Task View's, open or not.
