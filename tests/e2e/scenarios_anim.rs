@@ -901,7 +901,8 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
     for round in 1..=TRIES {
         let app = App::start_with(&ctx.app, Some(MAC));
         let (pid, overlay) = (app.pid(), overlay(&app)?);
-        if w.is_maximized() || covers(w.frame(), w.monitor()) {
+        // Left maximized by the last round, this start may have filled it already.
+        if w.is_maximized() || covers(w.frame(), w.monitor()) || covers(w.frame(), w.work_area()) {
             restore_by_api(&w);
             w.place(160, 120, 640, 420);
             ensure!(
@@ -987,7 +988,8 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
         round += 1;
         let app = App::start_with(&ctx.app, Some(MAC));
         let (pid, overlay) = (app.pid(), overlay(&app)?);
-        if w.is_maximized() || covers(w.frame(), w.monitor()) {
+        // Left maximized by the last round, this start may have filled it already.
+        if w.is_maximized() || covers(w.frame(), w.monitor()) || covers(w.frame(), w.work_area()) {
             restore_by_api(&w);
             w.place(160, 120, 640, 420);
             ensure!(

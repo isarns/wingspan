@@ -507,7 +507,10 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
                 ..Helper::default()
             },
         );
-        if wait_until(TIMEOUT, || w.is_maximized()) {
+        // Entered at once, it may be maximized for less than a poll.
+        if wait_until(TIMEOUT, || {
+            w.is_maximized() || !enter_lines(&log_id(&w)).is_empty()
+        }) {
             return Ok(Ok(w));
         }
         let why = not_maximized(&w)?;
@@ -524,9 +527,9 @@ pub fn maximize_later_enters(ctx: &Ctx) -> Result<(), String> {
         "maximized itself {} ms after it appeared",
         after.as_millis()
     ));
-    // Its frame as it opened, before the maximize.
-    let old = framed(FIRST_PLACE, &w);
     full_screen(&w)?;
+    // Its frame as it opened, with a normal window's borders (full screen is one; maximized is not).
+    let old = framed(FIRST_PLACE, &w);
     leave_by_api(&w);
     left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     finish(&s)
@@ -652,6 +655,8 @@ pub fn excluded_app_is_left_alone(ctx: &Ctx) -> Result<(), String> {
         wait_until(TIMEOUT, || !x.is_maximized()),
         "the excluded window did not restore"
     );
+    // Each process's first window opens at the same place: X aside, or w opens hidden under it.
+    x.place(0, FIRST_PLACE.bottom + 40, 300, 120);
     let w = TestWindow::open("e2e not excluded");
     let old = w.frame();
     maximize_by_api(&w);
@@ -987,6 +992,8 @@ pub fn excluded_window_hides_with_its_space(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
+    // Each process's first window opens at the same place: X aside, or A opens hidden under it.
+    x.place(0, FIRST_PLACE.bottom + 40, 300, 120);
     let a = TestWindow::open("e2e A");
     let old = a.frame();
     maximize_by_api(&a);
