@@ -123,6 +123,11 @@ pub fn waits() -> bool {
     POSTED.load(Ordering::SeqCst) != 0
 }
 
+/// `Esc` while the overview is open: the hook takes it, whoever has the foreground, and tells wingspan's window.
+pub fn take_escape(on: bool) {
+    arm(&[Chord::Escape], on);
+}
+
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
 pub fn on_session(message: u32, wparam: usize) {
     let why = match (message, wparam as u32) {
@@ -317,8 +322,10 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
         event.dwExtraInfo == MARK,
         ARMED.load(Ordering::Relaxed),
     );
+    let mut masks = false;
     let told = match verdict {
         Verdict::Act(chord) => {
+            masks = chord.needs_mask();
             let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
             // Before the post: the main thread may read it at once.
             POSTED.fetch_add(1, Ordering::SeqCst);
@@ -335,7 +342,7 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
     };
     // Before the tap, which comes back through this hook.
     SEEN.set(seen);
-    if told {
+    if told && masks {
         mask();
     }
     // The way back opens with the switch: pressed before that is made, it counts too.

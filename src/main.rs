@@ -447,7 +447,8 @@ mod window {
                         | Chord::LeaveFullScreen
                         | Chord::KeepFullScreen),
                     ) => wingspan::watch::on_chord(chord),
-                    None => {}
+                    // Esc is armed only by an open overview; none opens yet.
+                    Some(Chord::Escape) | None => {}
                 }
                 LRESULT(0)
             }

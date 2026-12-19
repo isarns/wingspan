@@ -8,6 +8,8 @@ pub enum Chord {
     Mission = 1,
     /// App Exposé: the front app's windows.
     AppWindows = 2,
+    /// Esc, taken only while the overview is open.
+    Escape = 3,
     /// M8's, from 8 on: a space left or right on the screen under the pointer.
     SpaceLeft = 8,
     SpaceRight = 9,
@@ -37,6 +39,7 @@ pub enum Verdict {
 }
 
 pub const VK_TAB: u16 = 0x09;
+pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_LEFT: u16 = 0x25;
 pub const VK_UP: u16 = 0x26;
 pub const VK_RIGHT: u16 = 0x27;
@@ -58,12 +61,14 @@ const WIN: Held = Held {
     shift: false,
 };
 const WIN_CTRL: Held = Held { ctrl: true, ..WIN };
+const NO_MODS: Held = Held { win: false, ..WIN };
 
 /// Every chord, each modifier matched exactly; another milestone adds a line.
 pub const CHORDS: &[(Held, u16, Chord)] = &[
     (WIN, VK_TAB, Chord::Mission),
     (WIN_CTRL, VK_UP, Chord::Mission),
     (WIN_CTRL, VK_DOWN, Chord::AppWindows),
+    (NO_MODS, VK_ESCAPE, Chord::Escape),
     (WIN_CTRL, VK_LEFT, Chord::SpaceLeft),
     (WIN_CTRL, VK_RIGHT, Chord::SpaceRight),
     (WIN, VK_DOWN, Chord::LeaveFullScreen),
@@ -82,6 +87,11 @@ impl Chord {
     /// Its bit in the hook's mask of armed chords.
     pub const fn bit(self) -> u32 {
         1 << self as usize
+    }
+
+    /// Taken with Win down: letting Win go must not open Start, so the hook taps [`MASK_VK`].
+    pub fn needs_mask(self) -> bool {
+        CHORDS.iter().any(|&(mods, _, c)| c == self && mods.win)
     }
 }
 
@@ -108,6 +118,7 @@ pub fn word(c: Chord) -> &'static str {
     match c {
         Chord::Mission => "mission",
         Chord::AppWindows => "app-windows",
+        Chord::Escape => "escape",
         Chord::SpaceLeft => "space-left",
         Chord::SpaceRight => "space-right",
         Chord::LeaveFullScreen => "leave-full-screen",
@@ -317,6 +328,7 @@ mod tests {
         assert_eq!(chord(WIN_CTRL, VK_TAB), None);
         assert_eq!(Chord::from_wparam(1), Some(Chord::Mission));
         assert_eq!(Chord::from_wparam(2), Some(Chord::AppWindows));
+        assert_eq!(Chord::from_wparam(3), Some(Chord::Escape));
         assert_eq!(Chord::from_wparam(0), None);
         assert_eq!(Chord::from_wparam(99), None);
         assert_ne!(Chord::Mission.bit(), Chord::AppWindows.bit());
@@ -327,6 +339,49 @@ mod tests {
     fn words_for_the_log() {
         assert_eq!(word(Chord::Mission), "mission");
         assert_eq!(word(Chord::AppWindows), "app-windows");
+        assert_eq!(word(Chord::Escape), "escape");
+    }
+
+    #[test]
+    fn escape_is_taken_alone_and_only_while_armed() {
+        assert_eq!(chord(NONE, VK_ESCAPE), Some(Chord::Escape));
+        assert_eq!(
+            verdict(NONE, VK_ESCAPE, false, false, true),
+            Verdict::Act(Chord::Escape)
+        );
+        assert_eq!(verdict(NONE, VK_ESCAPE, false, false, false), Verdict::Pass);
+        for held in [
+            WIN,
+            WIN_CTRL,
+            Held {
+                shift: true,
+                ..NONE
+            },
+            Held { alt: true, ..NONE },
+        ] {
+            assert_eq!(chord(held, VK_ESCAPE), None, "{held:?}");
+        }
+        let mut seen = Seen::new();
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, Chord::Mission.bit()),
+            Verdict::Pass
+        );
+        seen.event(VK_ESCAPE, true, false, Chord::Mission.bit());
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, Chord::Escape.bit()),
+            Verdict::Act(Chord::Escape)
+        );
+        assert_eq!(
+            seen.event(VK_ESCAPE, true, false, Chord::Escape.bit()),
+            Verdict::Swallow
+        );
+    }
+
+    #[test]
+    fn only_win_chords_tap_the_mask() {
+        assert!(Chord::Mission.needs_mask());
+        assert!(Chord::AppWindows.needs_mask());
+        assert!(!Chord::Escape.needs_mask());
     }
 
     #[test]
