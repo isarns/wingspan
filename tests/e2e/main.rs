@@ -157,6 +157,10 @@ mod driver {
         ),
         ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
         (
+            "fill_busy_explorer_by_title_double_click",
+            fill_busy_explorer_by_title_double_click,
+        ),
+        (
             "fill_explorer_drag_away_gives_back_its_size",
             fill_explorer_drag_away_gives_back_its_size,
         ),
