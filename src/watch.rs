@@ -28,8 +28,8 @@ use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
     arm_with, correct_wanted, covers, decide, earliest, filled_after, is_fullscreen, just_filled,
-    maximized_late, opening_at, seen_fullscreen, spends_gesture, stale_gesture, ticks_ago,
-    trigger_for, unpack_frame, was_maximized_after,
+    maximized_late, near_miss, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
+    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::fill;
@@ -94,10 +94,7 @@ impl WindowState {
             above: desktops::runs_above(hwnd),
             above_logged: false,
             first_seen,
-            frames: Frames {
-                restored,
-                maximized: None,
-            },
+            frames: Frames { restored },
             filled: None,
             filled_at: None,
             fill_target: None,
@@ -114,8 +111,6 @@ impl WindowState {
 pub struct Frames {
     /// Where it restores to, as last seen neither maximized, minimized nor fullscreen.
     pub restored: Option<Rect>,
-    /// While it is tracked and maximized: its frame then.
-    pub maximized: Option<Rect>,
 }
 
 /// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
@@ -125,25 +120,17 @@ fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
 }
 
 /// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`].
-fn frames_after(known: Frames, now: &Now, frame: Option<Rect>, tracked: bool) -> Frames {
+fn frames_after(known: Frames, now: &Now, frame: Option<Rect>) -> Frames {
     let restored = match frame {
         Some(frame) if !now.maximized => Some(frame),
         _ => known.restored,
     };
-    let maximized = match (tracked, frame) {
-        (false, _) => None,
-        (true, Some(frame)) if now.maximized => Some(frame),
-        (true, _) => known.maximized,
-    };
-    Frames {
-        restored,
-        maximized,
-    }
+    Frames { restored }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
-    /// The shell cloak did not answer (or hooking failed): stock Windows until the look succeeds.
+    /// The shell cloak did not answer (or hooking failed): stock Windows until a probe finds it.
     #[default]
     Idle,
     Ready,
@@ -157,7 +144,7 @@ struct State {
     settings: Settings,
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
-    /// A window (or the start, the look, or a quit) holds the turn.
+    /// A window (or the start, a probe of the shell, or a quit) holds the turn.
     busy: bool,
     /// Windows whose events arrived while busy (see [`Seen`]).
     queue: VecDeque<(isize, Seen)>,
@@ -173,7 +160,7 @@ struct State {
     /// wingspan's window: its message loop gets the timers.
     timer_window: HWND,
     probe_set: bool,
-    /// The start's sweep was put off (Explorer away or starting); the look runs it once it answers.
+    /// The start's sweep was put off (Explorer away or starting); a probe runs it once it answers.
     sweep_due: bool,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
@@ -255,7 +242,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// The look's timer; ids share our window (settings reload 2, tray 4, updater 6).
+/// The probe's timer; ids share our window (settings reload 2, tray 4, updater 6).
 const PROBE_TIMER: usize = 3;
 const WATCHDOG_TIMER: usize = 5;
 /// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
@@ -995,9 +982,9 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
 
 /// Entered unless the window no longer stands (minimized, restored or gone meanwhile: logged).
 fn enter_standing(hwnd: HWND, at: &str, asked: Instant) -> bool {
-    // Pressed during the grow (its maximize button restores on release): that click lands first.
-    if fill::last_press(hwnd.0 as isize).is_some_and(|pressed| pressed >= asked) {
-        fill::wait_released(hwnd, CLICK_SETTLE);
+    // A press on it held or made since (its maximize button restores on release): that click lands first.
+    let held = fill::wait_released(hwnd, CLICK_SETTLE);
+    if held || fill::last_press(hwnd.0 as isize).is_some_and(|pressed| pressed >= asked) {
         thread::sleep(CLICK_LANDS);
     }
     let now = read(hwnd, false);
@@ -1314,7 +1301,7 @@ fn handle(hwnd: HWND, seen: Seen) {
                 fly(flight, hwnd, pending);
                 return;
             }
-            let _ = spaces::enter(hwnd, How::Instant, seen.first);
+            let _ = enter_standing(hwnd, "instant", seen.first);
         }
         Action::Fill => {
             let opened = found.opening && !found.just_filled;
@@ -1359,8 +1346,9 @@ fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
     let frame = anim::frame_bounds(hwnd).map(bounds);
     let covering = frame.is_some_and(|f| covers(f, full.monitor));
     let fresh = happened.saturating_duration_since(full.entered) < FILL_SETTLE;
+    let near = frame.is_some_and(|f| near_miss(f, full.monitor));
     let can_correct =
-        !full.corrected && fresh && spaces::screen_of(hwnd).as_ref() == Some(&full.screen);
+        !full.corrected && fresh && near && spaces::screen_of(hwnd).as_ref() == Some(&full.screen);
     // A cover placed with guessed borders is a pixel off: corrected once to the exact monitor.
     if spaces::geometry_owned(hwnd.0 as isize)
         || frame == Some(full.monitor)
@@ -1566,7 +1554,7 @@ fn record(pending: Pending) {
     let hwnd = HWND(key as *mut _);
     let tracked = spaces::is_full(key);
     let frame = frame_now(hwnd, &now);
-    let frames = frames_after(known.frames, &now, frame, tracked);
+    let frames = frames_after(known.frames, &now, frame);
     let filled_now = still_filled(&known, &now, frame);
     arm_if_filled(hwnd, &known, filled_now, &now, frame);
     if !now.maximized && !now.minimized && !now.gone {
@@ -1577,7 +1565,7 @@ fn record(pending: Pending) {
             s.windows.remove(&key);
             return;
         }
-        // Entered since the turn or flight began: the maximize seen is the one the cover undid.
+        // Entered since the turn began: the cover undid that maximize. Left: a re-maximize stays ignored (P18).
         let was_maximized = (was_tracked || !tracked)
             && was_maximized_after(
                 known.was_maximized,

@@ -248,10 +248,10 @@ impl Layout {
         }
         let id = self.fresh_id();
         let strip = &mut self.strips[i];
-        let was_visible = strip.spaces[j].id == strip.shown;
+        let from = strip.spaces[j].id;
+        let was_visible = from == strip.shown;
         strip.spaces[j].windows.retain(|&x| x != hwnd);
         let old = strip.shown_index();
-        let old_id = strip.shown;
         let cloak = strip.spaces[old].windows.clone();
         strip.spaces.insert(
             old + 1,
@@ -263,7 +263,8 @@ impl Layout {
         );
         strip.shown = id;
         let screen = strip.screen.clone();
-        self.came_from.push((id, old_id));
+        // Its own space, shown or not (S11): a leave goes back there.
+        self.came_from.push((id, from));
         let change = Change {
             uncloak: if was_visible { vec![] } else { vec![hwnd] },
             cloak,
@@ -574,6 +575,62 @@ pub fn follow(layout: &Layout, hwnd: Hwnd, expected: &[Hwnd]) -> Option<(ScreenI
     (layout.strip(&screen)?.shown != space).then_some((screen, space))
 }
 
+/// How a window counts (P6, Alt+Tab's rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Member {
+    No,
+    Alone,
+    /// Joins its root owner's space; `bool`: it has `WS_EX_APPWINDOW` (alone if the owner is unknown).
+    Owned(Hwnd, bool),
+}
+
+/// What [`classify`] reads of a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Traits {
+    /// Top-level, visible, of another process, neither the desktop nor a shell surface.
+    pub candidate: bool,
+    /// Cloaked by someone else (not by wingspan, nor with an owner wingspan cloaked).
+    pub cloaked_by_other: bool,
+    pub app_window: bool,
+    pub no_activate: bool,
+    pub tool_window: bool,
+    /// Its root owner, if another window owns it.
+    pub owner: Option<Hwnd>,
+    pub owner_visible: bool,
+}
+
+/// Unowned and no tool window, or an app window; owned by a visible window: its owner's.
+pub fn classify(t: Traits) -> Member {
+    if !t.candidate || t.cloaked_by_other || (t.no_activate && !t.app_window) {
+        return Member::No;
+    }
+    match t.owner {
+        Some(root) if t.owner_visible => Member::Owned(root, t.app_window),
+        // An owned window whose root owner is hidden stands alone, as Alt+Tab lists it.
+        _ if !t.tool_window || t.app_window => Member::Alone,
+        _ => Member::No,
+    }
+}
+
+/// Where a counted window goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Nowhere,
+    Alone,
+    Owner(Hwnd),
+}
+
+/// `owner_known`: its root owner is in the layout; if not, only an app window joins, alone.
+pub fn place(member: Member, owner_known: bool) -> Place {
+    match member {
+        Member::No => Place::Nowhere,
+        Member::Alone => Place::Alone,
+        Member::Owned(root, _) if owner_known => Place::Owner(root),
+        Member::Owned(_, app_window) if app_window => Place::Alone,
+        Member::Owned(..) => Place::Nowhere,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hidden {
     Cloak,
@@ -785,6 +842,110 @@ mod tests {
             .iter()
             .map(|x| x.id)
             .collect()
+    }
+
+    #[test]
+    fn membership_follows_alt_tab_and_the_owner() {
+        let plain = Traits {
+            candidate: true,
+            ..Traits::default()
+        };
+        assert_eq!(classify(plain), Member::Alone);
+        assert_eq!(
+            classify(Traits {
+                candidate: false,
+                ..plain
+            }),
+            Member::No
+        );
+        assert_eq!(
+            classify(Traits {
+                cloaked_by_other: true,
+                ..plain
+            }),
+            Member::No
+        );
+        assert_eq!(
+            classify(Traits {
+                no_activate: true,
+                ..plain
+            }),
+            Member::No
+        );
+        assert_eq!(
+            classify(Traits {
+                tool_window: true,
+                ..plain
+            }),
+            Member::No
+        );
+        let app = Traits {
+            app_window: true,
+            ..plain
+        };
+        assert_eq!(
+            classify(Traits {
+                tool_window: true,
+                no_activate: true,
+                ..app
+            }),
+            Member::Alone
+        );
+        let owned = Traits {
+            owner: Some(9),
+            owner_visible: true,
+            ..plain
+        };
+        assert_eq!(classify(owned), Member::Owned(9, false));
+        assert_eq!(
+            classify(Traits {
+                app_window: true,
+                ..owned
+            }),
+            Member::Owned(9, true)
+        );
+        assert_eq!(
+            classify(Traits {
+                owner_visible: false,
+                ..owned
+            }),
+            Member::Alone
+        );
+        assert_eq!(
+            classify(Traits {
+                owner_visible: false,
+                tool_window: true,
+                ..owned
+            }),
+            Member::No
+        );
+    }
+
+    #[test]
+    fn an_owned_window_whose_owner_is_unknown_joins_only_if_an_app_window() {
+        assert_eq!(place(Member::Owned(9, false), true), Place::Owner(9));
+        assert_eq!(place(Member::Owned(9, true), true), Place::Owner(9));
+        assert_eq!(place(Member::Owned(9, false), false), Place::Nowhere);
+        assert_eq!(place(Member::Owned(9, true), false), Place::Alone);
+        assert_eq!(place(Member::Alone, false), Place::Alone);
+        assert_eq!(place(Member::No, true), Place::Nowhere);
+    }
+
+    #[test]
+    fn a_guest_of_a_hidden_space_goes_back_to_it() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let home = l.strip(&s(1)).unwrap().shown;
+        let (a, _) = l.enter_full_screen(1).unwrap();
+        let (b, change) = l.enter_full_screen(2).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![home, a, b]);
+        assert_eq!(change.uncloak, vec![2], "it was hidden with its space");
+        let end = l.end_full_screen(2, false).unwrap();
+        assert_eq!(l.space_of(2), Some((s(1), home)), "back to its own space");
+        assert_eq!(l.strip(&s(1)).unwrap().shown, home);
+        assert_eq!(end.shown, vec![(s(1), home)]);
+        assert_eq!(ids(&l, &s(1)), vec![home, a]);
     }
 
     #[test]

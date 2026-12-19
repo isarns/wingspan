@@ -864,6 +864,8 @@ pub struct Covered {
     pub frame: Bounds,
     pub back: Bounds,
     pub monitor: Bounds,
+    /// Maximized when covered: an enter that fails maximizes it again, else puts it back (P4).
+    pub maximized: bool,
 }
 
 /// Normal, its frame on its monitor's `rcMonitor`; old place = its restore rect if maximized, else its rect.
@@ -874,11 +876,18 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
     let target = from_win(monitor.rcMonitor);
     let mut placement = placement_of(hwnd)?;
     // SAFETY: plain queries.
-    let placed = unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
-    let measured = if placed { None } else { measure(hwnd) };
-    // Work-area sized is a maximize or restore under way: its normal place is the one to keep.
+    let (maximized, minimized) = unsafe { (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
+    let measured = if maximized || minimized {
+        None
+    } else {
+        measure(hwnd)
+    };
+    let work = from_win(monitor.rcWork);
+    // Holding the work area is a maximize or restore under way: its normal place is the one to keep.
     let back = match measured {
-        Some((window, frame)) if !covers(frame, from_win(monitor.rcWork)) => to_workspace(window),
+        Some((window, frame)) if !covers(window, work) && !covers(frame, work) => {
+            to_workspace(window)
+        }
         _ => from_win(placement.rcNormalPosition),
     };
     let window = to_workspace(window_for(target, measured, border(hwnd)));
@@ -892,6 +901,7 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
         frame: target,
         back,
         monitor: target,
+        maximized,
     })
 }
 
@@ -955,15 +965,17 @@ pub fn in_move_size(hwnd: HWND) -> bool {
     })
 }
 
-/// Waits up to `limit` while it holds the mouse capture (a press on its buttons decides on release).
-pub fn wait_released(hwnd: HWND, limit: Duration) {
+/// Waits up to `limit` while it holds the mouse capture (a press on its buttons decides on release); whether it did.
+pub fn wait_released(hwnd: HWND, limit: Duration) -> bool {
     let started = Instant::now();
     // SAFETY: plain query.
     let held =
         || gui_of(hwnd).is_some_and(|g| unsafe { GetAncestor(g.hwndCapture, GA_ROOT) } == hwnd);
+    let was = held();
     while held() && started.elapsed() < limit {
         thread::sleep(Duration::from_millis(10));
     }
+    was
 }
 
 fn gui_of(hwnd: HWND) -> Option<GUITHREADINFO> {

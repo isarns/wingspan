@@ -34,7 +34,9 @@ use crate::decide::{
 use crate::desktops;
 use crate::fill;
 use crate::hooks::Registry;
-use crate::layout::{Change, Hidden, Layout, journal_text, parse_journal};
+use crate::layout::{
+    Change, Hidden, Layout, Member, Place, Traits, classify, journal_text, parse_journal, place,
+};
 use crate::log;
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
@@ -442,6 +444,11 @@ fn apply_then(
         let plan = s.plan();
         match s.write_journal() {
             Ok(()) => Ok(plan),
+            // P20: a change that hides nothing still runs (quit's show-all among them).
+            Err(e) if plan.0.is_empty() => {
+                log!("spaces: journal: {e}; it hides nothing, so done anyway");
+                Ok(plan)
+            }
             Err(e) => {
                 s.layout = before;
                 Err(e)
@@ -808,7 +815,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         Ok(change)
     })
     .inspect_err(|e| {
-        let _ = fill::maximize_back(hwnd, covered.back);
+        uncover(hwnd, &covered);
         log!("enter failed {} at layout: {e:?}", id(h));
     })?;
     let space = made.ok_or(SpacesError::NoSpace)?;
@@ -839,11 +846,20 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         }
         Err(e) => {
             with(|s| s.full.retain(|f| f.hwnd != h));
-            let _ = fill::maximize_back(hwnd, covered.back);
-            log!("enter failed {} at switch: {e:?}; maximized again", id(h));
+            uncover(hwnd, &covered);
+            log!("enter failed {} at switch: {e:?}; put back", id(h));
             Err(e)
         }
     }
+}
+
+/// A failed enter's cover undone: maximized again if it was, else at its old place (P4).
+fn uncover(hwnd: HWND, covered: &fill::Covered) {
+    let _ = if covered.maximized {
+        fill::maximize_back(hwnd, covered.back)
+    } else {
+        fill::put_back(hwnd, covered.back)
+    };
 }
 
 /// Ends a full screen: hooks, geometry, then the layout (to the space it came from); logged `leave`.
@@ -1146,7 +1162,14 @@ fn retry_hides() {
         if s.retry.is_empty() {
             s.kill_timer(RETRY_TIMER);
         }
-        s.retry.clone()
+        // Journal first, as in `apply`: no hide it does not list.
+        match s.write_journal() {
+            Ok(()) => s.retry.clone(),
+            Err(e) => {
+                log!("spaces: journal: {e}; hides put off");
+                Vec::new()
+            }
+        }
     }) else {
         return;
     };
@@ -1167,50 +1190,35 @@ fn retry_hides() {
     });
 }
 
-/// How a window counts (P6, Alt+Tab's rule).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Member {
-    No,
-    Alone,
-    /// Joins its root owner's space; `bool`: it has `WS_EX_APPWINDOW` (alone if the owner is unknown).
-    Owned(Hwnd, bool),
-}
-
-/// Visible top-level, not cloaked by someone else, not ours; unowned and no tool window, or an app window.
+/// How a window counts (P6, Alt+Tab's rule): its traits read here, judged by [`classify`].
 fn member(hwnd: HWND) -> Member {
     let ours = |h: HWND| with(|s| s.cloaked.contains(&raw(h))).unwrap_or(false);
     // SAFETY: plain queries; a stale handle just answers no.
     unsafe {
-        if GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd).as_bool() {
-            return Member::No;
-        }
         let pid = pid_of(hwnd);
-        if pid == 0 || pid == GetCurrentProcessId() {
-            return Member::No;
-        }
-        // The desktop, and the shell's own surfaces (Start, search) hosted in top-level core windows.
-        if hwnd == GetShellWindow() || anim::class_of(hwnd) == "Windows.UI.Core.CoreWindow" {
+        let candidate = GetAncestor(hwnd, GA_ROOT) == hwnd
+            && IsWindowVisible(hwnd).as_bool()
+            && pid != 0
+            && pid != GetCurrentProcessId()
+            // The desktop, and the shell's own surfaces (Start, search) hosted in top-level core windows.
+            && hwnd != GetShellWindow()
+            && anim::class_of(hwnd) != "Windows.UI.Core.CoreWindow";
+        if !candidate {
             return Member::No;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let app = ex & WS_EX_APPWINDOW.0 != 0;
-        if ex & WS_EX_NOACTIVATE.0 != 0 && !app {
-            return Member::No;
-        }
         let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let root = GetAncestor(hwnd, GA_ROOTOWNER);
-        if anim::cloaked(hwnd) && !ours(hwnd) && !(owned && ours(root)) {
-            return Member::No;
-        }
-        if owned && root != hwnd && IsWindowVisible(root).as_bool() {
-            return Member::Owned(raw(root), app);
-        }
-        // An owned window whose root owner is hidden stands alone, as Alt+Tab lists it.
-        if ex & WS_EX_TOOLWINDOW.0 == 0 || app {
-            Member::Alone
-        } else {
-            Member::No
-        }
+        let owner = (owned && root != hwnd).then_some(raw(root));
+        classify(Traits {
+            candidate,
+            cloaked_by_other: anim::cloaked(hwnd) && !ours(hwnd) && !(owned && ours(root)),
+            app_window: ex & WS_EX_APPWINDOW.0 != 0,
+            no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
+            tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
+            owner,
+            owner_visible: owner.is_some() && IsWindowVisible(root).as_bool(),
+        })
     }
 }
 
@@ -1220,19 +1228,25 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
     let Some(screen) = screen_of(hwnd) else {
         return;
     };
-    if let Member::Owned(root, app) = kind {
-        match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
-            Ok((before, change)) => {
-                with(|s| s.owners.push((h, root)));
-                if let Err(e) = apply(before, change, Focus::Keep, How::Instant) {
-                    log!("spaces: {} joins its owner: {e:?}", id(h));
+    let owner_known = matches!(kind, Member::Owned(root, _) if space_of(root).is_some());
+    match place(kind, owner_known) {
+        Place::Nowhere => return,
+        // P19: an owned window follows its owner, with no `arrival`.
+        Place::Owner(root) => {
+            match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
+                Ok((before, change)) => {
+                    with(|s| s.owners.push((h, root)));
+                    if let Err(e) = apply(before, change, Focus::Keep, How::Instant) {
+                        log!("spaces: {} joins its owner: {e:?}", id(h));
+                    }
                 }
-                return;
+                Err(e) => log!("spaces: {} joins its owner: {e:?}", id(h)),
             }
-            Err(_) if !app => {}
-            Err(_) => return,
+            return;
         }
+        Place::Alone => {}
     }
+    // P19: a window found at start is not new, so it gets no `arrival`.
     let arrival = if live {
         arrival(h, &screen)
     } else {

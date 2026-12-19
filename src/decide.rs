@@ -8,7 +8,7 @@ pub struct Facts {
     pub enabled: bool,
     /// On the exclusion list, or its program runs above wingspan (see [`above`]).
     pub excluded: bool,
-    /// The window has its own desktop: tracked from rule 1 until rule 2, 3 or 6.
+    /// The window is full screen on its own space: tracked from rule 1 until rule 2, 3 or 6.
     pub tracked: bool,
     /// The window was destroyed or hidden.
     pub gone: bool,
@@ -149,6 +149,15 @@ pub fn covers(frame: Bounds, monitor: Bounds) -> bool {
         && frame.top <= monitor.top + 1
         && frame.right >= monitor.right - 1
         && frame.bottom >= monitor.bottom - 1
+}
+
+/// Every edge of `frame` within a few pixels of `monitor`'s: a cover placed with guessed borders, not a drag.
+pub fn near_miss(frame: Bounds, monitor: Bounds) -> bool {
+    const PX: i32 = 3;
+    (frame.left - monitor.left).abs() <= PX
+        && (frame.top - monitor.top).abs() <= PX
+        && (frame.right - monitor.right).abs() <= PX
+        && (frame.bottom - monitor.bottom).abs() <= PX
 }
 
 /// `old`'s size at `now`'s top-left, moved into `work` where it sticks out.
@@ -764,10 +773,11 @@ pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
     Some((desktops[at].0, desktops[fallback].0))
 }
 
+const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
+
 /// Measured in the VM: `E_NOTIMPL` while Explorer restarts, then ~200 ms of `RPC_E_DISCONNECTED`.
 pub fn shell_starting(code: i32) -> bool {
     const E_NOTIMPL: u32 = 0x8000_4001;
-    const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
     matches!(code as u32, E_NOTIMPL | RPC_E_DISCONNECTED)
 }
 
@@ -778,7 +788,6 @@ pub fn view_late(code: i32) -> bool {
 
 /// The shell's COM server went away (Explorer restarted): connect again on the next call.
 pub fn shell_gone(code: i32) -> bool {
-    const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
     const RPC_S_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
     const CO_E_OBJNOTCONNECTED: u32 = 0x8004_01FD;
     matches!(
@@ -1199,23 +1208,27 @@ mod tests {
         covering: true,
         ..MAXIMIZE
     };
-    const FULL: Facts = Facts {
-        tracked: true,
-        was_maximized: false,
-        maximized: false,
-        covering: true,
-        moved_screen: false,
-        just_entered: false,
-        ..MAXIMIZE
-    };
+
+    #[test]
+    fn a_near_miss_is_a_few_pixels_on_every_edge() {
+        let m = rect(0, 0, 1024, 768);
+        assert!(near_miss(rect(-1, 0, 1025, 768), m));
+        assert!(near_miss(m, m));
+        assert!(
+            !near_miss(rect(-8, 0, 1032, 776), m),
+            "a maximized window's rect"
+        );
+        assert!(!near_miss(rect(100, 0, 1124, 768), m), "dragged");
+        assert!(!near_miss(rect(0, 0, 900, 768), m), "resized");
+    }
 
     #[test]
     fn tracked_window_decisions() {
-        assert_eq!(decide(FULL), Action::Nothing); // covering its monitor
+        assert_eq!(decide(TRACKED), Action::Nothing); // covering its monitor
         assert_eq!(
             decide(Facts {
                 maximized: true,
-                ..FULL
+                ..TRACKED
             }),
             Action::Leave
         ); // maximize toggles back
@@ -1223,37 +1236,43 @@ mod tests {
             decide(Facts {
                 maximized: true,
                 just_entered: true,
-                ..FULL
+                ..TRACKED
             }),
             Action::Nothing
         ); // app fights
-        assert_eq!(decide(Facts { gone: true, ..FULL }), Action::Leave);
+        assert_eq!(
+            decide(Facts {
+                gone: true,
+                ..TRACKED
+            }),
+            Action::Leave
+        );
         assert_eq!(
             decide(Facts {
                 minimized: true,
                 covering: false,
-                ..FULL
+                ..TRACKED
             }),
             Action::Nothing
         );
         assert_eq!(
             decide(Facts {
                 fullscreen: true,
-                ..FULL
+                ..TRACKED
             }),
             Action::Nothing
         ); // F11, video
         assert_eq!(
             decide(Facts {
                 covering: false,
-                ..FULL
+                ..TRACKED
             }),
             Action::Forget
         ); // shrunk or dragged
         assert_eq!(
             decide(Facts {
                 moved_screen: true,
-                ..FULL
+                ..TRACKED
             }),
             Action::Forget
         );
@@ -1262,7 +1281,7 @@ mod tests {
             decide(Facts {
                 enabled: false,
                 maximized: true,
-                ..FULL
+                ..TRACKED
             }),
             Action::Leave
         );
