@@ -404,6 +404,8 @@ mod window {
             // Session end (rule 8): exit without clean-up; the next start cleans up (rule 7).
             WM_ENDSESSION if wparam.0 != 0 => {
                 wingspan::log!("session ends: exit without cleaning up");
+                // Hidden captions first: Restart Manager may close wingspan while the session goes on.
+                wingspan::titlebar::release_all();
                 // Except an update's swap: the old version goes back first, for the next sign-in.
                 wingspan::update::session_ends();
                 wingspan::watch::stop();
