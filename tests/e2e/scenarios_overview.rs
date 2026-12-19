@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use wingspan::anim::WATCHDOG;
 use wingspan::arrange;
+use wingspan::chrome::CLOSE_DISC;
 use wingspan::look;
 use wingspan::motion::Rect;
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
@@ -920,5 +921,364 @@ pub fn bar_is_per_screen_and_lists_fullscreen_by_app(ctx: &Ctx) -> Result<(), St
     let closes = close_lines().len();
     chord(&[VK_ESCAPE]);
     closed("esc", closes)?;
+    finish(&s)
+}
+
+/// The lines since the last `overview: open` that start with `prefix`.
+fn since_open(prefix: &str) -> Vec<String> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let since = lines.into_iter().skip(from);
+    since.filter(|l| l.starts_with(prefix)).collect()
+}
+
+fn button_lines() -> Vec<String> {
+    since_open("overview: close-button ")
+}
+
+fn button_line(device: &str, space: usize, kind: &str) -> String {
+    format!("overview: close-button screen={device} space={space} kind={kind}")
+}
+
+/// `line` is in the log within `TIMEOUT`, and no ask failed.
+fn asked_ok(line: &str) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(
+            log_lines().iter().any(|l| l == line),
+            "no `{line}` line; log tail: {:?}",
+            log_tail(8)
+        );
+        Ok(())
+    })?;
+    let failed = since_open("overview: ask failed");
+    ensure!(failed.is_empty(), "an ask failed: {failed:?}");
+    Ok(())
+}
+
+/// The pointer parked low on `work`, the overview opened, then the pointer on `device`'s strip: expanded.
+fn open_expanded(device: &str, work: RECT) -> Result<Bar, String> {
+    move_to(POINT {
+        x: (work.left + work.right) / 2,
+        y: work.bottom - 12,
+    });
+    open_overview()?;
+    let collapsed = bar_is(device, "collapsed", |b| !b.expanded)?;
+    move_to(strip_middle(work, &collapsed)?);
+    bar_is(device, "expanded", |b| b.expanded)
+}
+
+/// A click on the expanded bar's "+" gives one more space; the pointer stays on the "+".
+fn add_desktop(device: &str) -> Result<Bar, String> {
+    let before = overview_bar(device)?;
+    let plus = before
+        .plus
+        .ok_or_else(|| format!("{device}'s bar has no +: {before:?}"))?;
+    click_at(centre(plus));
+    let n = before.labels.len() + 1;
+    bar_is(device, &format!("expanded with {n} spaces"), |b| {
+        b.expanded && b.labels.len() == n
+    })
+}
+
+/// Where a preview's close button is drawn: centred on its top-left corner.
+fn corner(preview: RECT) -> POINT {
+    POINT {
+        x: preview.left,
+        y: preview.top,
+    }
+}
+
+/// A point on a close button's disc, clear of its glyph and its ring.
+fn on_disc(preview: RECT) -> POINT {
+    POINT {
+        x: preview.left,
+        y: preview.top - 5,
+    }
+}
+
+fn close_with_esc() -> Result<(), String> {
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)
+}
+
+/// "+" adds a desktop at the end of that screen's bar; the overview stays open and the other screen keeps its own.
+pub fn bar_plus_adds_desktop(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, _)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let first = open_expanded(&d1, work1)?;
+    ensure!(
+        first.labels == ["Desktop"],
+        "set-up: {d1} starts with {first:?}"
+    );
+    let closes = close_lines().len();
+    let bar = add_desktop(&d1)?;
+    ensure!(
+        bar.labels == ["Desktop 1", "Desktop 2"] && bar.ids.first() == first.ids.first(),
+        "{d1}'s bar after +: {bar:?}"
+    );
+    asked_ok(&format!("overview: ask new-space screen={d1} with=none"))?;
+    holds(OBSERVE, || {
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        let cards = overview_windows(CARDS_CLASS);
+        ensure!(
+            cards.len() == screens().len(),
+            "cards windows {cards:?} for {} screens",
+            screens().len()
+        );
+        let two = overview_bar(&d2)?;
+        ensure!(two.labels == ["Desktop"], "{d2}'s bar changed: {two:?}");
+        Ok(())
+    })?;
+    shoot("plus");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A click on a preview shows that space and closes; the next open has it shown.
+pub fn bar_click_shows_space_and_closes(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    open_expanded(&d1, work1)?;
+    let bar = add_desktop(&d1)?;
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[1]));
+    closed("preview", closes)?;
+    asked_ok(&format!("overview: ask show screen={d1} space=1"))?;
+    move_to(POINT {
+        x: (work1.left + work1.right) / 2,
+        y: work1.bottom - 12,
+    });
+    open_overview()?;
+    bar_is(&d1, "Desktop 2 shown", |b| {
+        b.shown == 1 && b.labels == ["Desktop 1", "Desktop 2"]
+    })?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// Resting 0.5 s on a desktop shows its ×, which removes it; the lone desktop gets none.
+pub fn bar_close_desktop(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    open_expanded(&d1, work1)?;
+    let bar = add_desktop(&d1)?;
+    let preview = bar.previews[1];
+    let disc = on_disc(preview);
+    let rested = Instant::now();
+    move_to(centre(preview));
+    // The wallpaper there must not pass for the disc.
+    let bare = colour_at(disc);
+    ensure!(
+        !near(bare, CLOSE_DISC),
+        "set-up: {disc:?} shows {bare:06x} before any close button"
+    );
+    holds(Duration::from_millis(400), || {
+        let lines = button_lines();
+        ensure!(
+            lines.is_empty(),
+            "a close button before the rest: {lines:?}"
+        );
+        Ok(())
+    })?;
+    let want = [button_line(&d1, 1, "close")];
+    wait_for(TIMEOUT, || {
+        let lines = button_lines();
+        ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
+        Ok(())
+    })?;
+    note(format!(
+        "close button {} ms after the pointer came",
+        rested.elapsed().as_millis()
+    ));
+    shows(disc, CLOSE_DISC, "the close button's disc")?;
+    shoot("close");
+    click_at(corner(preview));
+    let lone = bar_is(&d1, "one Desktop", |b| b.labels == ["Desktop"])?;
+    ensure!(
+        lone.ids.first() == bar.ids.first() && lone.ids.len() == 1,
+        "Desktop 2 {:?} was not the one removed: {lone:?}",
+        bar.ids.get(1)
+    );
+    asked_ok(&format!("overview: ask remove-space screen={d1} space=1"))?;
+    let shown = button_lines().len();
+    move_to(centre(lone.previews[0]));
+    holds(Duration::from_millis(1500), || {
+        let lines = button_lines();
+        ensure!(
+            lines.len() == shown,
+            "the lone Desktop got a close button: {lines:?}"
+        );
+        Ok(())
+    })?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// With `Alt` held every desktop shows its × at once; Desktop 1's leaves Desktop 2 as the one desktop.
+pub fn bar_alt_shows_close_buttons(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    open_expanded(&d1, work1)?;
+    // The pointer stays on the "+": no preview to rest on.
+    let bar = add_desktop(&d1)?;
+    holds(Duration::from_secs(1), || {
+        let lines = button_lines();
+        ensure!(lines.is_empty(), "a close button without Alt: {lines:?}");
+        Ok(())
+    })?;
+    let pressed = Instant::now();
+    send(&[key(VK_MENU, false)], "Alt down");
+    let outcome = alt_held(&d1, &bar, pressed);
+    send(&[key(VK_MENU, true)], "Alt up");
+    outcome?;
+    nothing_held()?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+fn alt_held(d1: &str, bar: &Bar, pressed: Instant) -> Result<(), String> {
+    let want = [button_line(d1, 0, "close"), button_line(d1, 1, "close")];
+    wait_for(TIMEOUT, || {
+        let lines = button_lines();
+        ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
+        Ok(())
+    })?;
+    note(format!(
+        "both close buttons {} ms after Alt",
+        pressed.elapsed().as_millis()
+    ));
+    shows(
+        on_disc(bar.previews[0]),
+        CLOSE_DISC,
+        "Desktop 1's close button",
+    )?;
+    shoot("alt");
+    // Desktop 1 goes too: Desktop 2 takes its slot first.
+    click_at(corner(bar.previews[0]));
+    let lone = bar_is(d1, "one Desktop", |b| b.labels == ["Desktop"])?;
+    ensure!(
+        lone.ids.as_slice() == bar.ids.get(1..).unwrap_or_default(),
+        "Desktop 1 {:?} was not the one removed: {lone:?}",
+        bar.ids.first()
+    );
+    asked_ok(&format!("overview: ask remove-space screen={d1} space=0"))
+}
+
+/// Dragging Desktop 2's preview onto Desktop 1's swaps them; the names go by place.
+pub fn bar_drag_reorders(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    open_expanded(&d1, work1)?;
+    let bar = add_desktop(&d1)?;
+    let (one, two) = (bar.previews[0], bar.previews[1]);
+    let onto = POINT {
+        x: one.left + (one.right - one.left) / 4,
+        y: (one.top + one.bottom) / 2,
+    };
+    let closes = close_lines().len();
+    drag_holding(centre(two), onto, || Ok(()))?;
+    let flipped: Vec<u64> = bar.ids.iter().rev().copied().collect();
+    let after = bar_is(&d1, &format!("ids {flipped:?}"), |b| b.ids == flipped)?;
+    ensure!(
+        after.labels == ["Desktop 1", "Desktop 2"],
+        "the names moved with the spaces: {after:?}"
+    );
+    asked_ok(&format!("overview: ask reorder screen={d1} from=1 to=0"))?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A full-screen space's rest shows the exit button, and its click asks to leave full screen.
+pub fn bar_exit_fullscreen_button(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let all = screens();
+    let monitor2 = all.iter().find(|s| s.0 == d2).map(|s| s.1);
+    let monitor2 = monitor2.ok_or_else(|| format!("set-up: no {d2} in {all:?}"))?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let full = TestWindow::open_helper(
+        "e2e bar exit full screen",
+        &Helper {
+            flags: &["--colour", "00C0C0"],
+            ..Helper::default()
+        },
+    );
+    full.place(
+        monitor2.left,
+        monitor2.top,
+        monitor2.right - monitor2.left,
+        monitor2.bottom - monitor2.top,
+    );
+    ensure!(
+        wait_until(TIMEOUT, || full.rect() == monitor2),
+        "set-up: the helper {:?} does not cover {d2}'s monitor {monitor2:?}",
+        full.rect()
+    );
+    move_to(POINT {
+        x: work1.left + 12,
+        y: work1.bottom - 12,
+    });
+    open_overview()?;
+    let app = test_app_name();
+    let want = ["Desktop", app.as_str()];
+    let two = bar_is(&d2, &want.join("|"), |b| b.labels == want)?;
+    bar_is(&d1, "Desktop", |b| b.labels == ["Desktop"])?;
+    move_to(strip_middle(work2, &two)?);
+    let two = bar_is(&d2, "expanded with two previews", |b| {
+        b.expanded && b.previews.len() == 2
+    })?;
+    let preview = two.previews[1];
+    move_to(centre(preview));
+    let want = [button_line(&d2, 1, "exit")];
+    wait_for(TIMEOUT, || {
+        let lines = button_lines();
+        ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
+        Ok(())
+    })?;
+    shows(on_disc(preview), CLOSE_DISC, "the exit button's disc")?;
+    shoot("exit");
+    click_at(corner(preview));
+    asked_ok(&format!(
+        "overview: ask leave-fullscreen hwnd={}",
+        hex(full.hwnd())
+    ))?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// "+" fifteen times: sixteen desktops, Apple's limit, all inside the screen, and the "+" is gone.
+pub fn bar_plus_gone_at_sixteen(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut bar = open_expanded(&d1, work1)?;
+    for _ in 0..15 {
+        bar = add_desktop(&d1)?;
+    }
+    let want: Vec<String> = (1..=16).map(|n| format!("Desktop {n}")).collect();
+    ensure!(
+        bar.labels == want && bar.plus.is_none(),
+        "{d1}'s bar after 15 clicks: {bar:?}"
+    );
+    for (i, &p) in bar.previews.iter().enumerate() {
+        ensure!(inside(p, work1), "preview {i} {p:?} leaves {work1:?}");
+        if let Some(&next) = bar.previews.get(i + 1) {
+            ensure!(!overlap(p, next), "previews {i} and {} overlap", i + 1);
+        }
+    }
+    shoot("sixteen");
+    close_with_esc()?;
     finish(&s)
 }

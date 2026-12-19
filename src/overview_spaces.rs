@@ -19,8 +19,8 @@ use crate::anim;
 use crate::arrange::{self, ScreenView, Snapshot, SpaceView, WindowFacts, WindowView};
 use crate::decide::Bounds;
 use crate::desktops;
-use crate::expose::{self, Ask};
-use crate::layout::{How, Hwnd, Kind, Screen, ScreenId};
+use crate::expose::{self, Ask, Call};
+use crate::layout::{How, Hwnd, Screen, ScreenId, SpacesError};
 use crate::log;
 use crate::motion::Rect;
 
@@ -74,74 +74,38 @@ pub fn snapshot(app: Option<&str>, generation: u64) -> Snapshot {
     }
 }
 
-/// Logs the ask, then hands it to `spaces`; indices are `of`'s.
+/// Logs the ask, then makes its calls of `spaces` in order, stopping at the first refused; indices are `of`'s.
 pub fn apply(ask: &Ask, of: &Snapshot) -> Result<(), String> {
     log!("overview: {}", expose::ask_text(ask, of));
-    let screen = |i: usize| {
-        of.screens
-            .get(i)
-            .map(|s| ScreenId(s.device.clone()))
-            .ok_or_else(|| format!("no screen {i}"))
-    };
-    let space = |i: usize, j: usize| {
-        of.screens
-            .get(i)
-            .and_then(|s| s.spaces.get(j))
-            .map(|s| s.id)
-            .ok_or_else(|| format!("no space {j} on screen {i}"))
-    };
-    let failed = |e| format!("{e:?}");
-    match *ask {
-        Ask::Show {
-            screen: i,
-            space: j,
-        } => spaces::show(&screen(i)?, space(i, j)?, How::Instant).map_err(failed),
-        Ask::Activate {
-            screen: i,
-            space: j,
-            ..
-        } => {
-            let id = screen(i)?;
-            let to = space(i, j)?;
-            if spaces::shown(&id) == Some(to) {
+    for call in expose::calls(ask, of)? {
+        run(call).map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(())
+}
+
+fn run(call: Call) -> Result<(), SpacesError> {
+    match call {
+        Call::Show { screen, space } => {
+            if spaces::shown(&screen) == Some(space) {
                 return Ok(());
             }
-            spaces::show(&id, to, How::Instant).map_err(failed)
+            spaces::show(&screen, space, How::Instant)
         }
-        Ask::MoveWindow {
+        Call::MoveWindow {
             hwnd,
-            screen: i,
-            space: j,
-        } => spaces::move_window(hwnd, &screen(i)?, space(i, j)?).map_err(failed),
-        Ask::NewSpace { screen: i, with } => {
-            let id = screen(i)?;
-            let made = spaces::new_space(&id).map_err(failed)?;
+            screen,
+            space,
+        } => spaces::move_window(hwnd, &screen, space),
+        Call::NewSpace { screen, with } => {
+            let made = spaces::new_space(&screen)?;
             match with {
-                Some(hwnd) => spaces::move_window(hwnd, &id, made).map_err(failed),
+                Some(hwnd) => spaces::move_window(hwnd, &screen, made),
                 None => Ok(()),
             }
         }
-        Ask::RemoveSpace {
-            screen: i,
-            space: j,
-        } => {
-            let first = of.screens.get(i).and_then(|s| {
-                let normal = s.spaces.iter().find(|x| x.kind == Kind::Normal);
-                normal.map(|x| x.id)
-            });
-            let to = first.ok_or_else(|| format!("no desktop on screen {i}"))?;
-            spaces::remove_space(&screen(i)?, space(i, j)?, to).map_err(failed)
-        }
-        Ask::Reorder {
-            screen: i,
-            from,
-            to,
-        } => spaces::move_space(&screen(i)?, space(i, from)?, to).map_err(failed),
-        Ask::LeaveFullScreen { hwnd } => {
-            spaces::leave_full_screen(hwnd, How::Instant).map_err(failed)
-        }
-        // Tasks 10 and 12: App Exposé's restore and next app.
-        Ask::Restore { .. } | Ask::NextApp { .. } | Ask::Close => Ok(()),
+        Call::RemoveSpace { screen, space, to } => spaces::remove_space(&screen, space, to),
+        Call::MoveSpace { screen, space, to } => spaces::move_space(&screen, space, to),
+        Call::LeaveFullScreen { hwnd } => spaces::leave_full_screen(hwnd, How::Instant),
     }
 }
 
@@ -452,7 +416,7 @@ mod fake {
         with(|f| f.layout.move_space(screen, space, to_index))
     }
 
-    /// Only the ask's log line until Task 6.
+    /// Only the ask's log line: the stub leaves no full screen.
     pub fn leave_full_screen(_hwnd: Hwnd, _how: How) -> Result<(), SpacesError> {
         Ok(())
     }

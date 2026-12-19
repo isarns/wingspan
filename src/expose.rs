@@ -4,7 +4,7 @@ use crate::arrange::{
     self, Bar, GAP_DIP, STRIP_DIP, ScreenView, Snapshot, SpaceView, WindowView, mini, spread,
     windows_area,
 };
-use crate::layout::{Kind, SpaceId};
+use crate::layout::{Hwnd, Kind, ScreenId, SpaceId};
 use crate::motion::Rect;
 
 /// How far the pointer moves from a press before it drags (Windows' default `SM_CXDRAG`).
@@ -150,6 +150,50 @@ pub struct Scene {
     pub plus: Option<Rect>,
     /// The expanded bar's shown preview, framed in the accent colour.
     pub border: Option<Rect>,
+    /// Each shown close button's box, and whether it leaves full screen (else it removes a desktop).
+    pub close: Vec<(Rect, bool)>,
+}
+
+/// A shown close button: its space by index and id, whether it leaves full screen, and its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Button {
+    pub space: usize,
+    pub id: SpaceId,
+    pub exit: bool,
+    pub at: Rect,
+}
+
+/// One call an ask makes of `spaces`, by screen device and space id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    /// Nothing if the screen shows it already.
+    Show {
+        screen: ScreenId,
+        space: SpaceId,
+    },
+    MoveWindow {
+        hwnd: Hwnd,
+        screen: ScreenId,
+        space: SpaceId,
+    },
+    /// Then `with` moves into it.
+    NewSpace {
+        screen: ScreenId,
+        with: Option<Hwnd>,
+    },
+    RemoveSpace {
+        screen: ScreenId,
+        space: SpaceId,
+        to: SpaceId,
+    },
+    MoveSpace {
+        screen: ScreenId,
+        space: SpaceId,
+        to: usize,
+    },
+    LeaveFullScreen {
+        hwnd: Hwnd,
+    },
 }
 
 /// The pointer's button: up, pressed (it may still click), or dragging a card or a preview.
@@ -299,6 +343,29 @@ impl Overview {
         &self.closes
     }
 
+    /// The screen's shown close buttons, each a `CLOSE_DIP` box on its preview's top-left corner.
+    pub fn buttons(&self, screen: usize) -> Vec<Button> {
+        let (Some(layout), Some(view)) =
+            (self.layouts.get(screen), self.snapshot.screens.get(screen))
+        else {
+            return Vec::new();
+        };
+        let Some(bar) = &layout.bar else {
+            return Vec::new();
+        };
+        let mine = self.closes.iter().filter(|c| c.0 == screen);
+        mine.filter_map(|&(_, j)| {
+            let space = view.spaces.get(j)?;
+            Some(Button {
+                space: j,
+                id: space.id,
+                exit: space.kind != Kind::Normal,
+                at: close_rect(*bar.previews.get(j)?, layout.scale),
+            })
+        })
+        .collect()
+    }
+
     pub fn selected(&self) -> Option<isize> {
         self.selected
     }
@@ -338,12 +405,14 @@ impl Overview {
         let names = arrange::space_labels(&view.spaces);
         let labels = bar.labels.iter().zip(names).enumerate();
         let border = bar.previews.get(view.shown).copied();
+        let buttons = self.buttons(screen);
         Scene {
             labels: labels
                 .map(|(i, (&at, name))| (at, name, i == view.shown))
                 .collect(),
             plus: bar.plus,
             border: border.filter(|_| self.expanded(screen)),
+            close: buttons.iter().map(|b| (b.at, b.exit)).collect(),
         }
     }
 
@@ -885,43 +954,134 @@ pub fn bar_text(device: &str, bar: &BarLine) -> String {
 
 /// What an ask logs: `ask <word> <field>=<value> …`; screens by device, spaces by index.
 pub fn ask_text(ask: &Ask, of: &Snapshot) -> String {
+    format!("ask {}", ask_words(ask, of))
+}
+
+/// What a refused ask logs: `ask failed: <word> <field>=<value> …: <error>`.
+pub fn failed_text(ask: &Ask, of: &Snapshot, error: &str) -> String {
+    format!("ask failed: {}: {error}", ask_words(ask, of))
+}
+
+/// What a close button logs as it appears: `close-button screen=<device> space=<i> kind=<close|exit>`.
+pub fn button_text(device: &str, button: &Button) -> String {
+    let kind = if button.exit { "exit" } else { "close" };
+    format!(
+        "close-button screen={device} space={} kind={kind}",
+        button.space
+    )
+}
+
+/// What `spaces` is asked for `ask`, in order; indices are `of`'s.
+pub fn calls(ask: &Ask, of: &Snapshot) -> Result<Vec<Call>, String> {
+    let view = |i: usize| of.screens.get(i).ok_or_else(|| format!("no screen {i}"));
+    let screen = |i: usize| view(i).map(|v| ScreenId(v.device.clone()));
+    let space = |i: usize, j: usize| {
+        let found = view(i)?.spaces.get(j).map(|s| s.id);
+        found.ok_or_else(|| format!("no space {j} on screen {i}"))
+    };
+    let call = match *ask {
+        Ask::Show {
+            screen: i,
+            space: j,
+        }
+        | Ask::Activate {
+            screen: i,
+            space: j,
+            ..
+        } => Call::Show {
+            screen: screen(i)?,
+            space: space(i, j)?,
+        },
+        Ask::MoveWindow {
+            hwnd,
+            screen: i,
+            space: j,
+        } => Call::MoveWindow {
+            hwnd,
+            screen: screen(i)?,
+            space: space(i, j)?,
+        },
+        Ask::NewSpace { screen: i, with } => Call::NewSpace {
+            screen: screen(i)?,
+            with,
+        },
+        Ask::RemoveSpace {
+            screen: i,
+            space: j,
+        } => {
+            let gone = space(i, j)?;
+            // The first desktop takes its windows; Desktop 1's go to the next, which takes its slot first.
+            let mut desktops = view(i)?.spaces.iter().filter(|s| s.kind == Kind::Normal);
+            let to = desktops.find(|s| s.id != gone).map(|s| s.id);
+            let to = to.ok_or_else(|| format!("no other desktop on screen {i}"))?;
+            let id = screen(i)?;
+            let first = (j == 0).then(|| Call::MoveSpace {
+                screen: id.clone(),
+                space: to,
+                to: 0,
+            });
+            let remove = Call::RemoveSpace {
+                screen: id,
+                space: gone,
+                to,
+            };
+            return Ok(first.into_iter().chain([remove]).collect());
+        }
+        Ask::Reorder {
+            screen: i,
+            from,
+            to,
+        } => Call::MoveSpace {
+            screen: screen(i)?,
+            space: space(i, from)?,
+            to,
+        },
+        Ask::LeaveFullScreen { hwnd } => Call::LeaveFullScreen { hwnd },
+        // Tasks 10 and 12: App Exposé's restore and next app.
+        Ask::Restore { .. } | Ask::NextApp { .. } | Ask::Close => return Ok(Vec::new()),
+    };
+    Ok(vec![call])
+}
+
+/// `<word> <field>=<value> …`, as [`ask_text`] and [`failed_text`] give it.
+fn ask_words(ask: &Ask, of: &Snapshot) -> String {
     let device = |screen: usize| {
         of.screens
             .get(screen)
             .map_or_else(|| format!("?{screen}"), |s| s.device.clone())
     };
     match *ask {
-        Ask::Show { screen, space } => format!("ask show screen={} space={space}", device(screen)),
+        Ask::Show { screen, space } => format!("show screen={} space={space}", device(screen)),
         Ask::Activate {
             hwnd,
             screen,
             space,
         } => format!(
-            "ask activate hwnd={hwnd:#x} screen={} space={space}",
+            "activate hwnd={hwnd:#x} screen={} space={space}",
             device(screen)
         ),
-        Ask::Restore { hwnd } => format!("ask restore hwnd={hwnd:#x}"),
+        Ask::Restore { hwnd } => format!("restore hwnd={hwnd:#x}"),
         Ask::MoveWindow {
             hwnd,
             screen,
             space,
         } => format!(
-            "ask move hwnd={hwnd:#x} screen={} space={space}",
+            "move hwnd={hwnd:#x} screen={} space={space}",
             device(screen)
         ),
         Ask::NewSpace { screen, with } => {
             let with = with.map_or_else(|| "none".to_owned(), |h| format!("{h:#x}"));
-            format!("ask new-space screen={} with={with}", device(screen))
+            format!("new-space screen={} with={with}", device(screen))
         }
         Ask::RemoveSpace { screen, space } => {
-            format!("ask remove-space screen={} space={space}", device(screen))
+            format!("remove-space screen={} space={space}", device(screen))
         }
         Ask::Reorder { screen, from, to } => {
-            format!("ask reorder screen={} from={from} to={to}", device(screen))
+            format!("reorder screen={} from={from} to={to}", device(screen))
         }
-        Ask::LeaveFullScreen { hwnd } => format!("ask leave-fullscreen hwnd={hwnd:#x}"),
-        Ask::NextApp { back } => format!("ask next-app back={back}"),
-        Ask::Close => "ask close".to_owned(),
+        Ask::LeaveFullScreen { hwnd } => format!("leave-fullscreen hwnd={hwnd:#x}"),
+        Ask::NextApp { back } => format!("next-app back={back}"),
+        Ask::Close => "close".to_owned(),
     }
 }
 
@@ -1826,6 +1986,251 @@ mod tests {
         let apps = Overview::open(Mode::AppWindows, two_screens());
         assert_eq!(apps.bar_line(0), None);
         assert_eq!(apps.scene(0), Scene::default());
+    }
+
+    #[test]
+    fn shown_close_buttons_sit_on_their_previews_and_are_drawn() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7), full(8, 9, "Notepad")]);
+        let mut o = Overview::open(Mode::Mission, snap);
+        assert!(o.buttons(0).is_empty());
+        expand(&mut o, 0);
+        assert!(o.buttons(0).is_empty() && o.scene(0).close.is_empty());
+        o.step(Input::Key(Key::Alt(true)));
+        let previews = o.layouts()[0].bar.clone().unwrap().previews;
+        let want: Vec<Button> = [(0, 0, false), (1, 7, false), (2, 8, true)]
+            .into_iter()
+            .map(|(space, id, exit)| Button {
+                space,
+                id: SpaceId(id),
+                exit,
+                at: close_rect(previews[space], 1.0),
+            })
+            .collect();
+        assert_eq!(o.buttons(0), want);
+        let drawn: Vec<(Rect, bool)> = want.iter().map(|b| (b.at, b.exit)).collect();
+        assert_eq!(o.scene(0).close, drawn);
+        assert!(o.buttons(1).is_empty() && o.scene(1).close.is_empty());
+        let box18 = want[0].at;
+        assert_eq!((width(box18), height(box18)), (CLOSE_DIP, CLOSE_DIP));
+        assert_eq!(centre(box18), (previews[0].left, previews[0].top));
+        o.step(Input::Key(Key::Alt(false)));
+        assert!(o.buttons(0).is_empty() && o.scene(0).close.is_empty());
+    }
+
+    #[test]
+    fn close_button_and_failure_texts() {
+        let snap = two_screens();
+        let button = |exit| Button {
+            space: 2,
+            id: SpaceId(8),
+            exit,
+            at: r(0, 0, 18, 18),
+        };
+        assert_eq!(
+            button_text(r"\\.\DISPLAY2", &button(false)),
+            r"close-button screen=\\.\DISPLAY2 space=2 kind=close"
+        );
+        assert_eq!(
+            button_text(r"\\.\DISPLAY1", &button(true)),
+            r"close-button screen=\\.\DISPLAY1 space=2 kind=exit"
+        );
+        let ask = Ask::RemoveSpace {
+            screen: 0,
+            space: 0,
+        };
+        assert_eq!(
+            failed_text(&ask, &snap, "FirstSpace"),
+            r"ask failed: remove-space screen=\\.\DISPLAY1 space=0: FirstSpace"
+        );
+    }
+
+    fn d1() -> ScreenId {
+        ScreenId(r"\\.\DISPLAY1".into())
+    }
+
+    #[test]
+    fn asks_become_spaces_calls() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7), full(8, 9, "Notepad")]);
+        let one = |ask: Ask| calls(&ask, &snap);
+        let show = Ok(vec![Call::Show {
+            screen: d1(),
+            space: SpaceId(7),
+        }]);
+        assert_eq!(
+            one(Ask::Show {
+                screen: 0,
+                space: 1
+            }),
+            show
+        );
+        assert_eq!(
+            one(Ask::Activate {
+                hwnd: 1,
+                screen: 0,
+                space: 1
+            }),
+            show
+        );
+        assert_eq!(
+            one(Ask::NewSpace {
+                screen: 1,
+                with: Some(3)
+            }),
+            Ok(vec![Call::NewSpace {
+                screen: ScreenId(r"\\.\DISPLAY2".into()),
+                with: Some(3)
+            }])
+        );
+        assert_eq!(
+            one(Ask::MoveWindow {
+                hwnd: 2,
+                screen: 0,
+                space: 1
+            }),
+            Ok(vec![Call::MoveWindow {
+                hwnd: 2,
+                screen: d1(),
+                space: SpaceId(7)
+            }])
+        );
+        assert_eq!(
+            one(Ask::Reorder {
+                screen: 0,
+                from: 1,
+                to: 0
+            }),
+            Ok(vec![Call::MoveSpace {
+                screen: d1(),
+                space: SpaceId(7),
+                to: 0
+            }])
+        );
+        assert_eq!(
+            one(Ask::LeaveFullScreen { hwnd: 9 }),
+            Ok(vec![Call::LeaveFullScreen { hwnd: 9 }])
+        );
+        for ask in [
+            Ask::Close,
+            Ask::Restore { hwnd: 1 },
+            Ask::NextApp { back: false },
+        ] {
+            assert_eq!(one(ask), Ok(Vec::new()));
+        }
+        assert!(
+            one(Ask::Show {
+                screen: 0,
+                space: 3
+            })
+            .is_err()
+        );
+        assert!(
+            one(Ask::Reorder {
+                screen: 4,
+                from: 1,
+                to: 0
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_desktop_goes_to_the_first_and_desktop_1_to_the_next_which_takes_its_slot() {
+        // Desktop 1, a full-screen space, Desktop 2, Desktop 3.
+        let snap = with_spaces(
+            two_screens(),
+            0,
+            &[full(8, 9, "Notepad"), normal(7), normal(6)],
+        );
+        let remove = |space| calls(&Ask::RemoveSpace { screen: 0, space }, &snap);
+        assert_eq!(
+            remove(3),
+            Ok(vec![Call::RemoveSpace {
+                screen: d1(),
+                space: SpaceId(6),
+                to: SpaceId(0)
+            }])
+        );
+        assert_eq!(
+            remove(0),
+            Ok(vec![
+                Call::MoveSpace {
+                    screen: d1(),
+                    space: SpaceId(7),
+                    to: 0
+                },
+                Call::RemoveSpace {
+                    screen: d1(),
+                    space: SpaceId(0),
+                    to: SpaceId(7)
+                }
+            ])
+        );
+        let lone = with_spaces(two_screens(), 0, &[full(8, 9, "Notepad")]);
+        assert!(
+            calls(
+                &Ask::RemoveSpace {
+                    screen: 0,
+                    space: 0
+                },
+                &lone
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn layout_takes_the_calls_for_desktop_1_and_a_reorder_to_the_front() {
+        use crate::layout::Layout;
+        let screen = d1();
+        let mut l = Layout::new(std::slice::from_ref(&screen));
+        let ids = |l: &Layout| -> Vec<SpaceId> {
+            let strip = l.strip(&d1()).unwrap();
+            strip.spaces.iter().map(|x| x.id).collect()
+        };
+        let first = ids(&l)[0];
+        l.add_window(1, &screen);
+        let second = l.new_space(&screen).unwrap();
+        l.move_window(1, &screen, second).unwrap();
+        l.add_window(2, &screen);
+        // What the overview sees: Desktop 1 with window 2, Desktop 2 with window 1.
+        let view = |l: &Layout| {
+            let mut snap = two_screens();
+            let strip = l.strip(&d1()).unwrap();
+            snap.screens[0].spaces = strip.spaces.iter().map(|x| normal(x.id.0)).collect();
+            snap
+        };
+        let run = |l: &mut Layout, ask: Ask| {
+            for call in calls(&ask, &view(l)).unwrap() {
+                match call {
+                    Call::MoveSpace { screen, space, to } => {
+                        l.move_space(&screen, space, to).unwrap();
+                    }
+                    Call::RemoveSpace { screen, space, to } => {
+                        l.remove_space(&screen, space, to).unwrap();
+                    }
+                    other => panic!("not a list change: {other:?}"),
+                }
+            }
+        };
+        let reorder = Ask::Reorder {
+            screen: 0,
+            from: 1,
+            to: 0,
+        };
+        run(&mut l, reorder);
+        assert_eq!(ids(&l), [second, first]);
+        run(&mut l, reorder);
+        assert_eq!(ids(&l), [first, second]);
+        run(
+            &mut l,
+            Ask::RemoveSpace {
+                screen: 0,
+                space: 0,
+            },
+        );
+        assert_eq!(ids(&l), [second]);
+        assert_eq!(l.space_of(2), Some((d1(), second)));
+        assert_eq!(l.space_of(1), Some((d1(), second)));
     }
 
     #[test]

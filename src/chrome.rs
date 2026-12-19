@@ -1,17 +1,19 @@
-//! One screen's overview chrome: the bar's labels, its "+" and the shown preview's border, drawn with per-pixel alpha over the cards window; it takes no input.
+//! One screen's overview chrome: the bar's labels, its "+", the shown preview's border and the close buttons, drawn with per-pixel alpha over the cards window; it takes no input.
 
 use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM,
     LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_POINT_2F, D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
@@ -50,6 +52,17 @@ const PLUS_RADIUS_DIP: f32 = 8.0;
 /// Half the "+" glyph's width.
 const PLUS_ARM_DIP: f32 = 8.0;
 const PLUS_LINE_DIP: f32 = 1.5;
+/// A close button's disc, under its white glyph.
+pub const CLOSE_DISC: u32 = 0x3C3C3C;
+/// The light ring round the disc, as a share of white, so it shows on a dark wallpaper.
+const CLOSE_RING: f32 = 0.6;
+const CLOSE_RING_DIP: f32 = 1.0;
+/// Half the × glyph's width.
+const CROSS_ARM_DIP: f32 = 3.5;
+const CROSS_LINE_DIP: f32 = 1.5;
+/// The exit glyph: two triangles, their right angles this far from the centre, pointing in.
+const EXIT_GAP_DIP: f32 = 1.0;
+const EXIT_LEG_DIP: f32 = 5.0;
 const WHITE: u32 = 0xFFFFFF;
 
 /// A layered window over a screen's work area, owned by its cards window so it stays above it.
@@ -147,6 +160,9 @@ impl Chrome {
     fn paint(&self, target: &ID2D1DCRenderTarget, scene: &Scene) -> windows::core::Result<()> {
         let rt: &ID2D1RenderTarget = target;
         let dip = |v: f32| v * self.scale;
+        let exits = scene.close.iter().filter(|c| c.1);
+        let glyphs = exits.map(|&(at, _)| self.exit_glyph(at));
+        let glyphs = glyphs.collect::<windows::core::Result<Vec<ID2D1PathGeometry>>>()?;
         // SAFETY: drawing calls on our render target, between BeginDraw and EndDraw.
         unsafe {
             let brush: ID2D1SolidColorBrush =
@@ -189,7 +205,62 @@ impl Chrome {
                 ink(self.accent, 1.0);
                 rt.DrawRectangle(&edge, &brush, width, none);
             }
+            let mut glyphs = glyphs.iter();
+            for &(at, exit) in &scene.close {
+                // A disc filling the button's box, a light ring, then the × or the exit glyph.
+                let c = self.local(at, 0.0);
+                let (x, y) = ((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0);
+                let radius = (c.right - c.left) / 2.0;
+                let disc = D2D1_ELLIPSE {
+                    point: point(x, y),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                ink(CLOSE_DISC, 1.0);
+                rt.FillEllipse(&disc, &brush);
+                let ring = dip(CLOSE_RING_DIP);
+                let edge = D2D1_ELLIPSE {
+                    radiusX: radius - ring / 2.0,
+                    radiusY: radius - ring / 2.0,
+                    ..disc
+                };
+                let none = None::<&ID2D1StrokeStyle>;
+                ink(WHITE, CLOSE_RING);
+                rt.DrawEllipse(&edge, &brush, ring, none);
+                ink(WHITE, 1.0);
+                if exit {
+                    if let Some(glyph) = glyphs.next() {
+                        rt.FillGeometry(glyph, &brush, None::<&ID2D1Brush>);
+                    }
+                } else {
+                    let (arm, line) = (dip(CROSS_ARM_DIP), dip(CROSS_LINE_DIP));
+                    let (a, b) = (point(x - arm, y - arm), point(x + arm, y + arm));
+                    rt.DrawLine(a, b, &brush, line, none);
+                    let (a, b) = (point(x - arm, y + arm), point(x + arm, y - arm));
+                    rt.DrawLine(a, b, &brush, line, none);
+                }
+            }
             rt.EndDraw(None, None)
+        }
+    }
+
+    /// The exit button's glyph centred in `at`: two triangles whose right angles point at the centre.
+    fn exit_glyph(&self, at: Rect) -> windows::core::Result<ID2D1PathGeometry> {
+        let c = self.local(at, 0.0);
+        let (x, y) = ((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0);
+        let (gap, leg) = (EXIT_GAP_DIP * self.scale, EXIT_LEG_DIP * self.scale);
+        // SAFETY: a geometry of our factory, filled and closed here before it is drawn.
+        unsafe {
+            let path = self.d2d.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            for side in [-1.0, 1.0] {
+                let (cx, cy) = (x + side * gap, y + side * gap);
+                sink.BeginFigure(point(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[point(cx + side * leg, cy), point(cx, cy + side * leg)]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink.Close()?;
+            Ok(path)
         }
     }
 

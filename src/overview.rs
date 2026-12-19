@@ -26,6 +26,7 @@ pub use crate::chrome::CHROME_CLASS;
 use crate::decide::may_request_focus;
 use crate::expose::{self, Ask, BarLine, Input, Key, Mode, Overview};
 use crate::keys;
+use crate::layout::SpaceId;
 use crate::log;
 use crate::motion::Rect;
 use crate::overview_spaces;
@@ -254,7 +255,7 @@ pub fn on_news() {
                     Some(of) => {
                         for ask in &asks {
                             if let Err(e) = overview_spaces::apply(ask, &of) {
-                                log!("overview: {} failed: {e}", expose::ask_text(ask, &of));
+                                log!("overview: {}", expose::failed_text(ask, &of, &e));
                             }
                         }
                     }
@@ -385,6 +386,8 @@ struct Open {
     placed: Vec<Vec<(isize, Rect)>>,
     /// Per screen, the bar as last logged.
     bars: Vec<Option<BarLine>>,
+    /// Per screen, the spaces whose close button showed at the last look.
+    buttons: Vec<Vec<SpaceId>>,
 }
 
 impl Ui {
@@ -458,6 +461,7 @@ impl Ui {
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![Vec::new(); made.len()];
         let bars = vec![None; made.len()];
+        let buttons = vec![Vec::new(); made.len()];
         self.open = Some(Open {
             made_for: made_for(&snapshot),
             overview: Overview::open(mode, snapshot),
@@ -469,6 +473,7 @@ impl Ui {
             refreshing: false,
             placed,
             bars,
+            buttons,
         });
         self.place();
         if !OPEN.load(Ordering::SeqCst) {
@@ -498,15 +503,16 @@ impl Ui {
         self.tell(News::Unavailable);
     }
 
-    /// Thumbnails and chrome follow the layouts; a screen's cards and bar are logged each time they change.
+    /// Thumbnails and chrome follow the layouts; a screen's cards and bar are logged each time they change, a close button as it shows.
     fn place(&mut self) {
         let Some(open) = &mut self.open else {
             return;
         };
         let overview = &open.overview;
         let screens = open.screens.iter_mut().zip(&mut open.placed);
-        let screens = screens.zip(&mut open.bars).zip(&open.made_for);
-        for (i, (((windows, placed), logged), (device, _))) in screens.enumerate() {
+        let screens = screens.zip(&mut open.bars).zip(&mut open.buttons);
+        let screens = screens.zip(&open.made_for);
+        for (i, ((((windows, placed), logged), shown), (device, _))) in screens.enumerate() {
             let Some(layout) = overview.layouts().get(i) else {
                 continue;
             };
@@ -525,6 +531,11 @@ impl Ui {
                 }
                 *logged = bar;
             }
+            let buttons = overview.buttons(i);
+            for button in buttons.iter().filter(|b| !shown.contains(&b.id)) {
+                log!("overview: {}", expose::button_text(device, button));
+            }
+            *shown = buttons.iter().map(|b| b.id).collect();
             windows.draw(&overview.scene(i));
         }
     }
