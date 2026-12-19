@@ -29,9 +29,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassW,
-    SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DPICHANGED,
-    WM_GETDPISCALEDSIZE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_NCHITTEST,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -84,6 +85,8 @@ pub struct Chrome {
     /// Made at the first draw, and again after the display device was lost.
     surface: Option<Surface>,
     shown: bool,
+    /// How far below its place it is (the bar's slide), negative while above.
+    dy: i32,
 }
 
 impl Chrome {
@@ -125,11 +128,27 @@ impl Chrome {
             bold,
             surface: None,
             shown: false,
+            dy: 0,
         })
     }
 
     pub fn window(&self) -> HWND {
         self.window
+    }
+
+    /// `dy` below its place, by moving the window: nothing is drawn again.
+    pub fn slide(&mut self, dy: i32) {
+        if dy == self.dy {
+            return;
+        }
+        self.dy = dy;
+        let (left, top) = (self.work.left, self.work.top + dy);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: our window, on the thread that made it.
+        let moved = unsafe { SetWindowPos(self.window, HWND::default(), left, top, 0, 0, flags) };
+        if let Err(e) = moved {
+            log!("overview: chrome not moved: {e}");
+        }
     }
 
     /// Draws `scene` in place of what it showed; a failure is logged and leaves the last one.
@@ -336,7 +355,7 @@ impl Chrome {
         }
     }
 
-    /// Hands the drawn bitmap to the window, alpha and all; the first time, shows it.
+    /// Hands the drawn bitmap to the window where it slid to, alpha and all; the first time, shows it.
     fn present(&mut self) -> Result<(), String> {
         let Some(surface) = &self.surface else {
             return Ok(());
@@ -344,7 +363,7 @@ impl Chrome {
         let (width, height) = self.size();
         let at = POINT {
             x: self.work.left,
-            y: self.work.top,
+            y: self.work.top + self.dy,
         };
         let size = SIZE {
             cx: width,

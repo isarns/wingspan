@@ -5,7 +5,7 @@ use crate::arrange::{
     windows_area,
 };
 use crate::layout::{Hwnd, Kind, ScreenId, SpaceId};
-use crate::motion::Rect;
+use crate::motion::{Rect, ease, lerp_rect};
 
 /// How far the pointer moves from a press before it drags (Windows' default `SM_CXDRAG`).
 pub const DRAG_PX: i32 = 4;
@@ -16,6 +16,8 @@ pub const CLOSE_DIP: i32 = 18;
 /// The hovered card's title pill: its height, and its gap below the card (clear of the ring).
 pub const PILL_DIP: i32 = 24;
 const PILL_GAP_DIP: i32 = 10;
+/// The overview's motion: open, close and every new layout.
+pub const ANIM_MS: u32 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -125,9 +127,10 @@ pub enum Source {
     Window(isize),
 }
 
-/// A live thumbnail in a bar preview: the part `from` (virtual-screen pixels) of `of`, drawn at `at`.
+/// A live thumbnail in a bar preview: the part `from` (virtual-screen pixels) of `of`, drawn at `at`, in the preview of `space`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mini {
+    pub space: SpaceId,
     pub of: Source,
     pub from: Rect,
     pub at: Rect,
@@ -263,6 +266,8 @@ pub struct Overview {
     selected: Option<isize>,
     /// The window a drop asked to move away: its card stays hidden till the next snapshot.
     leaving: Option<isize>,
+    /// A preview dropped to reorder: it stays where it was let go till the next snapshot.
+    dropped: Option<(usize, usize, i32)>,
 }
 
 impl Overview {
@@ -284,6 +289,7 @@ impl Overview {
             enlarged: None,
             selected: None,
             leaving: None,
+            dropped: None,
         }
     }
 
@@ -374,6 +380,11 @@ impl Overview {
         Some((screen, space, dx))
     }
 
+    /// The dragged preview, else one dropped to reorder and not yet in the snapshot.
+    fn moved_preview(&self) -> Option<(usize, usize, i32)> {
+        self.dragged_preview().or(self.dropped)
+    }
+
     /// The card under the pointer, by screen; none during a drag.
     pub fn hovered_card(&self) -> Option<(usize, isize)> {
         match self.hover {
@@ -394,7 +405,7 @@ impl Overview {
         let Some(layout) = self.layouts.get(screen) else {
             return Stack::default();
         };
-        let preview = self.dragged_preview().filter(|d| d.0 == screen);
+        let preview = self.moved_preview().filter(|d| d.0 == screen);
         let (mut minis, mut top) = (Vec::new(), Vec::new());
         for (j, list) in layout.minis.iter().enumerate() {
             match preview {
@@ -484,7 +495,7 @@ impl Overview {
         let mut scene = Scene::default();
         if let Some(bar) = &layout.bar {
             // A dragged preview's label and border go with it.
-            let dragged = self.dragged_preview().filter(|d| d.0 == screen);
+            let dragged = self.moved_preview().filter(|d| d.0 == screen);
             let dx = |j: usize| dragged.filter(|d| d.1 == j).map_or(0, |d| d.2);
             let names = arrange::space_labels(&view.spaces);
             let labels = bar.labels.iter().zip(names).enumerate();
@@ -682,6 +693,7 @@ impl Overview {
     fn release(&mut self, x: i32, y: i32) -> Vec<Ask> {
         // A drop over a close button lands on its preview.
         let on = hit(&self.layouts, &[], x, y);
+        let preview = self.dragged_preview();
         match std::mem::replace(&mut self.press, Press::Up) {
             Press::Up => Vec::new(),
             Press::Down { on: pressed, .. } => {
@@ -705,6 +717,7 @@ impl Overview {
                     screen: s,
                     space: to,
                 }) if s == screen && to != space => {
+                    self.dropped = preview;
                     vec![Ask::Reorder {
                         screen,
                         from: space,
@@ -846,6 +859,7 @@ impl Overview {
         let pressed = self.pressed_space();
         self.spent.clear();
         self.leaving = None;
+        self.dropped = None;
         self.expanded.resize(snapshot.screens.len(), false);
         self.snapshot = snapshot;
         let screens = self.snapshot.screens.iter().zip(&self.expanded);
@@ -950,15 +964,18 @@ fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
 
 /// A preview's thumbnails, back to front: the desktop, then each window cut to the monitor; a full-screen space only its window, filling it.
 pub fn minis(space: &SpaceView, monitor: Rect, preview: Rect) -> Vec<Mini> {
+    let id = space.id;
     if let Kind::FullScreen(hwnd) = space.kind {
         let of = Source::Window(hwnd);
         return vec![Mini {
+            space: id,
             of,
             from: monitor,
             at: preview,
         }];
     }
     let desktop = Mini {
+        space: id,
         of: Source::Desktop,
         from: monitor,
         at: preview,
@@ -968,7 +985,12 @@ pub fn minis(space: &SpaceView, monitor: Rect, preview: Rect) -> Vec<Mini> {
         let from = intersect(w.frame, monitor)?;
         let at = intersect(mini(from, monitor, preview), preview)?;
         let of = Source::Window(w.hwnd);
-        Some(Mini { of, from, at })
+        Some(Mini {
+            space: id,
+            of,
+            from,
+            at,
+        })
     });
     std::iter::once(desktop).chain(windows).collect()
 }
@@ -1067,6 +1089,123 @@ pub fn hit(
         return Some(Target::Card { screen, hwnd });
     }
     Some(Target::Wallpaper { screen })
+}
+
+/// Where a thumbnail flying from `from` to `to` shows `elapsed_ms` in, on `motion::ease`; `to` from `ANIM_MS` on.
+pub fn frame_at(from: Rect, to: Rect, elapsed_ms: u32) -> Rect {
+    if elapsed_ms >= ANIM_MS {
+        return to;
+    }
+    lerp_rect(from, to, ease(f64::from(elapsed_ms) / f64::from(ANIM_MS)))
+}
+
+/// A level (the backdrop's alpha, the bar's drop) as a rect with `v` on every edge, so it moves as rects do.
+pub fn level(v: i32) -> Rect {
+    Rect {
+        left: v,
+        top: v,
+        right: v,
+        bottom: v,
+    }
+}
+
+/// What a cards window moves: a window's card (resting or lifted), a bar preview's thumbnail, and two levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Card(isize),
+    Mini(SpaceId, Source),
+    /// The backdrop's alpha ([`level`]).
+    Backdrop,
+    /// How far below its place the bar is drawn, negative while above it ([`level`]).
+    Bar,
+}
+
+/// A part on its way from `from` to `to`, since `since` (ms on the caller's clock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Path {
+    from: Rect,
+    to: Rect,
+    since: u32,
+}
+
+impl Path {
+    fn at(self, now: u32) -> Rect {
+        frame_at(self.from, self.to, now.saturating_sub(self.since))
+    }
+}
+
+/// One screen's parts on their way, each on its own clock; a new target starts from where the part shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Motion {
+    paths: Vec<(Part, Path)>,
+    /// No animation: every change lands at once.
+    instant: bool,
+}
+
+impl Motion {
+    pub fn new(instant: bool) -> Motion {
+        Motion {
+            paths: Vec::new(),
+            instant,
+        }
+    }
+
+    pub fn set_instant(&mut self, instant: bool) {
+        self.instant = instant;
+    }
+
+    /// Where `part` shows at `now`; none if it never had a target.
+    pub fn at(&self, part: Part, now: u32) -> Option<Rect> {
+        let path = self.paths.iter().find(|p| p.0 == part)?;
+        Some(path.1.at(now))
+    }
+
+    /// `part` heads for `to` from where it shows, else from `start`; true if that is a change the eye would see (in one frame when instant).
+    pub fn aim(&mut self, part: Part, to: Rect, start: Rect, now: u32) -> bool {
+        let instant = self.instant;
+        let path = |from: Rect| Path {
+            from: if instant { to } else { from },
+            to,
+            since: now,
+        };
+        match self.paths.iter_mut().find(|p| p.0 == part) {
+            Some((_, old)) if old.to == to => false,
+            Some((_, old)) => {
+                let here = old.at(now);
+                *old = path(here);
+                here != to
+            }
+            None => {
+                self.paths.push((part, path(start)));
+                start != to
+            }
+        }
+    }
+
+    /// `part` is at `to` at once, as a dragged card follows the pointer.
+    pub fn snap(&mut self, part: Part, to: Rect, now: u32) {
+        let path = Path {
+            from: to,
+            to,
+            since: now,
+        };
+        match self.paths.iter_mut().find(|p| p.0 == part) {
+            Some((_, old)) => *old = path,
+            None => self.paths.push((part, path)),
+        }
+    }
+
+    /// Some part has not reached its target.
+    pub fn moving(&self, now: u32) -> bool {
+        let on_way = |p: &Path| p.from != p.to && now.saturating_sub(p.since) < ANIM_MS;
+        self.paths.iter().any(|(_, p)| on_way(p))
+    }
+}
+
+/// What an animation logs once it ends: `frames hwnd=<0x…> at=<rect;rect;…>`, its first card's window and where it drew it.
+pub fn frames_text(hwnd: isize, rects: &[Rect]) -> String {
+    let rects: Vec<String> = rects.iter().map(|&r| rect_text(r)).collect();
+    format!("frames hwnd={hwnd:#x} at={}", rects.join(";"))
 }
 
 /// `l,t,r,b`, as every log line gives a rect.
@@ -2084,6 +2223,7 @@ mod tests {
         };
         assert!(got.iter().all(|m| inside(m.at)), "{got:?}");
         let whole = Mini {
+            space: SpaceId(8),
             of: Source::Window(9),
             from: monitor,
             at: preview,
@@ -2743,5 +2883,130 @@ mod tests {
             enlarge_text(0x2a, r(10, 20, 630, 500)),
             "enlarge hwnd=0x2a at=10,20,630,500"
         );
+    }
+
+    #[test]
+    fn frame_at_starts_at_from_and_lands_on_to() {
+        let (a, b) = (r(100, 200, 500, 500), r(20, 40, 220, 190));
+        assert_eq!(frame_at(a, b, 0), a);
+        assert_eq!(frame_at(a, b, ANIM_MS), b);
+        assert_eq!(frame_at(a, b, ANIM_MS + 50), b);
+        let frames: Vec<Rect> = (0..=ANIM_MS)
+            .step_by(10)
+            .map(|t| frame_at(a, b, t))
+            .collect();
+        assert!(crate::motion::monotonic(&frames, a, b), "{frames:?}");
+    }
+
+    #[test]
+    fn motion_flies_a_part_from_its_start_and_lands() {
+        let (from, to) = (r(0, 0, 400, 300), r(100, 100, 300, 250));
+        let card = Part::Card(1);
+        let mut m = Motion::new(false);
+        assert!(m.aim(card, to, from, 1000));
+        assert_eq!(m.at(card, 1000), Some(from));
+        assert!(m.moving(1000 + ANIM_MS - 1));
+        assert_eq!(m.at(card, 1000 + ANIM_MS), Some(to));
+        assert!(!m.moving(1000 + ANIM_MS));
+        // There already: no motion, none restarted.
+        assert!(!m.aim(card, to, from, 2000));
+        assert!(!m.moving(2000));
+        assert_eq!(m.at(Part::Card(2), 2000), None);
+        // A part new and already in place does not move either.
+        assert!(!m.aim(Part::Card(3), to, to, 2000));
+    }
+
+    #[test]
+    fn motion_retargets_from_where_a_part_shows() {
+        let (a, b, c) = (
+            r(0, 0, 400, 300),
+            r(500, 400, 700, 550),
+            r(0, 400, 200, 550),
+        );
+        let card = Part::Card(1);
+        let mut m = Motion::new(false);
+        assert!(m.aim(card, b, a, 0));
+        let mid = m.at(card, 120).unwrap();
+        assert!(mid != a && mid != b, "{mid:?}");
+        // Still heading there: not restarted from the old ends.
+        assert!(!m.aim(card, b, a, 120));
+        assert_eq!(m.at(card, ANIM_MS), Some(b));
+        let mut m = Motion::new(false);
+        m.aim(card, b, a, 0);
+        let mid = m.at(card, 120).unwrap();
+        assert!(m.aim(card, c, a, 120));
+        assert_eq!(m.at(card, 120), Some(mid));
+        assert!(m.moving(120 + ANIM_MS - 1));
+        assert_eq!(m.at(card, 120 + ANIM_MS), Some(c));
+        assert!(!m.moving(120 + ANIM_MS));
+    }
+
+    #[test]
+    fn instant_motion_lands_in_one_frame_and_a_snap_never_moves() {
+        let (from, to) = (r(0, 0, 400, 300), r(100, 100, 300, 250));
+        let mut m = Motion::new(true);
+        assert!(m.aim(Part::Card(1), to, from, 0));
+        assert_eq!(m.at(Part::Card(1), 0), Some(to));
+        assert!(!m.moving(0));
+        let mut m = Motion::new(false);
+        m.aim(Part::Card(1), to, from, 0);
+        m.snap(Part::Card(1), from, 50);
+        assert_eq!(m.at(Part::Card(1), 50), Some(from));
+        assert!(!m.moving(50));
+        // The backdrop's alpha is a level.
+        assert!(m.aim(Part::Backdrop, level(255), level(0), 0));
+        assert_eq!(m.at(Part::Backdrop, 0), Some(level(0)));
+        assert_eq!(m.at(Part::Backdrop, ANIM_MS), Some(level(255)));
+        // Turned instant mid-flight: the next aim lands at once.
+        m.set_instant(true);
+        assert!(m.aim(Part::Backdrop, level(0), level(255), 100));
+        assert_eq!(m.at(Part::Backdrop, 100), Some(level(0)));
+    }
+
+    #[test]
+    fn frames_text_lists_each_rect() {
+        assert_eq!(
+            frames_text(0x2a, &[r(1, 2, 3, 4), r(5, 6, 7, 8)]),
+            "frames hwnd=0x2a at=1,2,3,4;5,6,7,8"
+        );
+    }
+
+    #[test]
+    fn a_dropped_preview_stays_where_it_was_dropped_till_the_snapshot() {
+        let snap = with_n_spaces(two_screens(), 0, 3);
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        expand(&mut o, 0);
+        let bar = o.layouts()[0].bar.clone().unwrap();
+        let first = Target::Preview {
+            screen: 0,
+            space: 0,
+        };
+        let last = Target::Preview {
+            screen: 0,
+            space: 2,
+        };
+        let dx = centre_of(&o, last).0 - centre_of(&o, first).0;
+        assert_eq!(
+            drag_preview(&mut o, 0, 0, 2),
+            [Ask::Reorder {
+                screen: 0,
+                from: 0,
+                to: 2
+            }]
+        );
+        let top = o.stack(0).top;
+        let want: Vec<Mini> = o.layouts()[0].minis[0]
+            .iter()
+            .map(|m| Mini {
+                at: shifted(m.at, dx),
+                ..*m
+            })
+            .collect();
+        assert_eq!(top, want);
+        assert!(top.iter().all(|m| m.space == SpaceId(0)), "{top:?}");
+        assert_eq!(o.scene(0).labels[0].0, shifted(bar.labels[0], dx));
+        o.step(Input::Snapshot(snap));
+        assert!(o.stack(0).top.is_empty());
+        assert_eq!(o.scene(0).labels[0].0, bar.labels[0]);
     }
 }

@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::chrome::{Chrome, Scene};
-use crate::expose::{Input, Key, Mini, Source};
+use crate::expose::{Input, Key, Mini, Motion, Part, Source, level};
 use crate::log;
 use crate::motion::Rect;
 
@@ -102,6 +102,67 @@ pub fn register() -> Result<(), String> {
 
 type WndProc = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
+/// Each card's rects drawn in one animation are kept up to this many (about 10 s at 60 Hz).
+const TRAIL_MAX: usize = 600;
+
+/// A thumbnail on a cards window: what it shows and what DWM was last told.
+struct Thumb {
+    part: Part,
+    source: isize,
+    /// The part of the source it shows (virtual-screen pixels); none for all of it.
+    from: Option<Rect>,
+    /// None where DWM refused it.
+    handle: Option<isize>,
+    /// The client rect and visibility DWM was last given.
+    drawn: Option<(Rect, bool)>,
+    /// A placement failed and was logged; later ones are not.
+    failed: bool,
+}
+
+impl Thumb {
+    /// Registered on `on` now, so it draws above every thumbnail registered before it.
+    fn new(on: HWND, part: Part, source: isize, from: Option<Rect>, what: &str) -> Thumb {
+        // SAFETY: plain call; the source may be gone, then DWM refuses.
+        let handle = unsafe { DwmRegisterThumbnail(on, HWND(source as *mut _)) };
+        let handle =
+            handle.inspect_err(|e| log!("overview: no {what} thumbnail of {source:#x}: {e}"));
+        Thumb {
+            part,
+            source,
+            from,
+            handle: handle.ok(),
+            drawn: None,
+            failed: false,
+        }
+    }
+
+    /// At `at` (client pixels), shown or not, unless DWM was told so already.
+    fn draw(&mut self, at: Rect, visible: bool) {
+        let Some(handle) = self.handle else {
+            return;
+        };
+        if self.drawn == Some((at, visible)) {
+            return;
+        }
+        self.drawn = Some((at, visible));
+        let source = HWND(self.source as *mut _);
+        if let Err(e) = show(handle, source, self.from, at, visible)
+            && !std::mem::replace(&mut self.failed, true)
+        {
+            log!("overview: thumbnail of {:#x} not placed: {e}", self.source);
+        }
+    }
+}
+
+impl Drop for Thumb {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: a thumbnail of ours, unregistered once.
+            let _ = unsafe { DwmUnregisterThumbnail(handle) };
+        }
+    }
+}
+
 /// One screen's windows; dropping it unregisters every thumbnail and destroys them all.
 pub struct ScreenWindows {
     work: Rect,
@@ -110,31 +171,38 @@ pub struct ScreenWindows {
     /// The shell's desktop window, which the wallpaper and the bar's previews show.
     shell: Option<HWND>,
     wallpaper: Option<isize>,
-    /// `(window, thumbnail)` per card shown.
-    thumbs: Vec<(isize, isize)>,
+    /// The cards' thumbnails; DWM stacks them in the order registered.
+    thumbs: Vec<Thumb>,
     /// The cards and the windows whose card hides, as last placed.
     placed: (Vec<(isize, Rect)>, Vec<isize>),
     /// The bar previews' thumbnails as last placed, and theirs.
     minis: Vec<Mini>,
-    mini_thumbs: Vec<isize>,
-    /// What draws above the rest as last placed, and theirs (none where DWM refused).
-    top: Vec<Layer>,
-    top_thumbs: Vec<Option<isize>>,
+    mini_thumbs: Vec<Thumb>,
+    /// What draws above the rest as last placed (a dragged preview's thumbnails, lifted cards, the dragged one), and theirs.
+    top: (Vec<Mini>, Vec<(isize, Rect)>, Option<isize>),
+    top_thumbs: Vec<Thumb>,
     /// A thumbnail was registered after the top ones, which must be registered again to stay above.
     restack: bool,
     /// Labels and buttons over the cards; none if it could not be made.
     chrome: Option<Chrome>,
     /// What the chrome last drew.
     scene: Option<Scene>,
+    /// Where each card, preview thumbnail, the backdrop's alpha and the bar's drop are on their way to.
+    motion: Motion,
+    /// The backdrop's alpha as last set.
+    alpha: Option<u8>,
+    /// Each card's rects (relative to the work area) drawn since the animation began.
+    trail: Vec<(isize, Vec<Rect>)>,
 }
 
 impl ScreenWindows {
-    /// Hidden until [`ScreenWindows::show`]; `scale` is DPI / 96, `colour` a `COLORREF`, `shell` the wallpaper's window.
+    /// Hidden until [`ScreenWindows::show`]; `scale` is DPI / 96, `colour` a `COLORREF`, `shell` the wallpaper's window; `instant`: no animation.
     pub fn create(
         work: Rect,
         scale: f32,
         colour: u32,
         shell: Option<HWND>,
+        instant: bool,
     ) -> Result<ScreenWindows, String> {
         COLOUR.set(colour);
         let backdrop = create(
@@ -153,11 +221,14 @@ impl ScreenWindows {
             placed: (Vec::new(), Vec::new()),
             minis: Vec::new(),
             mini_thumbs: Vec::new(),
-            top: Vec::new(),
+            top: (Vec::new(), Vec::new(), None),
             top_thumbs: Vec::new(),
             restack: false,
             chrome: None,
             scene: None,
+            motion: Motion::new(instant),
+            alpha: None,
+            trail: Vec::new(),
         };
         made.cards = create(
             CARDS_CLASS,
@@ -205,90 +276,210 @@ impl ScreenWindows {
         hwnd == self.cards || hwnd == self.backdrop || chrome == Some(hwnd)
     }
 
-    /// The bar previews' thumbnails, registered back to front when they change; none while it is collapsed.
-    pub fn place_minis(&mut self, minis: &[Mini]) {
-        if minis == self.minis {
-            return;
-        }
-        self.unregister_minis();
-        let layers: Vec<Layer> = minis.iter().filter_map(|m| self.layer(m)).collect();
-        for layer in layers {
-            let source = HWND(layer.source as *mut _);
-            match thumbnail(self.cards, source, layer.from, layer.at) {
-                Ok(thumb) => self.mini_thumbs.push(thumb),
-                Err(e) => log!("overview: no preview thumbnail of {:#x}: {e}", layer.source),
-            }
-        }
-        self.minis = minis.to_vec();
-        self.restack = true;
+    /// No animation from now on (Windows' effects were turned off), or animation again.
+    pub fn set_instant(&mut self, instant: bool) {
+        self.motion.set_instant(instant);
     }
 
-    /// A mini as a layer on this window; none for the desktop if the shell's window is unknown.
-    fn layer(&self, mini: &Mini) -> Option<Layer> {
-        let source = match mini.of {
-            Source::Desktop => self.shell?.0 as isize,
-            Source::Window(hwnd) => hwnd,
-        };
-        Some(Layer {
-            source,
-            from: Some(mini.from),
-            at: mini.at.relative_to(self.work),
-        })
+    /// Opening: the backdrop fades in and the bar, `bar` high, drops in from above its place; both start here before anything shows.
+    pub fn arrive(&mut self, bar: i32, now: u32) -> bool {
+        let faded = self.motion.aim(Part::Backdrop, level(255), level(0), now);
+        let dropped = self.motion.aim(Part::Bar, level(0), level(-bar), now);
+        self.levels(now);
+        faded || dropped
     }
 
-    /// Above everything, in order: a dragged preview's thumbnails, then lifted cards; registered last, and moved in place while their sources stay the same.
-    pub fn place_top(&mut self, minis: &[Mini], cards: &[(isize, Rect)]) {
-        let minis = minis.iter().filter_map(|m| self.layer(m));
-        let cards = cards.iter().map(|&(source, at)| Layer {
-            source,
-            from: None,
-            at: at.relative_to(self.work),
-        });
-        let layers: Vec<Layer> = minis.chain(cards).collect();
-        if layers == self.top && !self.restack {
-            return;
-        }
-        let sources = |list: &[Layer]| list.iter().map(|l| l.source).collect::<Vec<_>>();
-        if self.restack || sources(&layers) != sources(&self.top) {
-            self.unregister_top();
-            for layer in &layers {
-                let source = HWND(layer.source as *mut _);
-                let made = thumbnail(self.cards, source, layer.from, layer.at);
-                let made = made.inspect_err(|e| {
-                    log!("overview: no lifted thumbnail of {:#x}: {e}", layer.source);
-                });
-                self.top_thumbs.push(made.ok());
+    /// Closing: every card shown here flies to its window's `frame`, the backdrop fades out and the bar rises `bar`; `raise`'s card draws on top.
+    pub fn leave(
+        &mut self,
+        bar: i32,
+        frame: impl Fn(isize) -> Option<Rect>,
+        raise: Option<isize>,
+        now: u32,
+    ) -> bool {
+        let mut moves = self.motion.aim(Part::Backdrop, level(0), level(255), now);
+        moves |= self.motion.aim(Part::Bar, level(-bar), level(0), now);
+        for window in self.shown_cards() {
+            if let Some(to) = frame(window) {
+                moves |= self.motion.aim(Part::Card(window), to, to, now);
             }
+        }
+        if let Some(window) = raise {
+            self.raise(window);
+        }
+        // A hovered card's ring and title would stay behind as it flies home.
+        if let Some(scene) = &self.scene {
+            let bare = Scene {
+                ring: None,
+                title: None,
+                ..scene.clone()
+            };
+            self.draw(&bare);
+        }
+        moves
+    }
+
+    /// The windows whose card shows here: resting and not hidden, or lifted; in layout order, then lifted ones from elsewhere.
+    fn shown_cards(&self) -> Vec<isize> {
+        let (cards, hidden) = &self.placed;
+        let lifted: Vec<isize> = (self.top_thumbs.iter())
+            .filter_map(|t| match t.part {
+                Part::Card(window) => Some(window),
+                _ => None,
+            })
+            .collect();
+        let resting = cards.iter().map(|c| c.0);
+        let mut shown: Vec<isize> = resting
+            .filter(|w| !hidden.contains(w) || lifted.contains(w))
+            .collect();
+        let others: Vec<isize> = lifted.into_iter().filter(|w| !shown.contains(w)).collect();
+        shown.extend(others);
+        shown
+    }
+
+    /// `window`'s shown card registered again, so it draws above every other thumbnail.
+    fn raise(&mut self, window: isize) {
+        let on = self.cards;
+        let part = Part::Card(window);
+        let lifted = self.top_thumbs.iter().any(|t| t.part == part);
+        let list = if lifted {
+            &mut self.top_thumbs
         } else {
-            for (layer, thumb) in layers.iter().zip(&self.top_thumbs) {
-                let Some(thumb) = *thumb else {
-                    continue;
-                };
-                let source = HWND(layer.source as *mut _);
-                if let Err(e) = show(thumb, source, layer.from, layer.at, true) {
-                    log!(
-                        "overview: lifted thumbnail of {:#x} not placed: {e}",
-                        layer.source
-                    );
+            &mut self.thumbs
+        };
+        if let Some(thumb) = list.iter_mut().find(|t| t.part == part) {
+            *thumb = Thumb::new(on, part, thumb.source, thumb.from, "raised");
+        }
+    }
+
+    /// The cards' targets: a thumbnail each, registered back to front, hidden for the windows in `hidden`; a new card flies in from `start` (its window's frame).
+    pub fn place(
+        &mut self,
+        cards: &[(isize, Rect)],
+        hidden: &[isize],
+        start: impl Fn(isize) -> Option<Rect>,
+        now: u32,
+    ) -> bool {
+        if self.placed.0 == cards && self.placed.1 == hidden {
+            return false;
+        }
+        self.thumbs
+            .retain(|t| cards.iter().any(|c| c.0 == t.source));
+        // While they fly they overlap: the front window registers last, to draw on top.
+        for &(window, _) in cards.iter().rev() {
+            if self.thumbs.iter().any(|t| t.source == window) {
+                continue;
+            }
+            let thumb = Thumb::new(self.cards, Part::Card(window), window, None, "card");
+            if thumb.handle.is_some() {
+                self.thumbs.push(thumb);
+                self.restack = true;
+            }
+        }
+        let mut moves = false;
+        for &(window, at) in cards {
+            // A hidden card keeps its path; a lifted one's is led by `place_top`.
+            if !hidden.contains(&window) {
+                let from = start(window).unwrap_or(at);
+                moves |= self.motion.aim(Part::Card(window), at, from, now);
+            }
+        }
+        self.placed = (cards.to_vec(), hidden.to_vec());
+        moves
+    }
+
+    /// A mini's source window; none for the desktop if the shell's window is unknown.
+    fn source_of(&self, mini: &Mini) -> Option<isize> {
+        match mini.of {
+            Source::Desktop => Some(self.shell?.0 as isize),
+            Source::Window(hwnd) => Some(hwnd),
+        }
+    }
+
+    /// The bar previews' targets, back to front; registered again only when their sources change; none while it is collapsed.
+    pub fn place_minis(&mut self, minis: &[Mini], now: u32) -> bool {
+        if minis == self.minis {
+            return false;
+        }
+        let layers: Vec<(Part, isize, Rect)> = minis
+            .iter()
+            .filter_map(|m| Some((Part::Mini(m.space, m.of), self.source_of(m)?, m.from)))
+            .collect();
+        let same = layers.len() == self.mini_thumbs.len()
+            && (layers.iter().zip(&self.mini_thumbs))
+                .all(|(l, t)| l.0 == t.part && l.1 == t.source);
+        if same {
+            for (&(_, _, from), thumb) in layers.iter().zip(&mut self.mini_thumbs) {
+                if thumb.from != Some(from) {
+                    thumb.from = Some(from);
+                    thumb.drawn = None;
                 }
             }
+        } else {
+            self.mini_thumbs.clear();
+            for &(part, source, from) in &layers {
+                let thumb = Thumb::new(self.cards, part, source, Some(from), "preview");
+                self.mini_thumbs.push(thumb);
+            }
+            self.restack = true;
         }
-        self.top = layers;
+        let mut moves = false;
+        for m in minis {
+            moves |= self.motion.aim(Part::Mini(m.space, m.of), m.at, m.at, now);
+        }
+        self.minis = minis.to_vec();
+        moves
+    }
+
+    /// Above everything, in order: a dragged preview's thumbnails, then lifted cards; registered last, and moved in place while their sources stay the same. The dragged card and preview follow the pointer at once; an enlarged card flies.
+    pub fn place_top(
+        &mut self,
+        minis: &[Mini],
+        cards: &[(isize, Rect)],
+        dragged: Option<isize>,
+        now: u32,
+    ) -> bool {
+        let wanted = (minis.to_vec(), cards.to_vec(), dragged);
+        if wanted == self.top && !self.restack {
+            return false;
+        }
+        let minis = minis.iter().filter_map(|m| {
+            let source = self.source_of(m)?;
+            Some((Part::Mini(m.space, m.of), source, Some(m.from), m.at, true))
+        });
+        let cards = cards.iter().map(|&(window, at)| {
+            let snap = dragged == Some(window);
+            (Part::Card(window), window, None, at, snap)
+        });
+        let layers: Vec<(Part, isize, Option<Rect>, Rect, bool)> = minis.chain(cards).collect();
+        let same = !self.restack
+            && layers.len() == self.top_thumbs.len()
+            && (layers.iter().zip(&self.top_thumbs)).all(|(l, t)| l.0 == t.part && l.1 == t.source);
+        if same {
+            for (&(_, _, from, _, _), thumb) in layers.iter().zip(&mut self.top_thumbs) {
+                if thumb.from != from {
+                    thumb.from = from;
+                    thumb.drawn = None;
+                }
+            }
+        } else {
+            self.top_thumbs.clear();
+            for &(part, source, from, _, _) in &layers {
+                let thumb = Thumb::new(self.cards, part, source, from, "lifted");
+                self.top_thumbs.push(thumb);
+            }
+        }
+        let mut moves = false;
+        for (part, _, _, at, snap) in layers {
+            if snap {
+                self.motion.snap(part, at, now);
+            } else {
+                moves |= self.motion.aim(part, at, at, now);
+            }
+        }
+        self.top = wanted;
         self.restack = false;
-    }
-
-    fn unregister_top(&mut self) {
-        for thumb in self.top_thumbs.drain(..).flatten() {
-            // SAFETY: a thumbnail of ours, unregistered once.
-            let _ = unsafe { DwmUnregisterThumbnail(thumb) };
-        }
-    }
-
-    fn unregister_minis(&mut self) {
-        for thumb in self.mini_thumbs.drain(..) {
-            // SAFETY: a thumbnail of ours, unregistered once.
-            let _ = unsafe { DwmUnregisterThumbnail(thumb) };
-        }
+        moves
     }
 
     /// The chrome draws `scene` if it differs from what it last drew.
@@ -302,64 +493,107 @@ impl ScreenWindows {
         self.scene = Some(scene.clone());
     }
 
-    /// One live thumbnail per card, at the card's rect, hidden for the windows in `hidden`; a window DWM refuses gets none.
-    pub fn place(&mut self, cards: &[(isize, Rect)], hidden: &[isize]) {
-        if self.placed.0 == cards && self.placed.1 == hidden {
-            return;
-        }
-        self.thumbs.retain(|&(window, thumb)| {
-            let keep = cards.iter().any(|c| c.0 == window);
-            if !keep {
-                // SAFETY: a thumbnail of ours, unregistered once.
-                let _ = unsafe { DwmUnregisterThumbnail(thumb) };
-            }
-            keep
-        });
-        for &(window, at) in cards {
-            let thumb = match self.thumbs.iter().find(|t| t.0 == window) {
-                Some(&(_, thumb)) => thumb,
-                // SAFETY: plain call; the source may be gone, then DWM refuses.
-                None => match unsafe { DwmRegisterThumbnail(self.cards, HWND(window as *mut _)) } {
-                    Ok(thumb) => {
-                        self.thumbs.push((window, thumb));
-                        self.restack = true;
-                        thumb
-                    }
-                    Err(e) => {
-                        log!("overview: no thumbnail hwnd={window:#x}: {e}");
-                        continue;
-                    }
+    /// Every thumbnail, the backdrop's alpha and the chrome where the motion has them at `now`; `record`: the cards' rects join the trail. True while some part is still on its way.
+    pub fn apply(&mut self, now: u32, record: bool) -> bool {
+        self.levels(now);
+        let dy = self.motion.at(Part::Bar, now).map_or(0, |r| r.top);
+        let (motion, work, hidden) = (&self.motion, self.work, &self.placed.1);
+        let place = |part: Part| {
+            let at = motion.at(part, now)?;
+            // The bar's previews go with it as it drops in or rises.
+            let at = match part {
+                Part::Mini(..) => Rect {
+                    top: at.top + dy,
+                    bottom: at.bottom + dy,
+                    ..at
                 },
+                _ => at,
             };
-            let source = HWND(window as *mut _);
-            let at = at.relative_to(self.work);
-            if let Err(e) = show(thumb, source, None, at, !hidden.contains(&window)) {
-                log!("overview: thumbnail hwnd={window:#x} not placed: {e}");
+            Some(at.relative_to(work))
+        };
+        for thumb in &mut self.thumbs {
+            if let Some(at) = place(thumb.part) {
+                thumb.draw(at, !hidden.contains(&thumb.source));
             }
         }
-        self.placed = (cards.to_vec(), hidden.to_vec());
+        for thumb in self.mini_thumbs.iter_mut().chain(&mut self.top_thumbs) {
+            if let Some(at) = place(thumb.part) {
+                thumb.draw(at, true);
+            }
+        }
+        if record {
+            self.record(now);
+        }
+        self.motion.moving(now)
     }
-}
 
-/// A thumbnail above the rest on a cards window: the part `from` (virtual-screen pixels) of `source`, or all of it, drawn at `at` (client pixels).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Layer {
-    source: isize,
-    from: Option<Rect>,
-    at: Rect,
+    /// The backdrop's alpha (window and wallpaper thumbnail alike) and the chrome's place, as the motion has them at `now`.
+    fn levels(&mut self, now: u32) {
+        let alpha = self.motion.at(Part::Backdrop, now);
+        let alpha = alpha.map_or(255, |r| r.left.clamp(0, 255) as u8);
+        if self.alpha != Some(alpha) {
+            self.alpha = Some(alpha);
+            // SAFETY: our own window and thumbnail; a refusal leaves the alpha as it was.
+            unsafe {
+                let _ = SetLayeredWindowAttributes(self.backdrop, COLORREF(0), alpha, LWA_ALPHA);
+                if let Some(thumb) = self.wallpaper {
+                    let props = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_OPACITY,
+                        opacity: alpha,
+                        ..Default::default()
+                    };
+                    let _ = DwmUpdateThumbnailProperties(thumb, &props);
+                }
+            }
+        }
+        let dy = self.motion.at(Part::Bar, now).map_or(0, |r| r.top);
+        if let Some(chrome) = &mut self.chrome {
+            chrome.slide(dy);
+        }
+    }
+
+    /// Each card shown here, where the motion has it at `now`, relative to the work area.
+    fn record(&mut self, now: u32) {
+        let shown = self.shown_cards();
+        for &(window, _) in &self.placed.0 {
+            if !shown.contains(&window) {
+                continue;
+            }
+            let Some(at) = self.motion.at(Part::Card(window), now) else {
+                continue;
+            };
+            let at = at.relative_to(self.work);
+            match self.trail.iter_mut().find(|t| t.0 == window) {
+                Some((_, rects)) if rects.len() < TRAIL_MAX => rects.push(at),
+                Some(_) => {}
+                None => self.trail.push((window, vec![at])),
+            }
+        }
+    }
+
+    /// The first card's window, in layout order, that has a trail, and its rects.
+    pub fn trail(&self) -> Option<(isize, &[Rect])> {
+        self.placed.0.iter().find_map(|&(window, _)| {
+            let (_, rects) = self.trail.iter().find(|t| t.0 == window)?;
+            (!rects.is_empty()).then_some((window, rects.as_slice()))
+        })
+    }
+
+    /// A new animation begins: no trail yet.
+    pub fn clear_trail(&mut self) {
+        self.trail.clear();
+    }
 }
 
 impl Drop for ScreenWindows {
     fn drop(&mut self) {
-        self.unregister_top();
-        self.unregister_minis();
+        self.top_thumbs.clear();
+        self.mini_thumbs.clear();
+        self.thumbs.clear();
         // Before its owner, the cards window.
         self.chrome = None;
-        // SAFETY: thumbnails and windows of this thread, each let go of once.
+        // SAFETY: a thumbnail and windows of this thread, each let go of once.
         unsafe {
-            for (_, thumb) in self.thumbs.drain(..) {
-                let _ = DwmUnregisterThumbnail(thumb);
-            }
             if let Some(thumb) = self.wallpaper.take() {
                 let _ = DwmUnregisterThumbnail(thumb);
             }

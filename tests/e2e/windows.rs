@@ -735,6 +735,13 @@ impl TestWindow {
         window
     }
 
+    /// Shown without taking the foreground, as a window opening behind another does.
+    pub fn open_unactivated(title: &str) -> TestWindow {
+        // Its sender gone, it is never maximized.
+        let (_, never) = mpsc::channel();
+        TestWindow::open_maximizing(title, never)
+    }
+
     /// Shown unactivated; maximizes itself when `go` says so (within [`TIMEOUT`]); returns at once.
     pub fn open_maximizing(title: &str, go: mpsc::Receiver<()>) -> TestWindow {
         let (sent, received) = mpsc::channel();

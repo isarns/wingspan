@@ -323,6 +323,19 @@ mod driver {
         ),
         ("card_drag_esc_cancels", card_drag_esc_cancels),
         ("card_space_enlarges", card_space_enlarges),
+        ("overview_flies_in_and_out", overview_flies_in_and_out),
+        (
+            "overview_instant_when_animation_off",
+            overview_instant_when_animation_off,
+        ),
+        (
+            "overview_follows_a_closing_window",
+            overview_follows_a_closing_window,
+        ),
+        (
+            "overview_follows_a_new_window",
+            overview_follows_a_new_window,
+        ),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),

@@ -256,6 +256,21 @@ unsafe extern "system" fn push_window(hwnd: HWND, all: LPARAM) -> BOOL {
     TRUE
 }
 
+/// The shown top-level windows, front to back: a cheap look for new ones, from any thread.
+pub fn shown_windows() -> Vec<isize> {
+    let all = z_order().into_iter();
+    // SAFETY: plain query; a stale handle answers false.
+    let shown = |h: &isize| unsafe { IsWindowVisible(HWND(*h as *mut _)) }.as_bool();
+    all.filter(shown).collect()
+}
+
+/// `Alt+Tab` lists it; from any thread.
+pub fn listed(hwnd: isize) -> bool {
+    // SAFETY: plain query.
+    let shell = unsafe { GetShellWindow() };
+    arrange::listed(facts(HWND(hwnd as *mut _), &shell))
+}
+
 /// Those `Alt+Tab` lists, front to back.
 fn listed_windows() -> Vec<HWND> {
     // SAFETY: plain query.

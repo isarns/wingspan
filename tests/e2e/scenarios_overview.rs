@@ -18,9 +18,9 @@ use wingspan::arrange;
 use wingspan::chrome::{CLOSE_DISC, PILL_ALPHA, RING_DIP, RING_GAP_DIP};
 use wingspan::expose;
 use wingspan::look;
-use wingspan::motion::Rect;
+use wingspan::motion::{Rect, monotonic};
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
-use wingspan::settings::Settings;
+use wingspan::settings::{Animation, Settings};
 
 use crate::checks::*;
 use crate::driver::*;
@@ -1906,6 +1906,272 @@ pub fn bar_preview_follows_drag(ctx: &Ctx) -> Result<(), String> {
         ensure!(lines.len() == closes, "the overview closed: {lines:?}");
         Ok(())
     })?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// `overview: frames hwnd=<0x…> at=<l,t,r,b;…>`: the window, and each rect its card was drawn at relative to its work area.
+fn frames_of(line: &str) -> Option<(String, Vec<Rect>)> {
+    let rest = line.strip_prefix("overview: frames hwnd=")?;
+    let (hwnd, at) = rest.split_once(" at=")?;
+    let rects = at.split(';').map(|r| rect(r).map(to_rect));
+    Some((hwnd.to_owned(), rects.collect::<Option<Vec<_>>>()?))
+}
+
+/// The frames lines since the last line that starts with `prefix`, oldest first.
+fn frames_after(prefix: &str) -> Vec<(String, Vec<Rect>)> {
+    let lines = log_lines();
+    let from = lines.iter().rposition(|l| l.starts_with(prefix));
+    let since = lines.get(from.map_or(lines.len(), |i| i + 1)..);
+    since
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|l| frames_of(l))
+        .collect()
+}
+
+/// The first frames line since the last line that starts with `prefix`, within `TIMEOUT`.
+fn first_frames(prefix: &str) -> Result<(String, Vec<Rect>), String> {
+    wait_for(TIMEOUT, || {
+        let first = frames_after(prefix).into_iter().next();
+        first.ok_or_else(|| {
+            format!(
+                "no frames line since `{prefix}`; log tail: {:?}",
+                log_tail(8)
+            )
+        })
+    })
+}
+
+/// `r` relative to `work`, as the frames lines give it.
+fn rel(r: RECT, work: RECT) -> Rect {
+    to_rect(r).relative_to(to_rect(work))
+}
+
+fn within_one(a: Rect, b: Rect) -> bool {
+    let edges = |r: Rect| [r.left, r.top, r.right, r.bottom];
+    edges(a)
+        .iter()
+        .zip(edges(b))
+        .all(|(x, y)| x.abs_diff(y) <= 1)
+}
+
+/// `frames` are of `w`'s card: at least three, from about `from` to about `to`, each edge only ever going one way.
+fn flew(
+    w: &TestWindow,
+    frames: &(String, Vec<Rect>),
+    from: Rect,
+    to: Rect,
+    what: &str,
+) -> Result<(), String> {
+    let (hwnd, rects) = frames;
+    let effects = wingspan::anim::windows_animates().effects;
+    ensure!(
+        *hwnd == hex(w.hwnd()),
+        "the {what}'s frames are of {hwnd}, not {}",
+        hex(w.hwnd())
+    );
+    ensure!(
+        rects.len() >= 3,
+        "the {what} drew {} frames {rects:?}; Windows' animation effects are on: {effects}",
+        rects.len()
+    );
+    let (Some(&first), Some(&last)) = (rects.first(), rects.last()) else {
+        return Err(format!("the {what} drew no frames"));
+    };
+    ensure!(
+        within_one(first, from),
+        "the {what} began at {first:?}, not {from:?}"
+    );
+    ensure!(
+        within_one(last, to),
+        "the {what} ended at {last:?}, not {to:?}"
+    );
+    ensure!(
+        monotonic(rects, first, last),
+        "the {what}'s edges went back and forth: {rects:?}"
+    );
+    Ok(())
+}
+
+/// The settings file for `animation`, the rest as every scenario has them.
+fn animated(animation: Animation) -> String {
+    wingspan::settings::render(&Settings {
+        animation,
+        ..defaults()
+    })
+}
+
+/// Low and to the left of `work`'s middle, smaller than its card would be: its card moves every edge.
+fn off_centre(title: &str, work: RECT) -> Result<TestWindow, String> {
+    let (wide, tall) = (work.right - work.left, work.bottom - work.top);
+    let at = POINT {
+        x: work.left + wide / 4,
+        y: work.top + tall * 2 / 3,
+    };
+    coloured(title, 0xFF00FF, at, (420, 300))
+}
+
+/// With `animation = mac` the card flies from its window to its place as the overview opens, and back as Esc closes it.
+pub fn overview_flies_in_and_out(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start_with(&ctx.app, Some(&animated(Animation::Mac)));
+    let s = Start::now();
+    let a = off_centre("e2e flies a", work1)?;
+    let frame = rel(a.frame(), work1);
+    park(work1);
+    open_overview()?;
+    let card = rel(card_now(&d1, &a)?, work1);
+    // Its frames line comes once the open's animation has ended.
+    let opened = first_frames("overview: open ")?;
+    flew(&a, &opened, frame, card, "open")?;
+    ensure!(
+        opened.1.last() == Some(&card),
+        "the open ended at {:?}, not on the card {card:?}",
+        opened.1.last()
+    );
+    close_with_esc()?;
+    let closed = first_frames("overview: close by=")?;
+    flew(&a, &closed, card, frame, "close")?;
+    ensure!(
+        closed.1.first() == Some(&card),
+        "the close began at {:?}, not on the card {card:?}",
+        closed.1.first()
+    );
+    finish(&s)
+}
+
+/// With `animation = off` the open, a new layout and the close each draw one frame.
+pub fn overview_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start_with(&ctx.app, Some(&animated(Animation::Off)));
+    let s = Start::now();
+    let a = off_centre("e2e instant a", work1)?;
+    let frame = rel(a.frame(), work1);
+    park(work1);
+    open_overview()?;
+    let card = rel(card_now(&d1, &a)?, work1);
+    let opened = first_frames("overview: open ")?;
+    let want = (hex(a.hwnd()), vec![card]);
+    ensure!(opened == want, "the open drew {opened:?}, want {want:?}");
+    let collapsed = bar_is(&d1, "collapsed", |b| !b.expanded)?;
+    move_to(strip_middle(work1, &collapsed)?);
+    bar_is(&d1, "expanded", |b| b.expanded)?;
+    let moved = rel(card_now(&d1, &a)?, work1);
+    // The expanded bar takes room from the cards: A's moves, in one frame.
+    if moved != card {
+        let lines = wait_for(TIMEOUT, || {
+            let lines = frames_after("overview: open ");
+            ensure!(
+                lines.len() >= 2,
+                "no frames line for the expanded bar's layout: {lines:?}"
+            );
+            Ok(lines)
+        })?;
+        let want = (hex(a.hwnd()), vec![moved]);
+        ensure!(
+            lines.get(1) == Some(&want),
+            "the expanded bar's layout drew {:?}, want {want:?}",
+            lines.get(1)
+        );
+    }
+    close_with_esc()?;
+    let closed = first_frames("overview: close by=")?;
+    ensure!(
+        closed.0 == hex(a.hwnd()) && closed.1.len() == 1,
+        "the close drew {closed:?}, want one frame of {}",
+        hex(a.hwnd())
+    );
+    ensure!(
+        closed.1.first().is_some_and(|&r| within_one(r, frame)),
+        "the close's one frame {:?} is not A's frame {frame:?}",
+        closed.1
+    );
+    let all = frames_after("overview: open ");
+    ensure!(
+        all.iter().all(|f| f.1.len() == 1),
+        "some frames line has more than one frame: {all:?}"
+    );
+    finish(&s)
+}
+
+/// A window closed while the overview shows: its card goes and the others take the room.
+pub fn overview_follows_a_closing_window(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let size = (wide * 3 / 10, tall / 3);
+    let at = |sixths: i32| POINT {
+        x: work1.left + wide * sixths / 6,
+        y: work1.top + tall / 2,
+    };
+    let a = coloured("e2e follows close a", 0xFF00FF, at(1), size)?;
+    let mut b = coloured("e2e follows close b", 0x00C0C0, at(3), size)?;
+    let c = coloured("e2e follows close c", 0xC0C000, at(5), size)?;
+    park(work1);
+    open_overview()?;
+    let before = wait_for(TIMEOUT, || {
+        let cards = overview_cards_now(&d1)?;
+        let all = [&a, &b, &c].iter().all(|w| card_of(&cards, w).is_some());
+        ensure!(all, "set-up: not every window has a card: {cards:?}");
+        Ok(cards)
+    })?;
+    let closes = close_lines().len();
+    let gone = b.hwnd();
+    b.close();
+    let after = wait_for(TIMEOUT, || {
+        let cards = overview_cards_now(&d1)?;
+        ensure!(
+            cards.iter().all(|c| c.0 != gone),
+            "B's card stays: {cards:?}"
+        );
+        Ok(cards)
+    })?;
+    ensure!(
+        after.len() + 1 == before.len(),
+        "{} cards before B closed, {} after: {after:?}",
+        before.len(),
+        after.len()
+    );
+    for w in [&a, &c] {
+        let (was, now) = (card_of(&before, w), card_of(&after, w));
+        ensure!(
+            now.is_some() && now != was,
+            "{}'s card stayed at {was:?}: {after:?}",
+            hex(w.hwnd())
+        );
+    }
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A window opened while the overview shows gets a card, and the overview stays open.
+pub fn overview_follows_a_new_window(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = coloured("e2e follows new a", 0xFF00FF, centre(work1), (420, 300))?;
+    park(work1);
+    open_overview()?;
+    card_now(&d1, &a)?;
+    let closes = close_lines().len();
+    let b = TestWindow::open_unactivated("e2e follows new b");
+    let devices: Vec<String> = screens().into_iter().map(|s| s.0).collect();
+    wait_for(TIMEOUT, || {
+        let laid_out = |d: &String| overview_cards_now(d).is_ok_and(|c| card_of(&c, &b).is_some());
+        ensure!(
+            devices.iter().any(laid_out),
+            "no screen lays out a card for B {}; log tail: {:?}",
+            hex(b.hwnd()),
+            log_tail(8)
+        );
+        Ok(())
+    })?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
     close_with_esc()?;
     finish(&s)
 }

@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, GetSysColor};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
@@ -16,11 +17,12 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostThreadMessageW, SetForegroundWindow, SetTimer, WM_APP, WM_TIMER,
+    IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetForegroundWindow, SetTimer, WM_APP, WM_QUIT, WM_TIMER,
 };
 use windows::core::w;
 
+use crate::anim;
 use crate::arrange::Snapshot;
 pub use crate::chrome::CHROME_CLASS;
 use crate::decide::may_request_focus;
@@ -55,12 +57,19 @@ const FOCUS_GAP: Duration = Duration::from_millis(20);
 /// Snapshots kept for asks still on their way back.
 const KEEP: usize = 8;
 
+/// A frame's wait when the compositor cannot say (about 60 Hz).
+const FRAME_GUESS: Duration = Duration::from_millis(16);
+/// A compositor wait shorter than this showed nothing new.
+const FLUSH_AT_LEAST: Duration = Duration::from_millis(1);
+
 /// Open or opening; whoever sets it false logs the close.
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// The overview's windows exist.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// The overview thread is up and can open.
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// `animation` is not off; Windows' own effects are read at each open and close.
+static ANIMATE: AtomicBool = AtomicBool::new(false);
 
 /// The main thread's asks of the overview thread.
 enum Command {
@@ -71,8 +80,10 @@ enum Command {
     },
     Snapshot(Snapshot),
     Key(Key),
-    /// Closed already by the main thread, which logged it: the windows go, no word.
-    Close,
+    /// Closed already by the main thread, which logged it: the windows go, no word; `instant`: no animation.
+    Close {
+        instant: bool,
+    },
     Stop,
 }
 
@@ -161,10 +172,16 @@ pub fn stop() {
     }
 }
 
-/// `usable`: wingspan runs enabled and ready; `animate` is read once the overview animates.
-pub fn set_settings(usable: bool, _animate: bool) {
+/// `usable`: wingspan runs enabled and ready; `animate`: its animation is not off.
+pub fn set_settings(usable: bool, animate: bool) {
+    ANIMATE.store(animate, Ordering::SeqCst);
     MAIN.with_borrow_mut(|m| m.usable = usable);
     rearm();
+}
+
+/// The overview animates: `animation` is not off and Windows' animation effects are on.
+fn animates() -> bool {
+    ANIMATE.load(Ordering::SeqCst) && anim::windows_animates().effects
 }
 
 /// Mission Control's chords are taken: usable, and the overview thread runs.
@@ -220,7 +237,10 @@ pub fn close_now(why: &str) {
     }
     log!("overview: close by={why}");
     keys::take_escape(false);
-    send(Command::Close);
+    // The key again closes it the Mac's way; a quit, a lock or a display change at once.
+    send(Command::Close {
+        instant: why != "toggle",
+    });
     if why == "quit" {
         let give_up = Instant::now() + CLOSE_WITHIN;
         while SHOWN.load(Ordering::SeqCst) && Instant::now() < give_up {
@@ -331,13 +351,14 @@ fn run(
         engine: HWND(engine as *mut _),
         news,
         open: None,
+        closing: None,
     };
     loop {
         // The channel is drained every turn, not only on a wake-up.
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
-                    ui.close(None);
+                    ui.close(None, None, true);
                     return;
                 }
                 Ok(command) => ui.command(command),
@@ -345,19 +366,25 @@ fn run(
             }
         }
         ui.events();
+        if ui.animating() {
+            // A frame, paced by the compositor; then what came meanwhile, without waiting.
+            ui.frame();
+            // SAFETY: `msg` outlives each call.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    ui.close(None, None, true);
+                    return;
+                }
+                ui.message(&msg);
+            }
+            continue;
+        }
         // SAFETY: `msg` outlives the call; 0 is WM_QUIT, -1 an error.
         if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
-            ui.close(None);
+            ui.close(None, None, true);
             return;
         }
-        if msg.hwnd.is_invalid() {
-            if msg.message == WM_TIMER {
-                ui.tick();
-            }
-        } else {
-            // SAFETY: dispatches what GetMessageW just filled in.
-            unsafe { DispatchMessageW(&msg) };
-        }
+        ui.message(&msg);
     }
 }
 
@@ -366,6 +393,8 @@ struct Ui {
     engine: HWND,
     news: Sender<News>,
     open: Option<Open>,
+    /// An overview on its way out: its close animation runs, then its windows go.
+    closing: Option<Open>,
 }
 
 /// The overview on screen.
@@ -391,6 +420,57 @@ struct Open {
     /// The card under the pointer, and the enlarged one, as last logged.
     hovered: Option<isize>,
     enlarged: Option<(isize, Rect)>,
+    /// An animation (open, close, a new layout) is under way; its end logs the `frames` line.
+    animating: bool,
+    /// The shown windows at the last look, to tell a new one.
+    seen: Vec<isize>,
+}
+
+impl Open {
+    /// Ms since it opened: the clock its motion runs on.
+    fn now(&self) -> u32 {
+        u32::try_from(self.opened.elapsed().as_millis()).unwrap_or(u32::MAX)
+    }
+
+    /// A new animation begins, unless one is under way: that one goes on, retargeted.
+    fn begin(&mut self) {
+        if !self.animating {
+            for windows in &mut self.screens {
+                windows.clear_trail();
+            }
+            self.animating = true;
+        }
+    }
+
+    /// Every screen as its motion has it at `now`; an animation that has ended logs its frames.
+    fn apply(&mut self, now: u32) {
+        let record = self.animating;
+        let mut moving = false;
+        for windows in &mut self.screens {
+            moving |= windows.apply(now, record);
+        }
+        if self.animating && !moving {
+            self.end();
+        }
+    }
+
+    /// The animation ends, or is cut short: its first card's window and every rect drawn of it.
+    fn end(&mut self) {
+        self.animating = false;
+        if let Some((hwnd, rects)) = self.screens.iter().find_map(ScreenWindows::trail) {
+            log!("overview: {}", expose::frames_text(hwnd, rects));
+        }
+    }
+
+    /// The screen's bar's height, which it drops in from above; none in App windows.
+    fn bar(&self, screen: usize) -> i32 {
+        let bar = self
+            .overview
+            .layouts()
+            .get(screen)
+            .and_then(|l| l.bar.as_ref());
+        bar.map_or(0, |b| b.strip.bottom - b.strip.top)
+    }
 }
 
 impl Ui {
@@ -410,19 +490,67 @@ impl Ui {
                 };
                 open.refreshing = false;
                 if made_for(&snapshot) != open.made_for {
-                    self.close(Some("display"));
+                    self.close(Some("display"), None, true);
                     return;
                 }
                 self.input(Input::Snapshot(snapshot));
             }
             Command::Key(key) => self.input(Input::Key(key)),
-            Command::Close => self.close(None),
+            Command::Close { instant } => self.close(None, None, instant),
             Command::Stop => {}
         }
     }
 
+    /// A thread timer's tick goes to [`Ui::tick`]; a window's message to its proc.
+    fn message(&mut self, msg: &MSG) {
+        if msg.hwnd.is_invalid() {
+            if msg.message == WM_TIMER {
+                self.tick();
+            }
+        } else {
+            // SAFETY: dispatches what GetMessageW or PeekMessageW just filled in.
+            unsafe { DispatchMessageW(msg) };
+        }
+    }
+
+    /// An open, close or layout animation is under way.
+    fn animating(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.animating) || self.closing.is_some()
+    }
+
+    /// One frame of the animation under way, then a wait till the compositor has shown it.
+    fn frame(&mut self) {
+        if let Some(open) = &mut self.open
+            && open.animating
+        {
+            let now = open.now();
+            open.apply(now);
+        }
+        let ended = match &mut self.closing {
+            Some(closing) => {
+                let now = closing.now();
+                closing.apply(now);
+                !closing.animating
+            }
+            None => false,
+        };
+        if ended {
+            self.closing = None;
+            self.gone();
+        }
+        if self.animating() {
+            let asked = Instant::now();
+            // SAFETY: plain call; it returns once the compositor has shown the next frame.
+            let composed = unsafe { DwmFlush() }.is_ok();
+            // No compositor to keep to, or nothing for it to show: about a frame at 60 Hz.
+            if !composed || asked.elapsed() < FLUSH_AT_LEAST {
+                thread::sleep(FRAME_GUESS);
+            }
+        }
+    }
+
     fn open(&mut self, mode: Mode, by: &str, snapshot: Snapshot) {
-        self.close(None);
+        self.close(None, None, true);
         if snapshot.screens.is_empty() {
             OPEN.store(false, Ordering::SeqCst);
             log!("overview: nothing to open: no screen");
@@ -436,9 +564,10 @@ impl Ui {
             // Closed again, or quit, before it opened: no windows.
             return;
         }
+        let instant = !animates();
         let mut made = Vec::new();
         for screen in &snapshot.screens {
-            match ScreenWindows::create(screen.work, screen.scale, colour, shell) {
+            match ScreenWindows::create(screen.work, screen.scale, colour, shell, instant) {
                 Ok(windows) => made.push(windows),
                 Err(e) => {
                     drop(made);
@@ -455,35 +584,52 @@ impl Ui {
         log!("overview: open mode={word} by={by} screens={}", made.len());
         // The hook takes Esc the whole time it is open: one path, whoever has the foreground.
         keys::take_escape(true);
-        for windows in &made {
-            windows.show();
-        }
-        // SAFETY: plain query.
-        let before = unsafe { GetForegroundWindow() };
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![None; made.len()];
         let bars = vec![None; made.len()];
         let buttons = vec![Vec::new(); made.len()];
-        self.open = Some(Open {
+        let mut open = Open {
             made_for: made_for(&snapshot),
             overview: Overview::open(mode, snapshot),
             screens: made,
             opened: Instant::now(),
             timer,
             foreground: false,
-            before,
+            before: HWND::default(),
             refreshing: false,
             placed,
             bars,
             buttons,
             hovered: None,
             enlarged: None,
-        });
+            animating: false,
+            seen: Vec::new(),
+        };
+        // The backdrop fades in and the bar drops in, from before anything shows.
+        open.begin();
+        let now = open.now();
+        for i in 0..open.screens.len() {
+            let bar = open.bar(i);
+            if let Some(windows) = open.screens.get_mut(i) {
+                windows.arrive(bar, now);
+            }
+        }
+        self.open = Some(open);
+        // The first frame: each card on its window, the backdrop clear, the bar above its place.
         self.place();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        for windows in &open.screens {
+            windows.show();
+        }
+        // SAFETY: plain query.
+        open.before = unsafe { GetForegroundWindow() };
+        open.seen = overview_spaces::shown_windows();
         if !OPEN.load(Ordering::SeqCst) {
             // Closed, or quit, while opening: no foreground taken.
-            self.close(None);
+            self.close(None, None, true);
             return;
         }
         let Some(open) = &mut self.open else {
@@ -513,7 +659,10 @@ impl Ui {
         let Some(open) = &mut self.open else {
             return;
         };
+        let now = open.now();
         let overview = &open.overview;
+        let dragged = overview.dragged().map(|d| d.0);
+        let mut moves = false;
         let screens = open.screens.iter_mut().zip(&mut open.placed);
         let screens = screens.zip(&mut open.bars).zip(&mut open.buttons);
         let screens = screens.zip(&open.made_for);
@@ -531,11 +680,12 @@ impl Ui {
                 }
                 *placed = Some(layout.cards.clone());
             }
-            // Registered in this order, which is DWM's from bottom to top.
+            // Registered in this order, which is DWM's from bottom to top; a new card flies in from its window.
             let stack = overview.stack(i);
-            windows.place(&layout.cards, &stack.hidden);
-            windows.place_minis(&stack.minis);
-            windows.place_top(&stack.top, &stack.lifted);
+            let start = |hwnd: isize| overview.window(hwnd).map(|w| w.frame);
+            moves |= windows.place(&layout.cards, &stack.hidden, start, now);
+            moves |= windows.place_minis(&stack.minis, now);
+            moves |= windows.place_top(&stack.top, &stack.lifted, dragged, now);
             let bar = overview.bar_line(i);
             if bar != *logged {
                 if let Some(bar) = &bar {
@@ -565,6 +715,11 @@ impl Ui {
             log!("overview: {}", expose::enlarge_text(hwnd, at));
         }
         open.enlarged = enlarged;
+        // Each part goes from where it shows to its new place, under way or not.
+        if moves {
+            open.begin();
+        }
+        open.apply(now);
     }
 
     fn input(&mut self, input: Input) {
@@ -604,7 +759,7 @@ impl Ui {
             (None, true) => "preview",
             _ => by,
         };
-        self.close(Some(by));
+        self.close(Some(by), card, false);
     }
 
     fn events(&mut self) {
@@ -642,7 +797,12 @@ impl Ui {
                 gone || moved()
             })
         });
-        let refresh = changed && !open.refreshing;
+        // A window shown since the last look, which Alt+Tab lists, wants a card too.
+        let seen = overview_spaces::shown_windows();
+        let known = &open.seen;
+        let appeared = (seen.iter()).any(|&h| !known.contains(&h) && overview_spaces::listed(h));
+        open.seen = seen;
+        let refresh = (changed || appeared) && !open.refreshing;
         if refresh {
             open.refreshing = true;
         }
@@ -662,9 +822,12 @@ impl Ui {
         }
     }
 
-    /// `by`: the overview closed itself and logs it here; `None`: the main thread closed it.
-    fn close(&mut self, by: Option<&str>) {
-        let Some(open) = self.open.take() else {
+    /// `by`: the overview closed itself and logs it here; `None`: the main thread closed it. The cards fly home from where they show, `raise`'s on top; `instant` (a quit, a lock, a display change, a new open): in one frame, and a close under way ends too.
+    fn close(&mut self, by: Option<&str>, raise: Option<isize>, instant: bool) {
+        if instant {
+            self.finish_closing();
+        }
+        let Some(mut open) = self.open.take() else {
             return;
         };
         if let Some(by) = by
@@ -672,12 +835,67 @@ impl Ui {
         {
             log!("overview: close by={by}");
         }
+        // Esc is Windows' again as the close starts, not once its animation ends.
         keys::take_escape(false);
         // SAFETY: the thread timer set at open.
         let _ = unsafe { KillTimer(None, open.timer) };
-        drop(open);
-        SHOWN.store(false, Ordering::SeqCst);
+        if open.animating {
+            // Cut short: it still says what it drew.
+            open.end();
+        }
+        let instant = instant || !animates();
+        let now = open.now();
+        open.begin();
+        for i in 0..open.screens.len() {
+            let bar = open.bar(i);
+            let overview = &open.overview;
+            if let Some(windows) = open.screens.get_mut(i) {
+                windows.set_instant(instant);
+                windows.leave(bar, |hwnd| home(overview, hwnd), raise, now);
+            }
+        }
+        open.apply(now);
+        if open.animating {
+            self.closing = Some(open);
+        } else {
+            drop(open);
+            self.gone();
+        }
+    }
+
+    /// A close under way ends now: its windows go.
+    fn finish_closing(&mut self) {
+        let Some(mut closing) = self.closing.take() else {
+            return;
+        };
+        if closing.animating {
+            closing.end();
+        }
+        drop(closing);
+        self.gone();
+    }
+
+    /// Windows went: whether any are still shown, and what they said while going is for nobody.
+    fn gone(&mut self) {
+        let shown = self.open.is_some() || self.closing.is_some();
+        SHOWN.store(shown, Ordering::SeqCst);
         screens::forget_events();
+    }
+}
+
+/// Where a card flies home to: its window's frame now, else as the snapshot had it; none for a minimized window.
+fn home(overview: &Overview, hwnd: isize) -> Option<Rect> {
+    let h = HWND(hwnd as *mut _);
+    // SAFETY: plain query; a stale handle answers false.
+    if unsafe { IsIconic(h) }.as_bool() {
+        return None;
+    }
+    let now = overview_spaces::frame(h);
+    let empty = now.right <= now.left || now.bottom <= now.top;
+    if empty {
+        overview.window(hwnd).map(|w| w.frame)
+    } else {
+        Some(now)
     }
 }
 
