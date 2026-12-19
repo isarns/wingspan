@@ -44,6 +44,8 @@ mod scenarios_core;
 #[cfg(windows)]
 mod scenarios_drag;
 #[cfg(windows)]
+mod scenarios_gates;
+#[cfg(windows)]
 mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
@@ -85,6 +87,7 @@ mod driver {
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_drag::*;
+    use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
@@ -92,7 +95,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -568,7 +571,24 @@ mod driver {
             "redirect_to_other_host_is_refused",
             redirect_to_other_host_is_refused,
         ),
+        ("gate_elevated_cloaks", gate_elevated_cloaks),
+        ("gate_store_cloaks", gate_store_cloaks),
+        ("gate_winui_cloaks", gate_winui_cloaks),
+        ("gate_follow_taskbar", gate_follow_taskbar),
+        ("gate_follow_alt_tab", gate_follow_alt_tab),
+        ("gate_follow_task_view", gate_follow_task_view),
+        ("gate_other_process_uncloaks", gate_other_process_uncloaks),
+        ("gate_explorer_restart", gate_explorer_restart),
+        ("gate_owned_window_cloaks", gate_owned_window_cloaks),
     ];
+
+    /// Whether `--only` picks scenario `name`; a gate only when `--only` names it (`gate_…`).
+    fn picked(name: &str, only: Option<&str>) -> bool {
+        match only {
+            None => !is_gate(name),
+            Some(only) => name.contains(only) && (!is_gate(name) || only.contains("gate_")),
+        }
+    }
 
     /// The command line, parsed.
     #[derive(Default)]
@@ -596,6 +616,8 @@ mod driver {
         press: Option<Press>,
         /// `--attach`: what to do with the wingspan that runs already.
         attach: Option<Attach>,
+        /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
+        cloak_hold: Option<isize>,
         fixtures: Option<PathBuf>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
@@ -640,6 +662,14 @@ mod driver {
                     options.task_view = Some(Duration::from_secs(secs));
                 }
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
+                "--owned-by" => {
+                    let hwnd = value(&mut args, "--owned-by", "a window handle")?;
+                    options.helper.owned_by = Some(hwnd_value(&hwnd)?);
+                }
+                "--cloak-hold" => {
+                    let hwnd = value(&mut args, "--cloak-hold", "a window handle")?;
+                    options.cloak_hold = Some(hwnd_value(&hwnd)?);
+                }
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
@@ -842,6 +872,9 @@ mod driver {
         if let Some(title) = &options.window {
             return host_window(title, &options.helper);
         }
+        if let Some(hwnd) = options.cloak_hold {
+            return cloak_hold(hwnd);
+        }
         if let Some(what) = &options.post {
             return post_to_wingspan(what);
         }
@@ -871,31 +904,43 @@ mod driver {
                 }
             };
         }
-        let Some(app) = options.app else {
-            if options.only.is_some()
-                || options.task_view.is_some()
-                || options.repeat.is_some()
-                || options.poll.is_some()
-                || options.animation.is_some()
-                || options.fresh_explorer
-                || options.patience.is_some()
-                || options.show.is_some()
-                || options.fixtures.is_some()
-            {
-                println!("e2e: no --app given");
-                println!("{USAGE}");
-                return 1;
+        // The gates test Windows, not wingspan: run by name, they need no wingspan.exe.
+        let gates_only = options.only.as_deref().is_some_and(|only| {
+            let mut chosen = SCENARIOS
+                .iter()
+                .filter(|(name, _)| picked(name, Some(only)))
+                .peekable();
+            chosen.peek().is_some() && chosen.all(|(name, _)| is_gate(name))
+        });
+        let app = match options.app {
+            Some(app) => app,
+            None if gates_only => PathBuf::new(),
+            None => {
+                if options.only.is_some()
+                    || options.task_view.is_some()
+                    || options.repeat.is_some()
+                    || options.poll.is_some()
+                    || options.animation.is_some()
+                    || options.fresh_explorer
+                    || options.patience.is_some()
+                    || options.show.is_some()
+                    || options.fixtures.is_some()
+                {
+                    println!("e2e: no --app given");
+                    println!("{USAGE}");
+                    return 1;
+                }
+                // Only arguments `cargo test` passed along: nothing was asked of us.
+                println!("e2e: no --app given; nothing to run");
+                return 0;
             }
-            // Only arguments `cargo test` passed along: nothing was asked of us.
-            println!("e2e: no --app given; nothing to run");
-            return 0;
         };
         if !options.other.is_empty() {
             println!("e2e: unknown arguments {:?}", options.other);
             println!("{USAGE}");
             return 1;
         }
-        if !app.is_file() {
+        if !gates_only && !app.is_file() {
             println!("e2e: --app {}: no such file", app.display());
             return 1;
         }
@@ -952,8 +997,18 @@ mod driver {
         let only = options.only;
         let chosen: Vec<_> = SCENARIOS
             .iter()
-            .filter(|(name, _)| only.as_deref().is_none_or(|o| name.contains(o)))
+            .filter(|(name, _)| picked(name, only.as_deref()))
             .collect();
+        let gates_skipped = SCENARIOS
+            .iter()
+            .filter(|(name, _)| is_gate(name) && only.as_deref().is_none_or(|o| name.contains(o)))
+            .count()
+            - chosen.iter().filter(|(name, _)| is_gate(name)).count();
+        if gates_skipped > 0 {
+            println!(
+                "e2e: {gates_skipped} gate_ scenarios skipped (they test Windows; --only gate_ runs them)"
+            );
+        }
         if chosen.is_empty() {
             println!("e2e: no scenario name contains {only:?}");
             return 1;
@@ -992,8 +1047,20 @@ mod driver {
                 }
             }
         }
+        if chosen.iter().any(|(name, _)| is_gate(name)) {
+            sweep_gate_cloaks();
+        }
         println!("e2e: {passed} passed, {failed} failed");
         failed as i32
+    }
+
+    /// A window handle as printed (`0x…`) or in decimal.
+    fn hwnd_value(text: &str) -> Result<isize, String> {
+        let parsed = match text.strip_prefix("0x") {
+            Some(hex) => isize::from_str_radix(hex, 16),
+            None => text.parse(),
+        };
+        parsed.map_err(|_| format!("not a window handle: {text:?}"))
     }
 
     /// An earlier run's folders would mix with this run's: the error names each file still in use.

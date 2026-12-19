@@ -110,13 +110,13 @@ pub fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
 }
 
 /// Explorer stopped on purpose while this lives; dropped (a failed scenario), it restarts it.
-struct ShellDown {
+pub struct ShellDown {
     up: bool,
 }
 
 impl ShellDown {
     /// Waits until the taskbar and the desktop API are gone; tells the watchdog it is on purpose.
-    fn kill() -> Result<ShellDown, String> {
+    pub fn kill() -> Result<ShellDown, String> {
         expect_shell_restart();
         let down = ShellDown { up: false };
         let killed = Command::new("taskkill")
@@ -136,7 +136,7 @@ impl ShellDown {
     }
 
     /// Starts Explorer again (see [`start_shell`]).
-    fn start(mut self) -> Result<ShellBack, String> {
+    pub fn start(mut self) -> Result<ShellBack, String> {
         self.up = true;
         start_shell()
     }

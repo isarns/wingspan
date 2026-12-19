@@ -1,6 +1,8 @@
 #[cfg(windows)]
 pub mod anim;
 pub mod autostart;
+#[cfg(windows)]
+pub mod cloak;
 pub mod decide;
 #[cfg(windows)]
 pub mod desktops;

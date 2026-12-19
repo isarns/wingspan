@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -12,13 +12,15 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
+    DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
     EndPaint, FillRect, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY, RegGetValueW, RegSetKeyValueW,
@@ -26,6 +28,11 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_NamePropertyId,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -50,12 +57,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW,
     SetCursorPos, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
 
 use crate::checks::*;
@@ -69,7 +76,7 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-fn class_name(hwnd: HWND) -> String {
+pub fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 256];
     // SAFETY: the buffer's length is passed along with it.
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
@@ -200,6 +207,11 @@ pub fn start_menu_open() -> bool {
 
 /// As Windows does with the closed Start menu's window and with windows on another desktop.
 pub fn is_cloaked(window: HWND) -> bool {
+    cloak_flags(window) != 0
+}
+
+/// `DWMWA_CLOAKED` as DWM reads it: 0 shown, 1 by its app, 2 by the shell, 4 with its owner.
+pub fn cloak_flags(window: HWND) -> u32 {
     let mut cloaked = 0u32;
     // SAFETY: plain query into a u32 that outlives the call.
     let asked = unsafe {
@@ -210,7 +222,209 @@ pub fn is_cloaked(window: HWND) -> bool {
             size_of::<u32>() as u32,
         )
     };
-    asked.is_ok() && cloaked != 0
+    if asked.is_ok() { cloaked } else { 0 }
+}
+
+/// Hidden by the shell: its cloak (`SetCloak`), or another desktop.
+pub fn cloaked_by_shell(window: HWND) -> bool {
+    cloak_flags(window) == DWM_CLOAKED_SHELL
+}
+
+/// The main taskbar and the one on each other screen.
+fn taskbars() -> Vec<HWND> {
+    let mut bars = Vec::new();
+    // SAFETY: plain queries with static class names.
+    unsafe {
+        if let Ok(main) = FindWindowExW(
+            HWND::default(),
+            HWND::default(),
+            w!("Shell_TrayWnd"),
+            PCWSTR::null(),
+        ) {
+            bars.push(main);
+        }
+        let mut after = HWND::default();
+        while let Ok(next) = FindWindowExW(
+            HWND::default(),
+            after,
+            w!("Shell_SecondaryTrayWnd"),
+            PCWSTR::null(),
+        ) {
+            bars.push(next);
+            after = next;
+        }
+    }
+    bars
+}
+
+/// A UI Automation element as found: name, control type and rectangle on screen.
+#[derive(Debug, Clone)]
+pub struct Element {
+    pub name: String,
+    pub kind: i32,
+    pub rect: RECT,
+}
+
+/// UI Automation's root object, with COM's process-wide apartment kept up for it.
+fn automation() -> Option<IUIAutomation> {
+    static MTA: Once = Once::new();
+    // SAFETY: plain call; the cookie is kept for the life of the process on purpose.
+    MTA.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+    // SAFETY: plain COM call.
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()
+}
+
+/// The elements under `windows` that match `condition`, in tree order, read in one pass each.
+fn elements(
+    ua: &IUIAutomation,
+    windows: &[HWND],
+    condition: &IUIAutomationCondition,
+) -> Vec<Element> {
+    let mut found = Vec::new();
+    // SAFETY: COM calls on live objects; each result is checked before use.
+    unsafe {
+        let Ok(cache) = ua.CreateCacheRequest() else {
+            return found;
+        };
+        for property in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            let _ = cache.AddProperty(property);
+        }
+        for &window in windows {
+            let Ok(root) = ua.ElementFromHandle(window) else {
+                continue;
+            };
+            let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, condition, &cache) else {
+                continue;
+            };
+            for i in 0..all.Length().unwrap_or(0) {
+                let Ok(element) = all.GetElement(i) else {
+                    continue;
+                };
+                found.push(Element {
+                    name: element
+                        .CachedName()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default(),
+                    kind: element.CachedControlType().map_or(0, |kind| kind.0),
+                    rect: element.CachedBoundingRectangle().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Every button on every taskbar, through UI Automation.
+pub fn taskbar_buttons() -> Vec<Element> {
+    let Some(ua) = automation() else {
+        return Vec::new();
+    };
+    // SAFETY: plain COM call.
+    let buttons = unsafe {
+        ua.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ButtonControlTypeId.0),
+        )
+    };
+    match buttons {
+        Ok(buttons) => elements(&ua, &taskbars(), &buttons),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The first taskbar button whose name starts with `name`: a window's title, or its app's name.
+pub fn taskbar_button(name: &str) -> Option<RECT> {
+    taskbar_buttons()
+        .into_iter()
+        .find(|button| button.name.starts_with(name))
+        .map(|button| button.rect)
+}
+
+/// The shell's top-level windows that may hold a view (Alt+Tab, Task View, a thumbnail flyout).
+fn shell_views() -> Vec<HWND> {
+    let shell = crate::driver::shell_pid();
+    let bars = taskbars();
+    let front = foreground();
+    let mut views = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain query; every top-level window in turn.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, PCWSTR::null(), PCWSTR::null()) }
+    {
+        after = next;
+        let class = class_name(next);
+        // SAFETY: plain query; a window that went away just fails it.
+        let visible = unsafe { IsWindowVisible(next) }.as_bool();
+        // The foreground window shows, whatever its cloak flags say.
+        let shown = visible && (!is_cloaked(next) || next == front);
+        let of_shell = Some(window_pid(next)) == shell || class == "XamlExplorerHostIslandWindow";
+        if shown && of_shell && !bars.contains(&next) && class != "Progman" && class != "WorkerW" {
+            views.push(next);
+        }
+    }
+    views
+}
+
+/// UI Automation's "has a name" condition.
+fn named(ua: &IUIAutomation) -> Option<IUIAutomationCondition> {
+    // SAFETY: plain COM calls.
+    unsafe {
+        ua.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(""))
+            .and_then(|empty| ua.CreateNotCondition(&empty))
+    }
+    .ok()
+}
+
+/// Named elements of the shell's views that show (Alt+Tab, Task View, a thumbnail flyout).
+pub fn shell_items() -> Vec<Element> {
+    let Some(ua) = automation() else {
+        return Vec::new();
+    };
+    match named(&ua) {
+        Some(named) => elements(&ua, &shell_views(), &named),
+        None => Vec::new(),
+    }
+}
+
+/// For a failure message: every XAML shell host, shown or not, and what UI Automation finds in it.
+pub fn shell_views_text() -> String {
+    let ua = automation();
+    let condition = ua.as_ref().and_then(named);
+    let views = shell_views();
+    let mut hosts = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain query; every top-level window in turn.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, PCWSTR::null(), PCWSTR::null()) }
+    {
+        after = next;
+        if class_name(next) != "XamlExplorerHostIslandWindow" {
+            continue;
+        }
+        let found = match (&ua, &condition) {
+            (Some(ua), Some(condition)) => elements(ua, &[next], condition).len().to_string(),
+            _ => "no UI Automation".to_owned(),
+        };
+        hosts.push(format!(
+            "{:?} visible {} cloak {} read {} named {found}",
+            next.0,
+            // SAFETY: plain query.
+            unsafe { IsWindowVisible(next) }.as_bool(),
+            cloak_flags(next),
+            views.contains(&next),
+        ));
+    }
+    format!(
+        "foreground {}; XAML hosts: [{}]",
+        describe(foreground()),
+        hosts.join("; ")
+    )
 }
 
 /// Whether `window` belongs to the Start menu or the search it turns into, open or not.
@@ -339,7 +553,12 @@ impl TestWindow {
         // A PCWSTR is not Send; its static text is.
         let class = class.0 as usize;
         let pump = thread::spawn(move || {
-            let created = create_window_of(PCWSTR(class as *const u16), &owned, SW_SHOWNORMAL);
+            let created = create_window_of(
+                PCWSTR(class as *const u16),
+                &owned,
+                SW_SHOWNORMAL,
+                HWND::default(),
+            );
             let ok = created.is_ok();
             let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
             if ok {
@@ -545,6 +764,16 @@ impl TestWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Left-button presses its client area has had (any process's test window).
+    pub fn clicks(&self) -> usize {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, CLICKS_PROP) }.0 as usize
     }
 
     /// Its exe's file stem (the driver's exes have no version resource).
@@ -1128,6 +1357,8 @@ pub struct HelperFlags {
     pub hit_test: Option<Duration>,
     /// `--captionless`, with `--custom-frame`: no `WS_CAPTION` either; it maximizes itself.
     pub captionless: bool,
+    /// `--owned-by <hwnd>`: the window is owned by that window (another process's).
+    pub owned_by: Option<isize>,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1161,6 +1392,8 @@ static REMAXIMIZED: AtomicBool = AtomicBool::new(false);
 const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
 /// Where a window of [`TestWindow::open_busy_after_maximize`] says it is busy no longer.
 const AWAKE_PROP: PCWSTR = w!("e2e-awake");
+/// How many left-button presses a test window's client area had.
+const CLICKS_PROP: PCWSTR = w!("e2e-clicks");
 /// Long enough for wingspan to pass over a hidden window's creation.
 const HIDDEN_FOR: Duration = Duration::from_millis(300);
 
@@ -1373,7 +1606,8 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     } else {
         SW_SHOWNORMAL
     };
-    match create_window(title, show) {
+    let owner = HWND(flags.owned_by.unwrap_or(0) as *mut _);
+    match create_window_of(TEST_CLASS, title, show, owner) {
         Ok(hwnd) => {
             if flags.custom_frame || flags.size_step.is_some() {
                 own_frame(hwnd, flags.custom_frame, captionless);
@@ -1631,7 +1865,7 @@ fn toggle_fullscreen(hwnd: HWND) {
 
 /// Each new one opens a little lower and to the right of the last, so they are told apart.
 fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
-    create_window_of(TEST_CLASS, title, show)
+    create_window_of(TEST_CLASS, title, show, HWND::default())
 }
 
 /// A process's first test window's normal rect; each next one steps right and down.
@@ -1642,8 +1876,13 @@ pub const FIRST_PLACE: RECT = RECT {
     bottom: 540,
 };
 
-/// [`create_window`] with the static window class `class`, registered on first use.
-fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
+/// [`create_window`] with the static window class `class`, registered on first use, and `owner`.
+fn create_window_of(
+    class: PCWSTR,
+    title: &str,
+    show: SHOW_WINDOW_CMD,
+    owner: HWND,
+) -> Result<HWND, String> {
     static OFFSET: AtomicI32 = AtomicI32::new(0);
     // SAFETY: static class name; `test_window_proc` matches WNDPROC.
     unsafe {
@@ -1668,7 +1907,7 @@ fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result
             FIRST_PLACE.top + 30 * step,
             FIRST_PLACE.right - FIRST_PLACE.left,
             FIRST_PLACE.bottom - FIRST_PLACE.top,
-            HWND::default(),
+            owner,
             None,
             instance,
             None,
@@ -1717,6 +1956,7 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, CUSTOM_FRAME_PROP);
             let _ = RemovePropW(hwnd, BORDERLESS_AFTER_PROP);
             let _ = RemovePropW(hwnd, SENT_HIT_TESTS_PROP);
+            let _ = RemovePropW(hwnd, CLICKS_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -1762,6 +2002,13 @@ extern "system" fn test_window_proc(
     {
         toggle_fullscreen(hwnd);
         return LRESULT(0);
+    }
+    if msg == WM_LBUTTONDOWN {
+        // SAFETY: a property of this thread's own window; the value is a count, not a handle.
+        unsafe {
+            let clicks = GetPropW(hwnd, CLICKS_PROP).0 as usize;
+            let _ = SetPropW(hwnd, CLICKS_PROP, HANDLE((clicks + 1) as *mut _));
+        }
     }
     if msg == WM_SIZE {
         let now = Instant::now();
