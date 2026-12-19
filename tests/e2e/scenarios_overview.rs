@@ -943,19 +943,34 @@ fn button_line(device: &str, space: usize, kind: &str) -> String {
     format!("overview: close-button screen={device} space={space} kind={kind}")
 }
 
-/// `line` is in the log within `TIMEOUT`, and no ask failed.
+/// `line` is in this run's log, and no ask failed; call it once a later line shows the ask was applied.
 fn asked_ok(line: &str) -> Result<(), String> {
-    wait_for(TIMEOUT, || {
-        ensure!(
-            log_lines().iter().any(|l| l == line),
-            "no `{line}` line; log tail: {:?}",
-            log_tail(8)
-        );
-        Ok(())
-    })?;
-    let failed = since_open("overview: ask failed");
+    let lines = log_lines();
+    ensure!(
+        lines.iter().any(|l| l == line),
+        "no `{line}` line; log tail: {:?}",
+        log_tail(8)
+    );
+    let failed: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("overview: ask failed"))
+        .collect();
     ensure!(failed.is_empty(), "an ask failed: {failed:?}");
     Ok(())
+}
+
+/// The longest a rest of 0.5 s may take to show its button (the overview ticks every 250 ms).
+const REST_WITHIN: Duration = Duration::from_millis(1500);
+
+/// `button_lines()` is `want` within `TIMEOUT`, and stays so: each button logs once as it appears.
+fn buttons_are(want: &[String]) -> Result<(), String> {
+    let check = || {
+        let lines = button_lines();
+        ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
+        Ok(())
+    };
+    wait_for(TIMEOUT, check)?;
+    holds(Duration::from_millis(600), check)
 }
 
 /// The pointer parked low on `work`, the overview opened, then the pointer on `device`'s strip: expanded.
@@ -1050,7 +1065,6 @@ pub fn bar_click_shows_space_and_closes(ctx: &Ctx) -> Result<(), String> {
     let closes = close_lines().len();
     click_at(centre(bar.previews[1]));
     closed("preview", closes)?;
-    asked_ok(&format!("overview: ask show screen={d1} space=1"))?;
     move_to(POINT {
         x: (work1.left + work1.right) / 2,
         y: work1.bottom - 12,
@@ -1059,6 +1073,7 @@ pub fn bar_click_shows_space_and_closes(ctx: &Ctx) -> Result<(), String> {
     bar_is(&d1, "Desktop 2 shown", |b| {
         b.shown == 1 && b.labels == ["Desktop 1", "Desktop 2"]
     })?;
+    asked_ok(&format!("overview: ask show screen={d1} space=1"))?;
     close_with_esc()?;
     finish(&s)
 }
@@ -1080,7 +1095,8 @@ pub fn bar_close_desktop(ctx: &Ctx) -> Result<(), String> {
         !near(bare, CLOSE_DISC),
         "set-up: {disc:?} shows {bare:06x} before any close button"
     );
-    holds(Duration::from_millis(400), || {
+    let early = Duration::from_millis(400).saturating_sub(rested.elapsed());
+    holds(early, || {
         let lines = button_lines();
         ensure!(
             lines.is_empty(),
@@ -1094,12 +1110,19 @@ pub fn bar_close_desktop(ctx: &Ctx) -> Result<(), String> {
         ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
         Ok(())
     })?;
+    let took = rested.elapsed();
     note(format!(
         "close button {} ms after the pointer came",
-        rested.elapsed().as_millis()
+        took.as_millis()
     ));
+    ensure!(
+        took <= patient(REST_WITHIN),
+        "the close button took {} ms",
+        took.as_millis()
+    );
     shows(disc, CLOSE_DISC, "the close button's disc")?;
     shoot("close");
+    buttons_are(&want)?;
     click_at(corner(preview));
     let lone = bar_is(&d1, "one Desktop", |b| b.labels == ["Desktop"])?;
     ensure!(
@@ -1162,6 +1185,7 @@ fn alt_held(d1: &str, bar: &Bar, pressed: Instant) -> Result<(), String> {
         "Desktop 1's close button",
     )?;
     shoot("alt");
+    buttons_are(&want)?;
     // Desktop 1 goes too: Desktop 2 takes its slot first.
     click_at(corner(bar.previews[0]));
     let lone = bar_is(d1, "one Desktop", |b| b.labels == ["Desktop"])?;
@@ -1240,6 +1264,7 @@ pub fn bar_exit_fullscreen_button(ctx: &Ctx) -> Result<(), String> {
         b.expanded && b.previews.len() == 2
     })?;
     let preview = two.previews[1];
+    let rested = Instant::now();
     move_to(centre(preview));
     let want = [button_line(&d2, 1, "exit")];
     wait_for(TIMEOUT, || {
@@ -1247,9 +1272,26 @@ pub fn bar_exit_fullscreen_button(ctx: &Ctx) -> Result<(), String> {
         ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
         Ok(())
     })?;
+    let took = rested.elapsed();
+    ensure!(
+        took <= patient(REST_WITHIN),
+        "the exit button took {} ms",
+        took.as_millis()
+    );
     shows(on_disc(preview), CLOSE_DISC, "the exit button's disc")?;
     shoot("exit");
+    buttons_are(&want)?;
     click_at(corner(preview));
+    // Spent by the click till the snapshot after the ask, then shown again: the ask was applied.
+    let again = [want[0].clone(), want[0].clone()];
+    wait_for(TIMEOUT, || {
+        let lines = button_lines();
+        ensure!(
+            lines == again,
+            "close-button lines {lines:?}, want {again:?}"
+        );
+        Ok(())
+    })?;
     asked_ok(&format!(
         "overview: ask leave-fullscreen hwnd={}",
         hex(full.hwnd())
