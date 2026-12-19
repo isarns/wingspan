@@ -190,6 +190,13 @@ pub fn stop() {
     }
 }
 
+/// The hook thread runs; without it no caption is hidden (M11, R10).
+pub fn hook_running() -> bool {
+    HOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 /// See [`crate::decide::trigger_for`].
 pub fn gesture(window: isize) -> Option<(Gesture, Instant)> {
     gesture_on(

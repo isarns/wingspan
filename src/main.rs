@@ -18,7 +18,9 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{arrival, fill, keys, log, overview, taskbar, taskview, tray, update, watch};
+    use wingspan::{
+        arrival, fill, keys, log, overview, taskbar, taskview, titlebar, tray, update, watch,
+    };
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -123,6 +125,7 @@ fn run() -> u32 {
         taskbar::recover();
         autostart::set_window(window);
         arrival::set_window(window);
+        titlebar::start(window);
         fill::start(window);
         keys::start(window);
         overview::start(window);
@@ -149,6 +152,7 @@ fn run() -> u32 {
     overview::stop();
     watch::stop();
     keys::stop();
+    titlebar::stop();
     fill::stop();
     // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
@@ -421,6 +425,16 @@ mod window {
             // The update checks' timer, and the news of their thread.
             WM_TIMER if wparam.0 == wingspan::update::UPDATE_TIMER => {
                 wingspan::update::on_timer();
+                LRESULT(0)
+            }
+            // M11's settle re-check (Ruling A).
+            WM_TIMER if wparam.0 == wingspan::titlebar::SETTLE_TIMER => {
+                wingspan::titlebar::on_settle();
+                LRESULT(0)
+            }
+            // The title-bar test hand-over (`WINGSPAN_TEST_TITLEBAR=1` only).
+            wingspan::titlebar::WM_TITLEBAR_TEST => {
+                wingspan::titlebar::on_test(wparam, lparam);
                 LRESULT(0)
             }
             wingspan::update::WM_UPDATE => {
