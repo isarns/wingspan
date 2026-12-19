@@ -1,9 +1,14 @@
 //! M11: a full-screen window's system title bar hidden above its screen, through the test hand-over.
 
+use std::thread;
+use std::time::Duration;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_LWIN};
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RIGHT, VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMenuBarInfo, GetSystemMetrics, MENUBARINFO, OBJID_MENU, SM_CYCAPTION, SM_CYMENU,
+    GetMenuBarInfo, GetSystemMetrics, MENUBARINFO, OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE,
     SW_SHOWNOACTIVATE,
 };
 use wingspan::decide::FIGHT_TRIES;
@@ -13,7 +18,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::windows::*;
 
-/// DISPLAY2, left of the primary screen.
+/// The screen left of the primary one, found by its position (its device name changes).
 const LEFT_SCREEN: RECT = RECT {
     left: -1024,
     top: 0,
@@ -67,6 +72,19 @@ fn caption_line(w: &TestWindow, what: &str, word: &str) -> Result<(), String> {
         lines.iter().any(|l| has(l, word)),
         "no `caption {what} … {word}` line: {:?}",
         logged("caption", &log_id(w))
+    );
+    Ok(())
+}
+
+/// The frame's top is at or below its screen's top: the caption is on screen.
+fn caption_on_screen(w: &TestWindow) -> Result<(), String> {
+    let (frame, monitor) = (w.frame(), w.monitor());
+    ensure!(
+        frame.top >= monitor.top,
+        "the frame's top is at {}, above the screen's top {} (frame {frame:?}, window {:?})",
+        frame.top,
+        monitor.top,
+        w.rect()
     );
     Ok(())
 }
@@ -180,7 +198,7 @@ pub fn titlebar_conceals_on_left_screen(ctx: &Ctx) -> Result<(), String> {
     let monitor = w.monitor();
     ensure!(
         monitor == LEFT_SCREEN,
-        "set-up: the window's screen is {monitor:?}, want DISPLAY2 at {LEFT_SCREEN:?}"
+        "set-up: the window's screen is {monitor:?}, want the left screen at {LEFT_SCREEN:?}"
     );
     hide_caption(&w)?;
     let client = w.client_on_screen();
@@ -220,16 +238,7 @@ pub fn titlebar_fight_leaves_caption_visible(ctx: &Ctx) -> Result<(), String> {
         again.len() <= FIGHT_TRIES as usize,
         "want at most {FIGHT_TRIES} `caption again` lines: {again:?}"
     );
-    holds(OBSERVE, || {
-        let (frame, monitor) = (w.frame(), w.monitor());
-        ensure!(
-            frame.top >= monitor.top,
-            "the frame's top is at {}, above the screen's top {}",
-            frame.top,
-            monitor.top
-        );
-        Ok(())
-    })?;
+    holds(OBSERVE, || caption_on_screen(&w))?;
     post_titlebar_test(w.hwnd(), true);
     wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=fought"))
         .map_err(|e| format!("after the second hide: {e}"))?;
@@ -310,5 +319,105 @@ pub fn titlebar_no_hook_refuses(ctx: &Ctx) -> Result<(), String> {
         ensure!(at == before, "the window moved to {at:?} from {before:?}");
         Ok(())
     })?;
+    finish(&s)
+}
+
+/// Finding 1: a minimized window an app then hides (to the tray) stays hidden.
+pub fn titlebar_minimized_then_hidden_stays_hidden(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar minimized hidden");
+    hide_caption(&w)?;
+    w.minimize();
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_minimized(), "the window did not minimize");
+        Ok(())
+    })?;
+    w.hide();
+    wait_for(TIMEOUT, || caption_line(&w, "uncover", "reason=letgo"))?;
+    holds(OBSERVE, || {
+        ensure!(!w.is_visible(), "the hidden window showed again");
+        Ok(())
+    })?;
+    w.show(SW_RESTORE);
+    settles(|| {
+        ensure!(w.is_visible(), "the window did not show again");
+        caption_on_screen(&w)
+    })?;
+    finish(&s)
+}
+
+/// Finding 2, Ruling K: Win+Shift+Left is the user's; the window stays on the other screen, its caption on it.
+pub fn titlebar_move_to_other_screen_lets_go(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar other screen");
+    hide_caption(&w)?;
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    chord(&[VK_LWIN, VK_LSHIFT, VK_LEFT]);
+    wait_for(TIMEOUT, || caption_line(&w, "letgo", "reason=moved"))?;
+    settles(|| {
+        let monitor = w.monitor();
+        ensure!(
+            monitor == LEFT_SCREEN,
+            "the window is on {monitor:?}, want the left screen at {LEFT_SCREEN:?}"
+        );
+        caption_on_screen(&w)
+    })?;
+    let again = caption_lines(&w, "again");
+    ensure!(again.is_empty(), "wingspan placed it again: {again:?}");
+    finish(&s)
+}
+
+/// Finding 3: Win+Right gives back the rect from before the snap, the caption on screen.
+pub fn titlebar_snap_then_unsnap_shows_caption(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar unsnap");
+    hide_caption(&w)?;
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    chord(&[VK_LWIN, VK_LEFT]);
+    let let_go = wait_for(TIMEOUT, || caption_line(&w, "letgo", "reason=moved"));
+    chord(&[VK_ESCAPE]);
+    let_go?;
+    chord(&[VK_LWIN, VK_RIGHT]);
+    settles(|| caption_on_screen(&w))?;
+    finish(&s)
+}
+
+/// Finding 3: keyboard Move (Alt+Space, M, an arrow) cancelled with Esc puts the window back where it was.
+pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar key move");
+    hide_caption(&w)?;
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    // Each key waits for the menu or the move loop it opens.
+    let pause = Duration::from_millis(300);
+    chord(&[VK_MENU, VK_SPACE]);
+    thread::sleep(pause);
+    chord(&[VK_M]);
+    thread::sleep(pause);
+    chord(&[VK_DOWN]);
+    let let_go = wait_for(TIMEOUT, || caption_line(&w, "letgo", "reason=drag"));
+    chord(&[VK_ESCAPE]);
+    let_go?;
+    settles(|| caption_on_screen(&w))?;
     finish(&s)
 }

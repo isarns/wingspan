@@ -1089,6 +1089,22 @@ mod driver {
             titlebar_hidden_window_comes_back_with_caption,
         ),
         ("titlebar_no_hook_refuses", titlebar_no_hook_refuses),
+        (
+            "titlebar_minimized_then_hidden_stays_hidden",
+            titlebar_minimized_then_hidden_stays_hidden,
+        ),
+        (
+            "titlebar_move_to_other_screen_lets_go",
+            titlebar_move_to_other_screen_lets_go,
+        ),
+        (
+            "titlebar_snap_then_unsnap_shows_caption",
+            titlebar_snap_then_unsnap_shows_caption,
+        ),
+        (
+            "titlebar_key_move_cancel_shows_caption",
+            titlebar_key_move_cancel_shows_caption,
+        ),
     ];
 
     /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
