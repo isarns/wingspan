@@ -11,6 +11,8 @@ use crate::motion::{Rect, ease, lerp_rect};
 pub const DRAG_PX: i32 = 4;
 /// How long the pointer rests on a desktop's preview before its close button shows.
 pub const CLOSE_AFTER_MS: u32 = 500;
+/// How long a dropped preview waits for its reorder to show before it goes back to its slot.
+pub const DROP_WAIT_MS: u32 = 1000;
 /// A close button's side.
 pub const CLOSE_DIP: i32 = 18;
 /// The hovered card's title pill: its height, and its gap below the card (clear of the ring).
@@ -266,8 +268,8 @@ pub struct Overview {
     selected: Option<isize>,
     /// The window a drop asked to move away: its card stays hidden till the next snapshot.
     leaving: Option<isize>,
-    /// A preview dropped to reorder: it stays where it was let go till the next snapshot.
-    dropped: Option<(usize, usize, i32)>,
+    /// A preview dropped to reorder, and when: it stays where it was let go till its screen's spaces change order.
+    dropped: Option<((usize, usize, i32), u32)>,
 }
 
 impl Overview {
@@ -315,6 +317,13 @@ impl Overview {
             Input::Key(key) => self.key(key),
             Input::Tick(ms) => {
                 self.now = ms;
+                // A reorder refused, or long in coming: the preview goes back to its slot.
+                if self
+                    .dropped
+                    .is_some_and(|d| ms.saturating_sub(d.1) >= DROP_WAIT_MS)
+                {
+                    self.dropped = None;
+                }
                 if let Some(rest) = &mut self.rest {
                     rest.since.get_or_insert(ms);
                 }
@@ -382,7 +391,7 @@ impl Overview {
 
     /// The dragged preview, else one dropped to reorder and not yet in the snapshot.
     fn moved_preview(&self) -> Option<(usize, usize, i32)> {
-        self.dragged_preview().or(self.dropped)
+        self.dragged_preview().or(self.dropped.map(|d| d.0))
     }
 
     /// The card under the pointer, by screen; none during a drag.
@@ -717,7 +726,7 @@ impl Overview {
                     screen: s,
                     space: to,
                 }) if s == screen && to != space => {
-                    self.dropped = preview;
+                    self.dropped = preview.map(|p| (p, self.now));
                     vec![Ask::Reorder {
                         screen,
                         from: space,
@@ -859,7 +868,16 @@ impl Overview {
         let pressed = self.pressed_space();
         self.spent.clear();
         self.leaving = None;
-        self.dropped = None;
+        let order = |s: &Snapshot, screen: usize| {
+            let view = s.screens.get(screen);
+            view.map(|v| v.spaces.iter().map(|s| s.id).collect::<Vec<_>>())
+        };
+        // Only the reorder's own snapshot takes the dropped preview into its new slot.
+        if let Some(((screen, _, _), _)) = self.dropped
+            && order(&self.snapshot, screen) != order(&snapshot, screen)
+        {
+            self.dropped = None;
+        }
         self.expanded.resize(snapshot.screens.len(), false);
         self.snapshot = snapshot;
         let screens = self.snapshot.screens.iter().zip(&self.expanded);
@@ -3005,8 +3023,30 @@ mod tests {
         assert_eq!(top, want);
         assert!(top.iter().all(|m| m.space == SpaceId(0)), "{top:?}");
         assert_eq!(o.scene(0).labels[0].0, shifted(bar.labels[0], dx));
-        o.step(Input::Snapshot(snap));
+        // A snapshot from before the reorder leaves it where it was let go.
+        o.step(Input::Snapshot(snap.clone()));
+        assert_eq!(o.stack(0).top, want);
+        let mut moved = snap.clone();
+        let spaces = &mut moved.screens[0].spaces;
+        let first = spaces.remove(0);
+        spaces.insert(2, first);
+        o.step(Input::Snapshot(moved));
         assert!(o.stack(0).top.is_empty());
         assert_eq!(o.scene(0).labels[0].0, bar.labels[0]);
+    }
+
+    #[test]
+    fn a_dropped_preview_whose_reorder_never_shows_goes_back() {
+        let snap = with_n_spaces(two_screens(), 0, 3);
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        expand(&mut o, 0);
+        o.step(Input::Tick(100));
+        assert_eq!(drag_preview(&mut o, 0, 0, 2).len(), 1);
+        assert!(!o.stack(0).top.is_empty());
+        o.step(Input::Snapshot(snap));
+        o.step(Input::Tick(100 + DROP_WAIT_MS - 1));
+        assert!(!o.stack(0).top.is_empty());
+        o.step(Input::Tick(100 + DROP_WAIT_MS));
+        assert!(o.stack(0).top.is_empty());
     }
 }

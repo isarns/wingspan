@@ -16,9 +16,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostThreadMessageW, SetForegroundWindow, SetTimer, WM_APP, WM_QUIT, WM_TIMER,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostThreadMessageW, SM_REMOTESESSION, SetForegroundWindow,
+    SetTimer, WM_APP, WM_QUIT, WM_TIMER,
 };
 use windows::core::w;
 
@@ -232,15 +233,16 @@ pub fn on_escape() {
 
 /// `why`: `toggle`, `quit`, `display` or `lock`; a quit waits a moment for the windows to go.
 pub fn close_now(why: &str) {
-    if !OPEN.swap(false, Ordering::SeqCst) {
+    // The key again closes it the Mac's way; a quit, a lock or a display change at once.
+    let instant = why != "toggle";
+    if OPEN.swap(false, Ordering::SeqCst) {
+        log!("overview: close by={why}");
+        keys::take_escape(false);
+    } else if !(instant && SHOWN.load(Ordering::SeqCst)) {
         return;
     }
-    log!("overview: close by={why}");
-    keys::take_escape(false);
-    // The key again closes it the Mac's way; a quit, a lock or a display change at once.
-    send(Command::Close {
-        instant: why != "toggle",
-    });
+    // Closed already, still on its way out: it goes now.
+    send(Command::Close { instant });
     if why == "quit" {
         let give_up = Instant::now() + CLOSE_WITHIN;
         while SHOWN.load(Ordering::SeqCst) && Instant::now() < give_up {
@@ -539,10 +541,12 @@ impl Ui {
             self.gone();
         }
         if self.animating() {
+            // SAFETY: plain query.
+            let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
             let asked = Instant::now();
             // SAFETY: plain call; it returns once the compositor has shown the next frame.
-            let composed = unsafe { DwmFlush() }.is_ok();
-            // No compositor to keep to, or nothing for it to show: about a frame at 60 Hz.
+            let composed = !remote && unsafe { DwmFlush() }.is_ok();
+            // A remote session's compositor may never answer; none, or nothing to show: about 60 Hz.
             if !composed || asked.elapsed() < FLUSH_AT_LEAST {
                 thread::sleep(FRAME_GUESS);
             }
@@ -626,7 +630,14 @@ impl Ui {
         }
         // SAFETY: plain query.
         open.before = unsafe { GetForegroundWindow() };
-        open.seen = overview_spaces::shown_windows();
+        // The snapshot's windows: one shown since it was taken is new.
+        let spaces = open
+            .overview
+            .snapshot()
+            .screens
+            .iter()
+            .flat_map(|s| &s.spaces);
+        open.seen = spaces.flat_map(|s| &s.windows).map(|w| w.hwnd).collect();
         if !OPEN.load(Ordering::SeqCst) {
             // Closed, or quit, while opening: no foreground taken.
             self.close(None, None, true);
@@ -798,13 +809,17 @@ impl Ui {
             })
         });
         // A window shown since the last look, which Alt+Tab lists, wants a card too.
-        let seen = overview_spaces::shown_windows();
-        let known = &open.seen;
-        let appeared = (seen.iter()).any(|&h| !known.contains(&h) && overview_spaces::listed(h));
-        open.seen = seen;
-        let refresh = (changed || appeared) && !open.refreshing;
+        let shown = overview_spaces::shown_windows();
+        open.seen.retain(|h| shown.contains(h));
+        let new = shown.into_iter().filter(|h| !open.seen.contains(h));
+        let (listed, unlisted): (Vec<isize>, Vec<isize>) =
+            new.partition(|&h| overview_spaces::listed(h));
+        open.seen.extend(unlisted);
+        let refresh = (changed || !listed.is_empty()) && !open.refreshing;
         if refresh {
             open.refreshing = true;
+            // Seen once a refresh is on its way for it; till then each tick looks again.
+            open.seen.extend(listed);
         }
         // SAFETY: plain query.
         let now = unsafe { GetForegroundWindow() };

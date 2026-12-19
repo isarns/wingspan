@@ -22,12 +22,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, LWA_ALPHA, LoadCursorW, RegisterClassW, SC_KEYMENU, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-    WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDPISCALEDSIZE,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATEANDEAT, RegisterClassW, SC_KEYMENU,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindow, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -56,6 +57,8 @@ thread_local! {
     static LAST: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// What the backdrops paint under the wallpaper (a `COLORREF`).
     static COLOUR: Cell<u32> = const { Cell::new(0) };
+    /// The overview is on its way out: its cards windows take no click and no foreground.
+    static CLOSING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn push(event: Event) {
@@ -205,6 +208,7 @@ impl ScreenWindows {
         instant: bool,
     ) -> Result<ScreenWindows, String> {
         COLOUR.set(colour);
+        CLOSING.set(false);
         let backdrop = create(
             BACKDROP_CLASS,
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
@@ -297,6 +301,7 @@ impl ScreenWindows {
         raise: Option<isize>,
         now: u32,
     ) -> bool {
+        CLOSING.set(true);
         let mut moves = self.motion.aim(Part::Backdrop, level(0), level(255), now);
         moves |= self.motion.aim(Part::Bar, level(-bar), level(0), now);
         for window in self.shown_cards() {
@@ -765,6 +770,8 @@ extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             push(Event::Input(Input::Key(Key::Alt(false))));
         }
         WM_ACTIVATEAPP => push(Event::Active(wparam.0 != 0)),
+        // A double-click's second click must not take the foreground back from the window just activated.
+        WM_MOUSEACTIVATE if CLOSING.get() => return LRESULT(MA_NOACTIVATEANDEAT as isize),
         WM_GETDPISCALEDSIZE => return LRESULT(1),
         // Alt+F4 and Alt's menu do nothing: the overview closes its own ways.
         WM_CLOSE | WM_ERASEBKGND => return LRESULT(1),
