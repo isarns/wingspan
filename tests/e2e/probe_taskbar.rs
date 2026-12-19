@@ -686,7 +686,7 @@ struct Probe {
     cloaked: Vec<isize>,
     /// G4f per screen: ms to shown after shrink + unmark, ms to lowered after back + mark.
     shrink: [Option<(Option<u128>, Option<u128>)>; 2],
-    /// G8 per screen: the first re-mark that took, seconds after the new taskbar appeared.
+    /// G8 per screen: the first re-mark that took, seconds after the new taskbar was first shown.
     remark: [Option<Option<u64>>; 2],
 }
 
@@ -1133,22 +1133,30 @@ impl Probe {
     fn g3(&mut self, s: usize) -> Result<(), String> {
         let fs = self.full(s, "e2e probe G3");
         self.marked_and_lowered(s, fs.hwnd())?;
-        let _second = self.plain(s, "e2e probe G3 second");
-        let after_activation = self.look().shown(s);
+        let before = self.look().lowered(s);
         let at = Instant::now();
         let cloaked = self.cloak(fs.hwnd(), true);
         let back = self.within(at, LIMIT, |l| l.shown(s));
         self.settle("cloaked");
-        self.line(
-            "G3",
-            Some(s),
-            judged(cloaked.is_ok() && back.is_some_and(|t| t <= 1000)),
-            format!(
-                "second helper on S activated (S shown then: {}), marked one cloaked: cloak={cloaked:?} shown={}",
-                after_activation as u8,
-                ms(back)
-            ),
+        let mut then = String::new();
+        if back.is_none() {
+            // A reading only, after the measurement: does activating another window on S show it.
+            let _second = self.plain(s, "e2e probe G3 second");
+            let shown = self.within(Instant::now(), LIMIT, |l| l.shown(s));
+            then = format!("; then a second helper on S activated: shown={}", ms(shown));
+        }
+        let detail = format!(
+            "marked one cloaked while in front (S lowered just before: {}): cloak={cloaked:?} shown={}{then}",
+            before as u8,
+            ms(back)
         );
+        if before {
+            let passed = cloaked.is_ok() && back.is_some_and(|t| t <= 1000);
+            self.line("G3", Some(s), judged(passed), detail);
+        } else {
+            let why = format!("not measurable: S was not lowered before the cloak; {detail}");
+            self.line("G3", Some(s), Outcome::Value, why);
+        }
         let uncloaked = self.cloak(fs.hwnd(), false);
         fs.activate();
         let at = Instant::now();
@@ -1591,8 +1599,10 @@ impl Probe {
         let old = shell_pid();
         let restarting = thread::spawn(|| restart_shell().map(|back| back.to_string()));
         let device = self.screens[s].device.clone();
+        // Ticks count from the new taskbar's first showing: a created, not yet shown one proves nothing.
         let appeared = wait_until(Duration::from_secs(120), || {
-            shell_pid().is_some_and(|pid| Some(pid) != old) && taskbar_on(&device).is_some()
+            shell_pid().is_some_and(|pid| Some(pid) != old)
+                && taskbar_on(&device).is_some_and(|t| shown(&t))
         });
         let mut ticks = Vec::new();
         let mut took = None;
@@ -1603,8 +1613,8 @@ impl Probe {
                 let at = back + tick;
                 thread::sleep(at.saturating_duration_since(Instant::now()));
                 if self.look().lowered(s) {
-                    ticks.push(format!("+{}s lowered before marking", tick.as_secs()));
-                    took = Some(tick.as_secs());
+                    let what = format!("+{}s lowered before marking (not counted)", tick.as_secs());
+                    ticks.push(what);
                     break;
                 }
                 let marked = self.com.mark(fs.hwnd(), true, true);
@@ -1639,7 +1649,7 @@ impl Probe {
                 "restart 1 ({first}): lowered with no new mark={}; restart 2 ({}): new taskbar {}; re-marks: [{}]; first that took: {}",
                 ms(kept),
                 second.unwrap_or_else(|e| e),
-                if appeared { "appeared" } else { "not seen within 120 s" },
+                if appeared { "shown" } else { "not shown within 120 s" },
                 ticks.join(", "),
                 took.map_or_else(|| "none".to_owned(), |t| format!("+{t}s"))
             ),

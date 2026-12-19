@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetWindowLongPtrW, GetWindowRect,
-    MONITORINFOF_PRIMARY, WS_EX_TOPMOST, WindowFromPoint,
+    IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOPMOST, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -87,7 +87,7 @@ pub struct Taskbar {
     pub device: String,
 }
 
-/// `Shell_TrayWnd` or a `Shell_SecondaryTrayWnd`, whichever sits on that monitor.
+/// The visible `Shell_TrayWnd` or `Shell_SecondaryTrayWnd` on that monitor (one Explorer has not shown yet is none).
 pub fn taskbar_on(device: &str) -> Option<Taskbar> {
     let classes = [
         (w!("Shell_TrayWnd"), "Shell_TrayWnd"),
@@ -99,6 +99,10 @@ pub fn taskbar_on(device: &str) -> Option<Taskbar> {
         while let Ok(hwnd) = unsafe { FindWindowExW(HWND::default(), after, wide, PCWSTR::null()) }
         {
             after = hwnd;
+            // SAFETY: plain query; a stale handle reads as not visible.
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                continue;
+            }
             let Some(monitor) = monitor_of(hwnd) else {
                 continue;
             };
