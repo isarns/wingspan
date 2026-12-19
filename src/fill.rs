@@ -51,7 +51,7 @@ static PRESS: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
-/// How long the hook waits for a window to hit-test the second press of a double-click.
+/// How long the hook waits for each window it asks to hit-test a double-click's second press.
 const HIT_TEST_MS: u32 = 50;
 
 /// How often the hook thread checks that Windows has not removed its hook.
@@ -236,7 +236,7 @@ fn cursor_at() -> Option<POINT> {
     unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
 }
 
-/// Returns at once except on a double-click's second press, which waits for a hit-test.
+/// Returns at once except on a double-click's second press, which waits for at most two hit-tests.
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     SAW.set(true);
     if code == HC_ACTION as i32 {
@@ -256,7 +256,9 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 fn pressed(event: &MSLLHOOKSTRUCT) {
     let at = event.pt;
     // SAFETY: plain queries.
-    let window = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) };
+    let under = unsafe { WindowFromPoint(at) };
+    // SAFETY: plain query.
+    let window = unsafe { GetAncestor(under, GA_ROOT) };
     if window.is_invalid() || ours(window) {
         PRESSED.set(None);
         return;
@@ -290,7 +292,8 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     if unsafe { IsZoomed(window) }.as_bool() || crate::watch::fullscreen(window) {
         return;
     }
-    if on_caption(window, at) {
+    // The window under the pointer first: Explorer's title bar is a child; only it says caption.
+    if on_caption(under, at) || (under != window && on_caption(window, at)) {
         note(Gesture::TitleDoubleClick, window);
     }
 }
