@@ -225,6 +225,7 @@ builds it and prints its path (`Executable tests/e2e/main.rs (…\e2e-<hash>.exe
 - `--animation off|slide|mac` sets the animation for every scenario that does not set its own (default `off`).
 - `--fresh-explorer` restarts Explorer before the first scenario and after any scenario that showed the Mac-style overlay; `--patience <n>` waits n times longer for each outcome, on a slow machine.
 - The update scenarios need `--fixtures <folder>`, made by [`tests/update-fixtures.sh`](tests/update-fixtures.sh) (on macOS, with minisign and cargo-xwin). `elevated_window_is_left_alone` needs a scheduled task `ws-elevated` that runs `C:\ws\elevated.cmd` as administrator.
+- `fill_chrome_by_title_double_click` needs Google Chrome installed for all users.
 
 It first empties its scratch folder, `%TEMP%\wingspan-e2e`, and stops if a file there is still in use. It prints `PASS <name>` or `FAIL <name>: <reason>` for each scenario, and its exit code is the number of failures.
 

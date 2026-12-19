@@ -26,19 +26,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_F11, VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT,
-    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
-    GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, HWND_BOTTOM,
-    HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursorPos,
-    SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_SIZE, WM_SYSCOMMAND,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
-    WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_PARENT,
+    GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
+    HWND_BOTTOM, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -59,6 +59,68 @@ fn class_name(hwnd: HWND) -> String {
     // SAFETY: the buffer's length is passed along with it.
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
     String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
+}
+
+/// One window under a point: its class and its `WM_NCHITTEST` answer (`None`: no answer).
+pub struct Hit {
+    pub window: HWND,
+    pub class: String,
+    pub hit: Option<isize>,
+}
+
+/// From the window under `point` up to its root, each asked as wingspan asks, `wait_ms` at most.
+pub fn hit_chain(point: POINT, wait_ms: u32) -> Vec<Hit> {
+    // MAKELPARAM(x, y), as wingspan sends it.
+    let lparam = ((u32::from(point.y as u16) << 16) | u32::from(point.x as u16)) as isize;
+    // SAFETY: plain queries.
+    let (mut window, root) = unsafe {
+        let under = WindowFromPoint(point);
+        (under, GetAncestor(under, GA_ROOT))
+    };
+    let mut chain = Vec::new();
+    while !window.is_invalid() && chain.len() < 8 {
+        let mut hit = 0usize;
+        // SAFETY: plain call; `hit` outlives it.
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_NCHITTEST,
+                WPARAM(0),
+                LPARAM(lparam),
+                SMTO_ABORTIFHUNG,
+                wait_ms,
+                Some(&mut hit),
+            )
+        };
+        chain.push(Hit {
+            window,
+            class: class_name(window),
+            hit: (answered.0 != 0).then_some(hit as isize),
+        });
+        if window == root {
+            break;
+        }
+        // SAFETY: plain query.
+        window = unsafe { GetAncestor(window, GA_PARENT) };
+    }
+    chain
+}
+
+/// A [`hit_chain`] for a note, the window under the point first.
+pub fn chain_text(chain: &[Hit]) -> String {
+    let named = |hit: Option<isize>| match hit {
+        None => "no answer".to_owned(),
+        Some(-1) => "HTTRANSPARENT".to_owned(),
+        Some(1) => "HTCLIENT".to_owned(),
+        Some(2) => "HTCAPTION".to_owned(),
+        Some(9) => "HTMAXBUTTON".to_owned(),
+        Some(n) => n.to_string(),
+    };
+    chain
+        .iter()
+        .map(|h| format!("{:#x} {:?} {}", h.window.0 as usize, h.class, named(h.hit)))
+        .collect::<Vec<_>>()
+        .join(" < ")
 }
 
 pub fn foreground() -> HWND {

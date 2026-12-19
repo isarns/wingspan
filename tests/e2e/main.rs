@@ -36,6 +36,8 @@ mod input;
 #[cfg(windows)]
 mod scenarios_anim;
 #[cfg(windows)]
+mod scenarios_apps;
+#[cfg(windows)]
 mod scenarios_autostart;
 #[cfg(windows)]
 mod scenarios_core;
@@ -77,6 +79,7 @@ mod driver {
     use crate::checks::*;
     use crate::input::*;
     use crate::scenarios_anim::*;
+    use crate::scenarios_apps::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_life::*;
@@ -126,6 +129,15 @@ mod driver {
         ("fill_fight_is_left_alone", fill_fight_is_left_alone),
         ("fill_busy_app_does_not_block", fill_busy_app_does_not_block),
         ("fill_paused_is_stock", fill_paused_is_stock),
+        (
+            "fill_explorer_by_title_double_click",
+            fill_explorer_by_title_double_click,
+        ),
+        ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
+        (
+            "fill_chrome_by_title_double_click",
+            fill_chrome_by_title_double_click,
+        ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),
         (
