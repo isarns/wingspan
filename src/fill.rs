@@ -20,10 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG, MSLLHOOKSTRUCT,
     PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYDOUBLECLK, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST,
-    WM_QUIT, WindowFromPoint,
+    SM_CXSIZEFRAME, SM_CYDOUBLECLK, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_QUIT, WPF_ASYNCWINDOWPLACEMENT, WindowFromPoint,
 };
 
 use crate::anim;
@@ -234,12 +234,12 @@ fn ours(window: HWND) -> bool {
     }
 }
 
-/// Normal, framed by its work area (back to `remembered` if it was so already); on error unchanged.
+/// Asks, never waits, for it normal in its work area or `remembered`: (target, to remember).
 pub fn apply(
     hwnd: HWND,
     before: Option<Rect>,
     remembered: Option<Rect>,
-) -> Result<Option<Rect>, String> {
+) -> Result<(Rect, Option<Rect>), String> {
     // SAFETY: plain query.
     if !unsafe { IsZoomed(hwnd) }.as_bool() {
         return Err("no longer maximized".to_owned());
@@ -277,15 +277,17 @@ pub fn apply(
     placement.rcNormalPosition = to_win(shift(window, -dx, -dy));
     // Not activated: an opening window may fill in the background.
     placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    // Posted to the window's thread: a busy or hung app never holds up wingspan.
+    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     // SAFETY: plain call; `placement` outlives it.
     unsafe { SetWindowPlacement(hwnd, &placement) }
         .map_err(|e| format!("SetWindowPlacement: {e}"))?;
-    correct(hwnd, target);
-    Ok(remember.map(rect))
+    Ok((rect(target), remember.map(rect)))
 }
 
-/// Borders guessed wrong (a standard frame's) leave the frame off: one move by the difference.
-fn correct(hwnd: HWND, target: Bounds) {
+/// The Fill seen done: borders guessed wrong leave the frame off; one posted move fixes it.
+pub fn correct(hwnd: HWND, target: Rect) {
+    let target = bounds(target);
     let Some(frame) = anim::frame_bounds(hwnd).map(bounds) else {
         return;
     };
@@ -308,7 +310,7 @@ fn correct(hwnd: HWND, target: Bounds) {
             to.top,
             to.right - to.left,
             to.bottom - to.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
 }

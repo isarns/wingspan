@@ -61,6 +61,8 @@ struct WindowState {
     filled: Option<Rect>,
     /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
     filled_at: Option<Instant>,
+    /// The frame its last Fill asked for, till [`settle_fill`] lets it go.
+    fill_target: Option<Rect>,
 }
 
 impl WindowState {
@@ -86,6 +88,7 @@ impl WindowState {
             },
             filled: None,
             filled_at: None,
+            fill_target: None,
         }
     }
 }
@@ -1113,6 +1116,9 @@ fn handle(hwnd: HWND, seen: Seen) {
     }
 
     let mut now = read(hwnd, destroyed);
+    if let Some(target) = known.fill_target {
+        known.fill_target = settle_fill(hwnd, target, &known, &now, seen.first);
+    }
     if now.maximized && !known.was_maximized {
         seen_recently(known.exe.as_deref(), known.above);
     }
@@ -1206,26 +1212,49 @@ fn handle(hwnd: HWND, seen: Seen) {
     record(pending, outcome);
 }
 
-/// Recorded as it is then (filled, or maximized again by its app); a failure leaves it maximized.
+/// Recorded as it is then: maximized still while its app has not taken the Fill up yet.
 fn fill_window(hwnd: HWND, pending: &mut Pending) {
     let key = hwnd.0 as isize;
     let known = &mut pending.known;
     match fill::apply(hwnd, known.frames.restored, known.filled) {
-        Ok(remember) => {
+        Ok((to, remember)) => {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
+            known.fill_target = Some(to);
             pending.now = read(hwnd, false);
-            let to = anim::frame_bounds(hwnd).map_or_else(
-                || "unknown".to_owned(),
-                |r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom),
-            );
             log!(
-                "fill hwnd={key:#x} app={} to={to}",
-                desktops::app_name(hwnd)
+                "fill hwnd={key:#x} app={} to={},{},{},{}",
+                desktops::app_name(hwnd),
+                to.left,
+                to.top,
+                to.right,
+                to.bottom
             );
         }
         Err(e) => log!("fill failed hwnd={key:#x}: {e}"),
     }
+}
+
+/// Kept till the Fill is seen done (one correction then), maximized again or [`FILL_SETTLE`] over.
+fn settle_fill(
+    hwnd: HWND,
+    target: Rect,
+    known: &WindowState,
+    now: &Now,
+    happened: Instant,
+) -> Option<Rect> {
+    let over = known
+        .filled_at
+        .is_none_or(|at| happened.saturating_duration_since(at) >= FILL_SETTLE);
+    if over || now.gone || now.minimized || now.fullscreen {
+        return None;
+    }
+    if now.maximized {
+        // Seen normal since, it is maximized again (the fight); else the Fill is still on its way.
+        return known.was_maximized.then_some(target);
+    }
+    fill::correct(hwnd, target);
+    None
 }
 
 /// What an animated action needs to be under way, before it has a window to record.
@@ -1304,6 +1333,7 @@ fn record(pending: Pending, outcome: Outcome) {
                     frames,
                     filled: known.filled,
                     filled_at: known.filled_at,
+                    fill_target: known.fill_target,
                 },
             );
         }
