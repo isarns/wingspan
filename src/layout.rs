@@ -429,7 +429,15 @@ impl Layout {
         let i = self.strip_pos(screen).ok_or(SpacesError::NoScreen)?;
         let strip = &mut self.strips[i];
         let at = strip.index(space).ok_or(SpacesError::NoSpace)?;
-        if at == 0 || to_index == 0 {
+        let lands = to_index.min(strip.spaces.len().saturating_sub(1));
+        // The index, before the move, of the space that ends up first.
+        let first = match (at, lands) {
+            (_, 0) => at,
+            (0, _) => 1,
+            _ => 0,
+        };
+        let normal = strip.spaces.get(first).map(|x| x.kind) == Some(Kind::Normal);
+        if !normal {
             return Err(SpacesError::FirstSpace);
         }
         let item = strip.spaces.remove(at);
@@ -956,6 +964,28 @@ mod tests {
             Err(SpacesError::FullScreenSpace)
         );
         assert_eq!(l.move_space(&s(1), own, 0), Err(SpacesError::FirstSpace));
+    }
+
+    #[test]
+    fn a_normal_space_may_take_or_leave_the_first_slot() {
+        let mut l = two();
+        let a = l.strip(&s(1)).unwrap().shown;
+        let b = l.new_space(&s(1)).unwrap();
+        l.add_window(5, &s(1));
+        let (own, _) = l.enter_full_screen(5).unwrap();
+        let c = l.new_space(&s(1)).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![a, own, b, c]);
+        l.move_space(&s(1), c, 0).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![c, a, own, b]);
+        l.move_space(&s(1), c, 2).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![a, own, c, b]);
+        // Either would leave the full-screen space first.
+        assert_eq!(l.move_space(&s(1), a, 9), Err(SpacesError::FirstSpace));
+        assert_eq!(l.move_space(&s(1), own, 0), Err(SpacesError::FirstSpace));
+        assert_eq!(ids(&l, &s(1)), vec![a, own, c, b]);
+        l.move_space(&s(1), b, 0).unwrap();
+        l.move_space(&s(1), a, 9).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![b, own, c, a]);
     }
 
     #[test]
