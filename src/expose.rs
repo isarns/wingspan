@@ -134,11 +134,11 @@ enum Press {
     },
 }
 
-/// The preview the pointer rests on; `since` is the first tick after it got there.
+/// The space whose preview the pointer rests on; `since` is the first tick after it got there.
 #[derive(Debug, Clone, Copy)]
 struct Rest {
     screen: usize,
-    space: usize,
+    id: u64,
     since: Option<u32>,
 }
 
@@ -154,6 +154,8 @@ pub struct Overview {
     now: u32,
     alt: bool,
     closes: Vec<(usize, usize)>,
+    /// `(screen, space id)` whose close button was clicked: inert till the next snapshot.
+    spent: Vec<(usize, u64)>,
     enlarged: Option<isize>,
     selected: Option<isize>,
 }
@@ -173,6 +175,7 @@ impl Overview {
             now: 0,
             alt: false,
             closes: Vec::new(),
+            spent: Vec::new(),
             enlarged: None,
             selected: None,
         }
@@ -292,6 +295,33 @@ impl Overview {
         self.snapshot.screens.get(screen).map(|s| s.shown)
     }
 
+    /// A desktop a window may move to; a full-screen space would be Split View, which is dropped.
+    fn normal(&self, screen: usize, space: usize) -> bool {
+        self.space(screen, space)
+            .is_some_and(|s| s.kind == SpaceKind::Normal)
+    }
+
+    /// The window of the full-screen space its screen shows.
+    fn full_screen_window(&self, screen: usize, hwnd: isize) -> bool {
+        let space = self
+            .shown(screen)
+            .and_then(|space| self.space(screen, space));
+        space.is_some_and(|s| s.kind == SpaceKind::FullScreen { hwnd })
+    }
+
+    /// The id of the space a press on a preview or its close button, or a preview drag, is about.
+    fn pressed_space(&self) -> Option<u64> {
+        let (screen, space) = match self.press {
+            Press::Down {
+                on: Some(Target::Preview { screen, space } | Target::CloseButton { screen, space }),
+                ..
+            }
+            | Press::Preview { screen, space } => (screen, space),
+            _ => return None,
+        };
+        self.space(screen, space).map(|s| s.id)
+    }
+
     /// Bars, hover and close buttons brought in line with the pointer and the press.
     fn settle(&mut self) {
         for i in 0..self.layouts.len() {
@@ -304,14 +334,14 @@ impl Overview {
         self.hover = self.under_pointer();
         let resting = match self.hover {
             Some(Target::Preview { screen, space } | Target::CloseButton { screen, space }) => {
-                Some((screen, space))
+                self.space(screen, space).map(|s| (screen, s.id))
             }
             _ => None,
         };
-        if resting != self.rest.map(|r| (r.screen, r.space)) {
-            self.rest = resting.map(|(screen, space)| Rest {
+        if resting != self.rest.map(|r| (r.screen, r.id)) {
+            self.rest = resting.map(|(screen, id)| Rest {
                 screen,
-                space,
+                id,
                 since: None,
             });
         }
@@ -348,7 +378,7 @@ impl Overview {
                 r.since
                     .is_some_and(|t| self.now.saturating_sub(t) >= CLOSE_AFTER_MS)
             })
-            .map(|r| (r.screen, r.space));
+            .map(|r| (r.screen, r.id));
         for (i, screen) in self.snapshot.screens.iter().enumerate() {
             if !self.expanded(i) {
                 continue;
@@ -358,7 +388,8 @@ impl Overview {
             for (j, space) in screen.spaces.iter().enumerate() {
                 // Not the screen's last desktop; a full-screen space always gets its exit button.
                 let eligible = space.kind != SpaceKind::Normal || desktops > 1;
-                if eligible && (self.alt || rested == Some((i, j))) {
+                let eligible = eligible && !self.spent.contains(&(i, space.id));
+                if eligible && (self.alt || rested == Some((i, space.id))) {
                     out.push((i, j));
                 }
             }
@@ -375,7 +406,10 @@ impl Overview {
         }
         // Past the drag distance a press no longer clicks.
         self.press = match on {
-            Some(Target::Card { screen, hwnd }) if self.mode == Mode::Mission => {
+            // A full-screen window leaves its space only by leaving full screen.
+            Some(Target::Card { screen, hwnd })
+                if self.mode == Mode::Mission && !self.full_screen_window(screen, hwnd) =>
+            {
                 let grab = self.card(screen, hwnd);
                 grab.map_or(Press::Up, |grab| Press::Card {
                     screen,
@@ -394,7 +428,15 @@ impl Overview {
         let on = hit(&self.layouts, &[], x, y);
         match std::mem::replace(&mut self.press, Press::Up) {
             Press::Up => Vec::new(),
-            Press::Down { on: pressed, .. } => pressed.map(|t| self.click(t)).unwrap_or_default(),
+            Press::Down { on: pressed, .. } => {
+                let asks = pressed.map(|t| self.click(t)).unwrap_or_default();
+                if let Some(Target::CloseButton { screen, space }) = pressed {
+                    self.spent
+                        .extend(self.space(screen, space).map(|s| (screen, s.id)));
+                    self.rest = None;
+                }
+                asks
+            }
             Press::Card { screen, hwnd, .. } => self.drop_card(screen, hwnd, on),
             Press::Preview { screen, space } => match on {
                 Some(Target::Preview {
@@ -415,8 +457,12 @@ impl Overview {
     fn click(&self, target: Target) -> Vec<Ask> {
         match target {
             Target::Card { screen, hwnd } => self.activate(screen, hwnd),
-            Target::Preview { screen, space } if self.space(screen, space).is_some() => {
-                vec![Ask::Show { screen, space }, Ask::Close]
+            Target::Preview { screen, space } => {
+                // A desktop whose removal was just asked does not open.
+                let view = self.space(screen, space);
+                let opens = view.is_some_and(|s| !self.spent.contains(&(screen, s.id)));
+                let asks = opens.then_some([Ask::Show { screen, space }, Ask::Close]);
+                asks.into_iter().flatten().collect()
             }
             Target::CloseButton { screen, space } if self.closes.contains(&(screen, space)) => {
                 match self.space(screen, space).map(|s| &s.kind) {
@@ -458,12 +504,8 @@ impl Overview {
     fn drop_card(&self, from: usize, hwnd: isize, on: Option<Target>) -> Vec<Ask> {
         let ask = match on {
             Some(Target::Preview { screen, space }) => {
-                // A full-screen space would be Split View, which is dropped.
-                let normal = self
-                    .space(screen, space)
-                    .is_some_and(|s| s.kind == SpaceKind::Normal);
                 let home = screen == from && self.shown(from) == Some(space);
-                (normal && !home).then_some(Ask::MoveWindow {
+                (self.normal(screen, space) && !home).then_some(Ask::MoveWindow {
                     hwnd,
                     screen,
                     space,
@@ -474,7 +516,9 @@ impl Overview {
                 with: Some(hwnd),
             }),
             Some(Target::Wallpaper { screen } | Target::Card { screen, .. }) if screen != from => {
-                let space = self.shown(screen);
+                let space = self
+                    .shown(screen)
+                    .filter(|&space| self.normal(screen, space));
                 space.map(|space| Ask::MoveWindow {
                     hwnd,
                     screen,
@@ -535,6 +579,8 @@ impl Overview {
     }
 
     fn reload(&mut self, snapshot: Snapshot) {
+        let pressed = self.pressed_space();
+        self.spent.clear();
         self.expanded.resize(snapshot.screens.len(), false);
         self.snapshot = snapshot;
         let screens = self.snapshot.screens.iter().zip(&self.expanded);
@@ -546,10 +592,10 @@ impl Overview {
         };
         self.selected = self.selected.filter(|&h| laid_out(h));
         self.enlarged = self.enlarged.filter(|&h| laid_out(h));
+        // A press on a space that moved, or is gone, does not act on whatever took its place.
         let gone = match self.press {
             Press::Card { screen, hwnd, .. } => self.card(screen, hwnd).is_none(),
-            Press::Preview { screen, space } => self.space(screen, space).is_none(),
-            _ => false,
+            _ => self.pressed_space() != pressed,
         };
         if gone {
             self.press = Press::Up;
@@ -1390,6 +1436,123 @@ mod tests {
             Some(Target::Wallpaper { screen: 0 })
         );
         assert_eq!(hit(o.layouts(), &[], 0, 2000), None);
+    }
+
+    #[test]
+    fn a_double_click_on_a_close_button_removes_once() {
+        for alt in [false, true] {
+            let snap = with_spaces(two_screens(), 0, &[normal(7), normal(8)]);
+            let mut o = Overview::open(Mode::Mission, snap.clone());
+            expand(&mut o, 0);
+            o.step(Input::Key(Key::Alt(alt)));
+            hover(
+                &mut o,
+                Target::Preview {
+                    screen: 0,
+                    space: 1,
+                },
+            );
+            o.step(Input::Tick(0));
+            o.step(Input::Tick(CLOSE_AFTER_MS));
+            let (x, y) = centre_of(
+                &o,
+                Target::CloseButton {
+                    screen: 0,
+                    space: 1,
+                },
+            );
+            let mut asks = Vec::new();
+            for _ in 0..2 {
+                asks.extend(o.step(Input::Press(x, y)));
+                asks.extend(o.step(Input::Release(x, y)));
+            }
+            assert_eq!(
+                asks,
+                [Ask::RemoveSpace {
+                    screen: 0,
+                    space: 1
+                }],
+                "alt={alt}"
+            );
+            // The removal failed: the button needs a new rest.
+            o.step(Input::Snapshot(snap));
+            assert_eq!(o.close_buttons().contains(&(0, 1)), alt);
+        }
+    }
+
+    #[test]
+    fn a_desktop_sliding_under_the_pointer_rests_anew_and_drops_the_press() {
+        let mut o = Overview::open(
+            Mode::Mission,
+            with_spaces(two_screens(), 0, &[normal(7), normal(8)]),
+        );
+        expand(&mut o, 0);
+        let shifted = with_spaces(two_screens(), 0, &[normal(8)]);
+        let mut after = Overview::open(Mode::Mission, shifted.clone());
+        expand(&mut after, 0);
+        let second = |o: &Overview| o.layouts()[0].bar.as_ref().unwrap().previews[1];
+        let (a, b) = (second(&o), second(&after));
+        // A point on Desktop 2 that Desktop 3 covers once Desktop 2 is gone.
+        let (x, y) = (
+            (a.left.max(b.left) + a.right.min(b.right)) / 2,
+            (a.top + a.bottom) / 2,
+        );
+        o.step(Input::Move(x, y));
+        o.step(Input::Tick(0));
+        o.step(Input::Tick(CLOSE_AFTER_MS));
+        assert_eq!(o.close_buttons(), [(0, 1)]);
+        o.step(Input::Press(x, y));
+        o.step(Input::Snapshot(shifted));
+        assert!(o.step(Input::Release(x, y)).is_empty());
+        assert_eq!(
+            o.hover(),
+            Some(Target::Preview {
+                screen: 0,
+                space: 1
+            })
+        );
+        assert!(o.close_buttons().is_empty());
+        o.step(Input::Tick(600));
+        o.step(Input::Tick(600 + CLOSE_AFTER_MS - 1));
+        assert!(o.close_buttons().is_empty());
+        o.step(Input::Tick(600 + CLOSE_AFTER_MS));
+        assert_eq!(o.close_buttons(), [(0, 1)]);
+    }
+
+    #[test]
+    fn a_full_screen_space_takes_no_drop_and_its_window_does_not_drag() {
+        let mut snap = with_spaces(two_screens(), 1, &[full(8, 9, "Notepad")]);
+        snap.screens[1].shown = 1;
+        assert!(drag(snap.clone(), 2, Target::Wallpaper { screen: 1 }).is_empty());
+        assert!(drag(snap.clone(), 2, Target::Card { screen: 1, hwnd: 9 }).is_empty());
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        let (x, y) = centre_of(&o, Target::Card { screen: 1, hwnd: 9 });
+        o.step(Input::Press(x, y));
+        o.step(Input::Move(x + DRAG_PX + 1, y));
+        assert!(o.dragged().is_none());
+        expand(&mut o, 1);
+        let (x, y) = centre_of(
+            &o,
+            Target::Preview {
+                screen: 1,
+                space: 0,
+            },
+        );
+        o.step(Input::Move(x, y));
+        assert!(o.step(Input::Release(x, y)).is_empty());
+        let mut o = Overview::open(Mode::Mission, snap);
+        let activated = [
+            Ask::Activate {
+                hwnd: 9,
+                screen: 1,
+                space: 1,
+            },
+            Ask::Close,
+        ];
+        assert_eq!(
+            click(&mut o, Target::Card { screen: 1, hwnd: 9 }),
+            activated
+        );
     }
 
     #[test]
