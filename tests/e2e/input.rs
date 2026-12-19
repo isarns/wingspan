@@ -116,30 +116,50 @@ pub fn drag_holding(
     to: POINT,
     held: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    send(&[mouse_at(from, MOUSE_EVENT_FLAGS(0))], "drag");
+    press(from);
+    let outcome = glide(from, to).and_then(|()| held());
+    send(&[mouse_at(to, MOUSEEVENTF_LEFTUP)], "drag");
+    outcome
+}
+
+/// As `drag_holding`, with a stop at `via` for `at_via` on the way; let go where the glide stopped.
+pub fn drag_via(
+    from: POINT,
+    via: POINT,
+    at_via: impl FnOnce() -> Result<(), String>,
+    to: POINT,
+    held: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    press(from);
+    let (outcome, end) = match glide(from, via).and_then(|()| at_via()) {
+        Ok(()) => (glide(via, to).and_then(|()| held()), to),
+        Err(e) => (Err(e), via),
+    };
+    send(&[mouse_at(end, MOUSEEVENTF_LEFTUP)], "drag");
+    outcome
+}
+
+fn press(at: POINT) {
+    send(&[mouse_at(at, MOUSE_EVENT_FLAGS(0))], "drag");
     thread::sleep(Duration::from_millis(50));
-    send(&[mouse_at(from, MOUSEEVENTF_LEFTDOWN)], "drag");
+    send(&[mouse_at(at, MOUSEEVENTF_LEFTDOWN)], "drag");
     thread::sleep(Duration::from_millis(100));
+}
+
+/// The pointer from `from` to `to` in 25 steps, as a hand would.
+fn glide(from: POINT, to: POINT) -> Result<(), String> {
     const STEPS: i32 = 25;
-    let mut moved = true;
     for step in 1..=STEPS {
         let at = POINT {
             x: from.x + (to.x - from.x) * step / STEPS,
             y: from.y + (to.y - from.y) * step / STEPS,
         };
-        moved = try_send(&[mouse_at(at, MOUSE_EVENT_FLAGS(0))]);
-        if !moved {
-            break;
+        if !try_send(&[mouse_at(at, MOUSE_EVENT_FLAGS(0))]) {
+            return Err("SendInput refused a move".to_owned());
         }
         thread::sleep(Duration::from_millis(15));
     }
-    let outcome = if moved {
-        held()
-    } else {
-        Err("SendInput refused a move".to_owned())
-    };
-    send(&[mouse_at(to, MOUSEEVENTF_LEFTUP)], "drag");
-    outcome
+    Ok(())
 }
 
 /// `steps` evenly spaced points after `from`, the last one `to`.

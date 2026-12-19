@@ -1367,6 +1367,15 @@ fn no_card_now(device: &str, w: &TestWindow) -> Result<(), String> {
     })
 }
 
+/// In `work`'s collapsed strip straight above `p`: a card dragged there opens the bar.
+fn strip_above(work: RECT, p: POINT) -> POINT {
+    let half = (arrange::STRIP_DIP as f32 * scale_at(p) / 2.0) as i32;
+    POINT {
+        y: work.top + half,
+        ..p
+    }
+}
+
 /// A probe point left of `p`, clear of the pointer's arrow, which hangs right and down from it.
 fn beside(p: POINT) -> POINT {
     POINT { x: p.x - 16, ..p }
@@ -1522,11 +1531,14 @@ pub fn card_click_activates(ctx: &Ctx) -> Result<(), String> {
         },
         (420, 300),
     )?;
-    ensure!(
-        foreground() == front.hwnd(),
-        "set-up: the front window is not in front: {}",
-        foreground_text()
-    );
+    wait_for(TIMEOUT, || {
+        ensure!(
+            foreground() == front.hwnd(),
+            "set-up: the front window is not in front: {}",
+            foreground_text()
+        );
+        Ok(())
+    })?;
     let all = [&back, &front];
     let before = rects(&all);
     park(work1);
@@ -1566,8 +1578,9 @@ pub fn card_drag_to_desktop(ctx: &Ctx) -> Result<(), String> {
     bar_is(&d1, "collapsed", |b| !b.expanded)?;
     let card = card_now(&d1, &a)?;
     let onto = centre(preview);
-    drag_holding(centre(card), onto, || {
-        bar_is(&d1, "expanded under the drag", |b| b.expanded)?;
+    let up = strip_above(work1, centre(card));
+    let opened = || bar_is(&d1, "expanded under the drag", |b| b.expanded).map(|_| ());
+    drag_via(centre(card), up, opened, onto, || {
         // Registered after the previews, so it draws over them.
         shows(
             beside(onto),
@@ -1660,9 +1673,9 @@ pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
     park(work1);
     bar_is(&d1, "collapsed", |b| !b.expanded)?;
     let card = card_now(&d1, &a)?;
-    drag_holding(centre(card), centre(plus), || {
-        bar_is(&d1, "expanded under the drag", |b| b.expanded).map(|_| ())
-    })?;
+    let up = strip_above(work1, centre(card));
+    let opened = || bar_is(&d1, "expanded under the drag", |b| b.expanded).map(|_| ());
+    drag_via(centre(card), up, opened, centre(plus), || Ok(()))?;
     let bar = bar_is(&d1, "Desktop 1|Desktop 2", |b| {
         b.labels == ["Desktop 1", "Desktop 2"]
     })?;
