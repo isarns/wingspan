@@ -10,8 +10,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LWIN, VK_MENU, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
-    WTS_SESSION_UNLOCK,
+    GetLayeredWindowAttributes, IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
 };
 use wingspan::anim::WATCHDOG;
 use wingspan::arrange;
@@ -358,6 +358,29 @@ fn open_overview() -> Result<bool, String> {
         );
         Ok(ours)
     })
+    .and_then(|ours| wait_for(TIMEOUT, open_landed).map(|()| ours))
+}
+
+/// The open's animation is over, so a probe right after it sees what stays: each backdrop opaque, and the frames line logged if there are cards.
+fn open_landed() -> Result<(), String> {
+    for (hwnd, _) in overview_windows(BACKDROP_CLASS) {
+        let mut alpha = 0u8;
+        // SAFETY: plain query into a byte that outlives it; a refusal cannot tell, so it holds nothing up.
+        if unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None) }.is_ok() {
+            ensure!(
+                alpha == 255,
+                "the backdrop {} is at alpha {alpha}",
+                hex(hwnd)
+            );
+        }
+    }
+    let cards = !since_open("overview: card screen=").is_empty();
+    let landed = !since_open("overview: frames ").is_empty();
+    ensure!(
+        !cards || landed,
+        "the open's cards have not landed: no frames line yet"
+    );
+    Ok(())
 }
 
 /// Closed `by` within the watchdog: one new close line, and none of the overview's windows left.
@@ -1994,6 +2017,22 @@ fn flew(
     Ok(())
 }
 
+/// Set-up: a frames line is of the first screen's first card, so A must be the only one to have one.
+fn a_alone(d1: &str, d2: &str, a: &TestWindow) -> Result<(), String> {
+    let left = overview_cards_now(d2)?;
+    ensure!(
+        left.is_empty(),
+        "set-up: the left screen lays out cards: {left:?}"
+    );
+    let cards = overview_cards_now(d1)?;
+    ensure!(
+        cards.first().map(|c| c.0) == Some(a.hwnd()),
+        "set-up: A {} is not {d1}'s first card: {cards:?}",
+        hex(a.hwnd())
+    );
+    Ok(())
+}
+
 /// The settings file for `animation`, the rest as every scenario has them.
 fn animated(animation: Animation) -> String {
     wingspan::settings::render(&Settings {
@@ -2014,7 +2053,7 @@ fn off_centre(title: &str, work: RECT) -> Result<TestWindow, String> {
 
 /// With `animation = mac` the card flies from its window to its place as the overview opens, and back as Esc closes it.
 pub fn overview_flies_in_and_out(ctx: &Ctx) -> Result<(), String> {
-    let ((d1, work1), _) = two_screens()?;
+    let ((d1, work1), (d2, _)) = two_screens()?;
     let _app = App::start_with(&ctx.app, Some(&animated(Animation::Mac)));
     let s = Start::now();
     let a = off_centre("e2e flies a", work1)?;
@@ -2022,6 +2061,7 @@ pub fn overview_flies_in_and_out(ctx: &Ctx) -> Result<(), String> {
     park(work1);
     open_overview()?;
     let card = rel(card_now(&d1, &a)?, work1);
+    a_alone(&d1, &d2, &a)?;
     // Its frames line comes once the open's animation has ended.
     let opened = first_frames("overview: open ")?;
     flew(&a, &opened, frame, card, "open")?;
@@ -2043,7 +2083,7 @@ pub fn overview_flies_in_and_out(ctx: &Ctx) -> Result<(), String> {
 
 /// With `animation = off` the open, a new layout and the close each draw one frame.
 pub fn overview_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
-    let ((d1, work1), _) = two_screens()?;
+    let ((d1, work1), (d2, _)) = two_screens()?;
     let _app = App::start_with(&ctx.app, Some(&animated(Animation::Off)));
     let s = Start::now();
     let a = off_centre("e2e instant a", work1)?;
@@ -2051,6 +2091,7 @@ pub fn overview_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
     park(work1);
     open_overview()?;
     let card = rel(card_now(&d1, &a)?, work1);
+    a_alone(&d1, &d2, &a)?;
     let opened = first_frames("overview: open ")?;
     let want = (hex(a.hwnd()), vec![card]);
     ensure!(opened == want, "the open drew {opened:?}, want {want:?}");
