@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
     EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC,
-    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
-    ReleaseDC,
+    HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
+    MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -65,11 +65,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetCursorPos,
     SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
-    WindowFromPoint,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE,
+    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -1469,6 +1469,20 @@ impl TestWindow {
         );
     }
 
+    /// Its client painted solid `rgb` (0xRRGGBB), for pixel probes.
+    pub fn paint(&self, rgb: u32) {
+        // SAFETY: a property of a window of this process (a number, no handle); then a repaint.
+        unsafe {
+            SetPropW(
+                self.hwnd,
+                COLOUR_PROP,
+                HANDLE((rgb | PAINTED) as usize as *mut _),
+            )
+            .unwrap_or_else(|e| panic!("paint {:?}: {e}", self.title));
+            let _ = InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
     // How a user maximizes and restores, with real input.
 
     pub fn win_up(&self) {
@@ -1542,6 +1556,20 @@ impl Drop for TestWindow {
     }
 }
 
+/// Every top-level window of `class` (wingspan's overview windows), shown or not, with its rect.
+pub fn overview_windows(class: PCWSTR) -> Vec<(HWND, RECT)> {
+    let mut found = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain queries; `rect` outlives each call.
+    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), after, class, PCWSTR::null()) } {
+        let mut rect = RECT::default();
+        let _ = unsafe { GetWindowRect(next, &mut rect) };
+        found.push((next, rect));
+        after = next;
+    }
+    found
+}
+
 /// For a helper window whose program has another name; made once per run under the scratch folder.
 pub fn renamed_driver(file_name: &str) -> std::path::PathBuf {
     let folder = crate::driver::scratch().join("helpers");
@@ -1601,6 +1629,10 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
+    /// `--colour <RRGGBB>`: its client painted solid.
+    pub colour: Option<u32>,
+    /// `--hang-after-ms <n>`: takes the foreground as it shows; its thread sleeps [`HANG_FOR`] `n` ms later.
+    pub hang_after: Option<Duration>,
     /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
     pub dpi: Option<Dpi>,
 }
@@ -1715,6 +1747,13 @@ const MAXIMIZE_AGAIN_TIMER: usize = 7;
 pub const SELF_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// How often a `--self-activate` helper asks for the foreground until it has it.
 const SELF_ACTIVATE_EVERY: Duration = Duration::from_millis(50);
+/// Where a window keeps its paint colour (0xRRGGBB with [`PAINTED`] set; none: the class brush).
+const COLOUR_PROP: PCWSTR = w!("e2e-colour");
+/// Set in [`COLOUR_PROP`], so black is a colour too.
+const PAINTED: u32 = 1 << 24;
+/// A `--hang-after-ms` helper's thread sleeps this long: a hung app.
+pub const HANG_FOR: Duration = Duration::from_secs(60);
+const HANG_TIMER: usize = 11;
 /// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
 const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
 /// Posted by a `--remaximize-ms` helper to itself: maximize again.
@@ -2184,6 +2223,26 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                 // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                 unsafe { SetTimer(hwnd, BORDERLESS_TIMER, ms, None) };
             }
+            if let Some(rgb) = flags.colour {
+                // SAFETY: a property (a number, no handle) of this thread's window; then a repaint.
+                unsafe {
+                    let _ = SetPropW(
+                        hwnd,
+                        COLOUR_PROP,
+                        HANDLE((rgb | PAINTED) as usize as *mut _),
+                    );
+                    let _ = InvalidateRect(hwnd, None, true);
+                }
+            }
+            if let Some(after) = flags.hang_after {
+                // The driver cannot click a hung window to the front.
+                let asking = Instant::now();
+                while !take_foreground(hwnd) && asking.elapsed() < TIMEOUT {
+                    spin_for(Duration::from_millis(5));
+                }
+                // SAFETY: a window of this thread; WM_TIMER comes through its pump.
+                unsafe { SetTimer(hwnd, HANG_TIMER, after.as_millis().max(1) as u32, None) };
+            }
             if let Some(after) = flags.maximize_after {
                 if let Some(showing) = SHOWING.get() {
                     let _ = SHOWN.set(showing);
@@ -2559,6 +2618,7 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, MAXIMIZED_AGAIN_PROP);
             let _ = RemovePropW(hwnd, BUSY_PROP);
             let _ = RemovePropW(hwnd, UNDONE_PROP);
+            let _ = RemovePropW(hwnd, COLOUR_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -2647,6 +2707,22 @@ extern "system" fn test_window_proc(
                 _ => {}
             }
         });
+    }
+    if msg == WM_ERASEBKGND {
+        // SAFETY: plain query of a property of this window.
+        let colour = unsafe { GetPropW(hwnd, COLOUR_PROP) }.0 as usize as u32;
+        if colour & PAINTED != 0 {
+            let bgr = ((colour & 0xFF) << 16) | (colour & 0xFF00) | ((colour >> 16) & 0xFF);
+            let mut client = RECT::default();
+            // SAFETY: the DC this message hands over, on this window's thread; the brush is freed.
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut client);
+                let brush = CreateSolidBrush(COLORREF(bgr));
+                FillRect(HDC(wparam.0 as *mut _), &client, brush);
+                let _ = DeleteObject(brush);
+            }
+            return LRESULT(1);
+        }
     }
     if msg == WM_NCLBUTTONDBLCLK && wparam.0 == HTCAPTION as usize {
         // A busy app: the maximize comes this long after the double-click.
@@ -2762,6 +2838,10 @@ extern "system" fn test_window_proc(
                     let _ = KillTimer(hwnd, MAXIMIZE_AGAIN_TIMER);
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                     let _ = SetPropW(hwnd, MAXIMIZED_AGAIN_PROP, HANDLE(std::ptr::dangling_mut()));
+                }
+                HANG_TIMER => {
+                    let _ = KillTimer(hwnd, HANG_TIMER);
+                    thread::sleep(HANG_FOR);
                 }
                 _ => {}
             }

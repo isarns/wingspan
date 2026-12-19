@@ -1,9 +1,10 @@
 //! Mission Control's state machine (spec M10): input and snapshots in, asks out; pure.
 
 use crate::arrange::{
-    self, Bar, GAP_DIP, STRIP_DIP, ScreenView, Snapshot, SpaceKind, SpaceView, WindowView, mini,
-    spread, windows_area,
+    self, Bar, GAP_DIP, STRIP_DIP, ScreenView, Snapshot, SpaceView, WindowView, mini, spread,
+    windows_area,
 };
+use crate::layout::{Kind, SpaceId};
 use crate::motion::Rect;
 
 /// How far the pointer moves from a press before it drags (Windows' default `SM_CXDRAG`).
@@ -138,7 +139,7 @@ enum Press {
 #[derive(Debug, Clone, Copy)]
 struct Rest {
     screen: usize,
-    id: u64,
+    id: SpaceId,
     since: Option<u32>,
 }
 
@@ -155,7 +156,7 @@ pub struct Overview {
     alt: bool,
     closes: Vec<(usize, usize)>,
     /// `(screen, space id)` whose close button was clicked: inert till the next snapshot.
-    spent: Vec<(usize, u64)>,
+    spent: Vec<(usize, SpaceId)>,
     enlarged: Option<isize>,
     selected: Option<isize>,
 }
@@ -298,7 +299,7 @@ impl Overview {
     /// A desktop a window may move to; a full-screen space would be Split View, which is dropped.
     fn normal(&self, screen: usize, space: usize) -> bool {
         self.space(screen, space)
-            .is_some_and(|s| s.kind == SpaceKind::Normal)
+            .is_some_and(|s| s.kind == Kind::Normal)
     }
 
     /// The window of the full-screen space its screen shows.
@@ -306,11 +307,11 @@ impl Overview {
         let space = self
             .shown(screen)
             .and_then(|space| self.space(screen, space));
-        space.is_some_and(|s| s.kind == SpaceKind::FullScreen { hwnd })
+        space.is_some_and(|s| s.kind == Kind::FullScreen(hwnd))
     }
 
     /// The id of the space a press on a preview or its close button, or a preview drag, is about.
-    fn pressed_space(&self) -> Option<u64> {
+    fn pressed_space(&self) -> Option<SpaceId> {
         let (screen, space) = match self.press {
             Press::Down {
                 on: Some(Target::Preview { screen, space } | Target::CloseButton { screen, space }),
@@ -383,11 +384,11 @@ impl Overview {
             if !self.expanded(i) {
                 continue;
             }
-            let desktops = screen.spaces.iter().filter(|s| s.kind == SpaceKind::Normal);
+            let desktops = screen.spaces.iter().filter(|s| s.kind == Kind::Normal);
             let desktops = desktops.count();
             for (j, space) in screen.spaces.iter().enumerate() {
                 // Not the screen's last desktop; a full-screen space always gets its exit button.
-                let eligible = space.kind != SpaceKind::Normal || desktops > 1;
+                let eligible = space.kind != Kind::Normal || desktops > 1;
                 let eligible = eligible && !self.spent.contains(&(i, space.id));
                 if eligible && (self.alt || rested == Some((i, space.id))) {
                     out.push((i, j));
@@ -466,8 +467,8 @@ impl Overview {
             }
             Target::CloseButton { screen, space } if self.closes.contains(&(screen, space)) => {
                 match self.space(screen, space).map(|s| &s.kind) {
-                    Some(SpaceKind::Normal) => vec![Ask::RemoveSpace { screen, space }],
-                    Some(&SpaceKind::FullScreen { hwnd }) => vec![Ask::LeaveFullScreen { hwnd }],
+                    Some(Kind::Normal) => vec![Ask::RemoveSpace { screen, space }],
+                    Some(&Kind::FullScreen(hwnd)) => vec![Ask::LeaveFullScreen { hwnd }],
                     None => Vec::new(),
                 }
             }
@@ -750,6 +751,58 @@ pub fn hit(
     Some(Target::Wallpaper { screen })
 }
 
+/// `l,t,r,b`, as every log line gives a rect.
+pub fn rect_text(r: Rect) -> String {
+    format!("{},{},{},{}", r.left, r.top, r.right, r.bottom)
+}
+
+/// What a laid-out card logs: `card screen=<device> hwnd=<0x…> at=<rect>`.
+pub fn card_text(device: &str, hwnd: isize, at: Rect) -> String {
+    format!("card screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
+}
+
+/// What an ask logs: `ask <word> <field>=<value> …`; screens by device, spaces by index.
+pub fn ask_text(ask: &Ask, of: &Snapshot) -> String {
+    let device = |screen: usize| {
+        of.screens
+            .get(screen)
+            .map_or_else(|| format!("?{screen}"), |s| s.device.clone())
+    };
+    match *ask {
+        Ask::Show { screen, space } => format!("ask show screen={} space={space}", device(screen)),
+        Ask::Activate {
+            hwnd,
+            screen,
+            space,
+        } => format!(
+            "ask activate hwnd={hwnd:#x} screen={} space={space}",
+            device(screen)
+        ),
+        Ask::Restore { hwnd } => format!("ask restore hwnd={hwnd:#x}"),
+        Ask::MoveWindow {
+            hwnd,
+            screen,
+            space,
+        } => format!(
+            "ask move hwnd={hwnd:#x} screen={} space={space}",
+            device(screen)
+        ),
+        Ask::NewSpace { screen, with } => {
+            let with = with.map_or_else(|| "none".to_owned(), |h| format!("{h:#x}"));
+            format!("ask new-space screen={} with={with}", device(screen))
+        }
+        Ask::RemoveSpace { screen, space } => {
+            format!("ask remove-space screen={} space={space}", device(screen))
+        }
+        Ask::Reorder { screen, from, to } => {
+            format!("ask reorder screen={} from={from} to={to}", device(screen))
+        }
+        Ask::LeaveFullScreen { hwnd } => format!("ask leave-fullscreen hwnd={hwnd:#x}"),
+        Ask::NextApp { back } => format!("ask next-app back={back}"),
+        Ask::Close => "ask close".to_owned(),
+    }
+}
+
 /// The window whose centre is closest to `from`'s within ±45° of the arrow's direction.
 pub fn nearest(from: Rect, toward: Key, among: &[(isize, Rect)]) -> Option<isize> {
     let (fx, fy) = centre(from);
@@ -803,8 +856,8 @@ mod tests {
             work,
             scale: 1.0,
             spaces: vec![SpaceView {
-                id: 0,
-                kind: SpaceKind::Normal,
+                id: SpaceId(0),
+                kind: Kind::Normal,
                 windows,
             }],
             shown: 0,
@@ -1571,5 +1624,86 @@ mod tests {
         assert_eq!(nearest(at(0, 0), Key::Left, &among), Some(4));
         assert_eq!(nearest(at(0, 0), Key::Tab, &among), None);
         assert_eq!(nearest(at(300, 10), Key::Right, &among), None);
+    }
+
+    #[test]
+    fn log_texts() {
+        let snap = two_screens();
+        assert_eq!(rect_text(r(-1024, 0, -10, 700)), "-1024,0,-10,700");
+        assert_eq!(
+            card_text(r"\\.\DISPLAY2", 0x1a2b, r(-900, 120, -300, 520)),
+            r"card screen=\\.\DISPLAY2 hwnd=0x1a2b at=-900,120,-300,520"
+        );
+        let cases = [
+            (
+                Ask::Show {
+                    screen: 1,
+                    space: 0,
+                },
+                r"ask show screen=\\.\DISPLAY2 space=0",
+            ),
+            (
+                Ask::Activate {
+                    hwnd: 0x10,
+                    screen: 0,
+                    space: 1,
+                },
+                r"ask activate hwnd=0x10 screen=\\.\DISPLAY1 space=1",
+            ),
+            (Ask::Restore { hwnd: 0xabc }, "ask restore hwnd=0xabc"),
+            (
+                Ask::MoveWindow {
+                    hwnd: 3,
+                    screen: 0,
+                    space: 2,
+                },
+                r"ask move hwnd=0x3 screen=\\.\DISPLAY1 space=2",
+            ),
+            (
+                Ask::NewSpace {
+                    screen: 0,
+                    with: None,
+                },
+                r"ask new-space screen=\\.\DISPLAY1 with=none",
+            ),
+            (
+                Ask::NewSpace {
+                    screen: 1,
+                    with: Some(0x2f),
+                },
+                r"ask new-space screen=\\.\DISPLAY2 with=0x2f",
+            ),
+            (
+                Ask::RemoveSpace {
+                    screen: 0,
+                    space: 1,
+                },
+                r"ask remove-space screen=\\.\DISPLAY1 space=1",
+            ),
+            (
+                Ask::Reorder {
+                    screen: 1,
+                    from: 2,
+                    to: 1,
+                },
+                r"ask reorder screen=\\.\DISPLAY2 from=2 to=1",
+            ),
+            (
+                Ask::LeaveFullScreen { hwnd: 0x44 },
+                "ask leave-fullscreen hwnd=0x44",
+            ),
+            (Ask::NextApp { back: true }, "ask next-app back=true"),
+            (Ask::Close, "ask close"),
+            (
+                Ask::Show {
+                    screen: 7,
+                    space: 0,
+                },
+                "ask show screen=?7 space=0",
+            ),
+        ];
+        for (ask, want) in cases {
+            assert_eq!(ask_text(&ask, &snap), want);
+        }
     }
 }

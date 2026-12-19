@@ -1,0 +1,499 @@
+//! What the overview shows and what its asks change, through `spaces` (a fake over `layout` until M8 lands).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetShellWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic,
+    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+use crate::anim;
+use crate::arrange::{self, ScreenView, Snapshot, SpaceView, WindowFacts, WindowView};
+use crate::decide::Bounds;
+use crate::desktops;
+use crate::expose::{self, Ask};
+use crate::layout::{How, Hwnd, Kind, Screen, ScreenId};
+use crate::log;
+use crate::motion::Rect;
+
+// Task 11 makes this `crate::spaces` and deletes `fake`.
+use fake as spaces;
+
+/// Per screen, left to right; `app` (a lowercased exe path) keeps only that app's windows.
+pub fn snapshot(app: Option<&str>, generation: u64) -> Snapshot {
+    let screens = spaces::screens();
+    let order = z_order();
+    let place = |h: &Hwnd| order.iter().position(|x| x == h).unwrap_or(usize::MAX);
+    let mut seen = Vec::new();
+    let views = screens
+        .iter()
+        .map(|screen| {
+            let list = spaces::list(&screen.id);
+            let shown = spaces::shown(&screen.id);
+            let shown = list.iter().position(|s| Some(s.id) == shown).unwrap_or(0);
+            let spaces = list
+                .into_iter()
+                .map(|space| {
+                    let mut hwnds = space.windows.clone();
+                    hwnds.sort_by_key(place);
+                    seen.extend(hwnds.iter().copied());
+                    let windows = hwnds
+                        .into_iter()
+                        .map(view)
+                        .filter(|w| app.is_none_or(|a| w.exe == a))
+                        .collect();
+                    SpaceView {
+                        id: space.id,
+                        kind: space.kind,
+                        windows,
+                    }
+                })
+                .collect();
+            ScreenView {
+                device: screen.id.0.clone(),
+                monitor: rect(screen.monitor),
+                work: rect(screen.work),
+                scale: scale(screen.monitor),
+                spaces,
+                shown,
+            }
+        })
+        .collect();
+    APPS.with_borrow_mut(|apps| apps.retain(|h, _| seen.contains(h)));
+    Snapshot {
+        generation,
+        screens: views,
+    }
+}
+
+/// Logs the ask, then hands it to `spaces`; indices are `of`'s.
+pub fn apply(ask: &Ask, of: &Snapshot) -> Result<(), String> {
+    log!("overview: {}", expose::ask_text(ask, of));
+    let screen = |i: usize| {
+        of.screens
+            .get(i)
+            .map(|s| ScreenId(s.device.clone()))
+            .ok_or_else(|| format!("no screen {i}"))
+    };
+    let space = |i: usize, j: usize| {
+        of.screens
+            .get(i)
+            .and_then(|s| s.spaces.get(j))
+            .map(|s| s.id)
+            .ok_or_else(|| format!("no space {j} on screen {i}"))
+    };
+    let failed = |e| format!("{e:?}");
+    match *ask {
+        Ask::Show {
+            screen: i,
+            space: j,
+        } => spaces::show(&screen(i)?, space(i, j)?, How::Instant).map_err(failed),
+        Ask::Activate {
+            screen: i,
+            space: j,
+            ..
+        } => {
+            let id = screen(i)?;
+            let to = space(i, j)?;
+            if spaces::shown(&id) == Some(to) {
+                return Ok(());
+            }
+            spaces::show(&id, to, How::Instant).map_err(failed)
+        }
+        Ask::MoveWindow {
+            hwnd,
+            screen: i,
+            space: j,
+        } => spaces::move_window(hwnd, &screen(i)?, space(i, j)?).map_err(failed),
+        Ask::NewSpace { screen: i, with } => {
+            let id = screen(i)?;
+            let made = spaces::new_space(&id).map_err(failed)?;
+            match with {
+                Some(hwnd) => spaces::move_window(hwnd, &id, made).map_err(failed),
+                None => Ok(()),
+            }
+        }
+        Ask::RemoveSpace {
+            screen: i,
+            space: j,
+        } => {
+            let first = of.screens.get(i).and_then(|s| {
+                let normal = s.spaces.iter().find(|x| x.kind == Kind::Normal);
+                normal.map(|x| x.id)
+            });
+            let to = first.ok_or_else(|| format!("no desktop on screen {i}"))?;
+            spaces::remove_space(&screen(i)?, space(i, j)?, to).map_err(failed)
+        }
+        Ask::Reorder {
+            screen: i,
+            from,
+            to,
+        } => spaces::move_space(&screen(i)?, space(i, from)?, to).map_err(failed),
+        Ask::LeaveFullScreen { hwnd } => {
+            spaces::leave_full_screen(hwnd, How::Instant).map_err(failed)
+        }
+        // Tasks 10 and 12: App Exposé's restore and next app.
+        Ask::Restore { .. } | Ask::NextApp { .. } | Ask::Close => Ok(()),
+    }
+}
+
+thread_local! {
+    /// Each window's `(app, exe)`, read once (the version resource is a file read).
+    static APPS: RefCell<HashMap<Hwnd, (String, String)>> = RefCell::new(HashMap::new());
+}
+
+fn view(hwnd: Hwnd) -> WindowView {
+    let h = HWND(hwnd as *mut _);
+    let (app, exe) = APPS.with_borrow_mut(|apps| {
+        apps.entry(hwnd)
+            .or_insert_with(|| {
+                let exe = desktops::exe_path(h).unwrap_or_default().to_lowercase();
+                (desktops::app_name(h), exe)
+            })
+            .clone()
+    });
+    WindowView {
+        hwnd,
+        frame: anim::frame_bounds(h).unwrap_or_else(|| window_rect(h)),
+        title: title(h),
+        app,
+        exe,
+        // SAFETY: plain query.
+        minimized: unsafe { IsIconic(h) }.as_bool(),
+    }
+}
+
+/// Never sends the window a message.
+fn title(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 512];
+    // SAFETY: plain query into a buffer that outlives it.
+    let len = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+    String::from_utf16_lossy(buffer.get(..len.max(0) as usize).unwrap_or_default())
+}
+
+fn window_rect(hwnd: HWND) -> Rect {
+    let mut r = RECT::default();
+    // SAFETY: plain query into a RECT that outlives it; a stale handle leaves it empty.
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn rect(b: Bounds) -> Rect {
+    Rect {
+        left: b.left,
+        top: b.top,
+        right: b.right,
+        bottom: b.bottom,
+    }
+}
+
+fn bounds(r: RECT) -> Bounds {
+    Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// DPI / 96 of the monitor; 1 if Windows does not say.
+fn scale(monitor: Bounds) -> f32 {
+    let centre = POINT {
+        x: (monitor.left + monitor.right) / 2,
+        y: (monitor.top + monitor.bottom) / 2,
+    };
+    let (mut x, mut y) = (0u32, 0u32);
+    // SAFETY: plain queries into two u32 that outlive them.
+    let asked = unsafe {
+        GetDpiForMonitor(
+            MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST),
+            MDT_EFFECTIVE_DPI,
+            &mut x,
+            &mut y,
+        )
+    };
+    match asked {
+        Ok(()) if x > 0 => x as f32 / 96.0,
+        _ => 1.0,
+    }
+}
+
+/// Every top-level window, front to back.
+fn z_order() -> Vec<Hwnd> {
+    let mut all: Vec<Hwnd> = Vec::new();
+    // SAFETY: `all` outlives the call, which runs `push_window` on this thread only.
+    let _ = unsafe { EnumWindows(Some(push_window), LPARAM(&raw mut all as isize)) };
+    all
+}
+
+unsafe extern "system" fn push_window(hwnd: HWND, all: LPARAM) -> BOOL {
+    // SAFETY: `z_order` passes its `Vec<Hwnd>`, alive and unborrowed during the call.
+    let all = unsafe { &mut *(all.0 as *mut Vec<Hwnd>) };
+    all.push(hwnd.0 as isize);
+    TRUE
+}
+
+/// Those `Alt+Tab` lists, front to back.
+fn listed_windows() -> Vec<HWND> {
+    // SAFETY: plain query.
+    let shell = unsafe { GetShellWindow() };
+    z_order()
+        .into_iter()
+        .map(|h| HWND(h as *mut _))
+        .filter(|&h| arrange::listed(facts(h, &shell)))
+        .collect()
+}
+
+/// The shell's own classes, never listed (with `GetShellWindow`'s window).
+const SHELL_CLASSES: [&str; 4] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+];
+
+fn facts(hwnd: HWND, shell: &HWND) -> WindowFacts {
+    // SAFETY: plain queries; a stale handle answers no.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let r = window_rect(hwnd);
+        let class = anim::class_of(hwnd);
+        WindowFacts {
+            visible: IsWindowVisible(hwnd).as_bool(),
+            root: GetAncestor(hwnd, GA_ROOT) == hwnd,
+            own: pid == std::process::id(),
+            empty: r.right <= r.left || r.bottom <= r.top,
+            tool: ex & WS_EX_TOOLWINDOW.0 != 0,
+            app_window: ex & WS_EX_APPWINDOW.0 != 0,
+            owned: GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
+            no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
+            cloaked_by_other: anim::cloaked(hwnd),
+            shell: hwnd == *shell || SHELL_CLASSES.contains(&class.as_str()),
+        }
+    }
+}
+
+/// Attached monitors: device name, `rcMonitor`, `rcWork`, and whether it is the primary.
+fn monitors() -> Vec<(Screen, bool)> {
+    let mut found: Vec<(Screen, bool)> = Vec::new();
+    // SAFETY: `found` outlives the call, which runs `push_monitor` on this thread only.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(push_monitor),
+            LPARAM(&raw mut found as isize),
+        )
+    };
+    found.sort_by_key(|(s, _)| (s.monitor.left, s.monitor.top));
+    found
+}
+
+unsafe extern "system" fn push_monitor(
+    monitor: HMONITOR,
+    _dc: HDC,
+    _clip: *mut RECT,
+    found: LPARAM,
+) -> BOOL {
+    // SAFETY: `monitors` passes its Vec, alive and unborrowed during the call.
+    let found = unsafe { &mut *(found.0 as *mut Vec<(Screen, bool)>) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: an extended info struct whose size says so; it outlives the call.
+    let ok = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) };
+    if ok.as_bool() {
+        let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+        let device = String::from_utf16_lossy(&info.szDevice[..len]);
+        let screen = Screen {
+            id: ScreenId(device),
+            monitor: bounds(info.monitorInfo.rcMonitor),
+            work: bounds(info.monitorInfo.rcWork),
+        };
+        // MONITORINFOF_PRIMARY.
+        found.push((screen, info.monitorInfo.dwFlags & 1 != 0));
+    }
+    TRUE
+}
+
+/// `spaces`' functions over a `layout::Layout` that follows the real windows; it moves nothing.
+#[allow(dead_code)] // The whole contract, used or not, so Task 11 swaps one line.
+mod fake {
+    use std::cell::RefCell;
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+    use super::{bounds, listed_windows, monitors, window_rect};
+    use crate::decide::Bounds;
+    use crate::layout::{How, Hwnd, Kind, Layout, Screen, ScreenId, Space, SpaceId, SpacesError};
+
+    struct Fake {
+        layout: Layout,
+        screens: Vec<Screen>,
+    }
+
+    thread_local! {
+        static FAKE: RefCell<Fake> = RefCell::new(Fake {
+            layout: Layout::new(&[]),
+            screens: Vec::new(),
+        });
+    }
+
+    fn with<T>(f: impl FnOnce(&mut Fake) -> T) -> T {
+        FAKE.with_borrow_mut(f)
+    }
+
+    /// Follows the system first: screens, new and gone windows, the full-screen seam.
+    pub fn screens() -> Vec<Screen> {
+        let found = monitors();
+        let windows: Vec<(Hwnd, ScreenId, bool)> = listed_windows()
+            .into_iter()
+            .map(|h| {
+                let (device, monitor) = monitor_of(h);
+                let full = covers(window_rect(h), monitor)
+                    // SAFETY: plain query.
+                    && !unsafe { IsZoomed(h) }.as_bool();
+                (h.0 as isize, ScreenId(device), full)
+            })
+            .collect();
+        with(|f| {
+            let ids: Vec<ScreenId> = found.iter().map(|(s, _)| s.id.clone()).collect();
+            let primary = found.iter().find(|(_, p)| *p).or(found.first());
+            if let Some((fallback, _)) = primary {
+                let _ = f.layout.set_screens(&ids, &fallback.id);
+            }
+            f.screens = found.into_iter().map(|(s, _)| s).collect();
+            let known: Vec<Hwnd> = f
+                .layout
+                .strips()
+                .iter()
+                .flat_map(|s| s.spaces.iter().flat_map(|x| x.windows.iter().copied()))
+                .collect();
+            for gone in known.iter().filter(|h| !windows.iter().any(|w| w.0 == **h)) {
+                if f.layout.end_full_screen(*gone, true).is_err() {
+                    f.layout.remove_window(*gone);
+                }
+            }
+            for (hwnd, screen, full) in &windows {
+                match f.layout.space_of(*hwnd) {
+                    None => {
+                        f.layout.add_window(*hwnd, screen);
+                    }
+                    // Moved to another screen by hand: that screen's shown space.
+                    Some((on, _)) if on != *screen => {
+                        if let Some(to) = f.layout.strip(screen).map(|s| s.shown) {
+                            let _ = f.layout.move_window(*hwnd, screen, to);
+                        }
+                    }
+                    Some(_) => {}
+                }
+                let own = f
+                    .layout
+                    .space_of(*hwnd)
+                    .and_then(|(s, id)| f.layout.strip(&s)?.spaces.iter().find(|x| x.id == id))
+                    .is_some_and(|x| x.kind == Kind::FullScreen(*hwnd));
+                if *full && !own {
+                    let _ = f.layout.enter_full_screen(*hwnd);
+                } else if !*full && own {
+                    let _ = f.layout.end_full_screen(*hwnd, false);
+                }
+            }
+            f.screens.clone()
+        })
+    }
+
+    pub fn list(screen: &ScreenId) -> Vec<Space> {
+        with(|f| f.layout.strip(screen).map(|s| s.spaces.clone())).unwrap_or_default()
+    }
+
+    pub fn shown(screen: &ScreenId) -> Option<SpaceId> {
+        with(|f| f.layout.strip(screen).map(|s| s.shown))
+    }
+
+    pub fn show(screen: &ScreenId, space: SpaceId, _how: How) -> Result<(), SpacesError> {
+        with(|f| f.layout.show(screen, space).map(|_| ()))
+    }
+
+    pub fn move_window(hwnd: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), SpacesError> {
+        with(|f| f.layout.move_window(hwnd, screen, space).map(|_| ()))
+    }
+
+    pub fn new_space(screen: &ScreenId) -> Result<SpaceId, SpacesError> {
+        with(|f| f.layout.new_space(screen))
+    }
+
+    pub fn remove_space(screen: &ScreenId, space: SpaceId, to: SpaceId) -> Result<(), SpacesError> {
+        with(|f| f.layout.remove_space(screen, space, to).map(|_| ()))
+    }
+
+    pub fn move_space(
+        screen: &ScreenId,
+        space: SpaceId,
+        to_index: usize,
+    ) -> Result<(), SpacesError> {
+        with(|f| f.layout.move_space(screen, space, to_index))
+    }
+
+    /// Only the ask's log line until Task 6.
+    pub fn leave_full_screen(_hwnd: Hwnd, _how: How) -> Result<(), SpacesError> {
+        Ok(())
+    }
+
+    pub fn space_of(hwnd: Hwnd) -> Option<(ScreenId, SpaceId)> {
+        with(|f| f.layout.space_of(hwnd))
+    }
+
+    /// The nearest monitor's device name and `rcMonitor`.
+    fn monitor_of(hwnd: HWND) -> (String, Bounds) {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: plain queries; an extended info struct whose size says so.
+        let ok = unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                (&raw mut info).cast(),
+            )
+        };
+        if !ok.as_bool() {
+            let none = Bounds {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            return (String::new(), none);
+        }
+        let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+        (
+            String::from_utf16_lossy(&info.szDevice[..len]),
+            bounds(info.monitorInfo.rcMonitor),
+        )
+    }
+
+    /// The window's rect holds the whole monitor.
+    fn covers(r: crate::motion::Rect, m: Bounds) -> bool {
+        m.right > m.left
+            && r.left <= m.left
+            && r.top <= m.top
+            && r.right >= m.right
+            && r.bottom >= m.bottom
+    }
+}

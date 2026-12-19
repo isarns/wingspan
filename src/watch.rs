@@ -34,14 +34,14 @@ use crate::decide::{
 };
 use crate::desktops;
 use crate::fill;
-use crate::keys;
 use crate::layout::{By, Causes};
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
+use crate::overview;
 use crate::settings::{self, Animation, Settings};
 use crate::spaces::{self, How, Why};
 use crate::tray::{self, TrayState};
-use crate::triggers::{self, Chord};
+use crate::triggers::Chord;
 
 #[derive(Debug, Clone)]
 struct WindowState {
@@ -408,8 +408,13 @@ pub fn set_settings(settings: &Settings) {
 
 /// Mission Control's chords are wingspan's only while it runs enabled; else stock Windows.
 fn arm_keys() {
-    let on = STATE.with_borrow(|s| s.settings.enabled && s.phase == Phase::Ready);
-    keys::arm(triggers::OVERVIEW_CHORDS, on);
+    let (usable, animate) = STATE.with_borrow(|s| {
+        (
+            s.settings.enabled && s.phase == Phase::Ready,
+            s.settings.animation != Animation::Off,
+        )
+    });
+    overview::set_settings(usable, animate);
 }
 
 /// Paused, no drag gives a size back (stock Windows); on again, every filled window is armed.

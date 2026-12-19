@@ -7,12 +7,18 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetPixel,
+    ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetWindowRect, PostMessageW, PostThreadMessageW, SW_MAXIMIZE,
+    EVENT_SYSTEM_FOREGROUND, GetSystemMetrics, GetWindowRect, PostMessageW, PostThreadMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
     WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_QUIT,
 };
 use windows::core::GUID;
@@ -1111,4 +1117,170 @@ pub fn at_start(s: &Start) -> Result<(), String> {
         s.screens
     );
     Ok(())
+}
+
+/// The colour on screen at `at`, as 0xRRGGBB (DWM's composition: thumbnails too).
+pub fn colour_at(at: POINT) -> u32 {
+    // SAFETY: the screen's device context, released at once.
+    let colour = unsafe {
+        let dc = GetDC(HWND::default());
+        let colour = GetPixel(dc, at.x, at.y);
+        ReleaseDC(HWND::default(), dc);
+        colour.0
+    };
+    ((colour & 0xFF) << 16) | (colour & 0xFF00) | ((colour >> 16) & 0xFF)
+}
+
+/// The latest card per window that wingspan logged for `device` since its last `overview: open`.
+pub fn overview_cards(device: &str) -> Vec<(HWND, RECT)> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let mut cards: Vec<(HWND, RECT)> = Vec::new();
+    for line in &lines[from..] {
+        let Some(rest) = line.strip_prefix("overview: card ") else {
+            continue;
+        };
+        let field = |name: &str| rest.split(' ').find_map(|w| w.strip_prefix(name));
+        let (Some(screen), Some(hwnd), Some(at)) = (field("screen="), field("hwnd="), field("at="))
+        else {
+            continue;
+        };
+        let hwnd = hwnd
+            .strip_prefix("0x")
+            .and_then(|h| usize::from_str_radix(h, 16).ok());
+        let at: Vec<i32> = at.split(',').filter_map(|v| v.parse().ok()).collect();
+        let (Some(hwnd), &[left, top, right, bottom]) = (hwnd, at.as_slice()) else {
+            continue;
+        };
+        if screen != device {
+            continue;
+        }
+        let card = (
+            HWND(hwnd as *mut _),
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        );
+        match cards.iter_mut().find(|c| c.0 == card.0) {
+            Some(known) => *known = card,
+            None => cards.push(card),
+        }
+    }
+    cards
+}
+
+/// `--shoot <dir>`: where [`shoot`] saves the virtual screen.
+static SHOTS: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The scenario running, for the shots' file names.
+static SCENARIO: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_shots(dir: Option<PathBuf>) {
+    *SHOTS.lock().unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+pub fn set_scenario(name: &str) {
+    *SCENARIO.lock().unwrap_or_else(PoisonError::into_inner) = name.to_owned();
+}
+
+/// With `--shoot`: the virtual screen as `<dir>\<scenario>-<name>.bmp`; a failure is only noted.
+pub fn shoot(name: &str) {
+    let Some(dir) = SHOTS.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return;
+    };
+    let scenario = SCENARIO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut file = String::new();
+    for c in scenario.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            file.push(c);
+        } else if !file.ends_with('-') {
+            file.push('-');
+        }
+    }
+    let path = dir.join(format!("{}-{name}.bmp", file.trim_end_matches('-')));
+    let saved = fs::create_dir_all(&dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| virtual_screen_bmp())
+        .and_then(|bmp| fs::write(&path, bmp).map_err(|e| e.to_string()));
+    match saved {
+        Ok(()) => note(format!("shot: {}", path.display())),
+        Err(e) => note(format!("shot {}: {e}", path.display())),
+    }
+}
+
+/// A 32-bit bottom-up BMP file of every screen, as composed.
+fn virtual_screen_bmp() -> Result<Vec<u8>, String> {
+    // SAFETY: GDI objects made here and freed before returning; the buffer fits the bitmap.
+    unsafe {
+        let (x, y) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let (w, h) = (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        );
+        if w <= 0 || h <= 0 {
+            return Err(format!("virtual screen {w}x{h}"));
+        }
+        let screen = GetDC(HWND::default());
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(memory, bitmap);
+        let copied = BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+        SelectObject(memory, old);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let lines = GetDIBits(
+            memory,
+            bitmap,
+            0,
+            h as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(memory);
+        ReleaseDC(HWND::default(), screen);
+        copied.map_err(|e| format!("BitBlt: {e}"))?;
+        if lines != h {
+            return Err(format!("GetDIBits gave {lines} of {h} lines"));
+        }
+        let size = 54 + pixels.len() as u32;
+        let mut file = Vec::with_capacity(size as usize);
+        file.extend_from_slice(b"BM");
+        for v in [size, 0, 54, 40] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [w, h] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&32u16.to_le_bytes());
+        for v in [0, pixels.len() as u32, 2835, 2835, 0, 0] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(&pixels);
+        Ok(file)
+    }
 }

@@ -1,5 +1,6 @@
 //! Mission Control's layout (spec M10): where windows, space previews and the bar go; pure.
 
+use crate::layout::{Kind, SpaceId};
 use crate::motion::Rect;
 
 pub const MAX_SPACES: usize = 16;
@@ -27,16 +28,10 @@ pub struct WindowView {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum SpaceKind {
-    Normal,
-    FullScreen { hwnd: isize },
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct SpaceView {
     /// Opaque and stable for as long as the space lives.
-    pub id: u64,
-    pub kind: SpaceKind,
+    pub id: SpaceId,
+    pub kind: Kind,
     pub windows: Vec<WindowView>,
 }
 
@@ -156,15 +151,12 @@ pub fn spread(area: Rect, frames: &[Rect], gap: i32) -> Vec<Rect> {
 
 /// The Mac's names: "Desktop" when it is the only desktop, else "Desktop 1, 2, …" with a full-screen space named for its app.
 pub fn space_labels(spaces: &[SpaceView]) -> Vec<String> {
-    let desktops = spaces
-        .iter()
-        .filter(|s| s.kind == SpaceKind::Normal)
-        .count();
+    let desktops = spaces.iter().filter(|s| s.kind == Kind::Normal).count();
     let mut number = 0;
     spaces
         .iter()
         .map(|space| match space.kind {
-            SpaceKind::Normal => {
+            Kind::Normal => {
                 number += 1;
                 if desktops == 1 {
                     "Desktop".to_string()
@@ -172,7 +164,7 @@ pub fn space_labels(spaces: &[SpaceView]) -> Vec<String> {
                     format!("Desktop {number}")
                 }
             }
-            SpaceKind::FullScreen { hwnd } => space
+            Kind::FullScreen(hwnd) => space
                 .windows
                 .iter()
                 .find(|w| w.hwnd == hwnd)
@@ -362,6 +354,8 @@ pub struct WindowFacts {
     pub owned: bool,
     pub no_activate: bool,
     pub cloaked_by_other: bool,
+    /// The shell's own: its desktop window, `Progman`, `WorkerW` or a taskbar.
+    pub shell: bool,
 }
 
 /// The windows `Alt+Tab` lists (minimized ones too; the Mission view drops them).
@@ -372,6 +366,7 @@ pub fn listed(f: WindowFacts) -> bool {
         && !f.empty
         && !f.no_activate
         && !f.cloaked_by_other
+        && !f.shell
         && (f.app_window || (!f.tool && !f.owned))
 }
 
@@ -434,8 +429,8 @@ pub(crate) mod tests {
     }
     pub(crate) fn normal(id: u64) -> SpaceView {
         SpaceView {
-            id,
-            kind: SpaceKind::Normal,
+            id: SpaceId(id),
+            kind: Kind::Normal,
             windows: Vec::new(),
         }
     }
@@ -449,8 +444,8 @@ pub(crate) mod tests {
             minimized: false,
         };
         SpaceView {
-            id,
-            kind: SpaceKind::FullScreen { hwnd },
+            id: SpaceId(id),
+            kind: Kind::FullScreen(hwnd),
             windows: vec![window],
         }
     }
@@ -575,6 +570,7 @@ pub(crate) mod tests {
             owned: false,
             no_activate: false,
             cloaked_by_other: false,
+            shell: false,
         };
         assert!(listed(base));
         assert!(listed(WindowFacts {
@@ -612,6 +608,15 @@ pub(crate) mod tests {
             },
             WindowFacts {
                 cloaked_by_other: true,
+                ..base
+            },
+            WindowFacts {
+                shell: true,
+                ..base
+            },
+            WindowFacts {
+                shell: true,
+                app_window: true,
                 ..base
             },
         ] {

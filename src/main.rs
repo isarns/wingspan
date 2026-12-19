@@ -18,7 +18,7 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{fill, keys, log, tray, update, watch};
+    use wingspan::{fill, keys, log, overview, tray, update, watch};
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -121,6 +121,7 @@ fn run() -> u32 {
         autostart::set_window(window);
         fill::start(window);
         keys::start(window);
+        overview::start(window);
         watch::start(window, login);
         // Before any cloak: the first comes with a window event, after this returns.
         keeper::start(window);
@@ -137,6 +138,7 @@ fn run() -> u32 {
         }
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
+    overview::stop();
     watch::stop();
     keys::stop();
     fill::stop();
@@ -275,7 +277,7 @@ mod window {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
         PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
         WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
     };
     use windows::core::w;
 
@@ -346,6 +348,8 @@ mod window {
         match msg {
             // Quit (rule 8): every window shown, then end the loop; if busy, `WM_CLOSE` comes again.
             WM_CLOSE => {
+                // The overview goes before anything else.
+                wingspan::overview::close_now("quit");
                 // An update in the worker's hands finishes first (it posts `WM_CLOSE` again then).
                 if wingspan::update::puts_off_quit() {
                     return LRESULT(0);
@@ -417,8 +421,10 @@ mod window {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
             }
-            // Screens added, removed or moved: `spaces` reads them again (ruling 15).
+            // Screens added, removed or moved: the overview's windows no longer fit them, so it
+            // closes first; `spaces` reads them again (ruling 15).
             WM_DISPLAYCHANGE => {
+                wingspan::overview::close_now("display");
                 wingspan::watch::display_changed();
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -447,13 +453,21 @@ mod window {
                         | Chord::LeaveFullScreen
                         | Chord::KeepFullScreen),
                     ) => wingspan::watch::on_chord(chord),
-                    // Esc is armed only by an open overview; none opens yet.
-                    Some(Chord::Escape) | None => {}
+                    Some(Chord::Escape) => wingspan::overview::on_escape(),
+                    None => {}
                 }
                 LRESULT(0)
             }
-            // Unlock and resume: both hooks are set again; then the default handling.
+            // The overview thread's news: asks to apply, snapshots wanted.
+            wingspan::overview::WM_OVERVIEW => {
+                wingspan::overview::on_news();
+                LRESULT(0)
+            }
+            // Unlock and resume: both hooks are set again; a lock closes the overview.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
+                if msg == WM_WTSSESSION_CHANGE && wparam.0 as u32 == WTS_SESSION_LOCK {
+                    wingspan::overview::close_now("lock");
+                }
                 wingspan::fill::on_session(msg, wparam.0);
                 wingspan::keys::on_session(msg, wparam.0);
                 // SAFETY: default handling, as for every other message.

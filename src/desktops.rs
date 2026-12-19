@@ -293,7 +293,7 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
 }
 
 /// Of the app it shows (see [`app_pid`]).
-fn exe_path(hwnd: HWND) -> Option<String> {
+pub fn exe_path(hwnd: HWND) -> Option<String> {
     let pid = app_pid(hwnd)?;
     // SAFETY: the handle is closed below on every path.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;

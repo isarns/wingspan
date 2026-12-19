@@ -25,6 +25,10 @@ pub mod look;
 pub mod motion;
 #[cfg(windows)]
 pub mod overview;
+#[cfg(windows)]
+pub mod overview_spaces;
+#[cfg(windows)]
+pub mod overview_windows;
 pub mod settings;
 #[cfg(windows)]
 pub mod spaces;

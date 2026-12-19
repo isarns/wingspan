@@ -1,21 +1,24 @@
-//! Mission Control's keys (M10): wingspan takes Win+Tab and Win+Ctrl+Up/Down; the rest stays stock.
+//! Mission Control (M10): wingspan takes Win+Tab and Win+Ctrl+Up/Down, and its overview opens and closes.
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LWIN, VK_MENU, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PBT_APMRESUMEAUTOMATIC, PostMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
     WTS_SESSION_UNLOCK,
 };
+use wingspan::anim::WATCHDOG;
+use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS};
 use wingspan::settings::Settings;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_core::open_on_left_screen;
 use crate::windows::*;
 
 /// What `overview::toggle` logs first for a chord the keyboard hook took.
@@ -252,5 +255,470 @@ pub fn keys_hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
             log_lines()
         );
     }
+    finish(&s)
+}
+
+/// Each screen's device name, `rcMonitor` and `rcWork`, left to right ([`crate::windows::screens`]).
+fn screens() -> Vec<(String, RECT, RECT)> {
+    let mut all: Vec<(String, RECT, RECT)> = crate::windows::screens()
+        .into_iter()
+        .map(|s| (s.device, s.rect, s.work))
+        .collect();
+    all.sort_by_key(|s| (s.1.left, s.1.top));
+    all
+}
+
+/// A screen's device name and work area.
+type Screen = (String, RECT);
+
+/// The primary screen (at 0,0) and the one left of it.
+fn two_screens() -> Result<(Screen, Screen), String> {
+    let all = screens();
+    let primary = all.iter().find(|s| s.1.left == 0 && s.1.top == 0);
+    let left = all.iter().find(|s| s.1.right <= 0);
+    match (primary, left) {
+        (Some(p), Some(l)) => Ok(((p.0.clone(), p.2), (l.0.clone(), l.2))),
+        _ => Err(format!(
+            "set-up: want a screen at 0,0 and one left of it: {all:?}"
+        )),
+    }
+}
+
+fn hex(hwnd: HWND) -> String {
+    format!("{:#x}", hwnd.0 as usize)
+}
+
+fn close_lines() -> Vec<String> {
+    log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("overview: close by="))
+        .collect()
+}
+
+fn open_count() -> usize {
+    let lines = log_lines();
+    lines
+        .iter()
+        .filter(|l| l.starts_with("overview: open "))
+        .count()
+}
+
+/// Whether wingspan said `overview: no foreground` since its last `open` line.
+fn said_no_foreground() -> bool {
+    let lines = log_lines();
+    let from = lines.iter().rposition(|l| l.starts_with("overview: open "));
+    let since = from.map_or(&lines[..0], |i| &lines[i..]);
+    since.iter().any(|l| l == "overview: no foreground")
+}
+
+/// Win+Tab, then settled: a new `open` line, a shown cards window over each work area, and the foreground decided.
+/// True: a cards window has the foreground; false: wingspan said it got none.
+fn open_overview() -> Result<bool, String> {
+    let opens = open_count();
+    chord(&[VK_LWIN, VK_TAB]);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            open_count() > opens,
+            "no new `overview: open` line; log tail: {:?}",
+            log_tail(8)
+        );
+        let windows = overview_windows(CARDS_CLASS);
+        let works: Vec<RECT> = screens().iter().map(|s| s.2).collect();
+        ensure!(
+            windows.len() == works.len(),
+            "{} cards windows {windows:?} for {} screens",
+            windows.len(),
+            works.len()
+        );
+        for work in works {
+            ensure!(
+                windows.iter().any(|w| w.1 == work),
+                "no cards window over the work area {work:?}: {windows:?}"
+            );
+        }
+        for &(hwnd, _) in &windows {
+            // SAFETY: plain query.
+            let shown = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            ensure!(shown, "the cards window {} is not shown yet", hex(hwnd));
+        }
+        let front = foreground();
+        let ours = windows.iter().any(|w| w.0 == front);
+        ensure!(
+            ours || said_no_foreground(),
+            "the foreground has not settled: {} has it, and no `overview: no foreground` line",
+            foreground_text()
+        );
+        Ok(ours)
+    })
+}
+
+/// Closed `by` within the watchdog: one new close line, and none of the overview's windows left.
+fn closed(by: &str, closes_before: usize) -> Result<(), String> {
+    let want = vec![format!("overview: close by={by}")];
+    wait_for(WATCHDOG, || {
+        let lines = close_lines();
+        let new = lines.get(closes_before..).unwrap_or_default();
+        ensure!(
+            new == want.as_slice(),
+            "new close lines {new:?}, want {want:?}"
+        );
+        no_overview_windows()
+    })
+}
+
+fn no_overview_windows() -> Result<(), String> {
+    for class in [CARDS_CLASS, BACKDROP_CLASS] {
+        let left = overview_windows(class);
+        ensure!(left.is_empty(), "overview windows left: {left:?}");
+    }
+    Ok(())
+}
+
+fn rects(windows: &[&TestWindow]) -> Vec<(HWND, RECT)> {
+    windows.iter().map(|w| (w.hwnd(), w.rect())).collect()
+}
+
+/// Every window visible, where it was: the overview moved, hid and minimized nothing.
+fn unchanged(windows: &[&TestWindow], before: &[(HWND, RECT)]) -> Result<(), String> {
+    for (w, &(hwnd, was)) in windows.iter().zip(before) {
+        ensure!(w.is_visible(), "{} is hidden", hex(hwnd));
+        ensure!(!w.is_minimized(), "{} is minimized", hex(hwnd));
+        let now = w.rect();
+        ensure!(now == was, "{} moved to {now:?} from {was:?}", hex(hwnd));
+    }
+    Ok(())
+}
+
+/// Each channel within a few levels: a thumbnail's filtering may round.
+fn near(a: u32, b: u32) -> bool {
+    (0..3).all(|i| {
+        let (x, y) = ((a >> (8 * i)) & 0xFF, (b >> (8 * i)) & 0xFF);
+        x.abs_diff(y) <= 8
+    })
+}
+
+fn centre(r: RECT) -> POINT {
+    POINT {
+        x: (r.left + r.right) / 2,
+        y: (r.top + r.bottom) / 2,
+    }
+}
+
+fn inside(r: RECT, outer: RECT) -> bool {
+    r.left >= outer.left && r.top >= outer.top && r.right <= outer.right && r.bottom <= outer.bottom
+}
+
+fn overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// A 15 by 15 grid of points inside `area`.
+fn grid(area: RECT) -> Vec<POINT> {
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    let points = (1..16).flat_map(|i| {
+        (1..16).map(move |j| POINT {
+            x: area.left + w * i / 16,
+            y: area.top + h * j / 16,
+        })
+    });
+    points.collect()
+}
+
+/// At least 2 px from every card.
+fn off_cards(p: POINT, cards: &[(HWND, RECT)]) -> bool {
+    cards.iter().all(|&(_, r)| {
+        p.x < r.left - 2 || p.x >= r.right + 2 || p.y < r.top - 2 || p.y >= r.bottom + 2
+    })
+}
+
+fn card_of(cards: &[(HWND, RECT)], w: &TestWindow) -> Option<RECT> {
+    cards.iter().find(|c| c.0 == w.hwnd()).map(|c| c.1)
+}
+
+/// Windows on both screens: a card per window on its own screen, live, over a backdrop hiding the real ones.
+pub fn overview_opens_on_every_screen(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (pink, teal, amber) = (0xFF00FF, 0x00C0C0, 0xFFC000);
+    let a = TestWindow::open_helper(
+        "e2e overview a",
+        &Helper {
+            flags: &["--colour", "FF00FF"],
+            ..Helper::default()
+        },
+    );
+    let b = TestWindow::open_helper(
+        "e2e overview b",
+        &Helper {
+            flags: &["--colour", "00C0C0"],
+            ..Helper::default()
+        },
+    );
+    let (c, _) = open_on_left_screen("e2e overview c")?;
+    c.paint(amber);
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let (w, h) = (wide * 3 / 8, tall * 3 / 8);
+    a.place(work1.left + wide / 16, work1.top + tall / 8, w, h);
+    b.place(work1.left + wide / 2, work1.top + tall / 2, w, h);
+    let painted = [(&a, pink), (&b, teal), (&c, amber)];
+    wait_for(TIMEOUT, || {
+        for (w, rgb) in painted {
+            let seen = colour_at(w.client_middle());
+            ensure!(
+                near(seen, rgb),
+                "set-up: {} shows {seen:06x}, want {rgb:06x}",
+                hex(w.hwnd())
+            );
+        }
+        Ok(())
+    })?;
+    let all = [&a, &b, &c];
+    let before = rects(&all);
+    // Where A's own colour shows before the open (its client, not its title bar).
+    let pink_spots: Vec<POINT> = grid(a.frame())
+        .into_iter()
+        .filter(|&p| near(colour_at(p), pink))
+        .collect();
+    ensure!(
+        !pink_spots.is_empty(),
+        "set-up: no point of A's frame {:?} shows its colour",
+        a.frame()
+    );
+    open_overview()?;
+    let (one, two) = wait_for(TIMEOUT, || {
+        let (one, two) = (overview_cards(&d1), overview_cards(&d2));
+        ensure!(
+            card_of(&one, &a).is_some() && card_of(&one, &b).is_some(),
+            "{d1}'s cards {one:?} lack A {} or B {}",
+            hex(a.hwnd()),
+            hex(b.hwnd())
+        );
+        ensure!(
+            card_of(&two, &c).is_some(),
+            "{d2}'s cards {two:?} lack C {}",
+            hex(c.hwnd())
+        );
+        Ok((one, two))
+    })?;
+    let (ra, rb, rc) = (
+        card_of(&one, &a).unwrap_or_default(),
+        card_of(&one, &b).unwrap_or_default(),
+        card_of(&two, &c).unwrap_or_default(),
+    );
+    ensure!(
+        inside(ra, work1) && inside(rb, work1),
+        "A {ra:?} or B {rb:?} is not inside {d1}'s work area {work1:?}"
+    );
+    ensure!(!overlap(ra, rb), "A {ra:?} and B {rb:?} overlap");
+    ensure!(
+        inside(rc, work2) && rc.left < 0,
+        "C {rc:?} is not inside {d2}'s work area {work2:?}"
+    );
+    wait_for(TIMEOUT, || {
+        for (w, rgb, r) in [(&a, pink, ra), (&b, teal, rb), (&c, amber, rc)] {
+            let seen = colour_at(centre(r));
+            ensure!(
+                near(seen, rgb),
+                "the card of {} at {r:?} shows {seen:06x} in its middle, want {rgb:06x}",
+                hex(w.hwnd())
+            );
+        }
+        Ok(())
+    })?;
+    let spots: Vec<POINT> = pink_spots
+        .into_iter()
+        .filter(|&p| off_cards(p, &one))
+        .collect();
+    ensure!(
+        !spots.is_empty(),
+        "no point that showed A's colour lies off every card {one:?}"
+    );
+    wait_for(TIMEOUT, || {
+        for &spot in &spots {
+            let seen = colour_at(spot);
+            ensure!(
+                !near(seen, pink),
+                "A's real place {spot:?}, under no card, still shows A's colour {seen:06x}"
+            );
+        }
+        Ok(())
+    })?;
+    note(format!(
+        "{} points of A's real place, all hidden",
+        spots.len()
+    ));
+    shoot("open");
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
+    unchanged(&all, &before)?;
+    finish(&s)
+}
+
+/// `Esc`, a click on the wallpaper, `Win+Tab` again, another app in front: each closes it, and nothing moved.
+pub fn overview_closes_every_way(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let other = TestWindow::open_in_process("e2e overview close other");
+    let w = TestWindow::open("e2e overview close");
+    let all = [&other, &w];
+    let before = rects(&all);
+    let work = w.work_area();
+    // Below the cards' margin, far from the Spaces strip at the top: wallpaper.
+    let wallpaper = POINT {
+        x: work.left + 12,
+        y: work.bottom - 12,
+    };
+    let rounds: [(&str, &str, &dyn Fn()); 4] = [
+        ("Esc", "esc", &|| chord(&[VK_ESCAPE])),
+        ("a click on the wallpaper", "wallpaper", &|| {
+            click_at(wallpaper)
+        }),
+        ("Win+Tab again", "toggle", &|| chord(&[VK_LWIN, VK_TAB])),
+        ("another app taking the foreground", "lost", &|| {
+            other.take_foreground_itself()
+        }),
+    ];
+    for (what, by, how) in rounds {
+        // Settled first: `focus` can no longer take the foreground back from the round's grab.
+        let ours = open_overview().map_err(|e| format!("before {what}: {e}"))?;
+        note(format!(
+            "before {what}: {}",
+            if ours {
+                "a cards window has the foreground"
+            } else {
+                "wingspan got no foreground"
+            }
+        ));
+        let closes = close_lines().len();
+        how();
+        closed(by, closes).map_err(|e| format!("{what}: {e}"))?;
+        unchanged(&all, &before).map_err(|e| format!("after {what}: {e}"))?;
+    }
+    finish(&s)
+}
+
+/// A minimized window has no card (on a Mac it sits in the Dock).
+pub fn overview_skips_minimized(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let shown = TestWindow::open("e2e overview shown");
+    let minimized = TestWindow::open("e2e overview minimized");
+    minimized.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || minimized.is_minimized()),
+        "set-up: the window did not minimize"
+    );
+    open_overview()?;
+    let all_cards = || {
+        let devices = screens().into_iter().map(|s| s.0);
+        devices.flat_map(|d| overview_cards(&d)).collect::<Vec<_>>()
+    };
+    wait_for(TIMEOUT, || {
+        let cards = all_cards();
+        ensure!(
+            card_of(&cards, &shown).is_some(),
+            "no card for the shown window {}: {cards:?}",
+            hex(shown.hwnd())
+        );
+        Ok(())
+    })?;
+    holds(OBSERVE, || {
+        let cards = all_cards();
+        ensure!(
+            card_of(&cards, &minimized).is_none(),
+            "the minimized window {} has a card: {cards:?}",
+            hex(minimized.hwnd())
+        );
+        Ok(())
+    })?;
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
+    finish(&s)
+}
+
+/// A hung app's window still gets its card, and the overview still closes at once.
+pub fn overview_hung_app_still_closes(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let hung = TestWindow::open_helper(
+        "e2e overview hung",
+        &Helper {
+            flags: &["--hang-after-ms", "1000"],
+            takes_foreground: true,
+            no_wait: true,
+            ..Helper::default()
+        },
+    );
+    // Hung from 1 s after it showed.
+    thread::sleep(Duration::from_millis(1500));
+    open_overview()?;
+    wait_for(TIMEOUT, || {
+        let devices = screens().into_iter().map(|s| s.0);
+        let cards: Vec<(HWND, RECT)> = devices.flat_map(|d| overview_cards(&d)).collect();
+        ensure!(
+            card_of(&cards, &hung).is_some(),
+            "no card for the hung window {}: {cards:?}",
+            hex(hung.hwnd())
+        );
+        Ok(())
+    })?;
+    let closes = close_lines().len();
+    let asked = Instant::now();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
+    note(format!(
+        "closed {} ms after Esc",
+        asked.elapsed().as_millis()
+    ));
+    finish(&s)
+}
+
+/// The overview's windows are gone, and every window is shown where it was.
+fn left_clean(windows: &[&TestWindow], before: &[(HWND, RECT)]) -> Result<(), String> {
+    wait_for(TIMEOUT, no_overview_windows)?;
+    unchanged(windows, before)
+}
+
+/// Quit (the tray's Quit posts the same `WM_CLOSE`): the overview closes first, then wingspan ends.
+pub fn quit_while_overview_open(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = TestWindow::open_in_process("e2e overview quit a");
+    let b = TestWindow::open("e2e overview quit b");
+    let all = [&a, &b];
+    let before = rects(&all);
+    open_overview()?;
+    let took = app.quit();
+    note(format!(
+        "wingspan ended {} ms after WM_CLOSE",
+        took.as_millis()
+    ));
+    left_clean(&all, &before)?;
+    let lines = log_lines();
+    let close = lines.iter().position(|l| l == "overview: close by=quit");
+    let close = close.ok_or_else(|| format!("no `overview: close by=quit` line: {lines:?}"))?;
+    if let Some(rule8) = lines
+        .iter()
+        .position(|l| l.starts_with("quit: rule 8 done"))
+    {
+        ensure!(close < rule8, "the overview closed after rule 8: {lines:?}");
+    }
+    finish(&s)
+}
+
+/// Killed: the overview's windows die with the process; every window stays as it was.
+pub fn killed_while_overview_open(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = TestWindow::open_in_process("e2e overview killed a");
+    let b = TestWindow::open("e2e overview killed b");
+    let all = [&a, &b];
+    let before = rects(&all);
+    open_overview()?;
+    app.kill();
+    left_clean(&all, &before)?;
     finish(&s)
 }

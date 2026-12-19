@@ -103,7 +103,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -284,6 +284,18 @@ mod driver {
         ("alt_tab_untouched", alt_tab_untouched),
         ("keys_hook_failure_falls_back", keys_hook_failure_falls_back),
         ("keys_hook_lost_is_set_again", keys_hook_lost_is_set_again),
+        (
+            "overview_opens_on_every_screen",
+            overview_opens_on_every_screen,
+        ),
+        ("overview_closes_every_way", overview_closes_every_way),
+        ("overview_skips_minimized", overview_skips_minimized),
+        (
+            "overview_hung_app_still_closes",
+            overview_hung_app_still_closes,
+        ),
+        ("quit_while_overview_open", quit_while_overview_open),
+        ("killed_while_overview_open", killed_while_overview_open),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
@@ -818,6 +830,8 @@ mod driver {
         /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
         cloak_hold: Option<isize>,
         fixtures: Option<PathBuf>,
+        /// `--shoot`: where scenarios save pictures of every screen.
+        shoot: Option<PathBuf>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -854,6 +868,29 @@ mod driver {
                         "--fixtures",
                         "the folder tests/update-fixtures.sh made",
                     )?));
+                }
+                "--shoot" => {
+                    options.shoot = Some(PathBuf::from(value(
+                        &mut args,
+                        "--shoot",
+                        "a folder for the pictures",
+                    )?));
+                }
+                "--colour" => {
+                    let rgb = value(&mut args, "--colour", "RRGGBB")?;
+                    match u32::from_str_radix(&rgb, 16) {
+                        Ok(rgb) if rgb <= 0xFF_FFFF => options.helper.colour = Some(rgb),
+                        _ => return Err(format!("--colour needs RRGGBB in hex, not {rgb:?}")),
+                    }
+                }
+                "--hang-after-ms" => {
+                    let ms = value(&mut args, "--hang-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => options.helper.hang_after = Some(Duration::from_millis(ms)),
+                        Err(_) => {
+                            return Err(format!("--hang-after-ms needs milliseconds, not {ms:?}"));
+                        }
+                    }
                 }
                 "--pause-in-task-view" => {
                     let secs = value(&mut args, "--pause-in-task-view", "seconds")?;
@@ -1183,6 +1220,7 @@ mod driver {
                     || options.patience.is_some()
                     || options.show.is_some()
                     || options.fixtures.is_some()
+                    || options.shoot.is_some()
                 {
                     println!("e2e: no --app given");
                     println!("{USAGE}");
@@ -1214,6 +1252,7 @@ mod driver {
             fixtures: options.fixtures,
         };
         record_panics();
+        set_shots(options.shoot);
         if let Some(poll) = options.poll {
             set_poll_interval(poll);
         }
@@ -1372,7 +1411,7 @@ mod driver {
             })
     }
 
-    /// `anim: asked` and `anim: slide` count too: an overlay can show before `shown`, or without it if killed.
+    /// `anim: asked` and `anim: slide` count too: an overlay can show before `shown`, or without it if killed; so does the overview's.
     fn log_shows_overlay(path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| {
             text.lines().any(|line| {
@@ -1381,6 +1420,7 @@ mod driver {
                 msg.starts_with("anim: shown ")
                     || msg.starts_with("anim: asked ")
                     || msg.starts_with("anim: slide ")
+                    || msg.starts_with("overview: open ")
             })
         })
     }
@@ -1424,6 +1464,7 @@ mod driver {
         set_no_keeper(false);
         set_no_keys_hook(false);
         set_keys_hook_lost(false);
+        set_scenario(name);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
