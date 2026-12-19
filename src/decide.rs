@@ -244,6 +244,49 @@ pub fn standard_frame(window: Bounds, border: i32) -> Bounds {
     }
 }
 
+/// The size a Fill remembers, as a visible frame (a placement is a window rect: [`standard_frame`]).
+pub fn remembered_size(back: Back, border: i32) -> (i32, i32) {
+    let frame = match back {
+        Back::Frame(f) => f,
+        Back::Placement(p) => standard_frame(p, border),
+    };
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+
+/// Where a filled window goes when its title bar is dragged away (M7.1-R1): `None` = leave it.
+pub fn drag_away(
+    filled: Bounds,
+    remembered: (i32, i32),
+    pointer: (i32, i32),
+    monitor: Bounds,
+    work: Bounds,
+) -> Option<Bounds> {
+    let (fw, fh) = (filled.right - filled.left, filled.bottom - filled.top);
+    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+    if fw <= 0 || fh <= 0 || ww <= 0 || wh <= 0 || remembered.0 <= 0 || remembered.1 <= 0 {
+        return None;
+    }
+    if remembered.0.abs_diff(ww) <= 1 && remembered.1.abs_diff(wh) <= 1 {
+        return None;
+    }
+    let (w, h) = (remembered.0.min(ww), remembered.1.min(wh));
+    let (dx, dy) = (
+        (pointer.0 - filled.left).clamp(0, fw),
+        (pointer.1 - filled.top).max(0),
+    );
+    // Rounded to the nearest pixel, in integers.
+    let in_new = (i64::from(dx) * i64::from(w) * 2 + i64::from(fw)) / (2 * i64::from(fw));
+    let left =
+        (pointer.0 - in_new as i32).clamp(monitor.left, (monitor.right - w).max(monitor.left));
+    let top = (pointer.1 - dy.min(h - 1)).clamp(monitor.top, (monitor.bottom - h).max(monitor.top));
+    Some(Bounds {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    })
+}
+
 /// A maximize this soon after first sight is the app restoring state ("Opens filled"): filled.
 pub const OPEN_GRACE: Duration = Duration::from_millis(1000);
 
@@ -539,6 +582,110 @@ pub fn update_allowed(own: Option<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MON: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+    };
+    const WORK: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 760,
+    };
+
+    fn away(remembered: (i32, i32), pointer: (i32, i32)) -> Option<Bounds> {
+        drag_away(WORK, remembered, pointer, MON, WORK)
+    }
+
+    #[test]
+    fn drag_away_keeps_the_pointers_fraction_along_the_title() {
+        // Middle of the title: the new window's middle is under the pointer.
+        assert_eq!(away((400, 300), (500, 12)), Some(rect(300, 0, 700, 300)));
+        // Quarter along: 100 px in.
+        assert_eq!(away((400, 300), (250, 12)), Some(rect(150, 0, 550, 300)));
+    }
+
+    #[test]
+    fn drag_away_at_the_edges_keeps_the_pointer_on_the_edge() {
+        assert_eq!(away((400, 300), (0, 12)), Some(rect(0, 0, 400, 300)));
+        assert_eq!(away((400, 300), (1000, 12)), Some(rect(600, 0, 1000, 300)));
+    }
+
+    #[test]
+    fn drag_away_keeps_the_distance_from_the_top() {
+        let got = away((400, 300), (500, 12)).unwrap();
+        assert_eq!(12, 12 - got.top);
+        // Never more than the new height minus one.
+        let short = drag_away(rect(0, 0, 1000, 760), (400, 100), (500, 500), MON, WORK).unwrap();
+        assert_eq!(short.top, 500 - 99);
+    }
+
+    #[test]
+    fn drag_away_stays_inside_the_monitor() {
+        // Top clamp: filled window starts above the pointer's row by a lot.
+        let got = drag_away(rect(0, 0, 1000, 760), (400, 300), (500, 900), MON, WORK).unwrap();
+        assert_eq!(got.bottom, 800);
+        assert_eq!(got.top, 500);
+        // Second monitor at negative coordinates.
+        let mon2 = rect(-1024, 0, 0, 768);
+        let work2 = rect(-1024, 0, 0, 728);
+        let got = drag_away(work2, (400, 300), (0, 10), mon2, work2).unwrap();
+        assert_eq!(got, rect(-400, 0, 0, 300));
+        let got = drag_away(work2, (400, 300), (-1030, 10), mon2, work2).unwrap();
+        assert_eq!(got.left, -1024);
+    }
+
+    #[test]
+    fn drag_away_cuts_a_big_remembered_size_to_the_work_area() {
+        let got = away((1500, 900), (500, 12)).unwrap();
+        assert_eq!((got.right - got.left, got.bottom - got.top), (1000, 760));
+        assert_eq!(got, rect(0, 0, 1000, 760));
+        // Only one side too big: cut that side only.
+        let got = away((1500, 300), (500, 12)).unwrap();
+        assert_eq!((got.right - got.left, got.bottom - got.top), (1000, 300));
+    }
+
+    #[test]
+    fn drag_away_does_nothing_for_a_size_that_is_already_the_work_area() {
+        assert_eq!(away((1000, 760), (500, 12)), None);
+        assert_eq!(away((1001, 759), (500, 12)), None);
+        assert!(away((1002, 760), (500, 12)).is_some());
+        assert!(away((1000, 300), (500, 12)).is_some());
+    }
+
+    #[test]
+    fn drag_away_does_nothing_for_zero_sizes() {
+        assert_eq!(away((0, 300), (500, 12)), None);
+        assert_eq!(away((400, 0), (500, 12)), None);
+        assert_eq!(
+            drag_away(rect(5, 5, 5, 50), (400, 300), (5, 10), MON, WORK),
+            None
+        );
+        assert_eq!(
+            drag_away(WORK, (400, 300), (500, 12), MON, rect(0, 0, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn drag_away_survives_a_stale_pointer() {
+        let got = away((400, 300), (-5000, -5000)).unwrap();
+        assert_eq!(got, rect(0, 0, 400, 300));
+        let got = away((400, 300), (9000, 9000)).unwrap();
+        assert_eq!(got, rect(600, 500, 1000, 800));
+    }
+
+    #[test]
+    fn remembered_size_is_the_frames_size() {
+        let f = Back::Frame(rect(10, 20, 410, 320));
+        assert_eq!(remembered_size(f, 8), (400, 300));
+        // A placement is a window rect: its frame has no side/bottom borders.
+        let p = Back::Placement(rect(100, 100, 516, 408));
+        assert_eq!(remembered_size(p, 8), (400, 300));
+    }
 
     #[test]
     fn opening_is_judged_by_when_the_events_happened() {
