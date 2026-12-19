@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
-    EndPaint, FillRect, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST,
+    EndPaint, FillRect, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,11 +30,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_F11, VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    ABE_LEFT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
+    ABE_LEFT, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
+    ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_PARENT,
-    GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GA_PARENT, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
     GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND,
@@ -1078,6 +1079,8 @@ pub struct HelperFlags {
     pub borderless_after: Option<Duration>,
     /// `--hit-test-ms <n>`: a `WM_NCHITTEST` from another thread is answered `n` ms late.
     pub hit_test: Option<Duration>,
+    /// `--captionless`, with `--custom-frame`: no `WS_CAPTION` either; it maximizes itself.
+    pub captionless: bool,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1090,6 +1093,8 @@ pub const CUSTOM_CAPTION: i32 = 32;
 const CUSTOM_EDGE: i32 = 8;
 /// `--size-step`, in this helper process (0: not given).
 static SIZE_STEP: AtomicI32 = AtomicI32::new(0);
+/// `--captionless`, in this helper process.
+static CAPTIONLESS: AtomicBool = AtomicBool::new(false);
 
 /// `--hit-test-ms`, in this helper process (0: not given).
 static HIT_TEST_MS: AtomicU64 = AtomicU64::new(0);
@@ -1311,6 +1316,8 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
+    let captionless = flags.custom_frame && flags.captionless;
+    CAPTIONLESS.store(captionless, Ordering::Relaxed);
     if let Some(late) = flags.hit_test {
         HIT_TEST_MS.store(late.as_millis().max(1) as u64, Ordering::Relaxed);
     }
@@ -1322,7 +1329,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     match create_window(title, show) {
         Ok(hwnd) => {
             if flags.custom_frame || flags.size_step.is_some() {
-                own_frame(hwnd, flags.custom_frame);
+                own_frame(hwnd, flags.custom_frame, captionless);
             }
             if let Some(after) = flags.borderless_after {
                 // A timer, not a spin: the window must pump meanwhile, as wingspan's Fill lands.
@@ -1373,10 +1380,15 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
 }
 
 /// `--custom-frame` sets up its frame, `--size-step` its size, before the driver looks.
-fn own_frame(hwnd: HWND, custom: bool) {
+fn own_frame(hwnd: HWND, custom: bool, captionless: bool) {
     let mut rect = RECT::default();
     // SAFETY: calls on this thread's own window; `rect` and the margins outlive them.
     unsafe {
+        if captionless {
+            // As a caption-less app: the frame the next `SWP_FRAMECHANGED` applies.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & !WS_CAPTION.0;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        }
         if custom {
             // A one-pixel glass edge, as Terminal and Chrome keep, so DWM still draws a shadow.
             let edge = MARGINS {
@@ -1674,6 +1686,17 @@ extern "system" fn test_window_proc(
             // Zero, the rectangles untouched: the client area is the whole window, frame and all.
             WM_NCCALCSIZE => return LRESULT(0),
             WM_NCHITTEST => return LRESULT(custom_hit(hwnd, lparam) as isize),
+            WM_NCLBUTTONDBLCLK
+                if wparam.0 == HTCAPTION as usize && CAPTIONLESS.load(Ordering::Relaxed) =>
+            {
+                // Not left to DefWindowProc, which may want `WS_CAPTION`: the app does it itself.
+                // SAFETY: calls on this thread's own window.
+                unsafe {
+                    let zoomed = IsZoomed(hwnd).as_bool();
+                    let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+                }
+                return LRESULT(0);
+            }
             WM_PAINT => {
                 paint_caption_band(hwnd);
                 return LRESULT(0);
@@ -1866,7 +1889,7 @@ pub fn rect_text(r: RECT) -> String {
 }
 
 /// The primary monitor's information: [`Appbar`] reserves room there.
-fn primary_monitor() -> Option<MONITORINFO> {
+pub fn primary_monitor() -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -2187,6 +2210,153 @@ pub fn clear_leftover_appbar() -> Option<String> {
     };
     let _ = fs::remove_file(&marker);
     Some(outcome)
+}
+
+/// Outside the scratch folder (emptied at start): the taskbar's state and work area before.
+fn taskbar_marker() -> PathBuf {
+    std::env::temp_dir().join("wingspan-e2e-taskbar.txt")
+}
+
+/// An [`AutoHide`] is on: the reset leaves the marker alone.
+static AUTOHIDE_ON: AtomicBool = AtomicBool::new(false);
+
+/// `ABM_GETSTATE`, or `ABM_SETSTATE` to `set`: the taskbar's `ABS_*` state (before the set).
+fn taskbar_state(set: Option<u32>) -> Result<u32, String> {
+    // SAFETY: plain query with a static class name.
+    let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+        .map_err(|e| format!("no taskbar: {e}"))?;
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: taskbar,
+        ..Default::default()
+    };
+    // SAFETY: `data` outlives the calls.
+    let before = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32;
+    if let Some(state) = set {
+        data.lParam = LPARAM(state as isize);
+        // SAFETY: as above.
+        unsafe { SHAppBarMessage(ABM_SETSTATE, &mut data) };
+    }
+    Ok(before)
+}
+
+/// The taskbar set to hide by itself, so the primary's work area is its monitor; back on drop.
+pub struct AutoHide {
+    /// The taskbar's state (`ABS_*`) before.
+    before: u32,
+    /// The primary monitor's work area before.
+    work: RECT,
+}
+
+impl AutoHide {
+    /// Returns once the primary's work area is its whole monitor; marked for a killed driver.
+    pub fn primary() -> Result<AutoHide, String> {
+        let monitor = primary_monitor().ok_or("set-up: auto-hide: no primary monitor")?;
+        let before = taskbar_state(None).map_err(|e| format!("set-up: auto-hide: {e}"))?;
+        let work = monitor.rcWork;
+        let marker = format!(
+            "{before} {} {} {} {}",
+            work.left, work.top, work.right, work.bottom
+        );
+        fs::write(taskbar_marker(), marker)
+            .map_err(|e| format!("set-up: write {}: {e}", taskbar_marker().display()))?;
+        AUTOHIDE_ON.store(true, Ordering::Relaxed);
+        // From here on its drop puts the taskbar back, even on the errors below.
+        let hiding = AutoHide { before, work };
+        taskbar_state(Some(before | ABS_AUTOHIDE))
+            .map_err(|e| format!("set-up: auto-hide: {e}"))?;
+        let mut now = None;
+        if !wait_until(TIMEOUT, || {
+            now = primary_monitor();
+            now.is_some_and(|m| m.rcWork == m.rcMonitor)
+        }) {
+            return Err(format!(
+                "set-up: the taskbar set to hide (state {before} to {}): the work area is {:?}, want the monitor {}",
+                before | ABS_AUTOHIDE,
+                now.map(|m| rect_text(m.rcWork)),
+                rect_text(monitor.rcMonitor)
+            ));
+        }
+        note(format!(
+            "taskbar hiding by itself: work area {} (was {})",
+            rect_text(monitor.rcMonitor),
+            rect_text(work)
+        ));
+        Ok(hiding)
+    }
+}
+
+impl Drop for AutoHide {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        let back = taskbar_state(Some(self.before));
+        let mut now = None;
+        if back.is_ok()
+            && wait_until(TIMEOUT, || {
+                now = primary_work();
+                now == Some(self.work)
+            })
+        {
+            let _ = fs::remove_file(taskbar_marker());
+        } else {
+            note(format!(
+                "taskbar: state {} asked back ({back:?}), but the work area is {:?}, want {}; the next reset tries again",
+                self.before,
+                now.map(rect_text),
+                rect_text(self.work)
+            ));
+        }
+        AUTOHIDE_ON.store(false, Ordering::Relaxed);
+    }
+}
+
+/// A killed driver's [`AutoHide`] (marker left): the taskbar's state put back.
+pub fn clear_leftover_autohide() -> Option<String> {
+    if AUTOHIDE_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    let marker = taskbar_marker();
+    let text = fs::read_to_string(&marker).ok()?;
+    let numbers: Vec<i64> = text
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [state, left, top, right, bottom] = numbers[..] else {
+        let _ = fs::remove_file(&marker);
+        return Some(format!("removed an unreadable taskbar marker {text:?}"));
+    };
+    let before = RECT {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    };
+    let outcome = match taskbar_state(Some(state as u32)) {
+        Ok(_) if wait_until(TIMEOUT, || primary_work() == Some(before)) => {
+            format!("put the taskbar's state {state} back (left hiding by itself)")
+        }
+        Ok(_) => format!(
+            "put the taskbar's state {state} back, but the work area is {:?}, want {}",
+            primary_work().map(rect_text),
+            rect_text(before)
+        ),
+        Err(e) => format!("could not put the taskbar's state {state} back: {e}"),
+    };
+    let _ = fs::remove_file(&marker);
+    Some(outcome)
+}
+
+/// The monitor at `point`, if there is one.
+pub fn monitor_info_at(point: POINT) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `info` outlives them.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        (!monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool()).then_some(info)
+    }
 }
 
 /// What [`FrameWatch`] saw of a window at one moment.

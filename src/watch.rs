@@ -30,8 +30,8 @@ use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
     Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP,
     Trigger, correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled,
-    maximized_late, may_request_focus, opening_at, spends_gesture, stale_gesture, ticks_ago,
-    trigger_for, was_maximized_after,
+    maximized_late, may_request_focus, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
+    ticks_ago, trigger_for, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -1249,6 +1249,21 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
     }
 }
 
+/// [`read`]; where wingspan filled it, a window is filled, not fullscreen ([`seen_fullscreen`]).
+fn read_known(hwnd: HWND, destroyed: bool, known: &WindowState) -> Now {
+    let mut now = read(hwnd, destroyed);
+    if now.fullscreen {
+        now.fullscreen = seen_fullscreen(
+            true,
+            known.filled_now,
+            anim::frame_bounds(hwnd).map(fill::bounds),
+            known.fill_target.map(fill::bounds),
+            known.fill_settled.map(fill::bounds),
+        );
+    }
+    now
+}
+
 /// A second look before a leave: browsers restore an instant before F11 or a re-maximize.
 pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 
@@ -1284,7 +1299,7 @@ fn handle(hwnd: HWND, seen: Seen) {
         known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
     }
 
-    let mut now = read(hwnd, destroyed);
+    let mut now = read_known(hwnd, destroyed, &known);
     settle_fill(hwnd, &mut known, &now, seen.first);
     if now.maximized && !known.was_maximized {
         seen_recently(known.exe.as_deref(), known.above);
@@ -1329,7 +1344,7 @@ fn handle(hwnd: HWND, seen: Seen) {
     if action == Action::Leave && !now.gone {
         // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
         thread::sleep(RESTORE_SETTLE);
-        now = read(hwnd, destroyed);
+        now = read_known(hwnd, destroyed, &known);
         action = decide(facts(hwnd, &known, &now, opening, seen.first));
     }
     if action == Action::Enter && !seen.waited && hit_pending && wait_for_hit(key, seen) {
@@ -1431,7 +1446,7 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
             // Set by a Fill, cleared by a put-back; `record` clears it once seen elsewhere.
             known.filled_now = filled;
             known.fill_settled = None;
-            pending.now = read(hwnd, false);
+            pending.now = read_known(hwnd, false, known);
             log!(
                 "fill hwnd={key:#x} app={} to={},{},{},{}",
                 desktops::app_name(hwnd),

@@ -132,6 +132,19 @@ pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool
     window == monitor && !has_caption
 }
 
+/// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor.
+pub fn seen_fullscreen(
+    fullscreen: bool,
+    flag: bool,
+    frame: Option<Bounds>,
+    target: Option<Bounds>,
+    settled: Option<Bounds>,
+) -> bool {
+    let filled_there =
+        frame.is_some() && target.is_some_and(|target| filled_still(flag, frame, target, settled));
+    fullscreen && !filled_there
+}
+
 /// How a Fill puts a window back later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Back {
@@ -1891,6 +1904,25 @@ mod tests {
             ..MONITOR
         };
         assert!(!is_fullscreen(work_area, MONITOR, false));
+    }
+
+    #[test]
+    fn a_window_filled_to_a_taskbar_less_monitor_is_not_fullscreen() {
+        let m = Some(MONITOR);
+        let off = Some(Bounds { left: 2, ..MONITOR });
+        // (fullscreen by its look, flag, frame, target, settled)
+        assert!(!seen_fullscreen(false, true, m, m, None));
+        assert!(seen_fullscreen(true, false, m, m, None)); // never filled: its look counts
+        assert!(!seen_fullscreen(true, true, m, m, None)); // where its Fill put it
+        let a_pixel_off = Some(Bounds {
+            right: 1023,
+            ..MONITOR
+        });
+        assert!(!seen_fullscreen(true, true, m, a_pixel_off, None));
+        assert!(!seen_fullscreen(true, true, m, off, m)); // where its Fill settled
+        assert!(seen_fullscreen(true, true, m, off, None)); // elsewhere: the app's own
+        assert!(seen_fullscreen(true, true, None, m, None)); // DWM silent: cannot tell
+        assert!(seen_fullscreen(true, true, m, None, None)); // no Fill to be filled by
     }
 
     #[test]

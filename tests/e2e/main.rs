@@ -122,6 +122,10 @@ mod driver {
             "fill_by_drag_borderless_stepped_toggles_back",
             fill_by_drag_borderless_stepped_toggles_back,
         ),
+        (
+            "fill_borderless_filled_window_toggles_back",
+            fill_borderless_filled_window_toggles_back,
+        ),
         ("fill_slow_app", fill_slow_app),
         ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
         ("fill_late_hit_test", fill_late_hit_test),
@@ -661,6 +665,7 @@ mod driver {
                         }
                     }
                 }
+                "--captionless" => options.helper.captionless = true,
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"
@@ -1102,6 +1107,9 @@ mod driver {
         }
         if let Some(what) = left.appbar {
             problems.push(format!("had to clear an appbar: {what}"));
+        }
+        if let Some(what) = left.taskbar {
+            problems.push(format!("had to put the taskbar back: {what}"));
         }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));

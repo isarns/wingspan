@@ -4,9 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
-};
+use windows::Win32::Graphics::Gdi::MONITORINFO;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SetCursorPos,
@@ -327,16 +325,7 @@ pub fn unfilled(s: &Start, w: &TestWindow, before: RECT, slack: u32) -> Result<(
 
 /// The work area of a screen left of the primary (negative x), if there is one.
 fn left_screen() -> Option<RECT> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries; `info` outlives them.
-    unsafe {
-        let monitor = MonitorFromPoint(POINT { x: -512, y: 384 }, MONITOR_DEFAULTTONULL);
-        (!monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool())
-            .then_some(info.rcWork)
-    }
+    monitor_info_at(POINT { x: -512, y: 384 }).map(|m| m.rcWork)
 }
 
 /// A test window moved onto the left screen; with one screen, a set-up failure.
@@ -485,6 +474,72 @@ pub fn fill_by_drag_borderless_stepped_toggles_back(ctx: &Ctx) -> Result<(), Str
     w.double_click_title();
     unfilled(&s, &w, before, 0)
         .map_err(|e| format!("after the double-click: {e}{}", fill_story(&w, work)))?;
+    finish(&s)
+}
+
+/// DISPLAY2 if its work area is its whole monitor, else the primary with the taskbar hiding.
+fn taskbar_less_screen() -> Result<(RECT, Option<AutoHide>), String> {
+    let whole = |m: &MONITORINFO| m.rcWork == m.rcMonitor;
+    if let Some(left) = monitor_info_at(POINT { x: -512, y: 384 }).filter(whole) {
+        note(format!(
+            "DISPLAY2 has no taskbar: work area {}",
+            rect_text(left.rcWork)
+        ));
+        return Ok((left.rcMonitor, None));
+    }
+    if let Some(primary) = primary_monitor().filter(whole) {
+        note(format!(
+            "the primary has no taskbar: work area {}",
+            rect_text(primary.rcWork)
+        ));
+        return Ok((primary.rcMonitor, None));
+    }
+    let hiding = AutoHide::primary()?;
+    let primary = primary_monitor().ok_or("set-up: no primary monitor")?;
+    Ok((primary.rcMonitor, Some(hiding)))
+}
+
+/// A caption-less window filled to a taskbar-less screen looks fullscreen: it still toggles back.
+pub fn fill_borderless_filled_window_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    // Before wingspan starts: it reads the work area at each Fill, but the screen is set up first.
+    let (monitor, _hiding) = taskbar_less_screen()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = open_custom_frame(
+        "e2e fill caption-less toggles",
+        &["--custom-frame", "--captionless"],
+    )?;
+    ensure!(
+        !w.has_caption(),
+        "set-up: the --captionless window still has WS_CAPTION"
+    );
+    w.place(monitor.left + 160, monitor.top + 120, 640, 420);
+    let (before, work) = (w.frame(), w.work_area());
+    ensure!(
+        work == monitor,
+        "set-up: the window's work area is {}, want its whole monitor {}",
+        rect_text(work),
+        rect_text(monitor)
+    );
+    w.double_click_title();
+    filled(&s, &w, work)
+        .map_err(|e| format!("after the first double-click: {e}{}", fill_story(&w, work)))?;
+    // What R20 is about: exactly its monitor and no caption, as a fullscreen window looks.
+    let rect = w.rect();
+    ensure!(
+        rect == monitor && !w.has_caption(),
+        "set-up: filled at {} (caption: {}), not exactly its monitor {} with no caption, so nothing to test",
+        rect_text(rect),
+        w.has_caption(),
+        rect_text(monitor)
+    );
+    note(format!(
+        "filled at {}: its whole monitor, no caption",
+        rect_text(rect)
+    ));
+    w.double_click_title();
+    unfilled(&s, &w, before, 1)
+        .map_err(|e| format!("after the second double-click: {e}{}", fill_story(&w, work)))?;
     finish(&s)
 }
 

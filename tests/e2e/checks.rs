@@ -290,6 +290,8 @@ pub struct Leftovers {
     pub run_value: Option<String>,
     /// What clearing an appbar a killed driver left up took (see [`clear_leftover_appbar`]).
     pub appbar: Option<String>,
+    /// What putting back a taskbar a killed driver left hiding took ([`clear_leftover_autohide`]).
+    pub taskbar: Option<String>,
 }
 
 /// No appbar, Start menu, wingspan, `Run` value or test windows; only the first desktop, on screen.
@@ -297,6 +299,10 @@ pub fn reset() -> Leftovers {
     // First: a later scenario must not see the work area it left.
     let appbar = clear_leftover_appbar();
     if let Some(what) = &appbar {
+        note(format!("reset: {what}"));
+    }
+    let taskbar = clear_leftover_autohide();
+    if let Some(what) = &taskbar {
         note(format!("reset: {what}"));
     }
     let start_menu = start_menu_open();
@@ -360,6 +366,7 @@ pub fn reset() -> Leftovers {
         start_menu,
         run_value,
         appbar,
+        taskbar,
     }
 }
 

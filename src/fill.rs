@@ -350,9 +350,9 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     }
     // A third press starts a new pair, as in Windows.
     PRESSED.set(None);
-    // There a double-click restores: no Fill to note, no window to ask.
+    // There a double-click restores: no Fill to note. A full-screen one has no caption (M7.1-R3).
     // SAFETY: plain query.
-    if unsafe { IsZoomed(window) }.as_bool() || crate::watch::fullscreen(window) {
+    if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
     ask_caption(under, window, at, title_double_click);
