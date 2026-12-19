@@ -40,6 +40,8 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     # Start at login: the current user's Run value.
     "Win32_System_Registry",
+    # Session unlock news, after which the Fill mouse hook is set again.
+    "Win32_System_RemoteDesktop",
     # GetTickCount: the clock window events are stamped by (opening grace, catch-up).
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

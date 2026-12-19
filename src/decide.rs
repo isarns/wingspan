@@ -25,7 +25,7 @@ pub struct Facts {
     pub opening: bool,
     /// What maximized it ([`trigger_for`]).
     pub trigger: Trigger,
-    /// wingspan filled it less than [`FILL_SETTLE`] ago.
+    /// wingspan filled it less than [`FILL_SETTLE`] ago, with no press on it since ([`just_filled`]).
     pub just_filled: bool,
 }
 
@@ -132,17 +132,50 @@ pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool
     window == monitor && !has_caption
 }
 
-/// Where Fill puts a window, and the frame to remember for the next Fill.
-pub fn fill_rect(
+/// How a Fill puts a window back later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    /// The frame it had (a snapped window's too), framed again with its borders.
+    Frame(Bounds),
+    /// Its normal place as Windows held it (`rcNormalPosition`, workspace coordinates), verbatim.
+    Placement(Bounds),
+}
+
+/// What a Fill does: fill (to its work area), remembering how to come back, or come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    Fill(Bounds, Option<Back>),
+    Back(Back),
+}
+
+/// `before`: its frame now, if known; `fresh`: how to come back from here ([`back_to`]).
+pub fn fill_plan(
     before: Option<Bounds>,
     work: Bounds,
-    remembered: Option<Bounds>,
-) -> (Bounds, Option<Bounds>) {
+    fresh: Option<Back>,
+    remembered: Option<Back>,
+) -> Plan {
     if before == Some(work) {
-        // Already filled: back to the frame it had, as a double-click does on the Mac.
-        (remembered.unwrap_or(work), None)
+        // Already filled: back to where it was, as a double-click does on the Mac.
+        remembered.map_or(Plan::Fill(work, None), Plan::Back)
     } else {
-        (work, before.or(remembered))
+        Plan::Fill(work, fresh.or(remembered))
+    }
+}
+
+/// Opened or dragged: its normal place, which Windows set from before the drag; else its frame.
+pub fn back_to(
+    before: Option<Bounds>,
+    placement: Bounds,
+    placement_frame: Bounds,
+    work: Bounds,
+    by_placement: bool,
+) -> Option<Back> {
+    let normal = (!within_a_pixel(placement_frame, work)).then_some(Back::Placement(placement));
+    match before {
+        Some(frame) if !by_placement => Some(Back::Frame(frame)),
+        // A filled window's own place is the work area: no new place to come back to.
+        _ => normal,
     }
 }
 
@@ -228,8 +261,28 @@ pub fn opening_at(first_seen: Instant, happened: Instant) -> Option<Duration> {
 /// A maximize this soon after wingspan filled the window is the app fighting the Fill: left alone.
 pub const FILL_SETTLE: Duration = Duration::from_millis(1000);
 
-/// A maximize this soon after a Fill gesture on the same window is that gesture's.
-pub const GESTURE_FRESH: Duration = Duration::from_millis(500);
+/// A Fill gesture on a window applies to its next maximize within this long, however slow the app.
+pub const GESTURE_WINDOW: Duration = Duration::from_secs(3);
+
+/// Gestures are kept this long (one per window), so a full screen can say one came too late.
+pub const GESTURE_KEPT: Duration = Duration::from_secs(60);
+
+/// wingspan filled it less than [`FILL_SETTLE`] before `happened`, and no press on it came since.
+pub fn just_filled(
+    filled_at: Option<Instant>,
+    pressed: Option<Instant>,
+    happened: Instant,
+) -> bool {
+    filled_at.is_some_and(|filled| {
+        happened.saturating_duration_since(filled) < FILL_SETTLE
+            && pressed.is_none_or(|pressed| pressed <= filled)
+    })
+}
+
+/// First seen maximized, by a turn whose events span more than [`OPEN_GRACE`]: wingspan was held up.
+pub fn maximized_late(maximized: bool, first: Instant, last: Instant) -> bool {
+    maximized && opening_at(first, last).is_none()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
@@ -261,20 +314,60 @@ pub fn is_double_click(
         && near(first.y, second.y, height)
 }
 
-/// Fill only for a gesture on this window at most [`GESTURE_FRESH`] before it maximized.
-pub fn trigger_for(
-    last: Option<(Gesture, isize, Instant)>,
+/// One gesture per window, the latest; any older than [`GESTURE_KEPT`] is dropped.
+pub fn note_gesture(
+    gestures: &mut Vec<(isize, Gesture, Instant)>,
     window: isize,
+    gesture: Gesture,
+    at: Instant,
+) {
+    gestures.retain(|&(on, _, noted)| {
+        on != window && at.saturating_duration_since(noted) < GESTURE_KEPT
+    });
+    gestures.push((window, gesture, at));
+}
+
+pub fn gesture_on(
+    gestures: &[(isize, Gesture, Instant)],
+    window: isize,
+) -> Option<(Gesture, Instant)> {
+    gestures
+        .iter()
+        .find(|&&(on, _, _)| on == window)
+        .map(|&(_, gesture, at)| (gesture, at))
+}
+
+/// Fill for a gesture at most [`GESTURE_WINDOW`] before the maximize, unless `spent` since.
+pub fn trigger_for(
+    gesture: Option<Instant>,
+    spent: Option<Instant>,
     maximized_at: Instant,
 ) -> Trigger {
-    match last {
-        Some((_, on, at))
-            if on == window && maximized_at.saturating_duration_since(at) <= GESTURE_FRESH =>
+    match gesture {
+        Some(at)
+            if spent.is_none_or(|spent| at > spent)
+                && maximized_at.saturating_duration_since(at) <= GESTURE_WINDOW =>
         {
             Trigger::Fill
         }
         _ => Trigger::FullScreen,
     }
+}
+
+/// For the log: how old a gesture was that came too long before the maximize to apply.
+pub fn stale_gesture(
+    gesture: Option<Instant>,
+    spent: Option<Instant>,
+    maximized_at: Instant,
+) -> Option<Duration> {
+    let at = gesture.filter(|&at| spent.is_none_or(|spent| at > spent))?;
+    let age = maximized_at.saturating_duration_since(at);
+    (age > GESTURE_WINDOW).then_some(age)
+}
+
+/// The first turn in which its maximized state changes spends a gesture: used, or dropped.
+pub fn spends_gesture(was_maximized: bool, maximized: bool, minimized: bool, gone: bool) -> bool {
+    gone || minimized || maximized != was_maximized
 }
 
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
@@ -689,47 +782,188 @@ mod tests {
     }
 
     #[test]
-    fn trigger_needs_a_fresh_gesture_on_that_window() {
+    fn trigger_needs_an_unspent_gesture_within_its_window() {
         let t = Instant::now();
         let ms = Duration::from_millis;
-        assert_eq!(trigger_for(None, 7, t), Trigger::FullScreen);
+        assert_eq!(trigger_for(None, None, t), Trigger::FullScreen);
+        // However slow the app: up to three seconds.
+        assert_eq!(trigger_for(Some(t), None, t + ms(500)), Trigger::Fill);
+        assert_eq!(trigger_for(Some(t), None, t + ms(2900)), Trigger::Fill);
+        assert_eq!(trigger_for(Some(t), None, t + ms(3000)), Trigger::Fill);
         assert_eq!(
-            trigger_for(Some((Gesture::TitleDoubleClick, 7, t)), 7, t + ms(500)),
-            Trigger::Fill
-        );
-        assert_eq!(
-            trigger_for(Some((Gesture::DragToTop, 7, t)), 7, t + ms(501)),
-            Trigger::FullScreen
-        );
-        assert_eq!(
-            trigger_for(Some((Gesture::DragToTop, 8, t)), 7, t + ms(10)),
+            trigger_for(Some(t), None, t + ms(3001)),
             Trigger::FullScreen
         );
         // Event stamped a tick before the gesture's own time still counts.
+        assert_eq!(trigger_for(Some(t + ms(16)), None, t), Trigger::Fill);
+        // Spent by a turn that saw the window's maximized state change after it.
         assert_eq!(
-            trigger_for(Some((Gesture::TitleDoubleClick, 7, t + ms(16))), 7, t),
+            trigger_for(Some(t), Some(t + ms(100)), t + ms(300)),
+            Trigger::FullScreen
+        );
+        assert_eq!(
+            trigger_for(Some(t), Some(t), t + ms(300)),
+            Trigger::FullScreen
+        );
+        // A newer gesture than the spending turn is fresh.
+        assert_eq!(
+            trigger_for(Some(t + ms(200)), Some(t + ms(100)), t + ms(300)),
             Trigger::Fill
         );
     }
 
     #[test]
-    fn fill_rect_fills_then_toggles_back() {
-        let work = Bounds {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1032,
-        };
-        let small = Bounds {
-            left: 200,
-            top: 100,
-            right: 1000,
-            bottom: 700,
-        };
-        assert_eq!(fill_rect(Some(small), work, None), (work, Some(small)));
-        assert_eq!(fill_rect(Some(work), work, Some(small)), (small, None));
-        assert_eq!(fill_rect(Some(work), work, None), (work, None));
-        assert_eq!(fill_rect(None, work, Some(small)), (work, Some(small))); // opened maximized
+    fn a_stale_gesture_is_told_only_if_unspent_and_too_old() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(stale_gesture(None, None, t + ms(4000)), None);
+        assert_eq!(stale_gesture(Some(t), None, t + ms(3000)), None);
+        assert_eq!(stale_gesture(Some(t), None, t + ms(4000)), Some(ms(4000)));
+        assert_eq!(stale_gesture(Some(t), Some(t + ms(10)), t + ms(4000)), None);
+    }
+
+    #[test]
+    fn any_change_of_maximized_state_spends_a_gesture() {
+        // (was maximized, maximized, minimized, gone)
+        assert!(spends_gesture(false, true, false, false)); // maximized: used
+        assert!(spends_gesture(true, false, false, false)); // restored: dropped
+        assert!(spends_gesture(false, false, true, false)); // minimized: dropped
+        assert!(spends_gesture(false, false, false, true)); // closed or hidden: dropped
+        assert!(!spends_gesture(false, false, false, false)); // moved, still normal
+        assert!(!spends_gesture(true, true, false, false)); // still maximized
+    }
+
+    #[test]
+    fn gestures_are_kept_per_window() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut kept = Vec::new();
+        note_gesture(&mut kept, 7, Gesture::TitleDoubleClick, t);
+        note_gesture(&mut kept, 8, Gesture::DragToTop, t + ms(50));
+        // Two quick gestures on two windows: neither is lost.
+        assert_eq!(gesture_on(&kept, 7), Some((Gesture::TitleDoubleClick, t)));
+        assert_eq!(gesture_on(&kept, 8), Some((Gesture::DragToTop, t + ms(50))));
+        assert_eq!(gesture_on(&kept, 9), None);
+        // The latest per window.
+        note_gesture(&mut kept, 7, Gesture::DragToTop, t + ms(100));
+        assert_eq!(
+            gesture_on(&kept, 7),
+            Some((Gesture::DragToTop, t + ms(100)))
+        );
+        assert_eq!(kept.len(), 2);
+        // Old ones go when another is noted.
+        note_gesture(
+            &mut kept,
+            9,
+            Gesture::TitleDoubleClick,
+            t + GESTURE_KEPT + ms(60),
+        );
+        assert_eq!(gesture_on(&kept, 8), None);
+        assert_eq!(
+            gesture_on(&kept, 7),
+            Some((Gesture::DragToTop, t + ms(100)))
+        );
+    }
+
+    #[test]
+    fn a_press_after_the_fill_ends_the_fight_window() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(!just_filled(None, None, t));
+        assert!(just_filled(Some(t), None, t + ms(999)));
+        assert!(!just_filled(Some(t), None, t + ms(1000)));
+        // The press that asked for the Fill came before it.
+        assert!(just_filled(Some(t + ms(20)), Some(t), t + ms(300)));
+        // A press on the window since (its maximize button): the user, not the app fighting.
+        assert!(!just_filled(Some(t), Some(t + ms(200)), t + ms(300)));
+    }
+
+    #[test]
+    fn maximized_late_needs_a_turn_spanning_the_grace() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // Opened maximized: one event, or a few close together.
+        assert!(!maximized_late(true, t, t));
+        assert!(!maximized_late(true, t, t + ms(999)));
+        // Shown, then maximized by hand while wingspan was held up.
+        assert!(maximized_late(true, t, t + ms(1000)));
+        assert!(maximized_late(true, t, t + ms(1500)));
+        assert!(!maximized_late(false, t, t + ms(1500)));
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
+        Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn fill_plan_fills_then_comes_back() {
+        let work = rect(0, 0, 1920, 1032);
+        let small = Back::Frame(rect(200, 100, 1000, 700));
+        let normal = Back::Placement(rect(150, 80, 960, 700));
+        let before = Some(rect(200, 100, 1000, 700));
+        assert_eq!(
+            fill_plan(before, work, Some(small), None),
+            Plan::Fill(work, Some(small))
+        );
+        assert_eq!(
+            fill_plan(Some(work), work, None, Some(small)),
+            Plan::Back(small)
+        );
+        assert_eq!(
+            fill_plan(Some(work), work, None, Some(normal)),
+            Plan::Back(normal)
+        );
+        assert_eq!(
+            fill_plan(Some(work), work, None, None),
+            Plan::Fill(work, None)
+        );
+        // Opened maximized: its normal place.
+        assert_eq!(
+            fill_plan(None, work, Some(normal), None),
+            Plan::Fill(work, Some(normal))
+        );
+        // Nothing new to remember: the old place stays.
+        assert_eq!(
+            fill_plan(before, work, None, Some(normal)),
+            Plan::Fill(work, Some(normal))
+        );
+    }
+
+    #[test]
+    fn back_to_its_normal_place_when_opened_or_dragged() {
+        let work = rect(0, 0, 1024, 720);
+        let frame = rect(360, 0, 986, 413); // at the drop point, or snapped
+        let normal = rect(153, 120, 793, 540); // workspace coordinates, from before the drag
+        let normal_frame = rect(160, 120, 786, 533);
+        let placement = Back::Placement(normal);
+        // A double-click: its frame, which a snapped window's placement is not.
+        assert_eq!(
+            back_to(Some(frame), normal, normal_frame, work, false),
+            Some(Back::Frame(frame))
+        );
+        // Dragged to the top, or opened maximized (no frame seen): its normal place, verbatim.
+        assert_eq!(
+            back_to(Some(frame), normal, normal_frame, work, true),
+            Some(placement)
+        );
+        assert_eq!(
+            back_to(None, normal, normal_frame, work, true),
+            Some(placement)
+        );
+        assert_eq!(
+            back_to(None, normal, normal_frame, work, false),
+            Some(placement)
+        );
+        // A filled window's own place is the work area: nothing new to come back to.
+        let filled = rect(-8, 0, 1032, 728);
+        let filled_frame = rect(0, 0, 1024, 720);
+        assert_eq!(back_to(Some(frame), filled, filled_frame, work, true), None);
+        assert_eq!(back_to(None, filled, filled_frame, work, false), None);
     }
 
     #[test]
@@ -829,7 +1063,10 @@ mod tests {
             right: 2600,
             bottom: 600,
         };
-        assert_eq!(fill_rect(Some(before), work2, None).0, work2);
+        assert_eq!(
+            fill_plan(Some(before), work2, None, None),
+            Plan::Fill(work2, None)
+        );
     }
 
     #[test]
