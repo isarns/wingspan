@@ -196,7 +196,12 @@ pub fn bar(work: Rect, monitor: Rect, count: usize, expanded: bool, scale: f32) 
             right: work.right,
             bottom: work.top + dip(STRIP_DIP),
         };
-        let label_w = dip(LABEL_WIDTH_DIP);
+        // As the expanded previews do: the labels shrink till the row fits inside the gaps at both ends.
+        let free = width(work) - 2 * gap - (n - 1).max(0) * gap;
+        let label_w = match n {
+            0 => dip(LABEL_WIDTH_DIP),
+            _ => dip(LABEL_WIDTH_DIP).min(free.max(n) / n),
+        };
         let line = n * label_w + (n - 1).max(0) * gap;
         let top = strip.top + (height(strip) - label_h) / 2;
         let mut left = work.left + (width(work) - line) / 2;
@@ -535,6 +540,28 @@ pub(crate) mod tests {
         let many = bar(work, monitor, 15, true, 1.0);
         assert!(many.plus.unwrap().right <= work.right); // previews shrink to fit
         assert_eq!(bar(work, monitor, 1, false, 1.5).strip.bottom, 48);
+    }
+
+    #[test]
+    fn collapsed_labels_shrink_to_fit() {
+        for work in [r(0, 0, 1024, 720), r(-1024, 0, 0, 720)] {
+            let monitor = Rect {
+                bottom: 768,
+                ..work
+            };
+            let c = bar(work, monitor, MAX_SPACES, false, 1.0);
+            assert_eq!(c.labels.len(), MAX_SPACES);
+            for (i, a) in c.labels.iter().enumerate() {
+                assert!(inside(*a, work), "{a:?} outside {work:?}");
+                assert!(width(*a) > 0);
+                for b in &c.labels[i + 1..] {
+                    assert!(apart(*a, *b, 0), "{a:?} overlaps {b:?}");
+                }
+            }
+            // A few keep their full width.
+            let few = bar(work, monitor, 2, false, 1.0);
+            assert_eq!(width(few.labels[0]), LABEL_WIDTH_DIP);
+        }
     }
 
     #[test]
