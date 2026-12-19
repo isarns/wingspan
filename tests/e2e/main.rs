@@ -606,6 +606,14 @@ mod driver {
                         }
                     }
                 }
+                "--custom-frame" => options.helper.custom_frame = true,
+                "--size-step" => {
+                    let px = value(&mut args, "--size-step", "pixels")?;
+                    match px.parse() {
+                        Ok(px) if px > 0 => options.helper.size_step = Some(px),
+                        _ => return Err(format!("--size-step needs pixels above 0, not {px:?}")),
+                    }
+                }
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"

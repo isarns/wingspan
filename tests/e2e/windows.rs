@@ -8,20 +8,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, ClientToScreen, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow,
+    BeginPaint, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_ESCAPE,
     VK_F11, VK_LWIN, VK_UP,
@@ -29,17 +30,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GA_PARENT,
     GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
-    HWND_BOTTOM, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
-    LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG,
-    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::decide::OPEN_GRACE;
@@ -693,8 +696,25 @@ impl TestWindow {
         info
     }
 
+    /// A `--custom-frame` helper's window: its caption is a band it hit-tests itself.
+    pub fn custom_frame(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, CUSTOM_FRAME_PROP) }
+            .0
+            .is_null()
+    }
+
     /// A point on the caption clear of the icon, the title's start and the buttons.
     pub fn caption_point(&self) -> POINT {
+        if self.custom_frame() {
+            let rect = self.rect();
+            let point = POINT {
+                x: rect.left + (rect.right - rect.left) / 3,
+                y: rect.top + CUSTOM_CAPTION / 2,
+            };
+            self.expect_at(point, Some(HTCAPTION), "caption band");
+            return point;
+        }
         let bar = self.title_bar();
         let minimize_button = bar.rgrect[2];
         let point = POINT {
@@ -1013,7 +1033,22 @@ pub struct HelperFlags {
     pub remaximize: Option<Duration>,
     /// `--slow-double-click-ms <n>`: busy for `n` ms before a title-bar double-click maximizes it.
     pub slow_double_click: Option<Duration>,
+    /// `--custom-frame`: its client covers the whole window and it hit-tests its own caption band.
+    pub custom_frame: bool,
+    /// `--size-step <px>`: while normal it sizes itself in whole steps, as a terminal by its cells.
+    pub size_step: Option<i32>,
 }
+
+/// `--custom-frame`, in this helper process.
+static CUSTOM_FRAME: AtomicBool = AtomicBool::new(false);
+/// Where a `--custom-frame` helper says its window draws its own frame (non-zero: it does).
+const CUSTOM_FRAME_PROP: PCWSTR = w!("e2e-custom-frame");
+/// A `--custom-frame` window's caption band: its top this many pixels, below the resize edge.
+pub const CUSTOM_CAPTION: i32 = 32;
+/// A `--custom-frame` window's resize edges, inside its client area as Terminal's are.
+const CUSTOM_EDGE: i32 = 8;
+/// `--size-step`, in this helper process (0: not given).
+static SIZE_STEP: AtomicI32 = AtomicI32::new(0);
 
 /// `--slow-double-click-ms`, in this helper process (0: not given).
 static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1222,6 +1257,8 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     if let Some(busy) = flags.slow_double_click {
         SLOW_DOUBLE_CLICK_MS.store(busy.as_millis() as u64, Ordering::Relaxed);
     }
+    CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
+    SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
     let show = if flags.show_maximized {
         SW_SHOWMAXIMIZED
     } else {
@@ -1229,6 +1266,9 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     };
     match create_window(title, show) {
         Ok(hwnd) => {
+            if flags.custom_frame || flags.size_step.is_some() {
+                own_frame(hwnd, flags.custom_frame);
+            }
             if let Some(after) = flags.maximize_after {
                 if let Some(showing) = SHOWING.get() {
                     let _ = SHOWN.set(showing);
@@ -1268,6 +1308,98 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
             println!("e2e --window: {e}");
             1
         }
+    }
+}
+
+/// `--custom-frame` sets up its frame, `--size-step` its size, before the driver looks.
+fn own_frame(hwnd: HWND, custom: bool) {
+    let mut rect = RECT::default();
+    // SAFETY: calls on this thread's own window; `rect` and the margins outlive them.
+    unsafe {
+        if custom {
+            // A one-pixel glass edge, as Terminal and Chrome keep, so DWM still draws a shadow.
+            let edge = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &edge);
+            let _ = SetPropW(hwnd, CUSTOM_FRAME_PROP, HANDLE(std::ptr::dangling_mut()));
+        }
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// `--custom-frame`'s hit-test: resize edges (none while maximized), the caption band, then client.
+fn custom_hit(hwnd: HWND, lparam: LPARAM) -> u32 {
+    // Screen x in the low word, y in the high word, both signed.
+    let (x, y) = (
+        i32::from(lparam.0 as u16 as i16),
+        i32::from((lparam.0 >> 16) as u16 as i16),
+    );
+    let mut r = RECT::default();
+    // SAFETY: plain queries on this thread's own window; `r` outlives them.
+    let zoomed = unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+        IsZoomed(hwnd).as_bool()
+    };
+    let edge = if zoomed { 0 } else { CUSTOM_EDGE };
+    let (left, right) = (x < r.left + edge, x >= r.right - edge);
+    let (top, bottom) = (y < r.top + edge, y >= r.bottom - edge);
+    match (top, bottom, left, right) {
+        (true, _, true, _) => HTTOPLEFT,
+        (true, _, _, true) => HTTOPRIGHT,
+        (true, ..) => HTTOP,
+        (_, true, true, _) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (_, true, ..) => HTBOTTOM,
+        (_, _, true, _) => HTLEFT,
+        (_, _, _, true) => HTRIGHT,
+        _ if y < r.top + CUSTOM_CAPTION => HTCAPTION,
+        _ => HTCLIENT,
+    }
+}
+
+/// `--custom-frame`: its caption band dark, the rest as the class paints it, for recordings.
+fn paint_caption_band(hwnd: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    let mut client = RECT::default();
+    // SAFETY: this thread's own window; BeginPaint and EndPaint pair up, the brush is deleted.
+    unsafe {
+        let dc = BeginPaint(hwnd, &mut paint);
+        let _ = GetClientRect(hwnd, &mut client);
+        let band = RECT {
+            bottom: client.top + CUSTOM_CAPTION,
+            ..client
+        };
+        let brush = CreateSolidBrush(COLORREF(0x0030_6030));
+        FillRect(dc, &band, brush);
+        let _ = DeleteObject(brush);
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+/// `--size-step`: a normal window's new size is cut to whole steps, as a terminal's to its cells.
+fn in_steps(hwnd: HWND, lparam: LPARAM, step: i32) {
+    // SAFETY: WM_WINDOWPOSCHANGING's lParam is the WINDOWPOS about to apply, ours to change.
+    let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+    // SAFETY: plain queries on this thread's own window.
+    let normal = unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    if normal && pos.flags.0 & SWP_NOSIZE.0 == 0 {
+        pos.cx -= pos.cx % step;
+        pos.cy -= pos.cy % step;
     }
 }
 
@@ -1462,9 +1594,28 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, MOVED_UNTIL_PROP);
             let _ = RemovePropW(hwnd, REMAXIMIZED_PROP);
             let _ = RemovePropW(hwnd, AWAKE_PROP);
+            let _ = RemovePropW(hwnd, CUSTOM_FRAME_PROP);
             PostQuitMessage(0);
         }
         return LRESULT(0);
+    }
+    if CUSTOM_FRAME.load(Ordering::Relaxed) {
+        match msg {
+            // Zero, the rectangles untouched: the client area is the whole window, frame and all.
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_NCHITTEST => return LRESULT(custom_hit(hwnd, lparam) as isize),
+            WM_PAINT => {
+                paint_caption_band(hwnd);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    if msg == WM_WINDOWPOSCHANGING {
+        let step = SIZE_STEP.load(Ordering::Relaxed);
+        if step > 0 {
+            in_steps(hwnd, lparam, step);
+        }
     }
     if msg == WM_KEYDOWN
         && wparam.0 == usize::from(VK_F11.0)
