@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowRect, HTCAPTION, IsWindow, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NCHITTEST, WM_NULL,
+    FindWindowExW, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindowRect, HTCAPTION, IsWindow,
+    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NCHITTEST,
+    WM_NULL,
 };
 use windows::core::{HSTRING, PCWSTR};
 use wingspan::decide::{HIT_LIFE, app_label};
@@ -384,29 +385,60 @@ const BUSY_MS: u128 = 50;
 /// The probe and the watch after the double-click give up after this.
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
-/// `%TEMP%\wingspan-e2e-busy`, [`BUSY_ENTRIES`] empty files; made once, removed on drop.
-struct BusyFolder(PathBuf);
+/// `%TEMP%\wingspan-e2e-busy-{pid}`, [`BUSY_ENTRIES`] empty files; removed on drop if this run made it.
+struct BusyFolder {
+    dir: PathBuf,
+    made: bool,
+}
 
 impl BusyFolder {
     fn make() -> Result<BusyFolder, String> {
-        let dir = std::env::temp_dir().join("wingspan-e2e-busy");
-        let made = |e: std::io::Error| format!("set-up: make {}: {e}", dir.display());
-        fs::create_dir_all(&dir).map_err(made)?;
+        let dir = std::env::temp_dir().join(format!("wingspan-e2e-busy-{}", std::process::id()));
+        let failed = |e: std::io::Error| format!("set-up: make {}: {e}", dir.display());
+        let made = !dir.exists();
+        fs::create_dir_all(&dir).map_err(failed)?;
+        // From here a failure drops it, so a folder this run made is removed.
+        let folder = BusyFolder {
+            dir: dir.clone(),
+            made,
+        };
         for n in 0..BUSY_ENTRIES {
             let file = dir.join(format!("entry {n:03}.txt"));
             if !file.exists() {
-                fs::write(&file, b"").map_err(made)?;
+                fs::write(&file, b"").map_err(failed)?;
             }
         }
-        Ok(BusyFolder(dir))
+        Ok(folder)
     }
 }
 
 impl Drop for BusyFolder {
     fn drop(&mut self) {
-        // Explorer may still hold it for a moment: then it is reused next time.
-        let _ = fs::remove_dir_all(&self.0);
+        if self.made
+            && let Err(e) = fs::remove_dir_all(&self.dir)
+        {
+            note(format!("could not remove {}: {e}", self.dir.display()));
+        }
     }
+}
+
+/// Keys go to the window in front: it must be `w` or a window of it, else a set-up failure.
+fn in_front(w: &TestWindow) -> Result<(), String> {
+    let front = foreground();
+    // SAFETY: plain queries.
+    let (root, owner) = unsafe {
+        (
+            GetAncestor(front, GA_ROOT),
+            GetAncestor(front, GA_ROOTOWNER),
+        )
+    };
+    ensure!(
+        [front, root, owner].contains(&w.hwnd()),
+        "set-up: foreground is {}, not File Explorer {}",
+        foreground_text(),
+        describe(w.hwnd())
+    );
+    Ok(())
 }
 
 /// From a thread of its own: how long `hwnd` took to answer a hit-test at `at`, `None` if it did not.
@@ -450,30 +482,39 @@ pub fn fill_busy_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String>
         .map(|h| h.window)
         .ok_or_else(|| format!("set-up: no window under ({}, {})", at.x, at.y))?;
     let fills = logged("fill", &id).len();
+    in_front(&w)?;
     chord(&[VK_MENU, VK_D]);
     thread::sleep(Duration::from_millis(300));
-    type_text(&folder.0.display().to_string());
+    in_front(&w)?;
+    type_text(&folder.dir.display().to_string());
     thread::sleep(Duration::from_millis(200));
     let frame = w.frame();
     let spot = POINT {
         x: frame.left + offset.0,
         y: frame.top + offset.1,
     };
+    in_front(&w)?;
     chord(&[VK_RETURN]);
     thread::sleep(ENTER_TO_CLICK);
     double_click_at(spot);
     let clicked = Instant::now();
-    // Queued behind wingspan's own hit-test, it can only add one hit-test's work to Explorer's wait.
+    // At most a few ms apart from wingspan's ask: it adds one hit-test's work to Explorer's queue.
     let probe = time_hit_test(under, spot);
+    let work = w.work_area();
     // Window state from DWM and its style only: nothing is sent to Explorer.
     let (mut maximized_ms, mut moved_ms) = (None, None);
-    while clicked.elapsed() < PROBE_LIMIT && (maximized_ms.is_none() || moved_ms.is_none()) {
+    while clicked.elapsed() < PROBE_LIMIT {
         let ms = clicked.elapsed().as_millis();
-        if maximized_ms.is_none() && w.is_maximized() {
+        let (maximized, now) = (w.is_maximized(), w.frame());
+        if maximized_ms.is_none() && maximized {
             maximized_ms = Some(ms);
         }
-        if moved_ms.is_none() && w.frame() != frame {
+        if moved_ms.is_none() && now != frame {
             moved_ms = Some(ms);
+        }
+        // Moved and filled: nothing more to time (a maximize left as it is waits out the limit).
+        if moved_ms.is_some() && !maximized && near(now, work) {
+            break;
         }
         thread::sleep(Duration::from_millis(1));
     }
@@ -492,7 +533,6 @@ pub fn fill_busy_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String>
         rect_text(frame)
     );
     note(format!("busy File Explorer{timing}"));
-    let work = w.work_area();
     match answer {
         Some(t) if t.as_millis() < BUSY_MS => {
             return Err(format!(
