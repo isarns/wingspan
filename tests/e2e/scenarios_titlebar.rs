@@ -1,0 +1,314 @@
+//! M11: a full-screen window's system title bar hidden above its screen, through the test hand-over.
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_LWIN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetMenuBarInfo, GetSystemMetrics, MENUBARINFO, OBJID_MENU, SM_CYCAPTION, SM_CYMENU,
+    SW_SHOWNOACTIVATE,
+};
+use wingspan::decide::FIGHT_TRIES;
+
+use crate::checks::*;
+use crate::driver::*;
+use crate::input::*;
+use crate::windows::*;
+
+/// DISPLAY2, left of the primary screen.
+const LEFT_SCREEN: RECT = RECT {
+    left: -1024,
+    top: 0,
+    right: 0,
+    bottom: 768,
+};
+
+/// Asks wingspan to hide the caption; once the window is seen hidden, the caption's height.
+fn hide_caption(w: &TestWindow) -> Result<i32, String> {
+    let height = w.client_on_screen().top - w.frame().top;
+    post_titlebar_test(w.hwnd(), true);
+    wait_for(TIMEOUT, || hidden(w, height))?;
+    Ok(height)
+}
+
+/// The client is the screen exactly, the caption's `height` rows above it, the window normal.
+fn hidden(w: &TestWindow, height: i32) -> Result<(), String> {
+    let (client, monitor, frame) = (w.client_on_screen(), w.monitor(), w.frame());
+    ensure!(
+        client == monitor,
+        "the client is at {client:?}, want its screen {monitor:?}"
+    );
+    ensure!(
+        frame.top == monitor.top - height,
+        "the frame's top is at {}, want {} ({height} px above the screen)",
+        frame.top,
+        monitor.top - height
+    );
+    ensure!(!w.is_maximized(), "the window is maximized");
+    ensure!(w.is_visible(), "the window is not visible");
+    Ok(())
+}
+
+/// The window's `caption <what> …` lines.
+fn caption_lines(w: &TestWindow, what: &str) -> Vec<String> {
+    logged("caption", &log_id(w))
+        .into_iter()
+        .filter(|l| l.split(' ').nth(1) == Some(what))
+        .collect()
+}
+
+/// The line has the word `word`.
+fn has(line: &str, word: &str) -> bool {
+    line.split(' ').any(|t| t == word)
+}
+
+/// A `caption <what> … <word>` line about the window.
+fn caption_line(w: &TestWindow, what: &str, word: &str) -> Result<(), String> {
+    let lines = caption_lines(w, what);
+    ensure!(
+        lines.iter().any(|l| has(l, word)),
+        "no `caption {what} … {word}` line: {:?}",
+        logged("caption", &log_id(w))
+    );
+    Ok(())
+}
+
+fn helper(title: &str, flag: &str) -> TestWindow {
+    TestWindow::open_helper(
+        title,
+        &Helper {
+            flags: &[flag],
+            ..Helper::default()
+        },
+    )
+}
+
+/// The client becomes the screen exactly, though that makes the window taller than the screen.
+pub fn titlebar_conceals_system_caption(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar conceal");
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    let height = hide_caption(&w)?;
+    // SAFETY: plain query.
+    let min = unsafe { GetSystemMetrics(SM_CYCAPTION) };
+    ensure!(
+        height >= min,
+        "the caption was {height} px, want at least SM_CYCAPTION ({min})"
+    );
+    let want = format!("height={height}");
+    wait_for(TIMEOUT, || caption_line(&w, "conceal", &want))?;
+    let lines = caption_lines(&w, "conceal");
+    ensure!(
+        lines.len() == 1,
+        "want one `caption conceal … {want}` line: {lines:?}"
+    );
+    ensure!(
+        foreground() == w.hwnd(),
+        "the window lost the foreground (foreground: {})",
+        foreground_text()
+    );
+    holds(OBSERVE, || hidden(&w, height))?;
+    finish(&s)
+}
+
+/// A classic menu bar lies inside the caption's height and goes above the screen with it.
+pub fn titlebar_conceals_menu_bar_too(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = helper("e2e titlebar menu", "--menu");
+    let height = hide_caption(&w)?;
+    // SAFETY: plain queries.
+    let (caption, menu) = unsafe { (GetSystemMetrics(SM_CYCAPTION), GetSystemMetrics(SM_CYMENU)) };
+    ensure!(
+        height >= caption + menu - 1,
+        "the caption was {height} px, want at least SM_CYCAPTION + SM_CYMENU - 1 ({})",
+        caption + menu - 1
+    );
+    let mut bar = MENUBARINFO {
+        cbSize: size_of::<MENUBARINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query; `bar` outlives it.
+    unsafe { GetMenuBarInfo(w.hwnd(), OBJID_MENU, 0, &mut bar) }
+        .map_err(|e| format!("GetMenuBarInfo: {e}"))?;
+    let top = w.monitor().top;
+    ensure!(
+        bar.rcBar.bottom <= top,
+        "the menu bar is at {:?}, want it above the screen's top {top}",
+        bar.rcBar
+    );
+    finish(&s)
+}
+
+/// An app that draws its own title bar keeps it on screen; only its borders go past the edges.
+pub fn titlebar_own_title_bar_stays(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = helper("e2e titlebar own", "--own-caption");
+    post_titlebar_test(w.hwnd(), true);
+    wait_for(TIMEOUT, || {
+        caption_line(&w, "conceal", "own")?;
+        let (client, monitor) = (w.client_on_screen(), w.monitor());
+        ensure!(
+            client == monitor,
+            "the client is at {client:?}, want its screen {monitor:?}"
+        );
+        Ok(())
+    })?;
+    let (frame, monitor) = (w.frame(), w.monitor());
+    ensure!(
+        frame.top >= monitor.top - 1,
+        "the frame's top is at {}, want at most a pixel above the screen's top {}",
+        frame.top,
+        monitor.top
+    );
+    finish(&s)
+}
+
+pub fn titlebar_conceals_on_left_screen(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar left screen");
+    w.place(-900, 100, 700, 500);
+    let monitor = w.monitor();
+    ensure!(
+        monitor == LEFT_SCREEN,
+        "set-up: the window's screen is {monitor:?}, want DISPLAY2 at {LEFT_SCREEN:?}"
+    );
+    hide_caption(&w)?;
+    let client = w.client_on_screen();
+    ensure!(
+        client == LEFT_SCREEN,
+        "the client is at {client:?}, want {LEFT_SCREEN:?}"
+    );
+    finish(&s)
+}
+
+pub fn titlebar_release_is_back_exactly(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar release");
+    let before = w.rect();
+    hide_caption(&w)?;
+    post_titlebar_test(w.hwnd(), false);
+    wait_for(TIMEOUT, || {
+        let at = w.rect();
+        ensure!(at == before, "the window is at {at:?}, want {before:?}");
+        caption_line(&w, "uncover", "reason=release")
+    })?;
+    finish(&s)
+}
+
+/// R7: an app that puts itself back 3 times keeps its caption for the rest of that full screen.
+pub fn titlebar_fight_leaves_caption_visible(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = helper("e2e titlebar fight", "--keep-on-screen");
+    post_titlebar_test(w.hwnd(), true);
+    wait_for(TIMEOUT, || caption_line(&w, "uncover", "reason=fights"))?;
+    let again = caption_lines(&w, "again");
+    ensure!(
+        again.len() <= FIGHT_TRIES as usize,
+        "want at most {FIGHT_TRIES} `caption again` lines: {again:?}"
+    );
+    holds(OBSERVE, || {
+        let (frame, monitor) = (w.frame(), w.monitor());
+        ensure!(
+            frame.top >= monitor.top,
+            "the frame's top is at {}, above the screen's top {}",
+            frame.top,
+            monitor.top
+        );
+        Ok(())
+    })?;
+    post_titlebar_test(w.hwnd(), true);
+    wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=fought"))
+        .map_err(|e| format!("after the second hide: {e}"))?;
+    finish(&s)
+}
+
+/// Review Focus 1: Windows' own re-arrange is the user's, never an app fighting back.
+pub fn titlebar_snap_lets_go(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar snap");
+    hide_caption(&w)?;
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    chord(&[VK_LWIN, VK_LEFT]);
+    let let_go = wait_for(TIMEOUT, || caption_line(&w, "letgo", "reason=moved"));
+    // Snap Assist offers the other half; closed, as a user would.
+    chord(&[VK_ESCAPE]);
+    let_go?;
+    settles(|| {
+        let (frame, monitor) = (w.frame(), w.monitor());
+        let middle = (monitor.left + monitor.right) / 2;
+        ensure!(
+            frame.left >= monitor.left - 1
+                && frame.top >= monitor.top
+                && frame.right <= middle + 1
+                && frame.right - frame.left >= (monitor.right - monitor.left) / 4,
+            "the frame is at {frame:?}, want the left half of {monitor:?}"
+        );
+        Ok(())
+    })?;
+    let again = caption_lines(&w, "again");
+    ensure!(again.is_empty(), "wingspan placed it again: {again:?}");
+    finish(&s)
+}
+
+/// Ruling B: a window hidden (to the tray) gets its caption back first, for when it shows again.
+pub fn titlebar_hidden_window_comes_back_with_caption(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar hidden");
+    let before = w.rect();
+    hide_caption(&w)?;
+    w.hide();
+    wait_for(TIMEOUT, || {
+        let at = w.rect();
+        ensure!(at == before, "the window is at {at:?}, want {before:?}");
+        caption_line(&w, "uncover", "reason=letgo")?;
+        caption_line(&w, "letgo", "reason=gone")
+    })?;
+    w.show(SW_SHOWNOACTIVATE);
+    holds(OBSERVE, || {
+        let at = w.rect();
+        ensure!(w.is_visible(), "the window did not show again");
+        ensure!(at == before, "shown again at {at:?}, want {before:?}");
+        Ok(())
+    })?;
+    finish(&s)
+}
+
+/// R10: without the mouse hook no caption is hidden.
+pub fn titlebar_no_hook_refuses(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    set_no_fill_hook(true);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar no hook");
+    let before = w.rect();
+    post_titlebar_test(w.hwnd(), true);
+    wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=no-hook"))?;
+    holds(OBSERVE, || {
+        let at = w.rect();
+        ensure!(at == before, "the window moved to {at:?} from {before:?}");
+        Ok(())
+    })?;
+    finish(&s)
+}

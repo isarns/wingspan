@@ -64,6 +64,8 @@ mod scenarios_spaces;
 #[cfg(windows)]
 mod scenarios_taskbar;
 #[cfg(windows)]
+mod scenarios_titlebar;
+#[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
@@ -109,6 +111,7 @@ mod driver {
     use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
     use crate::scenarios_taskbar::*;
+    use crate::scenarios_titlebar::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
@@ -1059,6 +1062,33 @@ mod driver {
         ("gate_other_process_uncloaks", gate_other_process_uncloaks),
         ("gate_explorer_restart", gate_explorer_restart),
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
+        (
+            "titlebar_conceals_system_caption",
+            titlebar_conceals_system_caption,
+        ),
+        (
+            "titlebar_conceals_menu_bar_too",
+            titlebar_conceals_menu_bar_too,
+        ),
+        ("titlebar_own_title_bar_stays", titlebar_own_title_bar_stays),
+        (
+            "titlebar_conceals_on_left_screen",
+            titlebar_conceals_on_left_screen,
+        ),
+        (
+            "titlebar_release_is_back_exactly",
+            titlebar_release_is_back_exactly,
+        ),
+        (
+            "titlebar_fight_leaves_caption_visible",
+            titlebar_fight_leaves_caption_visible,
+        ),
+        ("titlebar_snap_lets_go", titlebar_snap_lets_go),
+        (
+            "titlebar_hidden_window_comes_back_with_caption",
+            titlebar_hidden_window_comes_back_with_caption,
+        ),
+        ("titlebar_no_hook_refuses", titlebar_no_hook_refuses),
     ];
 
     /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
@@ -1203,6 +1233,9 @@ mod driver {
                         }
                     }
                 }
+                "--menu" => options.helper.menu = true,
+                "--own-caption" => options.helper.own_caption = true,
+                "--keep-on-screen" => options.helper.keep_on_screen = true,
                 "--maximize-after-ms" => {
                     let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
                     match ms.parse() {
@@ -1793,6 +1826,7 @@ mod driver {
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
         set_no_keeper(false);
+        set_titlebar_test(false);
         set_no_keys_hook(false);
         set_keys_hook_lost(false);
         set_no_task_view(false);
@@ -2267,6 +2301,29 @@ mod driver {
         KEYS_HOOK_LOST.store(on, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_TITLEBAR=1` to the wingspans the scenario starts ([`set_titlebar_test`]).
+    static TITLEBAR_TEST: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan obeys the title-bar hand-over ([`post_titlebar_test`]).
+    pub fn set_titlebar_test(on: bool) {
+        TITLEBAR_TEST.store(on, Ordering::Relaxed);
+    }
+
+    /// Asks the running wingspan to hide (`on`) or give back the caption of `hwnd`; no wait.
+    pub fn post_titlebar_test(hwnd: HWND, on: bool) {
+        let app = app_window().unwrap_or_else(|| panic!("title-bar hand-over: no wingspan window"));
+        // SAFETY: posting to wingspan's window; the handle is a number to it.
+        unsafe {
+            PostMessageW(
+                app,
+                wingspan::titlebar::WM_TITLEBAR_TEST,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(isize::from(on)),
+            )
+        }
+        .unwrap_or_else(|e| panic!("title-bar hand-over: post: {e}"));
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -2333,6 +2390,11 @@ mod driver {
             command.env("WINGSPAN_TEST_NO_TASK_VIEW", "1");
         } else {
             command.env_remove("WINGSPAN_TEST_NO_TASK_VIEW");
+        }
+        if TITLEBAR_TEST.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_TITLEBAR", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_TITLEBAR");
         }
         command
             .stdin(Stdio::null())

@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC,
     HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
-    MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
+    MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -50,25 +50,26 @@ use windows::Win32::UI::Shell::{
     ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_OBJECT_LOCATIONCHANGE, FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE,
-    GUITHREADINFO, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND,
-    InSendMessageEx, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    AllowSetForegroundWindow, AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, FindWindowExW,
+    FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
+    SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
+    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
     WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
@@ -1277,6 +1278,35 @@ impl TestWindow {
         .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
     }
 
+    /// The client area, on screen.
+    pub fn client_on_screen(&self) -> RECT {
+        let mut client = RECT::default();
+        // SAFETY: a window of this test; `client` and `corners` outlive the calls.
+        unsafe {
+            GetClientRect(self.hwnd, &mut client)
+                .unwrap_or_else(|e| panic!("client rect of {:?}: {e}", self.title));
+            let mut corners = [
+                POINT {
+                    x: client.left,
+                    y: client.top,
+                },
+                POINT {
+                    x: client.right,
+                    y: client.bottom,
+                },
+            ];
+            for corner in &mut corners {
+                let _ = ClientToScreen(self.hwnd, corner);
+            }
+            RECT {
+                left: corners[0].x,
+                top: corners[0].y,
+                right: corners[1].x,
+                bottom: corners[1].y,
+            }
+        }
+    }
+
     /// The middle of the client area, on screen.
     pub fn client_middle(&self) -> POINT {
         let mut client = RECT::default();
@@ -1703,6 +1733,12 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
+    /// `--menu`: a classic menu bar, "File" holding "Close".
+    pub menu: bool,
+    /// `--own-caption`: draws its own title bar in the client area, as Chromium does.
+    pub own_caption: bool,
+    /// `--keep-on-screen`: moves itself back down whenever its top goes above its screen.
+    pub keep_on_screen: bool,
     /// `--colour <RRGGBB>`: its client painted solid.
     pub colour: Option<u32>,
     /// `--hang-after-ms <n>`: takes the foreground as it shows; its thread sleeps [`HANG_FOR`] `n` ms later.
@@ -1843,6 +1879,15 @@ const UNDO_AFTER_MS: u32 = 200;
 /// `--max-size`, in this helper process (0: not given).
 static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
 
+/// `--own-caption`, in this helper process.
+static OWN_CAPTION: AtomicBool = AtomicBool::new(false);
+/// The top client rows an `--own-caption` window drags by, as a title bar.
+const OWN_CAPTION_HEIGHT: i32 = 32;
+/// `--keep-on-screen`, in this helper process.
+static KEEP_ON_SCREEN: AtomicBool = AtomicBool::new(false);
+/// The `--menu` helper's "Close" command.
+const MENU_CLOSE: usize = 100;
+
 /// `--slow-double-click-ms`, in this helper process (0: not given).
 static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -1913,6 +1958,8 @@ const SHRINK_AND_COVER: u32 = WM_APP + 4;
 const TAKE_FOREGROUND: u32 = WM_APP + 5;
 /// How long [`TestWindow::shrink_and_cover`] keeps the window small: well short of `RESTORE_SETTLE`.
 const RESIZED_PAUSE: Duration = Duration::from_millis(30);
+/// Posted by a `--keep-on-screen` helper to itself: its top back at its screen's top.
+const PUT_ON_SCREEN: u32 = WM_APP + 6;
 
 /// What [`TestWindow::shrink_and_cover`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]
@@ -2320,6 +2367,8 @@ fn busy_in(hwnd: HWND) {
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
+    OWN_CAPTION.store(flags.own_caption, Ordering::Relaxed);
+    KEEP_ON_SCREEN.store(flags.keep_on_screen, Ordering::Relaxed);
     if let Some(within) = flags.remaximize {
         REMAXIMIZE_MS.store(within.as_millis().max(1) as u64, Ordering::Relaxed);
     }
@@ -2372,6 +2421,25 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                 let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX).max(1);
                 // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                 unsafe { SetTimer(hwnd, BORDERLESS_TIMER, ms, None) };
+            }
+            if flags.menu
+                && let Err(e) = add_menu(hwnd)
+            {
+                println!("e2e --window: menu: {e}");
+            }
+            if flags.own_caption {
+                // SAFETY: a window of this thread; its frame is measured again with the new rule.
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
             }
             if let Some(rgb) = flags.colour {
                 // SAFETY: a property (a number, no handle) of this thread's window; then a repaint.
@@ -2546,6 +2614,36 @@ fn in_steps(hwnd: HWND, lparam: LPARAM, step: i32) {
         pos.cx -= pos.cx % step;
         pos.cy -= pos.cy % step;
     }
+}
+
+/// `--menu`: "File" with "Close" in it, as a classic app's menu bar.
+fn add_menu(hwnd: HWND) -> Result<(), String> {
+    // SAFETY: plain calls on this thread's own window; the window owns the menu from here on.
+    unsafe {
+        let bar = CreateMenu().map_err(|e| format!("CreateMenu: {e}"))?;
+        let file = CreatePopupMenu().map_err(|e| format!("CreatePopupMenu: {e}"))?;
+        AppendMenuW(file, MF_STRING, MENU_CLOSE, w!("&Close"))
+            .map_err(|e| format!("AppendMenuW Close: {e}"))?;
+        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("&File"))
+            .map_err(|e| format!("AppendMenuW File: {e}"))?;
+        SetMenu(hwnd, bar).map_err(|e| format!("SetMenu: {e}"))
+    }
+}
+
+/// The window's rect and its screen's, if Windows says.
+fn rect_and_screen(hwnd: HWND) -> Option<(RECT, RECT)> {
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries on this thread's own window; `rect` and `info` outlive them.
+    let read = unsafe {
+        GetWindowRect(hwnd, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+    };
+    read.then_some((rect, info.rcMonitor))
 }
 
 /// As wingspan: an empty mouse event first, since only the last input's sender gets the foreground.
@@ -2980,6 +3078,63 @@ extern "system" fn test_window_proc(
             let keys = GetPropW(hwnd, KEYS_PROP).0 as usize;
             let _ = SetPropW(hwnd, KEYS_PROP, HANDLE((keys + 1) as *mut _));
         }
+    }
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 && OWN_CAPTION.load(Ordering::Relaxed) {
+        // As Chromium: the frame's left, right and bottom stay; the client starts at the very top.
+        let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+        // SAFETY: with wParam TRUE, lParam points at this window's NCCALCSIZE_PARAMS for the call.
+        unsafe {
+            let top = (*params).rgrc[0].top;
+            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            (*params).rgrc[0].top = top;
+            return result;
+        }
+    }
+    if msg == WM_NCHITTEST && OWN_CAPTION.load(Ordering::Relaxed) {
+        // SAFETY: default handling first; then a plain conversion on this thread's own window.
+        unsafe {
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            let mut at = POINT {
+                x: i32::from((lparam.0 & 0xFFFF) as u16 as i16),
+                y: i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16),
+            };
+            let in_strip = ScreenToClient(hwnd, &mut at).as_bool() && at.y < OWN_CAPTION_HEIGHT;
+            if hit.0 == HTCLIENT as isize && in_strip {
+                return LRESULT(HTCAPTION as isize);
+            }
+            return hit;
+        }
+    }
+    if msg == WM_WINDOWPOSCHANGED
+        && KEEP_ON_SCREEN.load(Ordering::Relaxed)
+        && rect_and_screen(hwnd).is_some_and(|(rect, screen)| rect.top < screen.top)
+    {
+        // SAFETY: posting to this thread's own window, as an app laying itself out after a move.
+        let _ = unsafe { PostMessageW(hwnd, PUT_ON_SCREEN, WPARAM(0), LPARAM(0)) };
+    }
+    if msg == PUT_ON_SCREEN {
+        if let Some((rect, screen)) = rect_and_screen(hwnd)
+            && rect.top < screen.top
+        {
+            // SAFETY: a move of this thread's own window.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    rect.left,
+                    screen.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_COMMAND && wparam.0 & 0xFFFF == MENU_CLOSE {
+        // SAFETY: posting to this thread's own window.
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        return LRESULT(0);
     }
     if msg == WM_KEYDOWN
         && wparam.0 == usize::from(VK_F11.0)
