@@ -79,10 +79,8 @@ mod glue {
     use crate::spaces::{self, How};
     use crate::{anim, desktops, log, watch};
 
-    /// `wParam` says what ([`SHOW`] or [`ENTER`]), `lParam` the window; M9 owns `WM_APP + 30..39`.
+    /// `wParam` [`ENTER`], `lParam` the window; M9 owns `WM_APP + 30..39`.
     pub const WM_ARRIVAL: u32 = WM_APP + 30;
-    /// Its normal space is shown: it was in front as it arrived.
-    const SHOW: usize = 1;
     /// It goes full screen on its own space, right after the one shown.
     const ENTER: usize = 2;
 
@@ -112,7 +110,7 @@ mod glue {
         format!("hwnd={:#x}", h as usize)
     }
 
-    /// First sight on a screen that shows a full-screen space: it stays, or goes to the normal space (then shown or entered).
+    /// First sight on a screen that shows a full-screen space: it stays, or goes to the normal space (shown first if in front, or entered).
     fn on_new_window(h: Hwnd, screen: &ScreenId) -> layout::Arrival {
         let Some(full) = spaces::fullscreen_shown(screen) else {
             return layout::Arrival::Join;
@@ -145,10 +143,10 @@ mod glue {
         });
         // SAFETY: plain query.
         let front = unsafe { GetForegroundWindow() } == hwnd;
-        let (to, action) = match placement {
+        let (to, enter) = match placement {
             Placement::Stay => return layout::Arrival::Join,
-            Placement::ToNormal => ("normal", front.then_some(SHOW)),
-            Placement::OwnFullScreen => ("fullscreen", Some(ENTER)),
+            Placement::ToNormal => ("normal", false),
+            Placement::OwnFullScreen => ("fullscreen", true),
         };
         let normal = spaces::shown(screen).and_then(|x| normal_space(&spaces::list(screen), x));
         let Some(normal) = normal else {
@@ -159,16 +157,14 @@ mod glue {
             );
             return layout::Arrival::Join;
         };
-        if let Some(action) = action
-            && !post(action, h)
-        {
+        if enter && !post(h) {
             log!(
                 "arrival failed {}: wingspan's window takes no message; it stays",
                 id(h)
             );
             return layout::Arrival::Join;
         }
-        if action == Some(ENTER) {
+        if enter {
             ENTERING.with_borrow_mut(|e| e.push(h));
         }
         log!(
@@ -177,41 +173,39 @@ mod glue {
             desktops::app_name(hwnd),
             screen.0
         );
-        layout::Arrival::To(screen.clone(), normal)
+        if enter || !front {
+            return layout::Arrival::To(screen.clone(), normal);
+        }
+        // Shown before it joins: it keeps the focus, so A never takes it. ponytail: Instant until M8 Task 4's focus hold lets it slide.
+        if let Err(e) = spaces::show(screen, normal, How::Instant) {
+            log!("arrival failed {}: show: {e:?}; it stays", id(h));
+        }
+        layout::Arrival::Join
     }
 
-    fn post(action: usize, h: Hwnd) -> bool {
+    fn post(h: Hwnd) -> bool {
         let window = HWND(WINDOW.get() as *mut _);
         // SAFETY: plain call; a window of this thread.
         !window.is_invalid()
-            && unsafe { PostMessageW(window, WM_ARRIVAL, WPARAM(action), LPARAM(h)) }.is_ok()
+            && unsafe { PostMessageW(window, WM_ARRIVAL, WPARAM(ENTER), LPARAM(h)) }.is_ok()
     }
 
-    /// True for [`WM_ARRIVAL`]; a window gone meanwhile is skipped, and a failure leaves it where it is.
+    /// True for [`WM_ARRIVAL`]; a window gone meanwhile is skipped, and a failed enter shows its normal space.
     pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
-        if msg != WM_ARRIVAL || window.0 as isize != WINDOW.get() {
+        if msg != WM_ARRIVAL || window.0 as isize != WINDOW.get() || wparam.0 != ENTER {
             return false;
         }
         let h = lparam.0 as Hwnd;
-        if wparam.0 == ENTER {
-            ENTERING.with_borrow_mut(|e| e.retain(|&x| x != h));
-        }
+        ENTERING.with_borrow_mut(|e| e.retain(|&x| x != h));
         let Some((screen, space)) = spaces::space_of(h) else {
             return true;
         };
-        let done = match wparam.0 {
-            SHOW => show_normal(&screen, space),
-            ENTER => spaces::enter_full_screen(h, How::Slide)
-                .map(|_| ())
-                .or_else(|e| {
-                    // Never left cloaked on a hidden space: its normal space is shown.
-                    log!("arrival failed {}: enter: {e:?}; its space is shown", id(h));
-                    show_normal(&screen, space)
-                }),
-            _ => Ok(()),
-        };
-        if let Err(e) = done {
-            log!("arrival failed {}: {e:?}; it stays where it is", id(h));
+        if let Err(e) = spaces::enter_full_screen(h, How::Slide) {
+            // Never left cloaked on a hidden space: its normal space is shown.
+            log!("arrival failed {}: enter: {e:?}; its space is shown", id(h));
+            if let Err(e) = show_normal(&screen, space) {
+                log!("arrival failed {}: {e:?}; it stays where it is", id(h));
+            }
         }
         true
     }
