@@ -1653,8 +1653,7 @@ pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
         thread::sleep(Duration::from_millis(delay));
         // Where the button is now: waiting for a caption's conceal would press after the enter.
         click_at(w.maximize_button_now());
-        // Ruling Z16: a press that came after the caption hid hit the client where the button was, so
-        // nothing happens; press it shown, as a user would. A press just before the conceal still leaves.
+        // Z16: a press after the conceal hit the client, so press the shown caption, as a user would.
         let conceal = format!("caption conceal {id} ");
         let took = wait_until(Duration::from_secs(1), || {
             !leave_lines(&id).is_empty() || near(w.frame(), old)
