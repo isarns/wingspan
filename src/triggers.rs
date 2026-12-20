@@ -337,9 +337,9 @@ impl Seen {
                 .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));
         let swallowed = self.swallowed.has(vk);
         let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
-        // Windows' own Win shortcuts and Ctrl+Shift+Esc go on as if it were closed, their repeats and up too: not the arrows (they would snap the hidden window in front), not Tab (Task View), not the overview's own Esc, Return and Space (Windows claims none with Win alone, so they would reach the hidden window in front; Win+Ctrl+Return is Narrator's), not Alt, which stays the overview's, nor anything with an Alt it took, which Windows never saw.
+        // Windows' own Win shortcuts and Ctrl+Shift+Esc go on as if it were closed, their repeats and up too: not the arrows (they would snap the hidden window in front), not Tab (Task View), not the overview's own Esc, Return and Space, which would reach the hidden window in front (so Windows' Win+Esc, Magnifier's exit, and Win+Space, the input switch, do nothing while it is open, R116's cost; with Ctrl, Win+Ctrl+Return, Narrator, and Win+Ctrl+Space, the previous input, go on), not Alt, which stays the overview's, nor anything with an Alt it took, which Windows never saw.
         let alts = [0x12, 0xA4, 0xA5];
-        let overviews = matches!(vk, VK_ESCAPE | 0x20) || (vk == 0x0D && !held.ctrl);
+        let overviews = vk == VK_ESCAPE || (matches!(vk, 0x0D | 0x20) && !held.ctrl);
         let windows_own = ((held.win && !matches!(vk, VK_TAB | VK_LEFT..=VK_DOWN) && !overviews)
             || (vk == VK_ESCAPE && held.ctrl && held.shift))
             && !alts.contains(&vk)
@@ -1181,7 +1181,8 @@ mod tests {
 
     #[test]
     fn the_overviews_own_keys_stay_its_with_win_held() {
-        // Esc, Return and Space are the overview's: with Win held Windows claims none, so they would reach the hidden window in front.
+        // Esc, Return and Space are the overview's with Win held, Shift too, so they never reach the hidden window in front.
+        let shift = Held { shift: true, ..WIN };
         for vk in [VK_ESCAPE, 0x0D, 0x20] {
             let mut seen = Seen::new();
             assert_eq!(
@@ -1189,7 +1190,19 @@ mod tests {
                 routed_as(WIN, false),
                 "{vk:#x}"
             );
+            let mut seen = Seen::new();
+            assert_eq!(
+                win_with(&mut seen, &[LSHIFT], vk),
+                routed_as(shift, false),
+                "Shift {vk:#x}"
+            );
         }
+        // Esc stays the overview's with Ctrl too.
+        let mut seen = Seen::new();
+        assert_eq!(
+            win_with(&mut seen, &[LCTRL], VK_ESCAPE),
+            routed_as(WIN_CTRL, false)
+        );
     }
 
     #[test]
@@ -1209,9 +1222,12 @@ mod tests {
     }
 
     #[test]
-    fn win_ctrl_enter_passes_in_the_open_overview() {
-        let mut seen = Seen::new();
-        assert_eq!(win_with(&mut seen, &[LCTRL], 0x0D), Verdict::Pass);
+    fn win_ctrl_enter_and_space_pass_in_the_open_overview() {
+        // Narrator, and the previous input method.
+        for vk in [0x0D, 0x20] {
+            let mut seen = Seen::new();
+            assert_eq!(win_with(&mut seen, &[LCTRL], vk), Verdict::Pass, "{vk:#x}");
+        }
     }
 
     #[test]

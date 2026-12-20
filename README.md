@@ -84,7 +84,7 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 - `Win+Ctrl+←` and `Win+Ctrl+→` switch the desktop of the screen under the pointer, with Mission Control open.
 - `Esc`, or `Win+Tab` again, closes it.
 - `Alt+Tab` closes it and hands over to Windows' app switcher. Picking a window on another desktop goes to that desktop.
-- Most of Windows' own `Win` shortcuts, such as `Win+R` or `Win+Shift+S`, still work, as does `Ctrl+Shift+Esc`. `Win` with an arrow, `Tab`, `Esc`, `Enter` or `Space` stays Mission Control's.
+- Most of Windows' own `Win` shortcuts, such as `Win+R` or `Win+Shift+S`, still work, as does `Ctrl+Shift+Esc`. `Win` with an arrow, `Tab`, `Esc`, `Enter` or `Space` stays Mission Control's. Narrator's `Win+Ctrl+Enter` still works.
 - While wingspan is paused, `Win+Tab`, the swipe and the Task View button open Windows' own Task View again.
 
 ## The tray
