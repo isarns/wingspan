@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, GetSysColor};
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -716,7 +716,12 @@ impl Ui {
         let above = (!in_front.is_invalid())
             .then(|| desktops::runs_above(in_front))
             .flatten();
-        let keyboard = overview_keys(keys::running(), above);
+        let mut pid = 0;
+        // SAFETY: plain queries; `pid` outlives them.
+        let own = !in_front.is_invalid()
+            && unsafe { GetWindowThreadProcessId(in_front, Some(&mut pid)) } != 0
+            && pid == unsafe { GetCurrentProcessId() };
+        let keyboard = overview_keys(keys::running(), own, above);
         // The hook takes the keyboard the whole time it is open; where it cannot see the window in front, the overview's own window does.
         keys::route(keyboard == OverviewKeys::Route);
         if let OverviewKeys::Focus(why) = keyboard {

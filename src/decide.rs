@@ -855,12 +855,13 @@ pub enum OverviewKeys {
     Focus(&'static str),
 }
 
-/// `hook`: wingspan's keyboard hook runs; `front`: the window in front at open runs above wingspan ([`above`]), `None` also for none in front.
-pub fn overview_keys(hook: bool, front: Option<Above>) -> OverviewKeys {
-    match (hook, front) {
-        (false, _) => OverviewKeys::Focus("no-hook"),
-        (true, Some(above)) => OverviewKeys::Focus(above.word()),
-        (true, None) => OverviewKeys::Route,
+/// `hook`: wingspan's keyboard hook runs; `own`: the window in front at open is wingspan's (its hook skips it); `front`: that window runs above wingspan ([`above`]), `None` also for none in front.
+pub fn overview_keys(hook: bool, own: bool, front: Option<Above>) -> OverviewKeys {
+    match (hook, own, front) {
+        (false, _, _) => OverviewKeys::Focus("no-hook"),
+        (true, true, _) => OverviewKeys::Focus("own"),
+        (true, false, Some(above)) => OverviewKeys::Focus(above.word()),
+        (true, false, None) => OverviewKeys::Route,
     }
 }
 
@@ -2978,18 +2979,27 @@ mod tests {
 
     #[test]
     fn the_overview_takes_the_foreground_only_where_the_hook_is_blind() {
-        assert_eq!(overview_keys(true, None), OverviewKeys::Route);
-        assert_eq!(overview_keys(false, None), OverviewKeys::Focus("no-hook"));
+        assert_eq!(overview_keys(true, false, None), OverviewKeys::Route);
         assert_eq!(
-            overview_keys(true, Some(Above::Elevated)),
+            overview_keys(false, false, None),
+            OverviewKeys::Focus("no-hook")
+        );
+        assert_eq!(
+            overview_keys(true, false, Some(Above::Elevated)),
             OverviewKeys::Focus("elevated")
         );
         assert_eq!(
-            overview_keys(true, Some(Above::Denied)),
+            overview_keys(true, false, Some(Above::Denied)),
             OverviewKeys::Focus("denied")
         );
         assert_eq!(
-            overview_keys(false, Some(Above::Elevated)),
+            overview_keys(false, false, Some(Above::Elevated)),
+            OverviewKeys::Focus("no-hook")
+        );
+        // wingspan's own window in front (its first-run question): the hook is blind, so Enter must not answer it.
+        assert_eq!(overview_keys(true, true, None), OverviewKeys::Focus("own"));
+        assert_eq!(
+            overview_keys(false, true, None),
             OverviewKeys::Focus("no-hook")
         );
     }
