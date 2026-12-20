@@ -811,7 +811,7 @@ impl Ui {
         let own = !in_front.is_invalid()
             && unsafe { GetWindowThreadProcessId(in_front, Some(&mut pid)) } != 0
             && pid == unsafe { GetCurrentProcessId() };
-        let keyboard = overview_keys(keys::running(), own, above);
+        let keyboard = overview_keys(keys::healthy(), own, above);
         // Before the open line: a test reads it as this open's.
         if let OverviewKeys::Focus(why) = keyboard {
             log!("overview: keys by focus: {why}");

@@ -62,6 +62,9 @@ static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 /// The hook thread is in its loop: set once the hook is, cleared when the thread ends.
 static LIVE: AtomicBool = AtomicBool::new(false);
 
+/// The hook was set at the last try: false while setting a lost one again keeps failing.
+static HEALTHY: AtomicBool = AtomicBool::new(false);
+
 /// wingspan's window, which `WM_KEYS` goes to.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
@@ -110,9 +113,9 @@ pub fn start(window: HWND) {
     log!("keys: hook unavailable: {error}");
 }
 
-/// The hook thread runs (Windows may still drop the hook; it is set again at the first key it missed).
-pub fn running() -> bool {
-    LIVE.load(Ordering::SeqCst)
+/// The hook thread runs and its hook was set at the last try (Windows may still drop it unseen; it is set again at the first key it missed).
+pub fn healthy() -> bool {
+    LIVE.load(Ordering::SeqCst) && HEALTHY.load(Ordering::SeqCst)
 }
 
 pub fn stop() {
@@ -178,7 +181,10 @@ fn run(sent: Sender<Result<u32, String>>) {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
     }
     let mut hook = match set_hook() {
-        Ok(hook) => hook,
+        Ok(hook) => {
+            HEALTHY.store(true, Ordering::SeqCst);
+            hook
+        }
         Err(e) => {
             let _ = sent.send(Err(e));
             return;
@@ -278,7 +284,9 @@ fn set_again(old: HHOOK, why: &str, tries: &mut u32) -> (HHOOK, bool) {
     let mut seen = SEEN.get();
     seen.still(is_down);
     SEEN.set(seen);
-    match set_hook() {
+    let set = set_hook();
+    HEALTHY.store(set.is_ok(), Ordering::SeqCst);
+    match set {
         Ok(new) => {
             if new != old {
                 // SAFETY: the hook this thread set; removed by Windows already, this fails.

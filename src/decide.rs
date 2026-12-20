@@ -869,7 +869,7 @@ pub enum OverviewKeys {
     Focus(&'static str),
 }
 
-/// `hook`: wingspan's keyboard hook runs; `own`: the window in front at open is wingspan's (its hook skips it); `front`: that window runs above wingspan ([`above`]), `None` also for none in front.
+/// `hook`: wingspan's keyboard hook runs, set at its last try (a lost one that cannot be set again is blind); `own`: the window in front at open is wingspan's (its hook skips it); `front`: that window runs above wingspan ([`above`]), `None` also for none in front.
 pub fn overview_keys(hook: bool, own: bool, front: Option<Above>) -> OverviewKeys {
     match (hook, own, front) {
         (false, _, _) => OverviewKeys::Focus("no-hook"),
