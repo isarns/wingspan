@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 use wingspan::anim::{BACKDROP_CLASS, OVERLAY_CLASS, WATCHDOG};
 use wingspan::decide::OPEN_GRACE;
-use wingspan::motion::{DURATION_MS, LEAVE_MS};
+use wingspan::motion::{DURATION_MS, LEAVE_MS, SLIDE_MS};
 
 use crate::checks::*;
 use crate::driver::*;
@@ -2517,8 +2517,8 @@ fn slides_over(pid: u32) -> Result<(), String> {
     })
 }
 
-/// Came up `ups` times or more, only ever on `screen`, each time gone within a slide and a second.
-fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32) -> Result<String, String> {
+/// Came up `ups` times or more, only ever on `screen`, each time gone within `curve_ms` and a second.
+fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32, curve_ms: u32) -> Result<String, String> {
     ensure!(
         seen.ups >= ups,
         "the overlay came up {} times, want {ups} or more: {seen:?}",
@@ -2534,7 +2534,7 @@ fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32) -> Result<String, String> {
         "the backdrop was not exactly on the screen {screen:?}: {:?}",
         seen.backdrop_rects
     );
-    let most = patient(Duration::from_millis(u64::from(LEAVE_MS)) + WATCHDOG);
+    let most = patient(Duration::from_millis(u64::from(curve_ms)) + WATCHDOG);
     ensure!(
         seen.longest <= most,
         "the overlay stayed up {} ms, want {} at most",
@@ -2551,6 +2551,66 @@ fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32) -> Result<String, String> {
             "up"
         }
     ))
+}
+
+/// A slide's last line may round its time down by under a frame.
+const RUN_MARGIN_MS: u64 = 17;
+
+/// Each slide in `lines` ran to its end (`anim: slide done`, 2 frames or more over its curve); `want` or more.
+fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
+    let ups: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("anim: slide layers="))
+        .collect();
+    ensure!(
+        ups.len() >= want,
+        "{} `anim: slide layers=…` lines, want {want} or more: {lines:?}",
+        ups.len()
+    );
+    let mut runs = Vec::new();
+    for up in ups {
+        let seq = field(up, "seq").unwrap_or("?");
+        let length = if field(up, "curve") == Some("in") {
+            LEAVE_MS
+        } else {
+            SLIDE_MS
+        };
+        let end = lines
+            .iter()
+            .find(|l| {
+                (l.starts_with("anim: slide done ") || l.starts_with("anim: slide cut "))
+                    && field(l, "seq") == Some(seq)
+            })
+            .ok_or_else(|| format!("slide seq={seq} has no last line: {lines:?}"))?;
+        ensure!(
+            end.starts_with("anim: slide done "),
+            "slide seq={seq} did not run to its end: {end}"
+        );
+        let number = |key| field(end, key).and_then(|v| v.parse::<u64>().ok());
+        let (frames, run_ms) = (number("frames").unwrap_or(0), number("run_ms").unwrap_or(0));
+        ensure!(
+            frames > 1 && run_ms + RUN_MARGIN_MS >= u64::from(length),
+            "slide seq={seq} ran {frames} frames over {run_ms} ms, want 2 or more over {length} ms: {end}"
+        );
+        runs.push(format!("seq={seq} frames={frames} run_ms={run_ms}"));
+    }
+    Ok(runs.join(", "))
+}
+
+/// [`slides_ran`] on the log since line `mark`, once every slide there has its last line.
+fn slides_ran_since(mark: usize, want: usize) -> Result<String, String> {
+    let lines = wait_for(TIMEOUT, || {
+        let lines = log_lines().split_off(mark.min(log_lines().len()));
+        let open = lines
+            .iter()
+            .filter(|l| l.starts_with("anim: slide layers="))
+            .filter_map(|l| field(l, "seq"))
+            .filter_map(|seq| seq.parse::<u64>().ok())
+            .any(|seq| slide_open(&lines, seq));
+        ensure!(!open, "a slide has no last line yet");
+        Ok(lines)
+    })?;
+    slides_ran(&lines, want)
 }
 
 /// The screen's strip, the foreground's title and which test windows are cloaked.
@@ -2599,7 +2659,8 @@ pub fn slide_by_keys_ends_on_target(ctx: &Ctx) -> Result<(), String> {
     let seen = watch.stop();
     ended.map_err(|e| format!("slide: Win+Ctrl+Left: {e}"))?;
     over.map_err(|e| format!("slide: {e}"))?;
-    let story = slid_on(&seen, primary.rect, 1).map_err(|e| format!("slide: {e}"))?;
+    let story = slid_on(&seen, primary.rect, 1, SLIDE_MS).map_err(|e| format!("slide: {e}"))?;
+    let ran = slides_ran_since(before, 1).map_err(|e| format!("slide: {e}"))?;
     let slide = end_state(&device, &[&h, &a]);
     ensure!(
         off == slide,
@@ -2613,7 +2674,7 @@ pub fn slide_by_keys_ends_on_target(ctx: &Ctx) -> Result<(), String> {
         ),
         "no `space shown screen={device} space={home} … how=slide` line: {lines:?}"
     );
-    note(story);
+    note(format!("{story}; {ran}"));
     a.close();
     finish(&s)
 }
@@ -2632,6 +2693,7 @@ pub fn slide_covers_one_screen_only(ctx: &Ctx) -> Result<(), String> {
     slides_over(app.pid())?;
     move_to(centre(primary.rect));
     let cloaks = CloakWatch::start(&[&l]);
+    let mark = log_lines().len();
     let watch = SlideWatch::start(app.pid(), Some(left.rect));
     win_ctrl(VK_LEFT);
     let back = wait_for(TIMEOUT, || {
@@ -2653,7 +2715,8 @@ pub fn slide_covers_one_screen_only(ctx: &Ctx) -> Result<(), String> {
     let cloaked = cloaks.stop();
     there?;
     over?;
-    let story = slid_on(&seen, primary.rect, 2)?;
+    let story = slid_on(&seen, primary.rect, 2, SLIDE_MS)?;
+    let ran = slides_ran_since(mark, 2)?;
     ensure!(
         seen.over_other.is_empty(),
         "a window of the slide covered the left screen {:?}: {:?}",
@@ -2666,7 +2729,7 @@ pub fn slide_covers_one_screen_only(ctx: &Ctx) -> Result<(), String> {
     );
     cloaked.map_err(|e| format!("L: {e}"))?;
     ensure!(!is_cloaked(l.hwnd()), "L is cloaked");
-    note(story);
+    note(format!("{story}; {ran}"));
     a.close();
     finish(&s)
 }
@@ -2725,11 +2788,18 @@ pub fn slide_setting_slides_one_screen(ctx: &Ctx) -> Result<(), String> {
     app.write_settings(SLIDE)?;
     overlay(&app)?;
     slides_over(app.pid())?;
+    let mark = log_lines().len();
     let watch = SlideWatch::start(app.pid(), left_screen().map(|l| l.rect));
     let slide = enter_round(&w, &s, &id, restored, false).map_err(|e| format!("slide: {e}"));
+    // The enter's slide and the leave's.
+    let ran = slide
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|_| slides_ran_since(mark, 2));
     let seen = watch.stop();
     let slide = slide?;
-    let story = slid_on(&seen, primary.rect, 1).map_err(|e| format!("slide: {e}"))?;
+    let ran = ran.map_err(|e| format!("slide: {e}"))?;
+    let story = slid_on(&seen, primary.rect, 2, SLIDE_MS).map_err(|e| format!("slide: {e}"))?;
     ensure!(
         off.end == slide.end,
         "the ends differ: off {:?}, slide {:?}",
@@ -2746,7 +2816,7 @@ pub fn slide_setting_slides_one_screen(ctx: &Ctx) -> Result<(), String> {
         "no `space shown screen={device} … kind=full how=slide` line: {:?}",
         slide.lines
     );
-    note(story);
+    note(format!("{story}; {ran}"));
     finish(&s)
 }
 
@@ -2792,7 +2862,8 @@ pub fn mac_enter_slides_home_away(ctx: &Ctx) -> Result<(), String> {
             n >= 2,
             "mac: the overlay held {n} thumbnails, want 2 or more: {layers}"
         );
-        Ok(Ok((mac, format!("{ran}; {layers}"), seen)))
+        let slid = slides_ran(&mac.lines, 1).map_err(|e| format!("mac: {e}"))?;
+        Ok(Ok((mac, format!("{ran}; {layers}; {slid}"), seen)))
     })?;
     ensure!(
         off.end == mac.end,
@@ -2800,10 +2871,67 @@ pub fn mac_enter_slides_home_away(ctx: &Ctx) -> Result<(), String> {
         off.end,
         mac.end
     );
-    let story = slid_on(&seen, primary.rect, 1)?;
+    // The round's leave slides too (`LEAVE_MS`).
+    let story = slid_on(&seen, primary.rect, 1, LEAVE_MS)?;
     ensure!(
         seen.backdrop_with_overlay && !seen.backdrop_rects.is_empty(),
         "no black backdrop on the screen while the overlay ran: {seen:?}"
+    );
+    note(ran);
+    note(story);
+    finish(&s)
+}
+
+/// `animation = mac`: the leave's freeze-frame hands over to the home space sliding back in, run to its end.
+pub fn mac_leave_slides_home_back(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("animation = off\n"));
+    let s = Start::now();
+    let primary = primary_screen();
+    let _h = TestWindow::open("e2e mac leave home");
+    let w = TestWindow::open("e2e mac leave");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let off = leave_round(&w, &s, &id, restored, false).map_err(|e| format!("off: {e}"))?;
+    app.write_settings(MAC)?;
+    let overlay = overlay(&app)?;
+    let (mac, ran, seen) = set_up_tries(&s, || {
+        slides_over(app.pid())?;
+        let watch = SlideWatch::start(app.pid(), left_screen().map(|l| l.rect));
+        let mac = leave_round(&w, &s, &id, restored, true).map_err(|e| format!("mac: {e}"));
+        let seen = watch.stop();
+        let mac = mac?;
+        let t = mac.only("leave").map_err(|e| format!("mac: {e}"))?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        let ran = ran_its_course(t, &mac.lines, "normal", &mac.events, overlay, w.hwnd())
+            .map_err(|e| format!("mac: {e}"))?;
+        let seq = t.seq.to_string();
+        let ours: Vec<String> = mac
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("anim: slide ") && field(l, "seq") == Some(seq.as_str()))
+            .cloned()
+            .collect();
+        ensure!(
+            ours.iter()
+                .any(|l| l.starts_with("anim: slide layers=") && field(l, "curve") == Some("in")),
+            "mac: no `anim: slide layers=… seq={seq} … curve=in` line: {:?}",
+            mac.lines
+        );
+        let slid = slides_ran(&ours, 1).map_err(|e| format!("mac: {e}"))?;
+        Ok(Ok((mac, format!("{ran}; {slid}"), seen)))
+    })?;
+    ensure!(
+        off.end == mac.end,
+        "the ends differ: off {:?}, mac {:?}",
+        off.end,
+        mac.end
+    );
+    let story = slid_on(&seen, primary.rect, 1, LEAVE_MS)?;
+    ensure!(
+        seen.backdrop_with_overlay,
+        "no black backdrop under the full screen's space as it went: {seen:?}"
     );
     note(ran);
     note(story);

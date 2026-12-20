@@ -551,6 +551,7 @@ mod driver {
             slide_setting_slides_one_screen,
         ),
         ("mac_enter_slides_home_away", mac_enter_slides_home_away),
+        ("mac_leave_slides_home_back", mac_leave_slides_home_back),
         (
             "opens_maximized_while_held_up",
             opens_maximized_while_held_up,
