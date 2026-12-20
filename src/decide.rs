@@ -904,7 +904,9 @@ pub fn after_close(
     match (by, card, preview) {
         ("card", Some(hwnd), _) => AfterClose::Activate(hwnd),
         ("preview", _, Some(screen)) => AfterClose::FocusShown(screen.to_owned()),
-        ("esc" | "wallpaper" | "toggle" | "preview", _, _) => AfterClose::FocusFront,
+        ("esc" | "wallpaper" | "toggle" | "preview" | "lock" | "display", _, _) => {
+            AfterClose::FocusFront
+        }
         _ => AfterClose::Nothing,
     }
 }
@@ -3518,8 +3520,8 @@ mod tests {
             after_close("preview", None, Some(d1), false),
             AfterClose::FocusShown(d1.to_owned())
         );
-        // Left without a pick, or the space already shown picked: only a foreground hidden meanwhile moves.
-        for by in ["esc", "wallpaper", "toggle", "preview"] {
+        // Left without a pick, the space already shown picked, the screen locked or the screens changed: only a foreground hidden meanwhile moves.
+        for by in ["esc", "wallpaper", "toggle", "preview", "lock", "display"] {
             assert_eq!(
                 after_close(by, None, None, false),
                 AfterClose::FocusFront,
@@ -3527,7 +3529,7 @@ mod tests {
             );
         }
         // Another app took it, Alt+Tab went to Windows (its pick decides, R102), App windows restored one, or wingspan stops: nothing.
-        for by in ["lost", "alt-tab", "tile", "display", "quit", "lock", "card"] {
+        for by in ["lost", "alt-tab", "tile", "quit", "card"] {
             assert_eq!(
                 after_close(by, None, None, false),
                 AfterClose::Nothing,
