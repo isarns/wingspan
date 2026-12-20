@@ -796,6 +796,21 @@ pub fn rearm(armed: &mut bool, lost: bool, reset_ok: bool) {
     }
 }
 
+/// One more raw key came: true if that makes more raw keys than the hook let through, then the count starts again from `passed`.
+pub fn raw_key_missed(raws: &mut u32, passed: u32) -> bool {
+    let next = raws.wrapping_add(1);
+    let missed = (next.wrapping_sub(passed) as i32) > 0;
+    *raws = if missed { passed } else { next };
+    missed
+}
+
+/// Each check: every key the hook let through by the last one, `passed_then`, has had time for its raw key; one still without counts as taken by a later hook.
+pub fn forget_eaten(raws: &mut u32, passed_then: u32) {
+    if (passed_then.wrapping_sub(*raws) as i32) > 0 {
+        *raws = passed_then;
+    }
+}
+
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
 pub fn ticks_ago(now: u32, then: u32) -> Duration {
     Duration::from_millis(u64::from(now.wrapping_sub(then)))
@@ -3069,6 +3084,38 @@ mod tests {
             false
         ));
         assert_eq!(before, 9);
+    }
+
+    #[test]
+    fn a_raw_key_the_hook_never_let_through_is_missed() {
+        let mut raws = 0;
+        // The hook let two keys through, then their raw keys came.
+        assert!(!raw_key_missed(&mut raws, 2));
+        assert!(!raw_key_missed(&mut raws, 2));
+        // A third raw key with no third pass: missed once, and counting starts again.
+        assert!(raw_key_missed(&mut raws, 2));
+        assert_eq!(raws, 2);
+        assert!(!raw_key_missed(&mut raws, 3));
+        // Across the counters' wrap.
+        let mut raws = u32::MAX;
+        assert!(!raw_key_missed(&mut raws, 0));
+        assert!(raw_key_missed(&mut raws, 0));
+    }
+
+    #[test]
+    fn a_pass_with_no_raw_key_is_forgotten_a_check_later() {
+        // Two passes a later hook took, then one whose raw key is still on its way at the check.
+        let (mut raws, passed) = (5, 8);
+        forget_eaten(&mut raws, 7);
+        assert_eq!(raws, 7);
+        // Its raw key comes after the check: no miss.
+        assert!(!raw_key_missed(&mut raws, passed));
+        // Raw keys ahead of the last check stay.
+        forget_eaten(&mut raws, 6);
+        assert_eq!(raws, 8);
+        let mut raws = u32::MAX;
+        forget_eaten(&mut raws, 1);
+        assert_eq!(raws, 1);
     }
 
     #[test]

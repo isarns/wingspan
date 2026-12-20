@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::decide::hook_lost;
+use crate::decide::{forget_eaten, hook_lost, raw_key_missed};
 use crate::log;
 use crate::triggers::{Chord, MARK, MASK_VK, Seen, Verdict};
 
@@ -65,6 +65,11 @@ thread_local! {
     static SAW: Cell<bool> = const { Cell::new(false) };
     /// On the hook thread: raw keyboard input came since the last check.
     static TYPED: Cell<bool> = const { Cell::new(false) };
+    /// On the hook thread: key events the hook let through, and raw keys that came; a raw key with no pass is one the hook never saw.
+    static PASSED: Cell<u32> = const { Cell::new(0) };
+    static RAWS: Cell<u32> = const { Cell::new(0) };
+    /// On the hook thread: [`PASSED`] at the last check.
+    static PASSED_THEN: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Without the hook every chord is stock Windows; a failure is logged once.
@@ -184,11 +189,22 @@ fn run(sent: Sender<Result<u32, String>>) {
                 if hook_lost(&mut may_lose, TYPED.replace(false), SAW.replace(false)) {
                     hook = set_again(hook, AGAIN[0]);
                 }
+                // Keys a later hook took after this one let them through never get a raw key: forgotten a check later, as newer ones may still have theirs on the way.
+                let mut raws = RAWS.get();
+                forget_eaten(&mut raws, PASSED_THEN.replace(PASSED.get()));
+                RAWS.set(raws);
             }
             WM_SET_AGAIN => hook = set_again(hook, AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0])),
             _ => {
                 if msg.message == WM_INPUT {
                     TYPED.set(true);
+                    let mut raws = RAWS.get();
+                    let missed = raw_key_missed(&mut raws, PASSED.get());
+                    RAWS.set(raws);
+                    // The first key the hook never saw sets it again, not the next check.
+                    if missed && hook_lost(&mut may_lose, true, false) {
+                        hook = set_again(hook, AGAIN[0]);
+                    }
                 }
                 if !msg.hwnd.is_invalid() {
                     // SAFETY: the message GetMessageW just filled in; WM_INPUT needs its clean-up.
@@ -306,6 +322,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         if taken(event) {
             return LRESULT(1);
         }
+        PASSED.set(PASSED.get().wrapping_add(1));
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
