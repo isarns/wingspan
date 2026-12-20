@@ -298,9 +298,22 @@ pub fn is_task_view(w: ShellWindow) -> bool {
     }
 }
 
-/// `front`: the foreground, if a shown top-level window. Task View has a host per screen, and any of them may get it.
-pub fn task_view_in_front(front: Option<ShellWindow>) -> bool {
-    front.is_some_and(is_task_view)
+/// Task View's hosts, one per screen, show this close together: one later belongs to another Task View.
+pub const TASK_VIEW_HOSTS_WITHIN: Duration = Duration::from_millis(1000);
+
+/// `known`: the host already counts as this Task View's; `since_first`: from its first host's show to this one's.
+pub fn same_task_view(known: bool, since_first: Duration) -> bool {
+    known || since_first <= TASK_VIEW_HOSTS_WITHIN
+}
+
+/// In front: the foreground is one of this Task View's `hosts`, and shown; any of them may get it.
+pub fn task_view_in_front<H: PartialEq>(hosts: &[H], front: &H, shown: bool) -> bool {
+    shown && hosts.contains(front)
+}
+
+/// `hosts_shown`: each host, visible and not cloaked. Gone once none shows, wherever the foreground went meanwhile.
+pub fn task_view_gone(hosts_shown: &[bool]) -> bool {
+    !hosts_shown.contains(&true)
 }
 
 /// What wingspan does with a native Task View its keyboard hook did not stop.
@@ -683,17 +696,33 @@ mod tests {
 
     #[test]
     fn task_view_is_in_front_on_any_of_its_hosts() {
-        // Two screens, two hosts alike: the first shows, the second gets the foreground.
-        let (first, second) = (TV, TV);
-        assert!(task_view_in_front(Some(second)));
-        assert!(task_view_in_front(Some(first)));
-        // Hidden, cloaked or not top-level, or no foreground at all.
-        assert!(!task_view_in_front(None));
-        assert!(!task_view_in_front(Some(ShellWindow {
-            band: Some(16),
-            title: "Task Switching",
-            ..TV
-        })));
+        // Two screens: host 0xc032c shows first, 0x90326 gets the foreground (25H2, VM B).
+        let hosts = [0xc032c, 0x90326];
+        assert!(task_view_in_front(&hosts, &0x90326, true));
+        assert!(task_view_in_front(&hosts, &0xc032c, true));
+        // Hidden or cloaked, or another window, or another Task View's host.
+        assert!(!task_view_in_front(&hosts, &0x90326, false));
+        assert!(!task_view_in_front(&hosts, &0x2d0352, true));
+        assert!(!task_view_in_front(&hosts[..1], &0x90326, true));
+    }
+
+    #[test]
+    fn task_view_is_gone_once_no_host_shows() {
+        // After Esc the front host hides; the foreground passes to ForegroundStaging while the other still shows.
+        assert!(!task_view_gone(&[false, true]));
+        assert!(task_view_gone(&[false, false]));
+        assert!(!task_view_gone(&[true]));
+    }
+
+    #[test]
+    fn hosts_that_show_together_are_one_task_view() {
+        let ms = Duration::from_millis;
+        // The second host came 209 ms after the first on VM B.
+        assert!(same_task_view(false, ms(209)));
+        assert!(same_task_view(false, ms(1000)));
+        assert!(!same_task_view(false, ms(1001)));
+        // A host already counted, coming to the front later.
+        assert!(same_task_view(true, ms(4000)));
     }
 
     #[test]
