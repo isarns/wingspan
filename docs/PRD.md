@@ -321,7 +321,7 @@ In the repo:
 
 ## 14. README must tell the user
 
-- **Mac-like setup** (optional): taskbar auto-hide; PowerToys Keyboard Manager remaps for `Win+Ctrl+←/→`.
+- **Mac-like setup** (optional): taskbar auto-hide (not needed for full screen); PowerToys Keyboard Manager remaps for `Win+Ctrl+←/→`.
 - **Slide and Mac-style need** Settings → Accessibility → Visual effects → Animation effects turned on.
 - **Known limits:** it stops working when Microsoft changes the hidden interface (a few times a year) until an update is installed; the exe is not code-signed for Windows, so SmartScreen warns on first run; administrator windows never go full screen, and while one is in front `Win+Ctrl+←/→` does not reach wingspan; an Explorer restart shows every window and the spaces start over; `taskkill /f /im wingspan.exe` ends the keeper too.
 - **Credits:** `winvd` / VirtualDesktopAccessor, MaximizeToVirtualDesktop, MScholtes/VirtualDesktop.
