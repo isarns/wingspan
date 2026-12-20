@@ -298,6 +298,11 @@ pub fn is_task_view(w: ShellWindow) -> bool {
     }
 }
 
+/// `front`: the foreground, if a shown top-level window. Task View has a host per screen, and any of them may get it.
+pub fn task_view_in_front(front: Option<ShellWindow>) -> bool {
+    front.is_some_and(is_task_view)
+}
+
 /// What wingspan does with a native Task View its keyboard hook did not stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnTaskView {
@@ -674,6 +679,21 @@ mod tests {
             thread: None,
             ..tv
         }));
+    }
+
+    #[test]
+    fn task_view_is_in_front_on_any_of_its_hosts() {
+        // Two screens, two hosts alike: the first shows, the second gets the foreground.
+        let (first, second) = (TV, TV);
+        assert!(task_view_in_front(Some(second)));
+        assert!(task_view_in_front(Some(first)));
+        // Hidden, cloaked or not top-level, or no foreground at all.
+        assert!(!task_view_in_front(None));
+        assert!(!task_view_in_front(Some(ShellWindow {
+            band: Some(16),
+            title: "Task Switching",
+            ..TV
+        })));
     }
 
     #[test]

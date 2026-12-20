@@ -34,8 +34,8 @@ use crate::triggers::{self, Chord, MARK, OnTaskView, ShellWindow, TASK_VIEW_CLAS
 pub const TIMER: usize = 50;
 /// How often that timer looks.
 const TICK_MS: u32 = 20;
-/// How long a shown Task View may take to come to the front.
-const FRONT_WITHIN: Duration = Duration::from_millis(1500);
+/// How long a shown Task View may take to come to the front (up to 1.4 s seen on a slow machine).
+const FRONT_WITHIN: Duration = Duration::from_millis(5000);
 /// How long `Esc` may take to close it.
 const GONE_WITHIN: Duration = Duration::from_millis(1500);
 /// When a Task View still open gets its one more `Esc`.
@@ -79,11 +79,10 @@ pub fn facts(hwnd: HWND) -> Facts {
     }
 }
 
-/// A Task View being closed.
+/// A Task View being closed: one host per screen, any of which may come to the front.
 #[derive(Debug, Clone, Copy)]
 struct Closing {
-    hwnd: HWND,
-    /// When it showed (`GetTickCount`, as window events are stamped).
+    /// When its first host showed (`GetTickCount`, as window events are stamped).
     shown: u32,
     /// When wingspan began closing it: an event may come late.
     began: u32,
@@ -201,9 +200,7 @@ fn shown(hwnd: HWND, time: u32) {
         let stale = s.done.is_some_and(|done| !later(time, done));
         (s.closing.is_some(), stale, s.desktop)
     });
-    // SAFETY: plain query; only a top-level window comes to the front.
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
-    if busy || stale || !root || !is_open(hwnd) || !triggers::is_task_view(facts(hwnd).window()) {
+    if busy || stale || !is_task_view_open(hwnd) {
         return;
     }
     let ago = desktop.map(|at| ticks_ago(time, at));
@@ -216,7 +213,6 @@ fn shown(hwnd: HWND, time: u32) {
     let began = unsafe { GetTickCount() };
     let window = STATE.with_borrow_mut(|s| {
         s.closing = Some(Closing {
-            hwnd,
             shown: time,
             began,
             replace,
@@ -240,7 +236,7 @@ fn step() {
     };
     // SAFETY: plain queries.
     let (now, front) = unsafe { (GetTickCount(), GetForegroundWindow()) };
-    let open = front == closing.hwnd && is_open(closing.hwnd);
+    let open = is_task_view_open(front);
     match closing.esc {
         None if open && !modifier_down() => esc(now, |c| c.esc = Some(now)),
         None if ticks_ago(now, closing.began) > FRONT_WITHIN => {
@@ -318,7 +314,10 @@ fn gone(closing: Closing, now: u32) {
         return;
     }
     let ms = ticks_ago(now, closing.shown).as_millis();
-    log!("taskview: replaced ms={ms}");
+    let desktop = closing.desktop.map_or(String::new(), |at| {
+        format!(" desktop_ms={}", ticks_ago(closing.shown, at).as_millis())
+    });
+    log!("taskview: replaced ms={ms}{desktop}");
     overview::toggle(Chord::Mission, "task-view");
 }
 
@@ -335,6 +334,15 @@ fn finish(now: u32) {
 /// `a` is after `b` on the wrapping tick clock.
 fn later(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
+}
+
+/// Any of Task View's hosts, shown; the class first, as it is cheap.
+fn is_task_view_open(hwnd: HWND) -> bool {
+    // SAFETY: plain query; only a top-level window comes to the front.
+    let root = !hwnd.is_invalid() && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
+    let shown = root && anim::class_of(hwnd) == TASK_VIEW_CLASS && is_open(hwnd);
+    let facts = shown.then(|| facts(hwnd));
+    triggers::task_view_in_front(facts.as_ref().map(Facts::window))
 }
 
 fn is_open(hwnd: HWND) -> bool {
