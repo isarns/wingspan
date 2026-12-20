@@ -331,10 +331,10 @@ pub fn titlebar_leave_while_hidden_is_back_exactly(ctx: &Ctx) -> Result<(), Stri
     let s = Start::now();
     let journal = journal_of(&app);
     let w = TestWindow::open("e2e titlebar leave hidden");
-    let before = w.rect();
+    let (before, old) = (w.rect(), w.frame());
     hide_caption(&w)?;
     leave_by_api(&w);
-    left_full_screen(&w, before).map_err(|e| format!("after the leave: {e}"))?;
+    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
     settles(|| {
         at(&w, before)?;
         caption_on_screen(&w)
@@ -351,11 +351,11 @@ pub fn titlebar_fullscreen_leave_is_back_exactly(ctx: &Ctx) -> Result<(), String
     let s = Start::now();
     let journal = journal_of(&app);
     let w = TestWindow::open("e2e titlebar leave revealed");
-    let before = w.rect();
+    let (before, old) = (w.rect(), w.frame());
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     click_at(w.maximize_button());
-    left_full_screen(&w, before).map_err(|e| format!("after the maximize button: {e}"))?;
+    left_full_screen(&w, old).map_err(|e| format!("after the maximize button: {e}"))?;
     settles(|| at(&w, before))?;
     let_go_at_leave(&w)?;
     no_journal(&journal)?;
@@ -432,11 +432,14 @@ pub fn titlebar_hidden_window_comes_back_with_caption(ctx: &Ctx) -> Result<(), S
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar hidden");
+    let id = log_id(&w);
     hide_caption(&w)?;
     w.hide();
+    // Shown much later, as from a tray: M8 ended its full screen as closed (Ruling Z12).
     wait_for(TIMEOUT, || {
         caption_line(&w, "uncover", "reason=letgo")?;
-        any_line(&w, "letgo")
+        any_line(&w, "letgo")?;
+        left_by(&id, "closed").map(|_| ())
     })?;
     w.show(SW_SHOWNOACTIVATE);
     // Where M8's full screen had it: the frame on its screen, the caption on it.
@@ -822,7 +825,7 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
         monitor == PRIMARY_SCREEN,
         "set-up: the window's screen is {monitor:?}, want the primary one at {PRIMARY_SCREEN:?}"
     );
-    let before = w.rect();
+    let old = w.frame();
     hide_caption(&w)?;
     let above = ScreenAbove::arrange()?;
     wait_for(TIMEOUT, || {
@@ -833,7 +836,7 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
     })
     .map_err(|e| format!("with a screen above: {e}"))?;
     leave_by_api(&w);
-    left_full_screen(&w, before).map_err(|e| format!("leaving, with a screen above: {e}"))?;
+    left_full_screen(&w, old).map_err(|e| format!("leaving, with a screen above: {e}"))?;
     w.click_maximize_button();
     full_screen(&w).map_err(|e| format!("full screen again, with a screen above: {e}"))?;
     wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=screen-near"))
