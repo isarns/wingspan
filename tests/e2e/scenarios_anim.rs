@@ -2240,16 +2240,23 @@ fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, Stri
     b2_alone.map_err(|e| {
         format!("B2, maximized by hand {} after it began to show while wingspan was paused, was not left alone: {e}", ms(b2_max))
     })?;
+    // Their turns came after A's enter: they joined its shown space (plan rule 4), neither hidden.
+    ensure!(
+        !is_cloaked(b.hwnd()) && !is_cloaked(b2.hwnd()),
+        "after their turns, cloaked: B {}, B2 {}",
+        is_cloaked(b.hwnd()),
+        is_cloaked(b2.hwnd())
+    );
     let story = format!(
         "{timing}; wingspan paused {paused_ms} ms, then held by A's enter; B: {b_line}; B2 left alone"
     );
     Ok(Ok(HeldUp { b, b2, story }))
 }
 
-/// Full screen, the windows that joined its space after it shown there (plan rule 4).
+/// Full screen and focused, the windows that joined its space after it shown there (plan rule 4).
 fn full_screen_joined(w: &TestWindow) -> Result<(), String> {
     let id = log_id(w);
-    wait_for(TIMEOUT, || {
+    let check = || {
         ensure!(
             !w.is_maximized(),
             "the window is maximized, not full screen"
@@ -2260,14 +2267,22 @@ fn full_screen_joined(w: &TestWindow) -> Result<(), String> {
             "the window's frame {frame:?} does not cover its screen {screen:?}"
         );
         ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        ensure!(
+            foreground() == w.hwnd(),
+            "the window is not focused (foreground: {})",
+            foreground_text()
+        );
         entered_space(&id).map(|_| ())
-    })
+    };
+    wait_for(TIMEOUT, check)?;
+    holds(FOCUS_HOLD, check).map_err(|e| format!("right after it was full screen: {e}"))
 }
 
-/// Maximized, never filled or entered: a background maximize by hand, left alone.
+/// Maximized and shown, never filled or entered: a background maximize by hand, left alone.
 fn left_maximized(w: &TestWindow) -> Result<(), String> {
     let id = log_id(w);
     ensure!(w.is_maximized(), "the window is not maximized");
+    ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
     let fills = logged("fill", &id);
     ensure!(fills.is_empty(), "wingspan filled it: {fills:?}");
     let enters = logged("enter", &id);
