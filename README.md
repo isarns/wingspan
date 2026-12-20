@@ -196,6 +196,8 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.
 - The tray menu turns dark through an undocumented part of Windows. If a Windows update removes it, the menu stays light.
 - A drag that starts after the pointer has been held still on the title bar for about half a second moves a filled window at its full size. By then Windows has started its own move, and a resize would be undone. Drag without the pause, or double-click the title bar first. Apps whose title bar is a separate window, such as File Explorer, always move at full size.
+- Mission Control and App Exposé never take the keyboard focus: wingspan reads their keys before any app does. A screen reader therefore has nothing to read while they are open. (With a program running as administrator in front, they take the focus as Windows needs.)
+- Mission Control's keys don't work while a wingspan window that takes the keyboard is in front: Windows does not let a program see its own keys then.
 
 ## Troubleshooting
 
