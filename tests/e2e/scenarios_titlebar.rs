@@ -10,7 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetMenuBarInfo, GetSystemMetrics, GetWindowRect, IsWindowVisible, MENUBARINFO,
-    OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE, SW_SHOWNOACTIVATE,
+    OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE, SW_SHOWNOACTIVATE, SetCursorPos,
 };
 use windows::core::{PCWSTR, w};
 use wingspan::decide::{FIGHT_TRIES, HIDE_DELAY, PLACE_SETTLE, REVEAL_DWELL, SLIDE};
@@ -1219,6 +1219,31 @@ pub fn titlebar_pointer_already_at_top_reveals(ctx: &Ctx) -> Result<(), String> 
     let height = w.client_on_screen().top - w.frame().top;
     move_to(top_of(&w));
     // A program's maximize: the pointer stays where it is.
+    full_screen_by_api(&w)?;
+    wait_for(TIMEOUT, || {
+        caption_line(&w, "conceal", &format!("height={height}"))
+    })?;
+    wait_for(REVEAL_WITHIN, || {
+        shown(&w, height)?;
+        any_line(&w, "reveal")
+    })?;
+    w.close();
+    finish(&s)
+}
+
+/// Ruling U: the pointer put at the top edge by a move the hook never saw (`SetCursorPos`) still shows the bar.
+pub fn titlebar_unseen_park_reveals(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
+    let _park = Park;
+    let s = Start::now();
+    let mut w = TestWindow::open("e2e titlebar unseen park");
+    let height = w.client_on_screen().top - w.frame().top;
+    // The hook's last point: clear of every top edge.
+    move_to(NEUTRAL);
+    thread::sleep(Duration::from_millis(50));
+    let top = top_of(&w);
+    // SAFETY: plain input call; no low-level mouse hook sees it.
+    unsafe { SetCursorPos(top.x, top.y) }.map_err(|e| format!("set-up: SetCursorPos: {e}"))?;
     full_screen_by_api(&w)?;
     wait_for(TIMEOUT, || {
         caption_line(&w, "conceal", &format!("height={height}"))

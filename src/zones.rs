@@ -1,9 +1,11 @@
 //! Strips of the screen the mouse hook watches; a crossing is posted to wingspan's window.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
@@ -12,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
-use crate::decide::{Bounds, contains, pack_point, unpack_point};
+use crate::decide::{Bounds, contains, pack_point, ticks_ago, unpack_point};
 
 /// Posted on a crossing: `wParam` `owner << 8 | index`, `lParam` 1 entered, 0 left.
 pub const WM_ZONE: u32 = WM_APP + 20;
@@ -34,8 +36,13 @@ static STUCK: AtomicU8 = AtomicU8::new(0);
 static ZONES: Mutex<Vec<Zone>> = Mutex::new(Vec::new());
 /// The pointer as the hook last saw it ([`pack_point`]); Windows moves the cursor only after the hook returns.
 static AT: AtomicU64 = AtomicU64::new(0);
+/// When the hook wrote [`AT`], on the `GetTickCount` clock.
+static AT_TICK: AtomicU32 = AtomicU32::new(0);
 /// False till the hook's first event.
 static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// The hook's point is trusted this long; older, the pointer may have moved unseen (`SetCursorPos`, UIPI).
+const FRESH: Duration = Duration::from_millis(100);
 
 struct Zone {
     owner: u8,
@@ -75,7 +82,9 @@ pub fn set(owner: u8, rects: &[Bounds]) {
 /// From the mouse hook, every event: never sends, never logs, never waits for the lock.
 pub fn at(message: u32, x: i32, y: i32) {
     AT.store(pack_point(x, y), Ordering::Relaxed);
-    SEEN.store(true, Ordering::Relaxed);
+    // SAFETY: plain query. Released after the point: a fresh stamp read means a point at least as new.
+    AT_TICK.store(unsafe { GetTickCount() }, Ordering::Release);
+    SEEN.store(true, Ordering::Release);
     let bit = match message {
         WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
         WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
@@ -116,9 +125,11 @@ pub fn at(message: u32, x: i32, y: i32) {
     }
 }
 
-/// The pointer as the hook last saw it, ahead of `GetCursorPos`; before the first event, `GetCursorPos`.
+/// The pointer as the hook last saw it, ahead of `GetCursorPos`, while that is [`FRESH`]; else `GetCursorPos`.
 pub fn pointer() -> Option<POINT> {
-    if SEEN.load(Ordering::Relaxed) {
+    // SAFETY: plain query.
+    let now = unsafe { GetTickCount() };
+    if SEEN.load(Ordering::Acquire) && ticks_ago(now, AT_TICK.load(Ordering::Acquire)) <= FRESH {
         let (x, y) = unpack_point(AT.load(Ordering::Relaxed));
         return Some(POINT { x, y });
     }

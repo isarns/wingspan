@@ -1172,6 +1172,7 @@ mod driver {
             "titlebar_pointer_already_at_top_reveals",
             titlebar_pointer_already_at_top_reveals,
         ),
+        ("titlebar_unseen_park_reveals", titlebar_unseen_park_reveals),
         (
             "titlebar_fullscreen_space_switch_conceals",
             titlebar_fullscreen_space_switch_conceals,

@@ -415,7 +415,7 @@ pub fn on_zone(wparam: WPARAM, _lparam: LPARAM) {
 /// Each zoned window's bar follows the pointer, each slide moves a step; stops once nothing is pending.
 pub fn on_timer() {
     let now = Instant::now();
-    // The hook's point: a crossing it posts arrives before the cursor moves.
+    // The hook's point while fresh (a crossing it posts arrives before the cursor moves), else the cursor.
     let cursor = zones::pointer();
     zones::unstick();
     let zoned = STATE.with_borrow(|s| s.zoned.clone());
