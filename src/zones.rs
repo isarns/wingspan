@@ -1,6 +1,6 @@
 //! Strips of the screen the mouse hook watches; a crossing is posted to wingspan's window.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
-use crate::decide::{Bounds, contains};
+use crate::decide::{Bounds, contains, pack_point, unpack_point};
 
 /// Posted on a crossing: `wParam` `owner << 8 | index`, `lParam` 1 entered, 0 left.
 pub const WM_ZONE: u32 = WM_APP + 20;
@@ -32,6 +32,10 @@ static PRESSED: AtomicU8 = AtomicU8::new(0);
 /// [`PRESSED`] as [`unstick`] last saw it with no button down; 0 if it did not.
 static STUCK: AtomicU8 = AtomicU8::new(0);
 static ZONES: Mutex<Vec<Zone>> = Mutex::new(Vec::new());
+/// The pointer as the hook last saw it ([`pack_point`]); Windows moves the cursor only after the hook returns.
+static AT: AtomicU64 = AtomicU64::new(0);
+/// False till the hook's first event.
+static SEEN: AtomicBool = AtomicBool::new(false);
 
 struct Zone {
     owner: u8,
@@ -46,12 +50,10 @@ pub fn set_target(window: HWND) {
 
 /// Replaces `owner`'s zones, each marked inside if the pointer is there now.
 pub fn set(owner: u8, rects: &[Bounds]) {
-    let mut at = POINT::default();
-    // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
-    let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+    let at = pointer();
     let inside: Vec<bool> = rects
         .iter()
-        .map(|&r| known && contains(r, at.x, at.y))
+        .map(|&r| at.is_some_and(|p| contains(r, p.x, p.y)))
         .collect();
     let mut zones = ZONES.lock().unwrap_or_else(PoisonError::into_inner);
     zones.retain(|z| z.owner != owner);
@@ -72,6 +74,8 @@ pub fn set(owner: u8, rects: &[Bounds]) {
 
 /// From the mouse hook, every event: never sends, never logs, never waits for the lock.
 pub fn at(message: u32, x: i32, y: i32) {
+    AT.store(pack_point(x, y), Ordering::Relaxed);
+    SEEN.store(true, Ordering::Relaxed);
     let bit = match message {
         WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
         WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
@@ -110,6 +114,17 @@ pub fn at(message: u32, x: i32, y: i32) {
             post(target, z.owner, LET_GO, false);
         }
     }
+}
+
+/// The pointer as the hook last saw it, ahead of `GetCursorPos`; before the first event, `GetCursorPos`.
+pub fn pointer() -> Option<POINT> {
+    if SEEN.load(Ordering::Relaxed) {
+        let (x, y) = unpack_point(AT.load(Ordering::Relaxed));
+        return Some(POINT { x, y });
+    }
+    let mut at = POINT::default();
+    // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
+    unsafe { GetCursorPos(&mut at) }.is_ok().then_some(at)
 }
 
 /// A mouse button is held now.

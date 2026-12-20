@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUEND,
     EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, GUI_INMENUMODE, GUI_INMOVESIZE,
-    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetCursorPos,
+    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect,
     GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_MENU,
     OBJID_SYSMENU, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED,
@@ -444,9 +444,8 @@ pub fn on_zone(wparam: WPARAM, _lparam: LPARAM) {
 /// Each zoned window's bar follows the pointer, each slide moves a step; stops once nothing is pending.
 pub fn on_timer() {
     let now = Instant::now();
-    let mut at = POINT::default();
-    // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
-    let cursor = unsafe { GetCursorPos(&mut at) }.is_ok().then_some(at);
+    // The hook's point: a crossing it posts arrives before the cursor moves.
+    let cursor = zones::pointer();
     zones::unstick();
     let zoned = STATE.with_borrow(|s| s.zoned.clone());
     let mut changed = false;
@@ -970,7 +969,7 @@ fn publish() {
     let rects: Vec<Bounds> = zoned.iter().map(|&(_, zone)| zone).collect();
     STATE.with_borrow_mut(|s| s.zoned = zoned);
     zones::set(zones::TITLEBAR, &rects);
-    // A move the hook saw before the zones were set, and the cursor not yet there: one tick reads it afresh.
+    // A move the hook saw before the zones were set crossed nothing: one tick reads the pointer.
     start_tick();
 }
 

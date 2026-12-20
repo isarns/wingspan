@@ -1158,6 +1158,15 @@ pub fn lowered(b: Bounds, by: i32) -> Bounds {
     }
 }
 
+/// A point in one word, for an atomic: `x` high, `y` low.
+pub fn pack_point(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) << 32 | u64::from(y as u32)
+}
+
+pub fn unpack_point(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
+
 /// `b` with its bottom a pixel short when `short`: Explorer then shows that screen's taskbar (M9).
 pub fn bottom_short(b: Bounds, short: bool) -> Bounds {
     Bounds {
@@ -4012,6 +4021,19 @@ mod tests {
             lowered(rect(-8, -31, 1032, 776), 31),
             rect(-8, 0, 1032, 807)
         );
+    }
+
+    #[test]
+    fn a_packed_point_comes_back_on_any_screen() {
+        for (x, y) in [
+            (0, 0),
+            (512, 0),
+            (-1024, 767),
+            (-1, -1),
+            (i32::MIN, i32::MAX),
+        ] {
+            assert_eq!(unpack_point(pack_point(x, y)), (x, y));
+        }
     }
 
     #[test]
