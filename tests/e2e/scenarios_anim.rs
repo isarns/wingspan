@@ -11,10 +11,11 @@ use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
-    GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostThreadMessageW, SPI_GETANIMATION,
     SPI_GETCLIENTAREAANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
@@ -22,15 +23,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint,
 };
 use windows::core::PCWSTR;
-use wingspan::anim::{OVERLAY_CLASS, WATCHDOG};
+use wingspan::anim::{BACKDROP_CLASS, OVERLAY_CLASS, WATCHDOG};
 use wingspan::decide::OPEN_GRACE;
-use wingspan::motion::DURATION_MS;
+use wingspan::motion::{DURATION_MS, LEAVE_MS};
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::input::{move_to, win_ctrl};
 use crate::scenarios_core::*;
+use crate::scenarios_gates::centre;
 use crate::scenarios_life::*;
 use crate::scenarios_rules::GRACE_MARGIN;
+use crate::scenarios_spaces::{home_and_full, in_front, keys_lines, shows};
 use crate::windows::*;
 
 pub const MAC: &str = "animation = mac\n";
@@ -445,12 +449,23 @@ fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
         let all = told(&lines, id);
         let open: Vec<u64> = all
             .iter()
-            .filter(|t| t.over.is_none())
+            .filter(|t| t.over.is_none() || slide_open(&lines, t.seq))
             .map(|t| t.seq)
             .collect();
         ensure!(open.is_empty(), "animations {open:?} not over yet: {all:?}");
         Ok(all)
     })
+}
+
+/// A slide under animation `seq` came up and has no last line yet: a leave's runs on after `DONE`.
+fn slide_open(lines: &[String], seq: u64) -> bool {
+    let of = |l: &&String, start: &str| {
+        l.starts_with(start) && field(l, "seq") == Some(seq.to_string().as_str())
+    };
+    lines.iter().any(|l| of(&l, "anim: slide layers="))
+        && !lines
+            .iter()
+            .any(|l| of(&l, "anim: slide done ") || of(&l, "anim: slide cut "))
 }
 
 /// Lines in order, overlay up across the move and the space shown (each event once), enters monotonic.
@@ -2355,4 +2370,498 @@ fn undo(w: &TestWindow) {
     } else if covers(w.frame(), w.monitor()) {
         leave_by_api(w);
     }
+}
+
+pub const SLIDE: &str = "animation = slide\n";
+
+/// The backdrop of the wingspan with process id `pid`, if it has one.
+fn backdrop_of(pid: u32) -> Option<HWND> {
+    let mut after = HWND::default();
+    // SAFETY: plain queries with a static class name.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, BACKDROP_CLASS, PCWSTR::null()) }
+    {
+        if window_pid(next) == pid {
+            return Some(next);
+        }
+        after = next;
+    }
+    None
+}
+
+fn window_rect(window: HWND) -> RECT {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives the call.
+    let _ = unsafe { GetWindowRect(window, &mut rect) };
+    rect
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// What the overlay and the backdrop did, looked at every millisecond on a thread of its own.
+#[derive(Debug, Default, Clone)]
+struct SlideSeen {
+    /// The overlay's rect each time it was seen up, each rect once.
+    overlay_rects: Vec<RECT>,
+    backdrop_rects: Vec<RECT>,
+    /// How many times it came up, and the longest it stayed up (first to last seen).
+    ups: u32,
+    longest: Duration,
+    /// The backdrop was up while the overlay was.
+    backdrop_with_overlay: bool,
+    /// Seen over the screen that must stay out of it.
+    over_other: Vec<String>,
+}
+
+struct SlideWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: Option<JoinHandle<SlideSeen>>,
+}
+
+impl SlideWatch {
+    /// `other`: the rect no window of the slide may touch.
+    fn start(pid: u32, other: Option<RECT>) -> SlideWatch {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopping = std::sync::Arc::clone(&stop);
+        let (overlay, backdrop) = (
+            overlay_of(pid).map(|h| h.0 as isize),
+            backdrop_of(pid).map(|h| h.0 as isize),
+        );
+        let seen = thread::spawn(move || {
+            let started = Instant::now();
+            let mut seen = SlideSeen::default();
+            let mut since: Option<Duration> = None;
+            let keep = |rects: &mut Vec<RECT>, rect: RECT| {
+                if !rects.contains(&rect) {
+                    rects.push(rect);
+                }
+            };
+            while !stopping.load(Ordering::Relaxed) {
+                let at = started.elapsed();
+                let overlay_up = overlay.is_some_and(|h| visible(HWND(h as *mut _)));
+                let backdrop_up = backdrop.is_some_and(|h| visible(HWND(h as *mut _)));
+                if overlay_up {
+                    let rect =
+                        overlay.map_or_else(RECT::default, |h| window_rect(HWND(h as *mut _)));
+                    keep(&mut seen.overlay_rects, rect);
+                    let up_at = *since.get_or_insert_with(|| {
+                        seen.ups += 1;
+                        at
+                    });
+                    seen.longest = seen.longest.max(at - up_at);
+                    if let Some(other) = other
+                        && intersects(rect, other)
+                    {
+                        seen.over_other
+                            .push(format!("overlay {rect:?} {} ms in", at.as_millis()));
+                    }
+                }
+                if backdrop_up {
+                    let rect =
+                        backdrop.map_or_else(RECT::default, |h| window_rect(HWND(h as *mut _)));
+                    keep(&mut seen.backdrop_rects, rect);
+                    seen.backdrop_with_overlay |= overlay_up;
+                    if let Some(other) = other
+                        && intersects(rect, other)
+                    {
+                        seen.over_other
+                            .push(format!("backdrop {rect:?} {} ms in", at.as_millis()));
+                    }
+                }
+                if !overlay_up {
+                    since = None;
+                }
+                thread::sleep(LOOK_EVERY);
+            }
+            seen
+        });
+        SlideWatch {
+            stop,
+            seen: Some(seen),
+        }
+    }
+
+    fn stop(mut self) -> SlideSeen {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.seen
+            .take()
+            .map(|t| t.join().unwrap_or_default())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for SlideWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.seen.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Neither the overlay nor the backdrop is up (a slide still running ends by itself).
+fn slides_over(pid: u32) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !overlay_of(pid).is_some_and(visible),
+            "the overlay is still up"
+        );
+        ensure!(
+            !backdrop_of(pid).is_some_and(visible),
+            "the backdrop is still up"
+        );
+        Ok(())
+    })
+}
+
+/// Came up `ups` times or more, only ever on `screen`, each time gone within a slide and a second.
+fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32) -> Result<String, String> {
+    ensure!(
+        seen.ups >= ups,
+        "the overlay came up {} times, want {ups} or more: {seen:?}",
+        seen.ups
+    );
+    ensure!(
+        seen.overlay_rects.iter().all(|&r| r == screen),
+        "the overlay was not exactly on the screen {screen:?}: {:?}",
+        seen.overlay_rects
+    );
+    ensure!(
+        seen.backdrop_rects.iter().all(|&r| r == screen),
+        "the backdrop was not exactly on the screen {screen:?}: {:?}",
+        seen.backdrop_rects
+    );
+    let most = patient(Duration::from_millis(u64::from(LEAVE_MS)) + WATCHDOG);
+    ensure!(
+        seen.longest <= most,
+        "the overlay stayed up {} ms, want {} at most",
+        seen.longest.as_millis(),
+        most.as_millis()
+    );
+    Ok(format!(
+        "overlay up {} times, at most {} ms; backdrop {}",
+        seen.ups,
+        seen.longest.as_millis(),
+        if seen.backdrop_rects.is_empty() {
+            "never up"
+        } else {
+            "up"
+        }
+    ))
+}
+
+/// The screen's strip, the foreground's title and which test windows are cloaked.
+fn end_state(device: &str, windows: &[&TestWindow]) -> (Option<Strip>, String, Vec<bool>) {
+    (
+        strip_of(device),
+        named(foreground()),
+        windows.iter().map(|w| is_cloaked(w.hwnd())).collect(),
+    )
+}
+
+/// `Win+Ctrl+←` from a full screen: one slide on the primary only, ending as the instant switch does.
+pub fn slide_by_keys_ends_on_target(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("animation = off\n"));
+    let s = Start::now();
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e slide keys home");
+    let mut a = TestWindow::open("e2e slide keys A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    move_to(centre(primary.rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("off: Win+Ctrl+Left: {e}"))?;
+    let off = end_state(&device, &[&h, &a]);
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        shows(&device, space_a)?;
+        in_front(&a, &[&h])
+    })
+    .map_err(|e| format!("off: Win+Ctrl+Right: {e}"))?;
+
+    app.write_settings(SLIDE)?;
+    overlay(&app)?;
+    slides_over(app.pid())?;
+    let before = log_lines().len();
+    let watch = SlideWatch::start(app.pid(), left_screen().map(|l| l.rect));
+    win_ctrl(VK_LEFT);
+    let ended = wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    });
+    let over = slides_over(app.pid());
+    let seen = watch.stop();
+    ended.map_err(|e| format!("slide: Win+Ctrl+Left: {e}"))?;
+    over.map_err(|e| format!("slide: {e}"))?;
+    let story = slid_on(&seen, primary.rect, 1).map_err(|e| format!("slide: {e}"))?;
+    let slide = end_state(&device, &[&h, &a]);
+    ensure!(
+        off == slide,
+        "the ends differ: off {off:?}, slide {slide:?}"
+    );
+    let lines = log_lines().split_off(before.min(log_lines().len()));
+    ensure!(
+        lines.iter().any(
+            |l| l.starts_with(&format!("space shown screen={device} space={home} "))
+                && field(l, "how") == Some("slide")
+        ),
+        "no `space shown screen={device} space={home} … how=slide` line: {lines:?}"
+    );
+    note(story);
+    a.close();
+    finish(&s)
+}
+
+/// A slide on the primary never covers the left screen, nor cloaks its window, for a moment.
+pub fn slide_covers_one_screen_only(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(SLIDE));
+    let s = Start::now();
+    overlay(&app)?;
+    let primary = primary_screen();
+    let l = TestWindow::open("e2e slide one screen L");
+    let left = on_left_screen(&l)?;
+    let h = TestWindow::open("e2e slide one screen home");
+    let mut a = TestWindow::open("e2e slide one screen A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    slides_over(app.pid())?;
+    move_to(centre(primary.rect));
+    let cloaks = CloakWatch::start(&[&l]);
+    let watch = SlideWatch::start(app.pid(), Some(left.rect));
+    win_ctrl(VK_LEFT);
+    let back = wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("Win+Ctrl+Left: {e}"));
+    let there = back.and_then(|()| {
+        slides_over(app.pid())?;
+        win_ctrl(VK_RIGHT);
+        wait_for(TIMEOUT, || {
+            shows(&device, space_a)?;
+            in_front(&a, &[&h])
+        })
+        .map_err(|e| format!("Win+Ctrl+Right: {e}"))
+    });
+    let over = slides_over(app.pid());
+    let seen = watch.stop();
+    let cloaked = cloaks.stop();
+    there?;
+    over?;
+    let story = slid_on(&seen, primary.rect, 2)?;
+    ensure!(
+        seen.over_other.is_empty(),
+        "a window of the slide covered the left screen {:?}: {:?}",
+        left.rect,
+        seen.over_other
+    );
+    ensure!(
+        seen.backdrop_with_overlay,
+        "the backdrop never showed under the full screen's space: {seen:?}"
+    );
+    cloaked.map_err(|e| format!("L: {e}"))?;
+    ensure!(!is_cloaked(l.hwnd()), "L is cloaked");
+    note(story);
+    a.close();
+    finish(&s)
+}
+
+/// Killed 100 ms into a slide: the slide's windows go with the process, the keeper shows the rest.
+pub fn kill_during_slide_leaves_nothing(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start_with(&ctx.app, Some(SLIDE));
+    let keeper = keeper_started(None)?;
+    let pid = app.pid();
+    overlay(&app)?;
+    let h = TestWindow::open("e2e slide kill home");
+    let a = TestWindow::open("e2e slide kill A");
+    let old = a.rect();
+    let (_, _, _) = home_and_full(&h, &a)?;
+    slides_over(pid)?;
+    let overlay = overlay_of(pid).ok_or("set-up: no overlay")?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    ensure!(
+        look_until(TIMEOUT, || visible(overlay)),
+        "set-up: Win+Ctrl+Left showed no slide: {:?}",
+        log_tail(10)
+    );
+    thread::sleep(Duration::from_millis(100));
+    let up = visible(overlay);
+    app.terminate();
+    let killed = Instant::now();
+    wait_for(Duration::from_secs(1), || {
+        let left: Vec<String> = windows_of(pid).into_iter().map(describe).collect();
+        ensure!(
+            left.is_empty(),
+            "windows of the killed wingspan are left: {left:?}"
+        );
+        Ok(())
+    })?;
+    let gone_ms = killed.elapsed().as_millis();
+    let took = keeper_showed(keeper, &[("home", &h)], &a, old)?;
+    note(format!(
+        "killed 100 ms into the slide (overlay up {up}); its windows gone {gone_ms} ms later; the keeper showed every window {} ms after",
+        took.as_millis()
+    ));
+    finish(&s)
+}
+
+/// `animation = slide`: an enter slides the primary only and ends as the instant enter does.
+pub fn slide_setting_slides_one_screen(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("animation = off\n"));
+    let s = Start::now();
+    let primary = primary_screen();
+    let device = primary.device.clone();
+    let w = TestWindow::open("e2e slide setting");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let off = enter_round(&w, &s, &id, restored, false).map_err(|e| format!("off: {e}"))?;
+    app.write_settings(SLIDE)?;
+    overlay(&app)?;
+    slides_over(app.pid())?;
+    let watch = SlideWatch::start(app.pid(), left_screen().map(|l| l.rect));
+    let slide = enter_round(&w, &s, &id, restored, false).map_err(|e| format!("slide: {e}"));
+    let seen = watch.stop();
+    let slide = slide?;
+    let story = slid_on(&seen, primary.rect, 1).map_err(|e| format!("slide: {e}"))?;
+    ensure!(
+        off.end == slide.end,
+        "the ends differ: off {:?}, slide {:?}",
+        off.end,
+        slide.end
+    );
+    ensure!(
+        slide
+            .lines
+            .iter()
+            .any(|l| l.starts_with(&format!("space shown screen={device} "))
+                && field(l, "kind") == Some("full")
+                && field(l, "how") == Some("slide")),
+        "no `space shown screen={device} … kind=full how=slide` line: {:?}",
+        slide.lines
+    );
+    note(story);
+    finish(&s)
+}
+
+/// `animation = mac`: the grow runs over the home space sliding away over black, then ends as the instant enter.
+pub fn mac_enter_slides_home_away(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("animation = off\n"));
+    let s = Start::now();
+    let primary = primary_screen();
+    let _h = TestWindow::open("e2e mac slide home");
+    let w = TestWindow::open("e2e mac slide");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let off = enter_round(&w, &s, &id, restored, false).map_err(|e| format!("off: {e}"))?;
+    app.write_settings(MAC)?;
+    let overlay = overlay(&app)?;
+    let (mac, ran, seen) = set_up_tries(&s, || {
+        slides_over(app.pid())?;
+        let watch = SlideWatch::start(app.pid(), left_screen().map(|l| l.rect));
+        let mac = enter_round(&w, &s, &id, restored, true).map_err(|e| format!("mac: {e}"));
+        let seen = watch.stop();
+        let mac = mac?;
+        let t = mac.only("enter").map_err(|e| format!("mac: {e}"))?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        let ran = ran_its_course(t, &mac.lines, "full", &mac.events, overlay, w.hwnd())
+            .map_err(|e| format!("mac: {e}"))?;
+        let layers = mac
+            .lines
+            .iter()
+            .find(|l| l.starts_with("anim: slide ") && field(l, "seq") == Some(&t.seq.to_string()))
+            .ok_or_else(|| {
+                format!(
+                    "mac: no `anim: slide layers=… seq={}` line: {:?}",
+                    t.seq, mac.lines
+                )
+            })?
+            .clone();
+        let n: u32 = field(&layers, "layers")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("mac: no `layers=<n>` in {layers:?}"))?;
+        ensure!(
+            n >= 2,
+            "mac: the overlay held {n} thumbnails, want 2 or more: {layers}"
+        );
+        Ok(Ok((mac, format!("{ran}; {layers}"), seen)))
+    })?;
+    ensure!(
+        off.end == mac.end,
+        "the ends differ: off {:?}, mac {:?}",
+        off.end,
+        mac.end
+    );
+    let story = slid_on(&seen, primary.rect, 1)?;
+    ensure!(
+        seen.backdrop_with_overlay && !seen.backdrop_rects.is_empty(),
+        "no black backdrop on the screen while the overlay ran: {seen:?}"
+    );
+    note(ran);
+    note(story);
+    finish(&s)
+}
+
+/// S13: a press during a slide is taken too, and no wingspan window ever takes the foreground.
+pub fn keys_work_during_the_slide(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(SLIDE));
+    let s = Start::now();
+    overlay(&app)?;
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e slide twice home");
+    let mut a = TestWindow::open("e2e slide twice A");
+    let (device, home, _space_a) = home_and_full(&h, &a)?;
+    let mut b = TestWindow::open("e2e slide twice B");
+    maximize_by_api(&b);
+    let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    move_to(centre(primary.rect));
+    slides_over(app.pid())?;
+    win_ctrl(VK_LEFT);
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a, &b])
+    })
+    .map_err(|e| format!("set-up: Win+Ctrl+Left twice: {e}"))?;
+    slides_over(app.pid())?;
+    let overlay = overlay_of(app.pid()).ok_or("set-up: no overlay")?;
+
+    let rights = keys_lines(&device, "right");
+    let seen = ForegroundLog::start();
+    win_ctrl(VK_RIGHT);
+    let during = look_until(TIMEOUT, || visible(overlay));
+    win_ctrl(VK_RIGHT);
+    let done = wait_for(TIMEOUT, || {
+        let taken = keys_lines(&device, "right") - rights;
+        ensure!(taken == 2, "{taken} `keys: {device} right` lines, want 2");
+        shows(&device, space_b)?;
+        in_front(&b, &[&h, &a])
+    });
+    let foregrounds = seen.stop();
+    ensure!(
+        during,
+        "set-up: the first press showed no slide, so the second could not come during it: {:?}",
+        log_tail(10)
+    );
+    done?;
+    let ours: Vec<String> = foregrounds
+        .iter()
+        .filter(|&&f| window_pid(f) == app.pid())
+        .map(|&f| describe(f))
+        .collect();
+    ensure!(
+        ours.is_empty(),
+        "wingspan's windows took the foreground: {ours:?}"
+    );
+    b.close();
+    a.close();
+    finish(&s)
 }

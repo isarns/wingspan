@@ -302,6 +302,7 @@ mod driver {
             "keys_work_while_the_overlay_shows",
             keys_work_while_the_overlay_shows,
         ),
+        ("keys_work_during_the_slide", keys_work_during_the_slide),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (
@@ -539,6 +540,17 @@ mod driver {
             "open_maximized_during_animation_fills",
             open_maximized_during_animation_fills,
         ),
+        ("slide_by_keys_ends_on_target", slide_by_keys_ends_on_target),
+        ("slide_covers_one_screen_only", slide_covers_one_screen_only),
+        (
+            "kill_during_slide_leaves_nothing",
+            kill_during_slide_leaves_nothing,
+        ),
+        (
+            "slide_setting_slides_one_screen",
+            slide_setting_slides_one_screen,
+        ),
+        ("mac_enter_slides_home_away", mac_enter_slides_home_away),
         (
             "opens_maximized_while_held_up",
             opens_maximized_while_held_up,
@@ -1172,13 +1184,15 @@ mod driver {
             })
     }
 
-    /// `anim: asked` counts too: an overlay can show before `shown`, or without it if killed.
+    /// `anim: asked` and `anim: slide` count too: an overlay can show before `shown`, or without it if killed.
     fn log_shows_overlay(path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| {
             text.lines().any(|line| {
                 let line = line.trim_start();
                 let msg = line.split_once(' ').map_or(line, |(_, msg)| msg);
-                msg.starts_with("anim: shown ") || msg.starts_with("anim: asked ")
+                msg.starts_with("anim: shown ")
+                    || msg.starts_with("anim: asked ")
+                    || msg.starts_with("anim: slide ")
             })
         })
     }

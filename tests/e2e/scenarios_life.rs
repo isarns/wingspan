@@ -1134,7 +1134,7 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// The pid of the scenario wingspan's last `keeper: started (pid N)` line, waited for.
-fn keeper_started(after: Option<u32>) -> Result<u32, String> {
+pub fn keeper_started(after: Option<u32>) -> Result<u32, String> {
     wait_for(TIMEOUT, || {
         keeper_pid(after)
             .ok_or_else(|| format!("no new `keeper: started (pid N)` line: {:?}", log_lines()))
@@ -1155,7 +1155,7 @@ fn keeper_pid(after: Option<u32>) -> Option<u32> {
 }
 
 /// After a kill: every window shown and `a` maximized back within 2 s, the journal empty, the keeper gone.
-fn keeper_showed(
+pub fn keeper_showed(
     keeper: u32,
     shown: &[(&str, &TestWindow)],
     a: &TestWindow,

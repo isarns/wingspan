@@ -24,14 +24,14 @@ use crate::scenarios_tray::{command, logs};
 use crate::windows::*;
 
 /// The screen's first space.
-fn home_of(device: &str) -> Result<SpaceNo, String> {
+pub fn home_of(device: &str) -> Result<SpaceNo, String> {
     strip_of(device)
         .and_then(|strip| strip.spaces.first().map(|&(n, _)| n))
         .ok_or_else(|| format!("no `spaces: {device}` line: {:?}", log_lines()))
 }
 
 /// The screen's last `spaces:` line says `space` is shown.
-fn shows(device: &str, space: SpaceNo) -> Result<(), String> {
+pub fn shows(device: &str, space: SpaceNo) -> Result<(), String> {
     let now = strip_of(device);
     ensure!(
         now.as_ref().is_some_and(|strip| strip.shown == space),
@@ -41,7 +41,7 @@ fn shows(device: &str, space: SpaceNo) -> Result<(), String> {
 }
 
 /// Shown and focused, with `hidden` cloaked by the shell; one Windows desktop.
-fn in_front(w: &TestWindow, hidden: &[&TestWindow]) -> Result<(), String> {
+pub fn in_front(w: &TestWindow, hidden: &[&TestWindow]) -> Result<(), String> {
     ensure!(!is_cloaked(w.hwnd()), "{} is cloaked", named(w.hwnd()));
     ensure!(
         foreground() == w.hwnd(),
@@ -60,7 +60,7 @@ fn in_front(w: &TestWindow, hidden: &[&TestWindow]) -> Result<(), String> {
 }
 
 /// How many log lines are exactly `keys: <device> <what>`.
-fn keys_lines(device: &str, what: &str) -> usize {
+pub fn keys_lines(device: &str, what: &str) -> usize {
     let line = format!("keys: {device} {what}");
     log_lines().iter().filter(|l| **l == line).count()
 }
@@ -95,7 +95,7 @@ fn aside(w: &TestWindow) {
 }
 
 /// A home window and a full screen on the primary screen: (screen's device, home, its space).
-fn home_and_full(h: &TestWindow, a: &TestWindow) -> Result<(String, SpaceNo, SpaceNo), String> {
+pub fn home_and_full(h: &TestWindow, a: &TestWindow) -> Result<(String, SpaceNo, SpaceNo), String> {
     let device = primary_screen().device;
     ensure!(
         !is_cloaked(h.hwnd()),

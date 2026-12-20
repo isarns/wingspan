@@ -407,7 +407,7 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
         .collect();
     let want = [
         ("Mac-style", settings.animation == Animation::Mac),
-        ("Windows slide", settings.animation == Animation::Slide),
+        ("Slide", settings.animation == Animation::Slide),
         ("Off", settings.animation == Animation::Off),
     ];
     ensure!(
@@ -648,11 +648,30 @@ pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Each choice is saved and taken; the reload never reads the menu's saves (the slide is Task 7's).
+/// The submenu names wingspan's own slide "Slide"; each choice is saved and taken; the reload never reads the menu's saves.
 pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
     let dev = primary_screen().device;
+    let menu = open_menu(&app)?;
+    let labels = shown_menu(menu).map(|(_, items)| {
+        items
+            .get(3)
+            .map(|animation| {
+                animation
+                    .sub
+                    .iter()
+                    .map(|i| i.text.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    close_menu(&app)?;
+    let labels = labels?;
+    ensure!(
+        labels == ["Mac-style", "Slide", "Off"],
+        "the Animation submenu reads {labels:?}, want [\"Mac-style\", \"Slide\", \"Off\"]"
+    );
     let w = TestWindow::open("e2e menu animation");
     let mut notes = Vec::new();
     for (id, animation) in [
@@ -670,6 +689,10 @@ pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
         maximize_by_api(&w);
         full_screen(&w).map_err(|e| format!("{animation:?}: {e}"))?;
         let shown = shown_lines(&dev).pop().unwrap_or_default();
+        ensure!(
+            animation != Animation::Slide || field(&shown, "how") == Some("slide"),
+            "Slide: the enter was not a slide: {shown:?}"
+        );
         notes.push(format!(
             "{animation:?}: entered {} ms after the command, how={}",
             picked.elapsed().as_millis(),
