@@ -1173,8 +1173,16 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
     // The left one first: a single zone for the last hidden window would miss it.
     let left_height = hide_caption(&left)?;
     let primary_height = hide_caption(&primary)?;
+    // A reveal leaves the foreground where it was: the primary's window, clicked last.
+    let focused = foreground();
     reveal(&left, left_height)?;
     holds(Duration::from_secs(1), || {
+        ensure!(
+            foreground() == focused,
+            "the reveal moved the foreground to {} from {}",
+            foreground_text(),
+            named(focused)
+        );
         hidden(&primary, primary_height)?;
         none_of(&primary, &["reveal"])
     })
