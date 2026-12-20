@@ -15,6 +15,7 @@ Maximize a window on Windows 11 and it goes full screen on a space of its own, r
 - Press the maximize button of a full-screen window again and it goes back to the space it came from, at its old size. Close it, or hide it to the tray, and you go back there if you were looking at it. Its space is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
 - Hidden windows are never lost: wingspan shows them all when it quits, crashes or Explorer restarts, and **Show all windows** in the tray menu does it at any time.
+- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): every window on every screen, with each screen's desktops in a bar along its top. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
 - Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
@@ -70,6 +71,19 @@ What does not take a window full screen:
 **Quit** in the tray shows every hidden window. Windows that were full screen come back maximized; restore one for its old size. An update, signing out and shutting down do the same, so you can see the save prompts of hidden apps.
 
 If wingspan crashes or is killed, a second small wingspan process, the keeper, shows the windows instead (Task Manager lists two `wingspan.exe`). wingspan writes down which windows it hides before it hides them, in `%LOCALAPPDATA%\wingspan\cloaked.txt`, so the next start can show them too. When Explorer restarts, wingspan shows every window and carries on with one space per screen.
+
+## Mission Control
+
+`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The swipe and the button show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows.
+
+- **Cards:** every window, live. Click one to go to it. Move the pointer along the top of a screen to open its bar of desktops.
+- **Drag a card** to a desktop in the bar, to **+** for a new desktop, or to the other screen.
+- **×** on a desktop removes it. A full-screen desktop has an exit button instead, which takes its window out of full screen.
+- **Quick Look:** `Space` on a card enlarges it.
+- **App Exposé:** minimized windows sit in a row along the bottom. `Tab` goes to the next app.
+- `Win+Ctrl+←` and `Win+Ctrl+→` switch the desktop of the screen under the pointer, with Mission Control open.
+- `Esc`, or `Win+Tab` again, closes it.
+- `Alt+Tab` closes it and hands over to Windows' app switcher. Picking a window on another desktop goes to that desktop.
 
 ## The tray
 
@@ -155,6 +169,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **Hide the taskbar:** Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**.
 - **Keys:** wingspan switches spaces with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
 - **Animation:** pick **Mac-style** in the tray, and keep **Animation effects** on under Settings → Accessibility → Visual effects.
+- **Swipe down:** on a precision touchpad, Windows' swipe down is its **Show desktop**. If you swipe down to leave Mission Control, as on a Mac, set **Swipe down** to **Nothing** under Settings → Bluetooth & devices → Touchpad → **Advanced gestures** (three- or four-finger). That is your choice: wingspan never changes it. Don't set the **Swipes** preset to **Nothing**: a swipe up then stops opening Mission Control.
 
 ## Updates and privacy
 
@@ -198,6 +213,8 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - A drag that starts after the pointer has been held still on the title bar for about half a second moves a filled window at its full size. By then Windows has started its own move, and a resize would be undone. Drag without the pause, or double-click the title bar first. Apps whose title bar is a separate window, such as File Explorer, always move at full size.
 - Mission Control and App Exposé never take the keyboard focus: wingspan reads their keys before any app does. A screen reader therefore has nothing to read while they are open. (With a program running as administrator, or a wingspan window that takes the keyboard, in front, they take the focus as Windows needs.)
 - Mission Control's keys don't work while a wingspan window that takes the keyboard is in front: Windows does not let a program see its own keys then.
+- A window running as administrator in front blinds wingspan's keys, so `Win+Tab` is Windows' then. Task View is still replaced, and Mission Control takes the keyboard focus.
+- Pressing `Win` alone opens Start and closes Mission Control.
 
 ## Troubleshooting
 
