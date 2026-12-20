@@ -923,6 +923,11 @@ pub fn quit_while_overview_open(ctx: &Ctx) -> Result<(), String> {
     let lines = log_lines();
     let close = lines.iter().position(|l| l == "overview: close by=quit");
     let close = close.ok_or_else(|| format!("no `overview: close by=quit` line: {lines:?}"))?;
+    // `spaces` moves the foreground again before wingspan goes.
+    ensure!(
+        lines[close + 1..].iter().any(|l| l == "focus: released"),
+        "no `focus: released` after `overview: close by=quit`: {lines:?}"
+    );
     if let Some(rule8) = lines
         .iter()
         .position(|l| l.starts_with("quit: rule 8 done"))
@@ -2329,11 +2334,12 @@ pub fn bar_plus_then_close_real(ctx: &Ctx) -> Result<(), String> {
         ensure!(!is_cloaked(h.hwnd()), "H is still cloaked");
         Ok(())
     })?;
-    shows(h.client_middle(), PINK, "H, back")?;
     asked_ok(&format!("overview: ask remove-space screen={d1} space=1"))?;
     let lines = close_lines();
     ensure!(lines.len() == closes, "the overview closed: {lines:?}");
     close_with_esc()?;
+    // Seen once the overview no longer covers it.
+    shows(h.client_middle(), PINK, "H, back")?;
     finish(&s)
 }
 
