@@ -2621,14 +2621,14 @@ fn tab_not_held() -> Result<(), String> {
     Ok(())
 }
 
-/// Alt+Tab in the open overview is Windows' switcher's (R102): closed by=alt-tab, the hold let go, and its pick A, on a hidden Desktop 2, has the foreground with that space shown; no key stays held. The space switch waits on M8's follow.
-pub fn alt_tab_inside_overview_goes_to_hidden_space(ctx: &Ctx) -> Result<(), String> {
-    let ((d1, work1), _) = two_screens()?;
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let (a, mut b) = a_and_b(work1, "real alt tab")?;
-    // A, in front, goes to a new Desktop 2; after Esc B has the foreground and A is second in Alt+Tab's order.
-    drag_to_new_desktop(&d1, work1, &a)?;
+/// A (in front) and B on `work1`; A goes to a new Desktop 2 and Esc closes: B has the foreground and the hidden A is second in Alt+Tab's order; then Win+Tab opens the overview. A and B, and the close lines so far.
+fn hidden_second_then_open(
+    d1: &str,
+    work1: RECT,
+    name: &str,
+) -> Result<(TestWindow, TestWindow, usize), String> {
+    let (a, b) = a_and_b(work1, name)?;
+    drag_to_new_desktop(d1, work1, &a)?;
     close_with_esc()?;
     wait_for(TIMEOUT, || {
         ensure!(
@@ -2641,10 +2641,11 @@ pub fn alt_tab_inside_overview_goes_to_hidden_space(ctx: &Ctx) -> Result<(), Str
     focus_left(&a, &b).map_err(|e| format!("set-up: {e}"))?;
     park(work1);
     open_overview()?;
-    let closes = close_lines().len();
-    // One batch: Tab's and Alt's ups reach the hook before the keys it hands over.
-    chord(&[VK_MENU, VK_TAB]);
-    closed("alt-tab", closes)?;
+    Ok((a, b, close_lines().len()))
+}
+
+/// After the close by Alt+Tab: its pick A has the foreground and shows, no key is held, and `d1` shows A's Desktop 2, B hidden (waits on M8's follow).
+fn went_to_hidden_space(d1: &str, a: &TestWindow, b: &TestWindow) -> Result<(), String> {
     let picked = wait_for(TIMEOUT, || {
         ensure!(
             foreground() == a.hwnd(),
@@ -2666,7 +2667,41 @@ pub fn alt_tab_inside_overview_goes_to_hidden_space(ctx: &Ctx) -> Result<(), Str
             "B on Desktop 1 is not cloaked: {d1} does not show A's Desktop 2 (waits on M8's follow)"
         );
         Ok(())
-    })?;
+    })
+}
+
+/// Alt+Tab in the open overview is Windows' switcher's (R102): closed by=alt-tab, the hold let go, and its pick A, on a hidden Desktop 2, has the foreground with that space shown; no key stays held. The space switch waits on M8's follow.
+pub fn alt_tab_inside_overview_goes_to_hidden_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, mut b, closes) = hidden_second_then_open(&d1, work1, "real alt tab")?;
+    // One batch: Tab's and Alt's ups reach the hook before the keys it hands over.
+    chord(&[VK_MENU, VK_TAB]);
+    closed("alt-tab", closes)?;
+    went_to_hidden_space(&d1, &a, &b)?;
+    b.close();
+    finish(&s)
+}
+
+/// Between a hand's key presses.
+const KEY_GAP: Duration = Duration::from_millis(50);
+
+/// The same, as a hand types it: Alt held while Tab goes down and up, each its own send; closed with Alt still down and Windows' switcher up; then Alt let go picks A.
+pub fn alt_tab_held_inside_overview(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, mut b, closes) = hidden_second_then_open(&d1, work1, "real alt held")?;
+    send(&[key(VK_MENU, false)], "Alt down");
+    thread::sleep(KEY_GAP);
+    send(&[key(VK_TAB, false)], "Tab down");
+    thread::sleep(KEY_GAP);
+    send(&[key(VK_TAB, true)], "Tab up");
+    let shut = closed("alt-tab", closes);
+    send(&[key(VK_MENU, true)], "Alt up");
+    shut?;
+    went_to_hidden_space(&d1, &a, &b)?;
     b.close();
     finish(&s)
 }

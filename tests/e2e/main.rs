@@ -391,6 +391,7 @@ mod driver {
             "alt_tab_inside_overview_goes_to_hidden_space",
             alt_tab_inside_overview_goes_to_hidden_space,
         ),
+        ("alt_tab_held_inside_overview", alt_tab_held_inside_overview),
         (
             "card_drag_to_other_screen_real",
             card_drag_to_other_screen_real,
