@@ -302,7 +302,12 @@ pub fn forget(key: Hwnd) {
     };
     // M8's hook saw the move first: let go and watched, the same in either order.
     if let Some((reason, to)) = moved_by_user(HWND(key as *mut _), &held) {
-        return let_go(key, reason, to, true);
+        let_go(key, reason, to, true);
+        // M8 left: the loop's end is no longer the hold's to judge.
+        STATE.with_borrow_mut(|s| {
+            s.moving.take_if(|m| m.hwnd == key);
+        });
+        return;
     }
     take(key);
     // SAFETY: plain query. Ruling B: M8 moves no hidden window (closed to it), so its caption comes back first.
