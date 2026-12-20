@@ -2244,9 +2244,9 @@ pub fn full_screen_from_fill_is_not_dragged_away(ctx: &Ctx) -> Result<(), String
     let old = w.frame();
     w.click_maximize_button();
     full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
-    // Ruling Z17: M11 lifts a hidden caption above M8's cover, which here is the whole monitor.
+    // Ruling Z17: M11 lifts a hidden caption above M8's cover, which its client then fills.
     let full = if w.frame().top < monitor.top {
-        monitor
+        w.client_on_screen()
     } else {
         w.frame()
     };
