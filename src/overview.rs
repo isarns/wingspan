@@ -29,7 +29,10 @@ use windows::core::w;
 use crate::anim;
 use crate::arrange::Snapshot;
 pub use crate::chrome::CHROME_CLASS;
-use crate::decide::{lost_foreground, may_ask_foreground, ticks_after};
+use crate::decide::{
+    OverviewKeys, lost_foreground, may_ask_foreground, overview_keys, ticks_after,
+};
+use crate::desktops;
 use crate::expose::{self, Ask, BarLine, Input, Key, Mode, Overview};
 use crate::keys;
 use crate::layout::Hwnd;
@@ -708,8 +711,17 @@ impl Ui {
         }
         SHOWN.store(true, Ordering::SeqCst);
         log!("overview: {}", expose::open_text(mode, app, by, made.len()));
-        // The hook takes the keyboard the whole time it is open, whoever has the foreground.
-        keys::route(true);
+        // SAFETY: plain query; none of its windows shows yet.
+        let in_front = unsafe { GetForegroundWindow() };
+        let above = (!in_front.is_invalid())
+            .then(|| desktops::runs_above(in_front))
+            .flatten();
+        let keyboard = overview_keys(keys::running(), above);
+        // The hook takes the keyboard the whole time it is open; where it cannot see the window in front, the overview's own window does.
+        keys::route(keyboard == OverviewKeys::Route);
+        if let OverviewKeys::Focus(why) = keyboard {
+            log!("overview: keys by focus: {why}");
+        }
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![None; made.len()];
@@ -776,13 +788,13 @@ impl Ui {
         let target = pointer_screen(&open.made_for)
             .and_then(|i| open.screens.get(i))
             .map(ScreenWindows::cards);
-        // No ask after a close or quit that came meanwhile.
-        if let Some(target) = target {
+        // No ask after a close or quit that came meanwhile; none at all while the hook routes the keys.
+        if let Some(target) = target.filter(|_| keyboard != OverviewKeys::Route) {
             focus_while(target, || OPEN.load(Ordering::SeqCst));
-        }
-        open.foreground = open.owns(front());
-        if !open.foreground {
-            log!("overview: no foreground");
+            open.foreground = open.owns(front());
+            if !open.foreground {
+                log!("overview: no foreground");
+            }
         }
         // SAFETY: plain query.
         open.checked = unsafe { GetTickCount() }.wrapping_add(INPUT_GRACE_MS);
@@ -951,7 +963,7 @@ impl Ui {
             return;
         }
         if let Some(hwnd) = card {
-            // While the overview still has the foreground to give.
+            // Its own foreground to give where it took one; else the empty input lets wingspan give it.
             focus(HWND(hwnd as *mut _));
         }
         let by = match (card, preview, tile) {

@@ -846,6 +846,24 @@ pub fn may_ask_foreground(asked: u32, front: isize, found: isize) -> bool {
     asked < FOCUS_REQUESTS && (asked == 0 || front == found)
 }
 
+/// How the open overview gets the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewKeys {
+    /// wingspan's hook routes every key to it, and it never takes the foreground: Windows skips a program's hook while one of its windows has it.
+    Route,
+    /// It takes the foreground and reads its own window's keys, as the hook cannot see the window in front; why, for the log.
+    Focus(&'static str),
+}
+
+/// `hook`: wingspan's keyboard hook runs; `front`: the window in front at open runs above wingspan ([`above`]), `None` also for none in front.
+pub fn overview_keys(hook: bool, front: Option<Above>) -> OverviewKeys {
+    match (hook, front) {
+        (false, _) => OverviewKeys::Focus("no-hook"),
+        (true, Some(above)) => OverviewKeys::Focus(above.word()),
+        (true, None) => OverviewKeys::Route,
+    }
+}
+
 /// The open overview lost the foreground to `front`: it had it, or (never had it) it left `before` with input this look or the last; a move without input becomes `before`.
 pub fn lost_foreground(
     ours: bool,
@@ -2956,6 +2974,24 @@ mod tests {
                 "retry {asked}"
             );
         }
+    }
+
+    #[test]
+    fn the_overview_takes_the_foreground_only_where_the_hook_is_blind() {
+        assert_eq!(overview_keys(true, None), OverviewKeys::Route);
+        assert_eq!(overview_keys(false, None), OverviewKeys::Focus("no-hook"));
+        assert_eq!(
+            overview_keys(true, Some(Above::Elevated)),
+            OverviewKeys::Focus("elevated")
+        );
+        assert_eq!(
+            overview_keys(true, Some(Above::Denied)),
+            OverviewKeys::Focus("denied")
+        );
+        assert_eq!(
+            overview_keys(false, Some(Above::Elevated)),
+            OverviewKeys::Focus("no-hook")
+        );
     }
 
     #[test]

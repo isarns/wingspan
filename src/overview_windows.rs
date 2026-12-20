@@ -21,13 +21,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATEANDEAT, RegisterClassW, SC_KEYMENU,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, RegisterClassW,
+    SC_KEYMENU, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -233,9 +233,14 @@ impl ScreenWindows {
             alpha: None,
             trail: Vec::new(),
         };
+        // Only `focus` brings it to the front: a click must leave the foreground where it is.
         made.cards = create(
             CARDS_CLASS,
-            WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST,
             work,
         )
         .map_err(|e| format!("the cards window: {e}"))?;
@@ -765,6 +770,7 @@ extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_ACTIVATEAPP => push(Event::Active(wparam.0 != 0)),
         // A double-click's second click must not take the foreground back from the window just activated.
         WM_MOUSEACTIVATE if CLOSING.get() => return LRESULT(MA_NOACTIVATEANDEAT as isize),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_GETDPISCALEDSIZE => return LRESULT(1),
         // Alt+F4 and Alt's menu do nothing: the overview closes its own ways.
         WM_CLOSE | WM_ERASEBKGND => return LRESULT(1),

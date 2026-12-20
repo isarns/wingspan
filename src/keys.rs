@@ -100,6 +100,13 @@ pub fn start(window: HWND) {
     log!("keys: hook unavailable: {error}");
 }
 
+/// The hook thread runs (Windows may still drop the hook; it is set again at the first key it missed).
+pub fn running() -> bool {
+    HOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 pub fn stop() {
     let Some((id, handle)) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
