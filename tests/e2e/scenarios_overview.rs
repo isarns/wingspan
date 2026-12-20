@@ -40,7 +40,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::open_on_left_screen;
-use crate::scenarios_life::{ELEVATED_TITLE, run_elevated};
+use crate::scenarios_life::{ELEVATED_TITLE, run_elevated, show_all_line};
 use crate::scenarios_tray::windows_light;
 use crate::windows::*;
 
@@ -2495,6 +2495,329 @@ pub fn overview_sees_spaces_changed(ctx: &Ctx) -> Result<(), String> {
     ensure!(lines.len() == closes, "the overview closed: {lines:?}");
     close_with_esc()?;
     leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// Two windows side by side on `work`, A (pink) left and B (teal) right, B opened first so A is in front.
+fn a_and_b(work: RECT, name: &str) -> Result<(TestWindow, TestWindow), String> {
+    let (wide, tall) = (work.right - work.left, work.bottom - work.top);
+    let size = (wide * 3 / 10, tall / 3);
+    let at = |quarter: i32| POINT {
+        x: work.left + wide * quarter / 4,
+        y: work.top + tall / 2,
+    };
+    let b = coloured(&format!("e2e {name} b"), TEAL, at(3), size)?;
+    let a = coloured(&format!("e2e {name} a"), PINK, at(1), size)?;
+    Ok((a, b))
+}
+
+/// With `device`'s bar expanded and its "+" clicked, `w`'s card dragged onto the new Desktop 2's preview: the bar then has `w` there, and the move was asked. The foreground right after the open.
+fn drag_to_new_desktop(device: &str, work: RECT, w: &TestWindow) -> Result<HWND, String> {
+    open_expanded(device, work)?;
+    let front = foreground();
+    let bar = add_desktop(device)?;
+    let preview = *bar
+        .previews
+        .get(1)
+        .ok_or_else(|| format!("{device}'s bar has no Desktop 2: {bar:?}"))?;
+    park(work);
+    bar_is(device, "collapsed", |b| !b.expanded)?;
+    let card = card_now(device, w)?;
+    let up = strip_above(work, centre(card));
+    let opened = || bar_is(device, "expanded under the drag", |b| b.expanded).map(|_| ());
+    drag_via(centre(card), up, opened, centre(preview), || Ok(()))?;
+    bar_is(device, "Desktop 2 holding the dragged window", |b| {
+        b.holds(1, w.hwnd()) && !b.holds(0, w.hwnd())
+    })?;
+    asked_ok(&format!(
+        "overview: ask move hwnd={} screen={device} space=1",
+        hex(w.hwnd())
+    ))?;
+    Ok(front)
+}
+
+/// For `OBSERVE`: the overview stays open, the foreground stays `front`, and `spaces` keeps holding it (S18).
+fn front_kept(front: HWND, closes: usize) -> Result<(), String> {
+    holds(OBSERVE, || {
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        ensure!(
+            foreground() == front,
+            "the foreground moved to {}, from {}",
+            foreground_text(),
+            hex(front)
+        );
+        held()
+    })
+}
+
+/// "+", A dragged onto Desktop 2, `Esc`: A is cloaked and B shown; Desktop 2 clicked later shows A where it was and hides B.
+pub fn card_drag_to_desktop_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, mut b) = a_and_b(work1, "real move")?;
+    let a_rect = a.rect();
+    let closes = close_lines().len();
+    let front = drag_to_new_desktop(&d1, work1, &a)?;
+    shoot("dropped");
+    front_kept(front, closes)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a.hwnd()), "A on Desktop 2 is not cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B on Desktop 1 is cloaked");
+        Ok(())
+    })?;
+    let bar = open_expanded(&d1, work1)?;
+    ensure!(
+        bar.labels == ["Desktop 1", "Desktop 2"] && bar.shown == 0 && bar.previews.len() == 2,
+        "set-up: {d1}'s bar {bar:?}"
+    );
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[1]));
+    closed("preview", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(a.hwnd()), "A on Desktop 2 is still cloaked");
+        ensure!(hidden_by_shell(b.hwnd()), "B on Desktop 1 is not cloaked");
+        Ok(())
+    })?;
+    shows(a.client_middle(), PINK, "A, on Desktop 2")?;
+    shoot("desktop-2");
+    let now = a.rect();
+    ensure!(now == a_rect, "A moved to {now:?} from {a_rect:?}");
+    asked_ok(&format!("overview: ask show screen={d1} space=1"))?;
+    b.close();
+    finish(&s)
+}
+
+/// Where `spaces` puts a window moved across screens: shifted by the work areas' offset, then clamped into `to` at its size.
+fn moved_across(rect: RECT, from: RECT, to: RECT) -> RECT {
+    let (wide, tall) = (rect.right - rect.left, rect.bottom - rect.top);
+    let left = (rect.left + to.left - from.left)
+        .min(to.right - wide)
+        .max(to.left);
+    let top = (rect.top + to.top - from.top)
+        .min(to.bottom - tall)
+        .max(to.top);
+    RECT {
+        left,
+        top,
+        right: left + wide,
+        bottom: top + tall,
+    }
+}
+
+/// The left screen given a Desktop 2, then A dragged onto its windows area: in its work area at the same relative place, shown, on its shown space; `Win+Ctrl+→` there then hides A with C, DISPLAY1's B never touched.
+pub fn card_drag_to_other_screen_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    // The driver's windows: C first, so A ends in front.
+    let (mut c, _) = open_on_left_screen("e2e real screen c")?;
+    c.paint(AMBER);
+    shows(c.client_middle(), AMBER, "set-up: C")?;
+    let (mut a, b) = a_and_b(work1, "real screen")?;
+    let want = moved_across(a.rect(), work1, work2);
+    let closes = close_lines().len();
+    open_expanded(&d2, work2)?;
+    let front = foreground();
+    add_desktop(&d2)?;
+    park(work1);
+    bar_is(&d2, "collapsed, Desktop 1 shown", |b| {
+        !b.expanded && b.labels.len() == 2 && b.shown == 0
+    })?;
+    let card = card_now(&d1, &a)?;
+    let onto = centre(work2);
+    drag_holding(centre(card), onto, || {
+        shows(beside(onto), PINK, &format!("the dragged card on {d2}"))
+    })?;
+    wait_for(TIMEOUT, || {
+        let now = a.rect();
+        ensure!(
+            inside(now, work2) && near_by(now, want, 1),
+            "A is at {now:?}, want {want:?} in {d2}'s work area {work2:?}"
+        );
+        ensure!(!is_cloaked(a.hwnd()), "A is cloaked");
+        Ok(())
+    })?;
+    bar_is(&d2, "its shown space holding A and C", |b| {
+        b.holds(b.shown, a.hwnd()) && b.holds(b.shown, c.hwnd())
+    })?;
+    bar_is(&d1, "without A", |b| {
+        b.windows
+            .iter()
+            .flatten()
+            .all(|&h| h != a.hwnd().0 as usize)
+    })?;
+    asked_ok(&format!(
+        "overview: ask move hwnd={} screen={d2} space=0",
+        hex(a.hwnd())
+    ))?;
+    shoot("dropped");
+    front_kept(front, closes)?;
+    close_with_esc()?;
+    park(work2);
+    let b_rect = b.rect();
+    let watched = Watched::start(&b);
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    let switched = wait_for(TIMEOUT, || {
+        ensure!(
+            hidden_by_shell(a.hwnd()),
+            "after Win+Ctrl+Right on {d2}, A is not cloaked with its Desktop 1"
+        );
+        ensure!(
+            hidden_by_shell(c.hwnd()),
+            "after Win+Ctrl+Right on {d2}, C is not cloaked with its Desktop 1"
+        );
+        Ok(())
+    });
+    shoot("switched");
+    let b_alone = watched.untouched(b_rect).map_err(|e| format!("B: {e}"));
+    switched?;
+    b_alone?;
+    nothing_held()?;
+    a.close();
+    c.close();
+    finish(&s)
+}
+
+/// A dropped on "+": a new Desktop 2 holds A, the foreground stays put while open, and A is cloaked after the close; B stays shown.
+pub fn card_drag_to_plus_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (mut a, b) = a_and_b(work1, "real plus")?;
+    let first = open_expanded(&d1, work1)?;
+    let plus = first
+        .plus
+        .ok_or_else(|| format!("{d1}'s bar has no +: {first:?}"))?;
+    park(work1);
+    bar_is(&d1, "collapsed", |b| !b.expanded)?;
+    let card = card_now(&d1, &a)?;
+    let front = foreground();
+    let closes = close_lines().len();
+    let up = strip_above(work1, centre(card));
+    let opened = || bar_is(&d1, "expanded under the drag", |b| b.expanded).map(|_| ());
+    drag_via(centre(card), up, opened, centre(plus), || Ok(()))?;
+    bar_is(
+        &d1,
+        "Desktop 1 holding B, a new Desktop 2 holding A",
+        |bar| {
+            bar.labels == ["Desktop 1", "Desktop 2"]
+                && bar.shown == 0
+                && bar.holds(0, b.hwnd())
+                && bar.holds(1, a.hwnd())
+                && !bar.holds(0, a.hwnd())
+        },
+    )?;
+    asked_ok(&format!(
+        "overview: ask new-space screen={d1} with={}",
+        hex(a.hwnd())
+    ))?;
+    shoot("dropped");
+    front_kept(front, closes)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a.hwnd()), "A on Desktop 2 is not cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B on Desktop 1 is cloaked");
+        Ok(())
+    })?;
+    shows(b.client_middle(), TEAL, "B, on Desktop 1")?;
+    a.close();
+    finish(&s)
+}
+
+/// A1 on Desktop 1, A2 moved to a new Desktop 2 (cloaked), A1 in front: App windows shows both; `Return` on A2 shows Desktop 2 and gives A2 the foreground.
+pub fn app_windows_other_space_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (mut a1, a2) = a_and_b(work1, "real apps")?;
+    drag_to_new_desktop(&d1, work1, &a2)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a2.hwnd()), "set-up: A2 is not cloaked");
+        ensure!(!is_cloaked(a1.hwnd()), "set-up: A1 is cloaked");
+        Ok(())
+    })?;
+    if foreground() != a1.hwnd() {
+        a1.activate();
+    }
+    in_front(&a1)?;
+    park(work1);
+    let ours = open_app_windows(&own_app()?)?;
+    ensure!(
+        ours,
+        "the keys do not reach the overview ({} has the foreground)",
+        foreground_text()
+    );
+    let cards = wait_for(TIMEOUT, || only_cards(&[&a1, &a2]))?;
+    let (c1, c2) = (card_of(&cards, &a1), card_of(&cards, &a2));
+    let (c1, c2) = (c1.unwrap_or_default(), c2.unwrap_or_default());
+    ensure!(
+        c1.right <= c2.left,
+        "set-up: A1's card {c1:?} is not left of A2's {c2:?}"
+    );
+    press_for_overview(VK_RIGHT, "Right")?;
+    selected_is(&a1)?;
+    press_for_overview(VK_RIGHT, "Right")?;
+    selected_is(&a2)?;
+    shoot("selected");
+    let closes = close_lines().len();
+    press_for_overview(VK_RETURN, "Return")?;
+    closed("card", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(a2.hwnd()), "A2 is still cloaked");
+        ensure!(
+            hidden_by_shell(a1.hwnd()),
+            "A1 is not cloaked: {d1} does not show Desktop 2"
+        );
+        ensure!(
+            foreground() == a2.hwnd(),
+            "{} has the foreground, not A2 {}",
+            foreground_text(),
+            hex(a2.hwnd())
+        );
+        Ok(())
+    })?;
+    asked_ok(&format!(
+        "overview: ask activate hwnd={} screen={d1} space=1",
+        hex(a2.hwnd())
+    ))?;
+    shoot("picked");
+    a1.close();
+    finish(&s)
+}
+
+/// A moved to a new Desktop 2, then quit: every test window is shown, each where it was (M8's quit, after M10's moves).
+pub fn quit_after_moves_shows_everything_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let (c, _) = open_on_left_screen("e2e real quit c")?;
+    let (a, b) = a_and_b(work1, "real quit")?;
+    drag_to_new_desktop(&d1, work1, &a)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a.hwnd()), "set-up: A is not cloaked");
+        Ok(())
+    })?;
+    let all = [&a, &b, &c];
+    let before = rects(&all);
+    let took = app.quit();
+    note(format!(
+        "wingspan ended {} ms after WM_CLOSE",
+        took.as_millis()
+    ));
+    wait_for(TIMEOUT, || {
+        for w in all {
+            ensure!(!is_cloaked(w.hwnd()), "{} is still cloaked", hex(w.hwnd()));
+        }
+        Ok(())
+    })?;
+    unchanged(&all, &before)?;
+    let shown = show_all_line("quit")?;
+    note(shown);
     finish(&s)
 }
 

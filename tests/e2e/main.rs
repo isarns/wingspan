@@ -386,6 +386,17 @@ mod driver {
             win_ctrl_arrow_inside_overview,
         ),
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
+        ("card_drag_to_desktop_real", card_drag_to_desktop_real),
+        (
+            "card_drag_to_other_screen_real",
+            card_drag_to_other_screen_real,
+        ),
+        ("card_drag_to_plus_real", card_drag_to_plus_real),
+        ("app_windows_other_space_real", app_windows_other_space_real),
+        (
+            "quit_after_moves_shows_everything_real",
+            quit_after_moves_shows_everything_real,
+        ),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
