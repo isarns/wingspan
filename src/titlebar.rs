@@ -10,8 +10,8 @@ use windows::Win32::Foundation::{
     BOOL, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, TRUE, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MapWindowPoints, MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MapWindowPoints, MonitorFromRect,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -1418,13 +1418,7 @@ fn restore_rect(hwnd: HWND, to: Bounds) -> Result<(), String> {
     // SAFETY: plain query; `placement` outlives it.
     unsafe { GetWindowPlacement(hwnd, &mut placement) }
         .map_err(|e| format!("GetWindowPlacement: {e}"))?;
-    let (dx, dy) = workspace_offset();
-    placement.rcNormalPosition = RECT {
-        left: to.left - dx,
-        top: to.top - dy,
-        right: to.right - dx,
-        bottom: to.bottom - dy,
-    };
+    placement.rcNormalPosition = to_win(shifted(to, workspace_offset(to), -1));
     // SAFETY: plain query.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         // Hidden by its app (to the tray), it stays hidden.
@@ -1452,36 +1446,38 @@ fn restore_rect_of(hwnd: HWND) -> Option<Bounds> {
 
 /// A workspace rect (as `rcNormalPosition`) in screen coordinates.
 fn from_workspace(b: Bounds) -> Bounds {
-    let (dx, dy) = workspace_offset();
+    shifted(b, workspace_offset(b), 1)
+}
+
+/// `b` moved by `sign` times `(dx, dy)`.
+fn shifted(b: Bounds, (dx, dy): (i32, i32), sign: i32) -> Bounds {
     Bounds {
-        left: b.left + dx,
-        top: b.top + dy,
-        right: b.right + dx,
-        bottom: b.bottom + dy,
+        left: b.left + sign * dx,
+        top: b.top + sign * dy,
+        right: b.right + sign * dx,
+        bottom: b.bottom + sign * dy,
     }
 }
 
-/// `WINDOWPLACEMENT` is in workspace coordinates: screen ones less the primary monitor's taskbar.
-fn workspace_offset() -> (i32, i32) {
+/// `WINDOWPLACEMENT` is in workspace coordinates: Windows offsets a rect by the bars of the screen it is on (as fill's).
+fn workspace_offset(at: Bounds) -> (i32, i32) {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain queries; `info` outlives them.
+    // SAFETY: plain queries; the RECT and `info` outlive them.
     let found = unsafe {
         GetMonitorInfoW(
-            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST),
             &mut info,
         )
         .as_bool()
     };
-    if !found {
-        return (0, 0);
+    if found {
+        crate::decide::workspace_offset(from_win(info.rcMonitor), from_win(info.rcWork))
+    } else {
+        (0, 0)
     }
-    (
-        info.rcWork.left - info.rcMonitor.left,
-        info.rcWork.top - info.rcMonitor.top,
-    )
 }
 
 /// `titlebar.journal`, beside `settings.ini`.
@@ -1546,5 +1542,14 @@ fn from_win(r: RECT) -> Bounds {
         top: r.top,
         right: r.right,
         bottom: r.bottom,
+    }
+}
+
+fn to_win(b: Bounds) -> RECT {
+    RECT {
+        left: b.left,
+        top: b.top,
+        right: b.right,
+        bottom: b.bottom,
     }
 }
