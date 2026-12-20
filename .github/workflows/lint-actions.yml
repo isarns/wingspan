@@ -1,9 +1,8 @@
 name: Workflow lint
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths: ['.github/**']
   schedule:
     # Weekly: a new actionlint or zizmor release can add rules.
     - cron: '17 6 * * 1'

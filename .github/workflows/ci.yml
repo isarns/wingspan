@@ -1,9 +1,20 @@
 name: CI
 
+# A squash merge puts the PR's tested tree on main, so main runs only when the dependency cache's key changes.
 on:
+  pull_request:
+    paths-ignore:
+      - 'site/**'
+      - 'docs/**'
+      - '**/*.md'
   push:
     branches: [main]
-  pull_request:
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+  workflow_dispatch: # seeds main's cache by hand: gh workflow run ci.yml --ref main
 
 permissions: {}
 
@@ -47,6 +58,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Dependencies only, keyed by Cargo.lock, the toolchain and .cargo/config.toml; PRs restore main's.
+      - name: Restore the dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       # Linux on purpose: Clippy only type-checks, so it needs no Windows linker.
       - name: Run Clippy on the Windows target
         run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
@@ -69,6 +84,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Dependencies only, keyed by Cargo.lock, the toolchain and .cargo/config.toml; PRs restore main's.
+      - name: Restore the dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Run the tests
         run: cargo test --locked
 
@@ -86,6 +105,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Dependencies only, keyed by Cargo.lock, the toolchain and .cargo/config.toml; PRs restore main's.
+      - name: Restore the dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build the release wingspan.exe
         run: cargo build --release --target x86_64-pc-windows-msvc --locked
