@@ -57,6 +57,17 @@ pub fn normal_space(spaces: &[Space], shown: SpaceId) -> Option<SpaceId> {
         .map(|x| x.id)
 }
 
+/// Where `move_space` puts `new` so it lands right after `origin`; `None` if it is there already or either is gone.
+pub fn beside(order: &[SpaceId], origin: SpaceId, new: SpaceId) -> Option<usize> {
+    let at = order.iter().position(|&x| x == origin)?;
+    let from = order.iter().position(|&x| x == new)?;
+    if from == at || from == at + 1 {
+        return None;
+    }
+    // `move_space` counts after `new` is taken out: an origin past it moves one left.
+    Some(if from < at { at } else { at + 1 })
+}
+
 #[cfg(windows)]
 pub(crate) use self::glue::entering;
 #[cfg(windows)]
@@ -74,7 +85,7 @@ mod glue {
         WS_THICKFRAME,
     };
 
-    use super::{Arrival, Placement, is_dialog, normal_space, place, same_app};
+    use super::{Arrival, Placement, beside, is_dialog, normal_space, place, same_app};
     use crate::layout::{self, Hwnd, Kind, ScreenId, SpaceId, SpacesError};
     use crate::spaces::{self, How};
     use crate::{anim, desktops, log, watch};
@@ -87,13 +98,13 @@ mod glue {
     thread_local! {
         /// wingspan's window, which gets [`WM_ARRIVAL`].
         static WINDOW: Cell<isize> = const { Cell::new(0) };
-        /// Sent to their own full screen, till the posted [`ENTER`] is handled.
-        static ENTERING: RefCell<Vec<Hwnd>> = const { RefCell::new(Vec::new()) };
+        /// Sent to their own full screen, till the posted [`ENTER`] is handled; with the full-screen space they arrived on.
+        static ENTERING: RefCell<Vec<(Hwnd, Option<SpaceId>)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Its own full screen is on its way: M7's open-big fill yields to it (M9-R10).
     pub(crate) fn entering(hwnd: HWND) -> bool {
-        ENTERING.with_borrow(|e| e.contains(&(hwnd.0 as Hwnd)))
+        ENTERING.with_borrow(|e| e.iter().any(|&(h, _)| h == hwnd.0 as Hwnd))
     }
 
     /// Registers the hook; `main.rs` calls it before anything can raise one.
@@ -165,7 +176,8 @@ mod glue {
             return layout::Arrival::Join;
         }
         if enter {
-            ENTERING.with_borrow_mut(|e| e.push(h));
+            let origin = spaces::shown(screen);
+            ENTERING.with_borrow_mut(|e| e.push((h, origin)));
         }
         log!(
             "arrival {} app={} screen={} to={to}",
@@ -197,18 +209,45 @@ mod glue {
             return false;
         }
         let h = lparam.0 as Hwnd;
-        ENTERING.with_borrow_mut(|e| e.retain(|&x| x != h));
+        let origin = ENTERING.with_borrow_mut(|e| {
+            let origin = e.iter().find(|&&(x, _)| x == h).and_then(|&(_, o)| o);
+            e.retain(|&(x, _)| x != h);
+            origin
+        });
         let Some((screen, space)) = spaces::space_of(h) else {
             return true;
         };
-        if let Err(e) = spaces::enter_full_screen(h, How::Slide) {
-            // Never left cloaked on a hidden space: its normal space is shown.
-            log!("arrival failed {}: enter: {e:?}; its space is shown", id(h));
-            if let Err(e) = show_normal(&screen, space) {
-                log!("arrival failed {}: {e:?}; it stays where it is", id(h));
+        match spaces::enter_full_screen(h, How::Slide) {
+            Ok(new) => beside_origin(h, &screen, origin, new),
+            Err(e) => {
+                // Never left cloaked on a hidden space: its normal space is shown.
+                log!("arrival failed {}: enter: {e:?}; its space is shown", id(h));
+                if let Err(e) = show_normal(&screen, space) {
+                    log!("arrival failed {}: {e:?}; it stays where it is", id(h));
+                }
             }
         }
         true
+    }
+
+    /// Next to the app's space, as the Mac does: M8's follow may have shown the normal space before the enter.
+    fn beside_origin(h: Hwnd, screen: &ScreenId, origin: Option<SpaceId>, new: SpaceId) {
+        let Some(origin) = origin else {
+            return;
+        };
+        let order: Vec<SpaceId> = spaces::list(screen).iter().map(|x| x.id).collect();
+        let Some(to) = beside(&order, origin, new) else {
+            return;
+        };
+        match spaces::move_space(screen, new, to) {
+            Ok(()) => log!(
+                "arrival {} space={} moved after space={}",
+                id(h),
+                new.0,
+                origin.0
+            ),
+            Err(e) => log!("arrival failed {}: move space: {e:?}; it stays", id(h)),
+        }
     }
 
     /// Only while it is still on a normal space that is hidden.
@@ -361,6 +400,30 @@ mod tests {
         let odd = [space(2, true), space(3, false)];
         assert_eq!(normal_space(&odd, SpaceId(2)), Some(SpaceId(3)));
         assert_eq!(normal_space(&[space(2, true)], SpaceId(2)), None);
+    }
+
+    #[test]
+    fn the_new_space_goes_right_after_its_origin() {
+        let ids = |v: &[u64]| v.iter().map(|&x| SpaceId(x)).collect::<Vec<_>>();
+        // V4: the follow showed 2 first, so the enter put 4 before the app's 3.
+        let order = ids(&[2, 4, 3]);
+        assert_eq!(beside(&order, SpaceId(3), SpaceId(4)), Some(2));
+        // Further right of it: back next to it.
+        let order = ids(&[2, 3, 5, 4]);
+        assert_eq!(beside(&order, SpaceId(3), SpaceId(4)), Some(2));
+        // Further left of it.
+        let order = ids(&[1, 4, 2, 3]);
+        assert_eq!(beside(&order, SpaceId(3), SpaceId(4)), Some(3));
+    }
+
+    #[test]
+    fn a_new_space_in_place_or_without_its_origin_stays() {
+        let order = [SpaceId(2), SpaceId(3), SpaceId(4)];
+        assert_eq!(beside(&order, SpaceId(3), SpaceId(4)), None);
+        // The app's space ended meanwhile.
+        assert_eq!(beside(&order, SpaceId(9), SpaceId(4)), None);
+        // The new one is gone.
+        assert_eq!(beside(&order, SpaceId(3), SpaceId(9)), None);
     }
 
     #[test]
