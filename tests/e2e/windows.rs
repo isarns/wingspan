@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
     EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, HBRUSH, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1236,13 +1236,15 @@ impl TestWindow {
         // SAFETY: plain query into a WINDOWPLACEMENT that outlives it.
         unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
             .unwrap_or_else(|e| panic!("placement of {:?}: {e}", self.title));
-        // Workspace coordinates: screen ones less the primary screen's taskbar on its left or top.
-        let primary = primary_screen();
-        let (x, y) = (
-            primary.work.left - primary.rect.left,
-            primary.work.top - primary.rect.top,
-        );
         let r = placement.rcNormalPosition;
+        // SAFETY: plain query.
+        let screen = screen_info(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
+            .unwrap_or_else(primary_screen);
+        // Workspace coordinates: screen ones less the bars on the left or top of the rect's own screen.
+        let (x, y) = (
+            screen.work.left - screen.rect.left,
+            screen.work.top - screen.rect.top,
+        );
         RECT {
             left: r.left + x,
             top: r.top + y,
