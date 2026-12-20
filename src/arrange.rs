@@ -405,41 +405,6 @@ pub fn mini(frame: Rect, monitor: Rect, preview: Rect) -> Rect {
     }
 }
 
-/// The same size (each side shrunk to fit), its centre at the same relative place in `to_work`.
-pub fn land_on(frame: Rect, from_work: Rect, to_work: Rect) -> Rect {
-    let place = |lo: i32, hi: i32, from_lo: i32, from_size: i32, to_lo: i32, to_size: i32| {
-        let size = (hi - lo).min(to_size);
-        let share = f64::from(lo + hi) / 2.0 - f64::from(from_lo);
-        let share = share / f64::from(from_size.max(1));
-        let start =
-            (f64::from(to_lo) + share * f64::from(to_size) - f64::from(size) / 2.0).round() as i32;
-        let start = start.min(to_lo + to_size - size).max(to_lo);
-        (start, start + size)
-    };
-    let (left, right) = place(
-        frame.left,
-        frame.right,
-        from_work.left,
-        width(from_work),
-        to_work.left,
-        width(to_work),
-    );
-    let (top, bottom) = place(
-        frame.top,
-        frame.bottom,
-        from_work.top,
-        height(from_work),
-        to_work.top,
-        height(to_work),
-    );
-    Rect {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
-
 /// What `Alt+Tab` asks about a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFacts {
@@ -676,23 +641,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mini_and_land_on() {
+    fn mini_scales_a_frame_into_its_preview() {
         assert_eq!(
             mini(r(0, 0, 960, 540), r(0, 0, 1920, 1080), r(100, 10, 292, 118)),
             r(100, 10, 196, 64)
-        );
-        // From DISPLAY1 to DISPLAY2 (left): same relative place; a too-big window shrinks to fit.
-        assert_eq!(
-            land_on(
-                r(100, 100, 500, 400),
-                r(0, 0, 1024, 720),
-                r(-1024, 0, 0, 720)
-            ),
-            r(-924, 100, -524, 400)
-        );
-        assert_eq!(
-            land_on(r(0, 0, 2000, 900), r(0, 0, 2560, 1400), r(-1024, 0, 0, 720)),
-            r(-1024, 0, 0, 720)
         );
     }
 
