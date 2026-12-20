@@ -1304,6 +1304,11 @@ impl TestWindow {
     /// The middle of the maximize button.
     pub fn maximize_button(&self) -> POINT {
         self.caption_shown();
+        self.maximize_button_now()
+    }
+
+    /// [`Self::maximize_button`] where it is now: no wait for a full screen's caption, for a press during the enter.
+    pub fn maximize_button_now(&self) -> POINT {
         let button = self.title_bar().rgrect[3];
         let point = POINT {
             x: (button.left + button.right) / 2,

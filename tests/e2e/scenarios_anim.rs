@@ -32,7 +32,7 @@ use wingspan::motion::{DURATION_MS, LEAVE_MS, SLIDE_MS};
 use crate::checks::*;
 use crate::driver::*;
 use crate::frames::Frames;
-use crate::input::{move_to, win_ctrl};
+use crate::input::{click_at, move_to, win_ctrl};
 use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
@@ -1651,7 +1651,8 @@ pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
         maximize_by_api(&w);
         let seen = shown_since(&id, since);
         thread::sleep(Duration::from_millis(delay));
-        w.click_maximize_button();
+        // Where the button is now: waiting for a caption's conceal would press after the enter.
+        click_at(w.maximize_button_now());
         back_at(&s, &w, old)
             .map_err(|e| format!("clicked {delay} ms after the overlay came up: {e}"))?;
         // Once full screen, the press is a toggle; before that, the enter is undone with no leave.
