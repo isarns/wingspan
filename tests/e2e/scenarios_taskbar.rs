@@ -204,6 +204,18 @@ fn edge_of(s: &Screen) -> POINT {
     }
 }
 
+/// Before a click on the taskbar of a screen that shows a full screen: the pointer rests on its bottom row till it is up, as a user's does.
+pub(crate) fn reveal_taskbar(s: &Screen) -> Result<(), String> {
+    move_to(edge_of(s));
+    ensure!(
+        wait_until(TIMEOUT, || bar_shown(&s.device)),
+        "set-up: {}'s taskbar did not come up with the pointer on its bottom row ({})",
+        s.device,
+        bars_text()
+    );
+    Ok(())
+}
+
 /// Absolute input can land a pixel off: the pointer must really be on the screen's last row.
 fn on_bottom_row(s: &Screen) -> Result<(), String> {
     let mut p = POINT::default();

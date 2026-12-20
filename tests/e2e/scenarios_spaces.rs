@@ -28,6 +28,7 @@ use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for
 use crate::scenarios_life::restart_shell;
 use crate::scenarios_overview::{close_lines, closed, open_expanded};
 use crate::scenarios_rules::new_desktop;
+use crate::scenarios_taskbar::reveal_taskbar;
 use crate::scenarios_tray::{command, logs};
 use crate::windows::*;
 
@@ -356,6 +357,8 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&b, &a)?;
     let button = wait_for_button(&b)?;
+    // M9 lowers the taskbar behind a full screen: the bottom edge brings it up first.
+    reveal_taskbar(&primary_screen())?;
     click_at(centre(button));
     let line = followed(&device, home, &b, &[&a])?;
     note(line);
@@ -394,6 +397,8 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
     let button = settled_button(&group[0])?;
     let mut thumbnail = None;
     for click in 1..=2 {
+        // M9 lowers the taskbar behind a full screen: the bottom edge brings it up first.
+        reveal_taskbar(&primary_screen())?;
         click_at(centre(button));
         if wait_until(TIMEOUT, || {
             thumbnail = shell_items()
