@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CLOAKED, EVENT_SYSTEM_FOREGROUND};
+use wingspan::cloak::Shell;
 use wingspan::look::CMD_ENABLED;
 
 use crate::checks::*;
@@ -16,6 +17,7 @@ use crate::input::*;
 use crate::scenarios_anim::{anim_lines, overlay, shown_since};
 use crate::scenarios_core::{maximize_by_api, on_left_screen, start_menu_stayed_shut};
 use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
+use crate::scenarios_life::restart_shell;
 use crate::scenarios_tray::{command, logs};
 use crate::windows::*;
 
@@ -143,9 +145,12 @@ pub fn keys_switch_screen_under_pointer(ctx: &Ctx) -> Result<(), String> {
                 shown_lines(&primary.device).len(),
                 shown_lines(&left.device).len(),
             );
+            let before = log_lines().len();
             win_ctrl(VK_LEFT);
             wait_for(TIMEOUT, || {
-                let passes = log_lines().iter().filter(|l| *l == "keys: pass").count();
+                let lines = log_lines();
+                let new = lines.get(before..).unwrap_or_default();
+                let passes = new.iter().filter(|l| *l == "keys: pass").count();
                 ensure!(passes == 1, "{passes} `keys: pass` lines, want 1");
                 Ok(())
             })?;
@@ -318,11 +323,38 @@ pub fn win_up_on_full_screen_does_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Its taskbar button (per G4a); then a thumbnail of a group's flyout.
+/// Its own taskbar button (per G4a).
 pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let own = renamed_driver("e2e-follow.exe");
+    let b = TestWindow::open_helper(
+        "e2e follow B",
+        &Helper {
+            exe: Some(&own),
+            ..Default::default()
+        },
+    );
+    let mut a = TestWindow::open("e2e follow A");
+    let (device, home, _) = home_and_full(&b, &a)?;
+    let button = wait_for_button(&b)?;
+    click_at(centre(button));
+    let line = followed(&device, home, &b, &[&a])?;
+    note(line);
+    a.close();
+    finish(&s)
+}
+
+/// A thumbnail of a group's flyout (per G4a), in a fresh Explorer: UIA reads that flyout once per Explorer.
+pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
+    let restarted = restart_shell()?;
+    // G6: the shell's cloak answers 2 to 3 s after a restart.
+    ensure!(
+        wait_until(Duration::from_secs(30), || Shell::connect().is_ok()),
+        "set-up: the shell's cloak does not answer after the Explorer restart ({restarted})"
+    );
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
     let grouped = renamed_driver("e2e-group.exe");
     let in_group = |title: &str| {
         TestWindow::open_helper(
@@ -334,28 +366,8 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
         )
     };
     let group = [in_group("e2e follow G1"), in_group("e2e follow G2")];
-    let b = TestWindow::open_helper(
-        "e2e follow B",
-        &Helper {
-            exe: Some(&own),
-            ..Default::default()
-        },
-    );
     let mut a = TestWindow::open("e2e follow A");
-    let (device, home, space_a) = home_and_full(&b, &a)?;
-    let button = wait_for_button(&b)?;
-    click_at(centre(button));
-    let line = followed(&device, home, &b, &[&a]).map_err(|e| format!("B's button: {e}"))?;
-    note(format!("its own button: {line}"));
-
-    // A's space again: home's three windows hidden.
-    move_to(centre(primary_screen().rect));
-    win_ctrl(VK_RIGHT);
-    wait_for(TIMEOUT, || {
-        shows(&device, space_a)?;
-        in_front(&a, &[&b, &group[0], &group[1]])
-    })
-    .map_err(|e| format!("set-up: back on A's space: {e}"))?;
+    let (device, home, _) = home_and_full(&group[1], &a)?;
     let button = wait_for_button(&group[0])?;
     let mut thumbnail = None;
     for click in 1..=2 {
@@ -378,7 +390,7 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
     }
     let Some(thumbnail) = thumbnail else {
         return Err(format!(
-            "the group case was not checked: no thumbnail named \"e2e follow G…\" after 2 clicks on the group button ({})",
+            "no thumbnail named \"e2e follow G…\" after 2 clicks on the group button ({})",
             shell_views_text()
         ));
     };
@@ -391,7 +403,10 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
     click_at(centre(thumbnail.rect));
     let line = followed(&device, home, target, &[&a])
         .map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
-    note(format!("group thumbnail {:?}: {line}", thumbnail.name));
+    note(format!(
+        "Explorer restarted ({restarted}); group thumbnail {:?}: {line}",
+        thumbnail.name
+    ));
     a.close();
     finish(&s)
 }

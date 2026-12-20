@@ -272,6 +272,7 @@ mod driver {
             win_up_on_full_screen_does_nothing,
         ),
         ("follow_taskbar_click", follow_taskbar_click),
+        ("follow_taskbar_group_click", follow_taskbar_group_click),
         ("follow_alt_tab", follow_alt_tab),
         ("follow_task_view", follow_task_view),
         ("follow_activation", follow_activation),
