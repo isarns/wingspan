@@ -136,7 +136,35 @@ pub fn keys_switch_screen_under_pointer(ctx: &Ctx) -> Result<(), String> {
     })
     .map_err(|e| format!("pointer on the primary screen: {e}"));
 
-    let second = first.and_then(|()| {
+    // P17's cost: armed (the left screen can step), yet nothing is left of the primary's home.
+    let passed = first
+        .and_then(|()| {
+            let shown = (
+                shown_lines(&primary.device).len(),
+                shown_lines(&left.device).len(),
+            );
+            win_ctrl(VK_LEFT);
+            wait_for(TIMEOUT, || {
+                let passes = log_lines().iter().filter(|l| *l == "keys: pass").count();
+                ensure!(passes == 1, "{passes} `keys: pass` lines, want 1");
+                Ok(())
+            })?;
+            thread::sleep(OBSERVE);
+            let now = (
+                shown_lines(&primary.device).len(),
+                shown_lines(&left.device).len(),
+            );
+            ensure!(
+                now == shown,
+                "a space was shown: `space shown` lines {shown:?} then {now:?}"
+            );
+            shows(&primary.device, home)?;
+            shows(&left.device, space_l)?;
+            in_front(&h, &[&a])
+        })
+        .map_err(|e| format!("pointer on the primary screen at its home: {e}"));
+
+    let second = passed.and_then(|()| {
         move_to(centre(left.rect));
         win_ctrl(VK_LEFT);
         wait_for(TIMEOUT, || {
@@ -240,10 +268,13 @@ pub fn leave_by_win_down(ctx: &Ctx) -> Result<(), String> {
     let a = TestWindow::open("e2e win down");
     let old = a.frame();
     let (device, _, _) = home_and_full(&h, &a)?;
+    let seen = ForegroundLog::start();
     win(VK_DOWN);
-    let line = left_full_screen(&a, old);
+    let line = left_full_screen_by(&a, old, "win-down");
+    let foregrounds = seen.stop();
     ensure!(!a.is_minimized(), "the window is minimized");
     let line = line?;
+    start_menu_stayed_shut(&foregrounds)?;
     ensure!(
         keys_lines(&device, "leave") == 1,
         "no one `keys: {device} leave` line: {:?}",
@@ -263,9 +294,13 @@ pub fn win_up_on_full_screen_does_nothing(ctx: &Ctx) -> Result<(), String> {
     let old = a.frame();
     let (device, _, space) = home_and_full(&h, &a)?;
     let id = log_id(&a);
+    let seen = ForegroundLog::start();
     win(VK_UP);
     thread::sleep(OBSERVE);
-    full_screen(&a).map_err(|e| format!("after Win+Up: {e}"))?;
+    let still = full_screen(&a).map_err(|e| format!("after Win+Up: {e}"));
+    let foregrounds = seen.stop();
+    still?;
+    start_menu_stayed_shut(&foregrounds)?;
     let leaves = leave_lines(&id);
     ensure!(leaves.is_empty(), "leave lines {leaves:?}");
     let enters = enter_lines(&id);
@@ -342,10 +377,10 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
         thread::sleep(Duration::from_secs(1));
     }
     let Some(thumbnail) = thumbnail else {
-        // The flyout cannot be read in this Explorer: only its own button was checked.
-        note("group flyout not read twice: the group case is not checked");
-        a.close();
-        return finish(&s);
+        return Err(format!(
+            "the group case was not checked: no thumbnail named \"e2e follow G…\" after 2 clicks on the group button ({})",
+            shell_views_text()
+        ));
     };
     let target = if thumbnail.name.starts_with(group[1].title()) {
         &group[1]

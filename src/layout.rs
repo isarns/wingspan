@@ -1015,13 +1015,14 @@ mod tests {
         let leave = FocusRule::Window(7); // leave_full_screen
         assert_eq!(aim(instant, false, false, false), None);
         assert_eq!(aim(instant, false, true, false), Some(Aim::Top));
+        assert_eq!(aim(instant, false, true, true), None, "hidden, yet on it");
         assert_eq!(aim(slide, false, false, false), Some(Aim::Top));
         assert_eq!(aim(slide, false, true, true), None, "already on it");
         // move_window: Keep, with the foreground hidden.
         assert_eq!(aim(FocusRule::Keep, false, true, false), Some(Aim::Top));
         assert_eq!(aim(leave, false, false, false), Some(Aim::Window(7)));
         assert_eq!(aim(leave, false, true, true), Some(Aim::Window(7)));
-        for rule in [instant, slide, FocusRule::Keep, leave] {
+        for rule in [instant, slide, leave] {
             for (hidden, on_target) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 assert_eq!(

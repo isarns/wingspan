@@ -910,18 +910,24 @@ pub fn left_full_screen_except(
     old: RECT,
     still_hidden: &[&TestWindow],
 ) -> Result<String, String> {
-    left_toggled(w, Some(old), still_hidden)
+    left_toggled(w, Some(old), still_hidden, "toggle")
+}
+
+/// [`left_full_screen`], logged with `reason=<why>` (`win-down`: wingspan took `Win+↓`).
+pub fn left_full_screen_by(w: &TestWindow, old: RECT, why: &str) -> Result<String, String> {
+    left_toggled(w, Some(old), &[], why)
 }
 
 /// [`left_full_screen`] wherever the window ends (a scenario that never noted its old frame).
 pub fn left_full_screen_anywhere(w: &TestWindow) -> Result<String, String> {
-    left_toggled(w, None, &[])
+    left_toggled(w, None, &[], "toggle")
 }
 
 fn left_toggled(
     w: &TestWindow,
     old: Option<RECT>,
     still_hidden: &[&TestWindow],
+    why: &str,
 ) -> Result<String, String> {
     let id = log_id(w);
     let line = wait_for(TIMEOUT, || {
@@ -946,7 +952,7 @@ fn left_toggled(
             "the window is not focused (foreground: {})",
             foreground_text()
         );
-        left_by(&id, "toggle")
+        left_by(&id, why)
     })?;
     keeps_focus(w)?;
     Ok(line)

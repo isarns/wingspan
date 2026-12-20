@@ -1476,6 +1476,16 @@ mod tests {
             ..taller
         };
         assert_eq!(after_moved_off(old, shorter, monitor, work), None);
+        let a_pixel_short = Bounds {
+            bottom: 119 + 767,
+            ..taller
+        };
+        assert!(after_moved_off(old, a_pixel_short, monitor, work).is_some());
+        let two_short = Bounds {
+            bottom: 119 + 766,
+            ..taller
+        };
+        assert_eq!(after_moved_off(old, two_short, monitor, work), None);
     }
 
     #[test]
