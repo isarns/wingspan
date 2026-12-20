@@ -1117,7 +1117,7 @@ fn step(key: isize, now: Instant) {
         slide.planned.as_millis(),
         slide.steps
     );
-    // Judged now if it landed, else once its landing's event and the settle time have passed.
+    // Judged now if it landed, else by its landing's event (a mismatch once settled).
     check(key);
     arm();
 }

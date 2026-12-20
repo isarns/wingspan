@@ -1175,6 +1175,11 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
     let primary_height = hide_caption(&primary)?;
     // A reveal leaves the foreground where it was: the primary's window, clicked last.
     let focused = foreground();
+    ensure!(
+        focused == primary.hwnd(),
+        "set-up: the foreground is {}, want the primary's window",
+        named(focused)
+    );
     reveal(&left, left_height)?;
     holds(Duration::from_secs(1), || {
         ensure!(
