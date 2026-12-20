@@ -86,6 +86,12 @@ fn followed(
     })
 }
 
+/// Out of the way of a window the driver opens next (at `FIRST_PLACE`), which it must click.
+fn aside(w: &TestWindow) {
+    let work = primary_screen().work;
+    w.place(work.right - 210, work.bottom - 250, 200, 240);
+}
+
 /// A home window and a full screen on the primary screen: (screen's device, home, its space).
 fn home_and_full(h: &TestWindow, a: &TestWindow) -> Result<(String, SpaceNo, SpaceNo), String> {
     let device = primary_screen().device;
@@ -139,8 +145,8 @@ pub fn keys_switch_screen_under_pointer(ctx: &Ctx) -> Result<(), String> {
     .map_err(|e| format!("pointer on the primary screen: {e}"));
 
     // P17's cost: armed (the left screen can step), yet nothing is left of the primary's home.
-    let passed = first
-        .and_then(|()| {
+    let passed = first.and_then(|()| {
+        let armed_pass = || -> Result<(), String> {
             let shown = (
                 shown_lines(&primary.device).len(),
                 shown_lines(&left.device).len(),
@@ -166,8 +172,9 @@ pub fn keys_switch_screen_under_pointer(ctx: &Ctx) -> Result<(), String> {
             shows(&primary.device, home)?;
             shows(&left.device, space_l)?;
             in_front(&h, &[&a])
-        })
-        .map_err(|e| format!("pointer on the primary screen at its home: {e}"));
+        };
+        armed_pass().map_err(|e| format!("pointer on the primary screen at its home: {e}"))
+    });
 
     let second = passed.and_then(|()| {
         move_to(centre(left.rect));
@@ -335,6 +342,7 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
             ..Default::default()
         },
     );
+    aside(&b);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&b, &a)?;
     let button = wait_for_button(&b)?;
@@ -366,6 +374,7 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         )
     };
     let group = [in_group("e2e follow G1"), in_group("e2e follow G2")];
+    group.iter().for_each(aside);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&group[1], &a)?;
     let button = wait_for_button(&group[0])?;
@@ -465,6 +474,7 @@ pub fn follow_activation(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let b = TestWindow::open_helper("e2e self activate", &Helper::default());
+    aside(&b);
     let mut a = TestWindow::open("e2e activation A");
     let (device, home, _) = home_and_full(&b, &a)?;
     ensure!(
