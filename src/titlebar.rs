@@ -1101,10 +1101,12 @@ fn step(key: isize, now: Instant) {
     if elapsed < slide.planned || slide.asked != slide.to {
         return update(key, |h| h.slide = Some(slide));
     }
+    // Ruling A: a last step still on its way is judged by its landing's event, so a slow app is no fighter.
+    let landed = top.abs_diff(slide.asked) <= 1;
     update(key, |h| {
         h.slide = None;
         h.placing = Placing::Asked(now);
-        h.moved = true;
+        h.moved = landed;
     });
     let what = match slide.bar {
         Bar::Reveal => "reveal",
@@ -1115,7 +1117,7 @@ fn step(key: isize, now: Instant) {
         slide.planned.as_millis(),
         slide.steps
     );
-    // Judged now if it landed, else by its landing's event or the settle timer.
+    // Judged now if it landed, else once its landing's event and the settle time have passed.
     check(key);
     arm();
 }
