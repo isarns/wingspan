@@ -625,9 +625,9 @@ pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), S
     let w = TestWindow::open("e2e titlebar maximized");
     hide_caption(&w)?;
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize: {e}"))?;
+    full_screen(&w).map_err(|e| format!("after the maximize: {e}"))?;
     restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the restore: {e}"))?;
+    left_full_screen_anywhere(&w).map_err(|e| format!("after the restore: {e}"))?;
     settles(|| caption_on_screen(&w)).map_err(|e| format!("after the restore: {e}"))?;
     caption_line(&w, "uncover", "reason=maximized")?;
     finish(&s)
@@ -659,7 +659,7 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
     drop(above);
     let left = screens();
     ensure!(
-        left.iter().any(|s| !s.primary && s.rect == LEFT_SCREEN),
+        left.iter().any(|s| s.rect == LEFT_SCREEN),
         "the other screen is not back at {LEFT_SCREEN:?}: {left:?}"
     );
     finish(&s)

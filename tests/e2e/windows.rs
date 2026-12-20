@@ -61,20 +61,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
     IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic,
     IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO,
-    MONITORINFOF_PRIMARY, MSG, NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
-    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    MSG, NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
+    SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -1709,53 +1709,6 @@ pub fn overview_windows(class: PCWSTR) -> Vec<(HWND, RECT)> {
     found
 }
 
-/// A screen as `EnumDisplayMonitors` lists it.
-#[derive(Debug, Clone)]
-pub struct Screen {
-    /// `\\.\DISPLAYn`; it changes when a screen is attached again, so screens are found by place.
-    pub device: String,
-    pub rect: RECT,
-    pub primary: bool,
-}
-
-/// Every screen, in `EnumDisplayMonitors`' order.
-pub fn screens() -> Vec<Screen> {
-    let mut found: Vec<Screen> = Vec::new();
-    // SAFETY: `found` outlives the call, which runs `add_screen` on this thread only.
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            HDC::default(),
-            None,
-            Some(add_screen),
-            LPARAM(&raw mut found as isize),
-        );
-    }
-    found
-}
-
-unsafe extern "system" fn add_screen(
-    monitor: HMONITOR,
-    _dc: HDC,
-    _rect: *mut RECT,
-    found: LPARAM,
-) -> BOOL {
-    // SAFETY: `screens` passes its `Vec<Screen>`, alive and unborrowed during the call.
-    let found = unsafe { &mut *(found.0 as *mut Vec<Screen>) };
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: plain query; `cbSize` says the whole MONITORINFOEXW, which the pointer covers and which outlives it.
-    if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool() {
-        let name = &info.szDevice;
-        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        found.push(Screen {
-            device: String::from_utf16_lossy(&name[..len]),
-            rect: info.monitorInfo.rcMonitor,
-            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-        });
-    }
-    TRUE
-}
-
 /// Where the screen that is not primary sits in the VM: left of the primary one.
 pub const OTHER_SCREEN_AT: POINT = POINT { x: -1024, y: 0 };
 
@@ -1769,7 +1722,11 @@ pub struct ScreenAbove {
 impl ScreenAbove {
     /// As `m8spike arrange`; returns once `EnumDisplayMonitors` shows the screen above.
     pub fn arrange() -> Result<ScreenAbove, String> {
-        let others: Vec<Screen> = screens().into_iter().filter(|s| !s.primary).collect();
+        let primary = primary_screen();
+        let others: Vec<Screen> = screens()
+            .into_iter()
+            .filter(|s| s.rect != primary.rect)
+            .collect();
         let [other] = &others[..] else {
             return Err(format!(
                 "set-up: want one screen besides the primary one, found {others:?}"

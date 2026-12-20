@@ -474,9 +474,10 @@ mod window {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
             }
-            // Screens added, removed or moved: the overview's windows no longer fit them, so it closes first; `spaces` reads them again (ruling 15).
+            // Screens added, removed or moved: the overview closes, hidden captions next, then `spaces` reads them again (ruling 15).
             WM_DISPLAYCHANGE => {
                 wingspan::overview::close_now("display");
+                wingspan::titlebar::on_display_change();
                 wingspan::watch::display_changed();
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -523,12 +524,6 @@ mod window {
             wingspan::overview::WM_OVERVIEW => {
                 wingspan::overview::on_news();
                 LRESULT(0)
-            }
-            // A screen moved, resized, came or went: hidden captions are checked again.
-            WM_DISPLAYCHANGE => {
-                wingspan::titlebar::on_display_change();
-                // SAFETY: default handling, as for every other message.
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             // Unlock and resume: both hooks are set again; a lock closes the overview.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
