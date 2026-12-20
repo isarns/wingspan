@@ -372,6 +372,12 @@ impl Seen {
         self.routed.set(vk, false);
     }
 
+    /// Unlock and resume: a key taken before may have gone up unseen (the secure desktop, asleep), so none stays taken; the next check drops what is no longer down.
+    pub fn forget_taken(&mut self) {
+        self.swallowed = Keys::new();
+        self.routed = Keys::new();
+    }
+
     /// `keys` more are out; a wait that starts has seen no check yet.
     fn sent(&mut self, keys: u32) {
         if self.flying == 0 {
@@ -1315,6 +1321,26 @@ mod tests {
         assert_eq!(
             seen.event(LALT, true, false, OPEN_ALL),
             routed_as(alt, true)
+        );
+    }
+
+    #[test]
+    fn keys_taken_before_a_lock_are_forgotten_at_unlock() {
+        let mut seen = Seen::new();
+        // Alt and L went to the open overview; their ups came on the secure desktop, unseen.
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        let alt = Held { alt: true, ..NONE };
+        assert_eq!(seen.event(0x4C, false, false, OPEN), routed_as(alt, false));
+        // Unlocked, the overview closed by the lock, the hook set again.
+        seen.forget_taken();
+        seen.still(|_| false);
+        // The next L is typed, not eaten, and Alt no longer counts held.
+        assert_eq!(seen.event(0x4C, false, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(0x4C, true, false, ALL), Verdict::Pass);
+        seen.event(LWIN, false, false, ALL);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
         );
     }
 

@@ -158,7 +158,7 @@ pub fn route(on: bool) {
     }
 }
 
-/// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
+/// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile, and keys it took are forgotten, as their ups may have come unseen.
 pub fn on_session(message: u32, wparam: usize) {
     let why = match (message, wparam as u32) {
         (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => 1,
@@ -229,6 +229,10 @@ fn run(sent: Sender<Result<u32, String>>) {
                 RAWS.set(raws);
             }
             WM_SET_AGAIN => {
+                // Unlock and resume only: before the re-set's check drops what went up unseen.
+                let mut seen = SEEN.get();
+                seen.forget_taken();
+                SEEN.set(seen);
                 let why = AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0]);
                 let (new, ok) = set_again(hook, why, &mut tries);
                 hook = new;
