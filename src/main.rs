@@ -116,9 +116,6 @@ fn run() -> u32 {
         }
         log!("hand-over: not done; this copy carries on");
     }
-    // The taskbar follows `spaces` through its hooks, registered before anything raises one; new windows too.
-    taskbar::wire();
-    arrival::wire();
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
         // A crash's leftover marks go before anything can hide a taskbar.
@@ -170,7 +167,12 @@ fn run() -> u32 {
 
 /// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
 #[cfg(windows)]
-fn register_hooks() {}
+fn register_hooks() {
+    // The taskbar follows `spaces` (the keeper's `after_replay` unmarks a dead wingspan's marks); new windows too.
+    // Hooks only: the taskbar's worker and timers start with wingspan's window, which the keeper never makes.
+    wingspan::taskbar::wire();
+    wingspan::arrival::wire();
+}
 
 /// A test build says so first (see `update`), then the version.
 #[cfg(windows)]
