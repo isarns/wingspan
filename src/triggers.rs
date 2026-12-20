@@ -256,11 +256,11 @@ impl Seen {
         self.down = self.down.still(&down);
     }
 
-    /// The hook set again: what it missed meanwhile is unknown, so only `down`'s modifiers stay.
+    /// The hook set again: what it missed meanwhile is unknown, so only what `down` says is still down stays, a swallowed press too.
     pub fn again(&mut self, down: impl Fn(u16) -> bool) {
-        self.mods = self.mods.still(down);
-        self.down = Keys::new();
-        self.swallowed = Keys::new();
+        self.mods = self.mods.still(&down);
+        self.down = self.down.still(&down);
+        self.swallowed = self.swallowed.still(&down);
     }
 }
 
@@ -569,6 +569,24 @@ mod tests {
         // A chord that could not be told passes with its up.
         seen.untake(VK_TAB);
         assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_hook_set_again_keeps_a_press_still_held() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+        // Set again with Win+Tab still held: Tab's repeat and its up stay swallowed, so it toggles once.
+        seen.again(|vk| vk == LWIN || vk == VK_TAB);
+        assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Swallow);
+        assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Swallow);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
     }
 
     #[test]
