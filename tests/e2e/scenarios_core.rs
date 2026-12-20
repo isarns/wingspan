@@ -2244,7 +2244,12 @@ pub fn full_screen_from_fill_is_not_dragged_away(ctx: &Ctx) -> Result<(), String
     let old = w.frame();
     w.click_maximize_button();
     full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
-    let full = w.frame();
+    // Ruling Z17: M11 lifts a hidden caption above M8's cover, which here is the whole monitor.
+    let full = if w.frame().top < monitor.top {
+        monitor
+    } else {
+        w.frame()
+    };
     ensure!(
         near(full, old),
         "set-up: full screen at {}, not at the Fill's frame {}, so nothing to test",
