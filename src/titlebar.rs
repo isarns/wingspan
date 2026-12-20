@@ -1233,8 +1233,7 @@ fn moved_by_user(hwnd: HWND, held: &Held) -> Option<(&'static str, Option<Bounds
     }
     let window = window_rect(hwnd)?;
     let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
-    (!covers_most(frame, held.monitor))
-        .then(|| ("moved", back_on_screen(hwnd, held, window, frame)))
+    (!covers_most(frame, held.monitor)).then(|| ("moved", back_on_screen(hwnd, window, frame)))
 }
 
 /// The move loop ended: a frame still over its screen (M8's `covers`, ±1 px) was no move, so it is held again; a watched one gets its `look`.
@@ -1275,16 +1274,10 @@ fn hold_again(held: Held) {
     start_tick();
 }
 
-/// Ruling K: a caption Windows moved with the window stays above its screen; at `plain` on its own, lowered on another.
-fn back_on_screen(hwnd: HWND, held: &Held, window: Bounds, frame: Bounds) -> Option<Bounds> {
+/// Ruling Z14 (K under M8): a caption moved with the window comes down onto its screen at the window's own size; M8 judges the move.
+fn back_on_screen(hwnd: HWND, window: Bounds, frame: Bounds) -> Option<Bounds> {
     let screen = anim::monitor_of(hwnd).map(bounds)?;
-    (frame.top < screen.top).then(|| {
-        if screen == held.monitor {
-            held.plain
-        } else {
-            lowered(window, screen.top - frame.top)
-        }
-    })
+    (frame.top < screen.top).then(|| lowered(window, screen.top - frame.top))
 }
 
 /// Ruling L: Windows gave a watched window its `set` back (an un-snap), so the caption comes back; only the top is matched (max-track clamps the height).
