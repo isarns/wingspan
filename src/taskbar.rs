@@ -31,8 +31,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::decide::Bounds;
 use crate::dock::{self, Change, Marked, Reveal};
-use crate::layout::{Hwnd, ScreenId};
-use crate::{desktops, log, tray};
+use crate::layout::{Entry, Hwnd, ScreenId, SpacesEvent};
+use crate::{desktops, log, spaces, tray};
 
 /// The reveal poll, every [`dock::POLL`] while a screen is hidden (ids 91–99 are M9's).
 pub const REVEAL_TIMER: usize = 91;
@@ -41,6 +41,8 @@ pub const REMARK_TIMER: usize = 92;
 
 /// How long [`stop`] waits for the worker.
 const STOP_WAIT: Duration = Duration::from_secs(1);
+/// How long M8's keeper waits for the journal's replay.
+const KEEPER_RECOVERY: Duration = Duration::from_secs(2);
 /// How often the idle worker lets its apartment's messages through.
 const WORKER_PUMP: Duration = Duration::from_millis(500);
 /// More foreground handles than this and the exe cache starts again.
@@ -102,6 +104,40 @@ struct Glue {
 
 thread_local! {
     static GLUE: RefCell<Glue> = RefCell::new(Glue::default());
+}
+
+/// Registers this module's `spaces` hooks; `main.rs` calls it before anything can raise one.
+pub fn wire() {
+    spaces::subscribe(follow);
+    spaces::before_show_all(at_show_all);
+    spaces::after_replay(after_replay);
+}
+
+/// Each screen's taskbar follows the full-screen space it shows; a screen gone gives its taskbar back.
+fn follow(event: &SpacesEvent) {
+    let screen = match event {
+        SpacesEvent::SpaceShown { screen, .. } | SpacesEvent::SpacesChanged { screen } => screen,
+        SpacesEvent::FullScreenSettled { .. } => return,
+    };
+    set_fullscreen(screen, spaces::fullscreen_shown(screen));
+    if matches!(event, SpacesEvent::SpacesChanged { .. }) {
+        let present: Vec<ScreenId> = spaces::screens().into_iter().map(|s| s.id).collect();
+        screens_now(&present);
+    }
+}
+
+/// The process ends after these; after `"menu"` or `"shell restart"` the leaves give the taskbar back.
+fn at_show_all(why: &str) {
+    if matches!(why, "quit" | "session end" | "update") {
+        stop();
+    }
+}
+
+/// Only in M8's keeper (no worker there): wingspan's own start queued [`recover`] already.
+fn after_replay(_: &[Entry]) {
+    if !running() {
+        recover_within(KEEPER_RECOVERY);
+    }
 }
 
 /// `window` (wingspan's) carries the timers and must pass messages to [`handle`] first.
@@ -196,13 +232,13 @@ pub fn set_fullscreen(screen: &ScreenId, window: Option<Hwnd>) {
     if !running() {
         return;
     }
-    refresh_monitors();
     let device = &screen.0;
     let window = window.filter(|&w| is_window(w));
     let old = GLUE.with_borrow(|g| g.hidden.get(device).map(|h| h.window));
     if old == window {
         return;
     }
+    refresh_monitors();
     if let Some(old) = old {
         unmark_unless_held(device, old);
     }
@@ -384,16 +420,23 @@ fn poll() {
         });
         match change {
             Some(Change::Show) => {
+                uncover(window, true);
                 send(Job::Reveal { hwnd: window });
                 log!("taskbar: reveal screen={device}");
             }
             Some(Change::Hide) => {
                 send(Job::Conceal { hwnd: window });
+                uncover(window, false);
                 log!("taskbar: reveal over screen={device}");
             }
             None => {}
         }
     }
+}
+
+// ponytail: M11's titlebar::uncover_bottom replaces this at merge (S9).
+fn uncover(_hwnd: Hwnd, _on: bool) -> bool {
+    false
 }
 
 /// A wingspan window or a shell surface opened from the taskbar is in front (M9-R4).

@@ -116,6 +116,8 @@ fn run() -> u32 {
         }
         log!("hand-over: not done; this copy carries on");
     }
+    // The taskbar follows `spaces` through its hooks, registered before anything raises one.
+    taskbar::wire();
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
         // A crash's leftover marks go before anything can hide a taskbar.
@@ -141,7 +143,7 @@ fn run() -> u32 {
             1
         }
     };
-    // Every taskbar back as it was, before the windows go home.
+    // Every taskbar back as it was, if quit's show-all did not already (idle, a session's end).
     taskbar::stop();
     // However the loop ended (after a quit or the session's end it was stopped already).
     taskview::stop();
