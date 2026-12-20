@@ -638,6 +638,22 @@ pub fn resolve(hits: Hits, same_window: bool) -> Option<bool> {
     }
 }
 
+/// A press's answers (C39): `Some(true)` only on a title bar the root draws itself, `None` waiting.
+pub fn press_caption(hits: Hits, same_window: bool) -> Option<bool> {
+    let caption = |hit: Option<Hit>| hit == Some(Hit::Caption);
+    if same_window {
+        return hits.child.map(|hit| hit == Hit::Caption);
+    }
+    // A child caption is a title bar of its own (File Explorer): it moves as it is.
+    if caption(hits.child) || hits.root.is_some_and(|hit| hit != Hit::Caption) {
+        Some(false)
+    } else if hits.child.is_some() && hits.root.is_some() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Some hit-test asked of `window` (`open`: root, when asked) is younger than [`HIT_PENDING`].
 pub fn hit_pending_on(
     open: impl IntoIterator<Item = (isize, Instant)>,
@@ -1430,6 +1446,47 @@ mod tests {
             resolve(hits(Some(Hit::Caption), Some(Hit::Other)), false),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_press_drags_away_only_by_a_title_bar_the_root_draws() {
+        use Hit::{Caption, Missing, Other};
+        // The root under the pointer: its one answer (in the child's place) decides.
+        assert_eq!(press_caption(hits(Some(Caption), None), true), Some(true));
+        assert_eq!(press_caption(hits(Some(Other), None), true), Some(false));
+        assert_eq!(press_caption(hits(Some(Missing), None), true), Some(false));
+        assert_eq!(press_caption(hits(None, None), true), None);
+        // A child that passes the press on (a label in a title bar the root draws): the root's.
+        assert_eq!(
+            press_caption(hits(Some(Other), Some(Caption)), false),
+            Some(true)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Missing), Some(Caption)), false),
+            Some(true)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Other), Some(Other)), false),
+            Some(false)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Other), Some(Missing)), false),
+            Some(false)
+        );
+        // A title bar that is a window of its own (File Explorer, Terminal): it moves as it is.
+        assert_eq!(
+            press_caption(hits(Some(Caption), Some(Other)), false),
+            Some(false)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Caption), Some(Caption)), false),
+            Some(false)
+        );
+        assert_eq!(press_caption(hits(Some(Caption), None), false), Some(false));
+        // A root's caption waits for the child; a root's no needs no child.
+        assert_eq!(press_caption(hits(None, Some(Caption)), false), None);
+        assert_eq!(press_caption(hits(Some(Other), None), false), None);
+        assert_eq!(press_caption(hits(None, Some(Other)), false), Some(false));
     }
 
     #[test]

@@ -39,7 +39,7 @@ use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, drag_away_rects,
     drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on, hook_lost,
-    is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect, rearm,
+    is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect, press_caption, rearm,
     remembered_size_framed, resolve, standard_frame, window_for, within_a_pixel,
 };
 use crate::log;
@@ -84,7 +84,7 @@ const AGAIN: [&str; 3] = [
 enum Ask {
     /// A title-bar double-click: a Fill gesture, which a maximize may wait for ([`hit_pending`]).
     DoubleClick,
-    /// A press on an armed window: a drag of its caption gives its size back ([`moved`]).
+    /// A press on an armed window: a drag of a caption the root draws gives its size back ([`moved`]).
     Press,
 }
 
@@ -565,10 +565,10 @@ fn answered(id: usize, root: bool, hit: Hit) {
         };
         *slot = Some(hit);
         let late = ticket.asked.elapsed() >= HIT_LIFE;
-        let caption = if late {
-            false
-        } else {
-            resolve(ticket.hits, ticket.same_window)?
+        let caption = match (late, ticket.ask) {
+            (true, _) => false,
+            (false, Ask::DoubleClick) => resolve(ticket.hits, ticket.same_window)?,
+            (false, Ask::Press) => press_caption(ticket.hits, ticket.same_window)?,
         };
         Some((tickets.swap_remove(at), caption, late))
     });
