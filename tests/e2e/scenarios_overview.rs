@@ -2015,7 +2015,7 @@ fn within_one(a: Rect, b: Rect) -> bool {
         .all(|(x, y)| x.abs_diff(y) <= 1)
 }
 
-/// `frames` are of `w`'s card: at least three, from about `from` to about `to`, each edge only ever going one way.
+/// `frames` are of `w`'s card: at least three, one of them on the way, from about `from` to about `to`, each edge only ever going one way.
 fn flew(
     w: &TestWindow,
     frames: &(String, Vec<Rect>),
@@ -2049,6 +2049,11 @@ fn flew(
     ensure!(
         monotonic(rects, first, last),
         "the {what}'s edges went back and forth: {rects:?}"
+    );
+    // The first rect may be drawn twice (into the hidden windows, then the first frame shown): one between proves the flight.
+    ensure!(
+        rects.iter().any(|&r| r != first && r != last),
+        "the {what} drew no frame between {first:?} and {last:?}: {rects:?}; Windows' animation effects are on: {effects}"
     );
     Ok(())
 }

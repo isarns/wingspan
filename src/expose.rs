@@ -1245,6 +1245,13 @@ impl Motion {
         }
     }
 
+    /// Every path plays again from its start at `now`: the open's, aimed before its windows could show a frame.
+    pub fn restart(&mut self, now: u32) {
+        for (_, path) in &mut self.paths {
+            path.since = now;
+        }
+    }
+
     /// Some part has not reached its target.
     pub fn moving(&self, now: u32) -> bool {
         let on_way = |p: &Path| p.from != p.to && now.saturating_sub(p.since) < ANIM_MS;
@@ -3090,6 +3097,29 @@ mod tests {
         assert!(m.moving(120 + ANIM_MS - 1));
         assert_eq!(m.at(card, 120 + ANIM_MS), Some(c));
         assert!(!m.moving(120 + ANIM_MS));
+    }
+
+    #[test]
+    fn a_restart_plays_every_path_again_from_its_start() {
+        let (a, b) = (r(0, 0, 400, 300), r(500, 400, 700, 550));
+        let card = Part::Card(1);
+        let mut m = Motion::new(false);
+        m.aim(card, b, a, 4);
+        m.aim(Part::Backdrop, level(255), level(0), 4);
+        // Shown and focused only 500 ms on: nobody has seen the open's animation yet.
+        m.restart(500);
+        assert_eq!(m.at(card, 500), Some(a));
+        assert_eq!(m.at(Part::Backdrop, 500), Some(level(0)));
+        let mid = m.at(card, 500 + ANIM_MS / 2).unwrap();
+        assert!(mid != a && mid != b, "{mid:?}");
+        assert!(m.moving(500 + ANIM_MS - 1));
+        assert_eq!(m.at(card, 500 + ANIM_MS), Some(b));
+        assert!(!m.moving(500 + ANIM_MS));
+        let mut instant = Motion::new(true);
+        instant.aim(card, b, a, 4);
+        instant.restart(500);
+        assert_eq!(instant.at(card, 500), Some(b));
+        assert!(!instant.moving(500));
     }
 
     #[test]

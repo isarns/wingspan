@@ -285,6 +285,11 @@ impl ScreenWindows {
         self.motion.set_instant(instant);
     }
 
+    /// Every part's way plays again from its start at `now`, the first frame these windows can show.
+    pub fn restart(&mut self, now: u32) {
+        self.motion.restart(now);
+    }
+
     /// Opening: the backdrop fades in and the bar, `bar` high, drops in from above its place; both start here before anything shows.
     pub fn arrive(&mut self, bar: i32, now: u32) -> bool {
         let faded = self.motion.aim(Part::Backdrop, level(255), level(0), now);

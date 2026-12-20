@@ -786,6 +786,11 @@ impl Ui {
         }
         // SAFETY: plain query.
         open.checked = unsafe { GetTickCount() }.wrapping_add(INPUT_GRACE_MS);
+        // Showing and focusing took their time: the animation starts with the first frame anyone sees.
+        let now = open.now();
+        for windows in &mut open.screens {
+            windows.restart(now);
+        }
     }
 
     /// Not opened, and never again: the chords go back to Windows.
