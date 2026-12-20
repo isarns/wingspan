@@ -2311,6 +2311,26 @@ fn in_front(w: &TestWindow) -> Result<(), String> {
     })
 }
 
+/// `ours` left, a step apart, and B right, then the last of `ours` clicked to the front: no click lands on a covered window.
+fn apart(work: RECT, ours: &[&TestWindow], other: &TestWindow) -> Result<(), String> {
+    let (wide, tall) = (work.right - work.left, work.bottom - work.top);
+    let (top, width, height) = (work.top + tall / 4, wide * 3 / 8, tall / 2);
+    for (step, w) in (0..).zip(ours) {
+        w.place(
+            work.left + wide / 16 + 24 * step,
+            top + 24 * step,
+            width,
+            height,
+        );
+    }
+    other.place(work.left + wide * 9 / 16, top, width, height);
+    let front = ours
+        .last()
+        .ok_or_else(|| "set-up: no window of ours".to_owned())?;
+    front.activate();
+    in_front(front)
+}
+
 /// Every screen's latest cards are exactly `want`'s windows.
 fn only_cards(want: &[&TestWindow]) -> Result<Vec<(HWND, RECT)>, String> {
     let mut cards = Vec::new();
@@ -2415,10 +2435,11 @@ pub fn app_windows_shows_one_app(ctx: &Ctx) -> Result<(), String> {
     let ((_, work1), _) = two_screens()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let _b = open_other("e2e app windows b");
     let a1 = TestWindow::open("e2e app windows a1");
     let a2 = TestWindow::open("e2e app windows a2");
-    in_front(&a2)?;
+    // The driver's windows before the helper (see `overview_closes_every_way`).
+    let b = open_other("e2e app windows b");
+    apart(work1, &[&a1, &a2], &b)?;
     park(work1);
     open_app_windows(&own_app()?)?;
     wait_for(TIMEOUT, || only_cards(&[&a1, &a2]))?;
@@ -2490,9 +2511,10 @@ pub fn app_windows_tab_next_app(ctx: &Ctx) -> Result<(), String> {
     let ((_, work1), _) = two_screens()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let b = open_other("e2e app tab b");
     let a = TestWindow::open("e2e app tab a");
-    in_front(&a)?;
+    // The driver's window before the helper (see `overview_closes_every_way`).
+    let b = open_other("e2e app tab b");
+    apart(work1, &[&a], &b)?;
     park(work1);
     let ours = open_app_windows(&own_app()?)?;
     ensure!(
@@ -2562,9 +2584,10 @@ pub fn app_windows_switch_with_mission(ctx: &Ctx) -> Result<(), String> {
     let ((_, work1), _) = two_screens()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let b = open_other("e2e app switch b");
     let a = TestWindow::open("e2e app switch a");
-    in_front(&a)?;
+    // The driver's window before the helper (see `overview_closes_every_way`).
+    let b = open_other("e2e app switch b");
+    apart(work1, &[&a], &b)?;
     park(work1);
     open_overview()?;
     // B's card, once Mission Control lays out both windows.
@@ -2618,8 +2641,16 @@ pub fn app_windows_none_for_an_app_without_windows(ctx: &Ctx) -> Result<(), Stri
     let s = Start::now();
     // In front first, so the click gives the desktop the foreground.
     let w = TestWindow::open("e2e app windows none");
-    in_front(&w)?;
     let work = w.work_area();
+    let (wide, tall) = (work.right - work.left, work.bottom - work.top);
+    // Clear of the wallpaper spot below, which a window's default place can reach.
+    w.place(
+        work.left + wide / 16,
+        work.top + tall / 8,
+        wide / 2,
+        tall / 2,
+    );
+    in_front(&w)?;
     let wallpaper = POINT {
         x: work.right - 24,
         y: work.bottom - 24,
