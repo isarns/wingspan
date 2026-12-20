@@ -38,6 +38,7 @@ use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
 use crate::spaces::{self, How, Why};
 use crate::tray::{self, TrayState};
+use crate::triggers::Chord;
 
 #[derive(Debug, Clone)]
 struct WindowState {
@@ -151,6 +152,8 @@ struct State {
     /// Maximizes waiting for a double-click's hit-test ([`wait_for_hit`]), with when they are due.
     waiting: Vec<(isize, Seen, Instant)>,
     hit_timer_set: bool,
+    /// Spaces chords that arrived while busy, in order: each is done in its turn.
+    chords: VecDeque<Chord>,
     /// Doing an action's work now, not waiting in the message loop for an animation's next message.
     working: bool,
     /// The animated enter or leave under way; it holds the turn (`busy`) until it is over.
@@ -530,6 +533,7 @@ fn halt() {
         s.queue.clear();
         s.waiting.clear();
         s.dragged.clear();
+        s.chords.clear();
         s.animator.take()
     });
     if let Some(animator) = animator {
@@ -773,9 +777,10 @@ unsafe extern "system" fn on_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        // Not in exclusive(): it decides nothing, only reads the state and notes the app as seen.
+        // Not in exclusive(): it only reads the state, notes the app as seen and arms the keys.
         if STATE.with_borrow(|s| s.phase == Phase::Ready) {
             foreground_seen(hwnd);
+            spaces::arm_keys();
         }
         return;
     }
@@ -884,16 +889,24 @@ fn carry_on() {
         if flying() {
             return;
         }
-        let next = STATE.with_borrow_mut(|s| {
+        let (next, chord) = STATE.with_borrow_mut(|s| {
             if s.phase == Phase::Stopped {
                 s.queue.clear();
+                s.chords.clear();
             }
-            s.queue.pop_front()
+            let next = s.queue.pop_front();
+            let chord = if next.is_none() {
+                s.chords.pop_front()
+            } else {
+                None
+            };
+            (next, chord)
         });
-        let Some((key, seen)) = next else {
-            break;
-        };
-        working(|| handle(HWND(key as *mut _), seen));
+        match (next, chord) {
+            (Some((key, seen)), _) => working(|| handle(HWND(key as *mut _), seen)),
+            (None, Some(chord)) => working(|| spaces::on_chord(chord)),
+            (None, None) => break,
+        }
     }
     if STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_asked)) {
         working(quit);
@@ -919,6 +932,17 @@ pub fn on_anim(what: usize, seq: isize) {
         && working(|| drive(flight, event))
     {
         carry_on();
+    }
+}
+
+/// A spaces chord the keyboard hook took: done in its turn, after a flight under way, none lost.
+pub fn on_chord(chord: Chord) {
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        log!("keys: pass");
+        return;
+    }
+    if !exclusive(|| spaces::on_chord(chord)) {
+        STATE.with_borrow_mut(|s| s.chords.push_back(chord));
     }
 }
 

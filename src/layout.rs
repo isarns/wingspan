@@ -1,6 +1,7 @@
 //! The pure model of spaces: per screen an ordered list of spaces; no Windows types.
 
 use crate::decide::Bounds;
+use crate::triggers::Chord;
 
 /// A window handle's value (`HWND.0 as isize`), so the model needs no Windows types.
 pub type Hwnd = isize;
@@ -607,6 +608,60 @@ pub fn aim(rule: FocusRule, held: bool, hidden: bool, on_target: bool) -> Option
     }
 }
 
+/// What a spaces chord does as it arrives; the hook took it, armed (P17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDo {
+    /// Show the space that way on the screen under the pointer.
+    Switch(Step),
+    /// The full-screen window in front leaves full screen.
+    Leave,
+    /// Taken, nothing done (`Win+↑` on a full-screen window).
+    Stay,
+    /// Nothing that way, or no full-screen window in front.
+    Pass,
+}
+
+/// `can`: the screen under the pointer has a space left, right; `full_in_front`: the foreground is full screen.
+pub fn key_do(chord: Chord, away: bool, can: (bool, bool), full_in_front: bool) -> KeyDo {
+    if away {
+        return KeyDo::Pass;
+    }
+    match chord {
+        Chord::SpaceLeft if can.0 => KeyDo::Switch(Step::Left),
+        Chord::SpaceRight if can.1 => KeyDo::Switch(Step::Right),
+        Chord::LeaveFullScreen if full_in_front => KeyDo::Leave,
+        Chord::KeepFullScreen if full_in_front => KeyDo::Stay,
+        _ => KeyDo::Pass,
+    }
+}
+
+/// The spaces chords the keyboard hook takes now (P17).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Armed {
+    /// `Win+Ctrl+←` and `→`: some screen has a space that way.
+    pub left: bool,
+    pub right: bool,
+    /// `Win+↓` and `Win+↑`: the foreground window is full screen.
+    pub full_screen: bool,
+}
+
+/// Nothing while away.
+pub fn armed(layout: &Layout, away: bool, full_in_front: bool) -> Armed {
+    if away {
+        return Armed::default();
+    }
+    let steps: Vec<(bool, bool)> = layout
+        .strips
+        .iter()
+        .map(|x| can_step(layout, &x.screen))
+        .collect();
+    Armed {
+        left: steps.iter().any(|x| x.0),
+        right: steps.iter().any(|x| x.1),
+        full_screen: full_in_front,
+    }
+}
+
 /// How a window counts (P6, Alt+Tab's rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Member {
@@ -1000,6 +1055,89 @@ mod tests {
             && !cloaked_by_other
             && !shell
             && (app_window || (!tool && !owned))
+    }
+
+    #[test]
+    fn a_spaces_chord_does_what_the_pointer_and_the_front_window_allow() {
+        use crate::triggers::Chord::*;
+        let both = (true, true);
+        assert_eq!(
+            key_do(SpaceLeft, false, (true, false), false),
+            KeyDo::Switch(Step::Left)
+        );
+        assert_eq!(key_do(SpaceRight, false, (true, false), false), KeyDo::Pass);
+        assert_eq!(
+            key_do(SpaceRight, false, (false, true), true),
+            KeyDo::Switch(Step::Right)
+        );
+        assert_eq!(key_do(SpaceLeft, false, (false, true), false), KeyDo::Pass);
+        assert_eq!(key_do(SpaceLeft, true, both, false), KeyDo::Pass, "away");
+        assert_eq!(key_do(LeaveFullScreen, false, both, true), KeyDo::Leave);
+        assert_eq!(key_do(KeepFullScreen, false, both, true), KeyDo::Stay);
+        assert_eq!(key_do(LeaveFullScreen, false, both, false), KeyDo::Pass);
+        assert_eq!(key_do(KeepFullScreen, false, both, false), KeyDo::Pass);
+        assert_eq!(
+            key_do(LeaveFullScreen, true, both, true),
+            KeyDo::Pass,
+            "away"
+        );
+        assert_eq!(
+            key_do(Mission, false, both, true),
+            KeyDo::Pass,
+            "not a spaces chord"
+        );
+    }
+
+    #[test]
+    fn the_hook_takes_the_spaces_chords_only_while_armed() {
+        use crate::triggers::*;
+        let win = Held {
+            win: true,
+            ..Held::default()
+        };
+        let win_ctrl = Held { ctrl: true, ..win };
+        for (held, vk, chord, said) in [
+            (win_ctrl, VK_LEFT, Chord::SpaceLeft, "space-left"),
+            (win_ctrl, VK_RIGHT, Chord::SpaceRight, "space-right"),
+            (win, VK_DOWN, Chord::LeaveFullScreen, "leave-full-screen"),
+            (win, VK_UP, Chord::KeepFullScreen, "keep-full-screen"),
+        ] {
+            assert_eq!(verdict(held, vk, false, false, true), Verdict::Act(chord));
+            assert_eq!(verdict(held, vk, false, false, false), Verdict::Pass);
+            assert_eq!(Chord::from_wparam(chord as usize), Some(chord));
+            assert_eq!(word(chord), said);
+            let shift = Held {
+                shift: true,
+                ..held
+            };
+            assert_eq!(verdict(shift, vk, false, false, true), Verdict::Pass);
+        }
+    }
+
+    #[test]
+    fn arrows_are_armed_while_a_screen_can_step_that_way() {
+        let mut l = two();
+        assert_eq!(armed(&l, false, false), Armed::default());
+        l.add_window(1, &s(1));
+        l.add_window(9, &s(2));
+        let home = l.strip(&s(1)).unwrap().shown;
+        l.enter_full_screen(1).unwrap();
+        let a = Armed {
+            left: true,
+            right: false,
+            full_screen: true,
+        };
+        assert_eq!(armed(&l, false, true), a);
+        l.show(&s(1), home).unwrap();
+        let b = Armed {
+            left: false,
+            right: true,
+            full_screen: false,
+        };
+        assert_eq!(armed(&l, false, false), b);
+        l.enter_full_screen(9).unwrap();
+        assert_eq!(armed(&l, false, false), Armed { left: true, ..b });
+        assert_eq!(armed(&l, true, true), Armed::default(), "away");
     }
 
     #[test]

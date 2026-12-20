@@ -8,6 +8,12 @@ pub enum Chord {
     Mission = 1,
     /// App Exposé: the front app's windows.
     AppWindows = 2,
+    /// M8's, from 8 on: a space left or right on the screen under the pointer.
+    SpaceLeft = 8,
+    SpaceRight = 9,
+    /// M8's: `Win+↓` on a full-screen window leaves full screen; `Win+↑` does nothing.
+    LeaveFullScreen = 10,
+    KeepFullScreen = 11,
 }
 
 /// The modifiers down when a key comes: an exact match for a chord.
@@ -58,6 +64,10 @@ pub const CHORDS: &[(Held, u16, Chord)] = &[
     (WIN, VK_TAB, Chord::Mission),
     (WIN_CTRL, VK_UP, Chord::Mission),
     (WIN_CTRL, VK_DOWN, Chord::AppWindows),
+    (WIN_CTRL, VK_LEFT, Chord::SpaceLeft),
+    (WIN_CTRL, VK_RIGHT, Chord::SpaceRight),
+    (WIN, VK_DOWN, Chord::LeaveFullScreen),
+    (WIN, VK_UP, Chord::KeepFullScreen),
 ];
 
 impl Chord {
@@ -98,6 +108,10 @@ pub fn word(c: Chord) -> &'static str {
     match c {
         Chord::Mission => "mission",
         Chord::AppWindows => "app-windows",
+        Chord::SpaceLeft => "space-left",
+        Chord::SpaceRight => "space-right",
+        Chord::LeaveFullScreen => "leave-full-screen",
+        Chord::KeepFullScreen => "keep-full-screen",
     }
 }
 
@@ -281,9 +295,6 @@ mod tests {
             (Held { alt: true, ..NONE }, VK_TAB),
             (Held { shift: true, ..WIN }, VK_TAB),
             (Held { alt: true, ..WIN }, VK_TAB),
-            (WIN_CTRL, VK_LEFT),
-            (WIN_CTRL, VK_RIGHT),
-            (WIN, VK_UP),
         ] {
             assert_eq!(
                 verdict(held, vk, false, false, true),

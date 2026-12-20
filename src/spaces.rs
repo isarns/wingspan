@@ -16,7 +16,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
-    GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -34,11 +34,13 @@ use crate::decide::{
 use crate::desktops;
 use crate::fill;
 use crate::hooks::Registry;
+use crate::keys;
 use crate::layout::{
-    Aim, Change, FocusRule, Hidden, Layout, Member, Place, Traits, aim, classify, journal_text,
-    parse_journal, place,
+    Aim, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim, armed,
+    can_step, classify, journal_text, key_do, parse_journal, place,
 };
 use crate::log;
+use crate::triggers::{Chord, word};
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
@@ -111,6 +113,14 @@ struct State {
     timers: Vec<usize>,
 }
 
+/// The chords spaces arms (P17).
+const SPACES_CHORDS: &[Chord] = &[
+    Chord::SpaceLeft,
+    Chord::SpaceRight,
+    Chord::LeaveFullScreen,
+    Chord::KeepFullScreen,
+];
+
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     /// [`hold_focus`]: no change moves the foreground.
@@ -169,6 +179,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
 
 /// Forgets everything without touching a window (after `show_all`, or at the session's end).
 pub(crate) fn stop() {
+    keys::arm(SPACES_CHORDS, false);
     if let Some((window, timers)) = with(|s| (s.window, std::mem::take(&mut s.timers))) {
         for timer in timers {
             // SAFETY: a timer this thread set on its own window.
@@ -350,6 +361,7 @@ pub fn show_all(why: &str) {
             .unwrap_or_else(|e| log!("spaces: journal: {e}"));
     });
     put_foreground_back(foreground, &ended);
+    arm_keys();
     log!("show all: {why}: {shown} shown, {} maximized", ended.len());
 }
 
@@ -494,6 +506,7 @@ fn apply_then(
     });
     first(&focused);
     report(&change, how);
+    arm_keys();
     Ok(Applied { focused, shown })
 }
 
@@ -1036,6 +1049,67 @@ pub(crate) fn not_maximized(hwnd: HWND) {
 /// Its `EVENT_OBJECT_UNCLOAKED` came: no longer expected.
 pub(crate) fn uncloaked(hwnd: HWND) {
     with(|s| s.expected.retain(|&(x, _)| x != raw(hwnd)));
+}
+
+/// The spaces chords armed for what is true now (P17); after every change and foreground event.
+pub(crate) fn arm_keys() {
+    // SAFETY: plain query.
+    let foreground = raw(unsafe { GetForegroundWindow() });
+    let Some(now) = with(|s| {
+        let full = s.full.iter().any(|f| f.hwnd == foreground);
+        armed(&s.layout, is_away(), full)
+    }) else {
+        return;
+    };
+    keys::arm(&[Chord::SpaceLeft], now.left);
+    keys::arm(&[Chord::SpaceRight], now.right);
+    keys::arm(
+        &[Chord::LeaveFullScreen, Chord::KeepFullScreen],
+        now.full_screen,
+    );
+}
+
+/// A spaces chord the hook took: logged `keys: <screen> left|right|leave|stay`, or `keys: pass`.
+pub(crate) fn on_chord(chord: Chord) {
+    let mut at = POINT::default();
+    // SAFETY: plain queries; `at` outlives the call.
+    let (pointer, foreground) =
+        unsafe { (GetCursorPos(&mut at).map(|()| at), GetForegroundWindow()) };
+    let under = pointer.ok().and_then(|p| screen_at(p.x, p.y));
+    let full = is_full(raw(foreground));
+    let can = with(|s| under.as_ref().map(|x| can_step(&s.layout, x)))
+        .flatten()
+        .unwrap_or_default();
+    let done = match (key_do(chord, is_away(), can, full), under) {
+        (KeyDo::Switch(step), Some(screen)) => {
+            let way = if step == Step::Left { "left" } else { "right" };
+            log!("keys: {} {way}", screen.0);
+            with(|s| s.layout.neighbour(&screen, step))
+                .flatten()
+                .ok_or(SpacesError::NoSpace)
+                .and_then(|space| show(&screen, space, How::Slide))
+        }
+        (KeyDo::Leave, _) => {
+            log!("keys: {} leave", screen_word(foreground));
+            leave_full_screen(raw(foreground), How::Slide)
+        }
+        (KeyDo::Stay, _) => {
+            log!("keys: {} stay", screen_word(foreground));
+            Ok(())
+        }
+        (KeyDo::Switch(_) | KeyDo::Pass, _) => {
+            log!("keys: pass");
+            Ok(())
+        }
+    };
+    if let Err(e) = done {
+        log!("keys: {}: {e:?}", word(chord));
+    }
+}
+
+/// A window's screen as the log names it.
+fn screen_word(hwnd: HWND) -> String {
+    space_of(raw(hwnd)).map_or_else(|| "?".to_owned(), |(screen, _)| screen.0)
 }
 
 /// A window shown, moved or seen for the first time: it joins a space, or follows its screen.

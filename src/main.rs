@@ -17,7 +17,7 @@ fn run() -> u32 {
         GetThreadDpiAwarenessContext,
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
-    use wingspan::{fill, log, tray, update, watch};
+    use wingspan::{fill, keys, log, tray, update, watch};
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
@@ -92,6 +92,7 @@ fn run() -> u32 {
     let code = match window::run(|window| {
         autostart::set_window(window);
         fill::start(window);
+        keys::start(window);
         watch::start(window, login);
         tray::install(window);
         update::start(window);
@@ -107,6 +108,7 @@ fn run() -> u32 {
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
     watch::stop();
+    keys::stop();
     fill::stop();
     // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
@@ -376,9 +378,24 @@ mod window {
                 wingspan::watch::on_dragged(wparam.0, lparam.0);
                 LRESULT(0)
             }
-            // Unlock and resume: the mouse hook is set again; then the default handling.
+            // A chord the keyboard hook took.
+            wingspan::keys::WM_KEYS => {
+                use wingspan::triggers::Chord;
+                match Chord::from_wparam(wparam.0) {
+                    Some(
+                        chord @ (Chord::SpaceLeft
+                        | Chord::SpaceRight
+                        | Chord::LeaveFullScreen
+                        | Chord::KeepFullScreen),
+                    ) => wingspan::watch::on_chord(chord),
+                    Some(Chord::Mission | Chord::AppWindows) | None => {}
+                }
+                LRESULT(0)
+            }
+            // Unlock and resume: both hooks are set again; then the default handling.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
                 wingspan::fill::on_session(msg, wparam.0);
+                wingspan::keys::on_session(msg, wparam.0);
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
