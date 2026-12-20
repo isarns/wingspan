@@ -53,27 +53,28 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, FindWindowExW,
-    FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-    ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
+    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO,
     MONITORINFOF_PRIMARY, MSG, NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
     SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
+    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -1220,6 +1221,18 @@ impl TestWindow {
         );
     }
 
+    /// The middle of the minimize button.
+    pub fn minimize_button(&self) -> POINT {
+        let button = self.title_bar().rgrect[2];
+        let point = POINT {
+            x: (button.left + button.right) / 2,
+            y: (button.top + button.bottom) / 2,
+        };
+        // No hit-test, as for the maximize button.
+        self.expect_at(point, None, "minimize button");
+        point
+    }
+
     /// The middle of the maximize button.
     pub fn maximize_button(&self) -> POINT {
         let button = self.title_bar().rgrect[3];
@@ -1908,7 +1921,7 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
-    /// `--menu`: a classic menu bar, "File" holding "Close".
+    /// `--menu`: a classic menu bar, "File" holding "Close"; a right-click opens a context menu.
     pub menu: bool,
     /// `--own-caption`: draws its own title bar in the client area, as Chromium does.
     pub own_caption: bool,
@@ -2056,6 +2069,8 @@ static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
 
 /// `--own-caption`, in this helper process.
 static OWN_CAPTION: AtomicBool = AtomicBool::new(false);
+/// `--menu`, in this helper process: a right-click also opens a context menu.
+static MENU: AtomicBool = AtomicBool::new(false);
 /// The top client rows an `--own-caption` window drags by, as a title bar.
 const OWN_CAPTION_HEIGHT: i32 = 32;
 /// `--keep-on-screen`, in this helper process.
@@ -2547,6 +2562,7 @@ fn busy_in(hwnd: HWND) {
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
     OWN_CAPTION.store(flags.own_caption, Ordering::Relaxed);
+    MENU.store(flags.menu, Ordering::Relaxed);
     KEEP_ON_SCREEN.store(flags.keep_on_screen, Ordering::Relaxed);
     if let Some(within) = flags.remaximize {
         REMAXIMIZE_MS.store(within.as_millis().max(1) as u64, Ordering::Relaxed);
@@ -3317,6 +3333,19 @@ extern "system" fn test_window_proc(
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CONTEXTMENU && MENU.load(Ordering::Relaxed) {
+        // SAFETY: a menu of this thread, shown for its own window until chosen or escaped, then destroyed.
+        unsafe {
+            if let Ok(popup) = CreatePopupMenu() {
+                let _ = AppendMenuW(popup, MF_STRING, MENU_CLOSE + 1, w!("&Nothing"));
+                let x = i32::from((lparam.0 & 0xFFFF) as u16 as i16);
+                let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16);
+                let _ = TrackPopupMenu(popup, TPM_RIGHTBUTTON, x, y, 0, hwnd, None);
+                let _ = DestroyMenu(popup);
+            }
         }
         return LRESULT(0);
     }

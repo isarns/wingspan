@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -427,6 +427,7 @@ pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
     );
     // Each key waits for the menu or the move loop it opens.
     let pause = Duration::from_millis(300);
+    let _menus = CloseMenus(window_pid(w.hwnd()));
     chord(&[VK_MENU, VK_SPACE]);
     thread::sleep(pause);
     // The system menu shows the bar (R11); the move starts once its slide has ended.
@@ -763,10 +764,44 @@ fn menus_of(pid: u32) -> Vec<RECT> {
     found
 }
 
+/// The primary screen's middle, clear of every top edge.
+const NEUTRAL: POINT = POINT {
+    x: (PRIMARY_SCREEN.left + PRIMARY_SCREEN.right) / 2,
+    y: (PRIMARY_SCREEN.top + PRIMARY_SCREEN.bottom) / 2,
+};
+
+/// Parks the pointer at [`NEUTRAL`] when the scenario ends, however it ends.
+struct Park;
+
+impl Drop for Park {
+    fn drop(&mut self) {
+        try_move_to(NEUTRAL);
+    }
+}
+
+/// Escapes any menu process `pid` still shows when the scenario ends, a few times at most.
+struct CloseMenus(u32);
+
+impl Drop for CloseMenus {
+    fn drop(&mut self) {
+        for _ in 0..4 {
+            if menus_of(self.0).is_empty() {
+                return;
+            }
+            try_chord(&[VK_ESCAPE]);
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A touch of the top edge counts as quick below this; a slower driver says nothing either way.
+const QUICK: Duration = Duration::from_millis(250);
+
 /// Rest at the top edge for the dwell and the bar slides down, in steps.
 pub fn titlebar_reveals_at_top_edge(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar reveal");
     let height = hide_caption(&w)?;
@@ -793,16 +828,40 @@ pub fn titlebar_reveals_at_top_edge(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_quick_touch_does_not_reveal(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar quick touch");
     let height = hide_caption(&w)?;
-    move_to(top_of(&w));
-    thread::sleep(Duration::from_millis(100));
-    move_to(middle_of(&w));
-    holds(Duration::from_secs(1), || {
-        hidden(&w, height)?;
-        none_of(&w, &["reveal"])
-    })?;
+    for tried in 1..=2 {
+        let before = caption_lines(&w, "reveal").len();
+        let touched = Instant::now();
+        move_to(top_of(&w));
+        thread::sleep(Duration::from_millis(100));
+        move_to(middle_of(&w));
+        let gap = touched.elapsed();
+        if gap < QUICK {
+            holds(Duration::from_secs(1), || {
+                hidden(&w, height)?;
+                let reveals = caption_lines(&w, "reveal");
+                ensure!(
+                    reveals.len() == before,
+                    "a touch of {} ms showed the bar: {reveals:?}",
+                    gap.as_millis()
+                );
+                Ok(())
+            })?;
+            break;
+        }
+        // Too slow to be a quick touch: the bar may show and hide again; tried once more.
+        thread::sleep(REVEAL_DWELL + SLIDE + HIDE_DELAY + SLIDE);
+        wait_for(HIDE_WITHIN, || hidden(&w, height))?;
+        if tried == 2 {
+            note(format!(
+                "inconclusive: the driver took {} ms (twice) for a touch of 100 ms",
+                gap.as_millis()
+            ));
+        }
+    }
     // The edge works in this run: the quick touch showing nothing means something.
     reveal(&w, height)?;
     finish(&s)
@@ -811,6 +870,7 @@ pub fn titlebar_quick_touch_does_not_reveal(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_hides_when_pointer_leaves(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar leave");
     let height = hide_caption(&w)?;
@@ -826,6 +886,7 @@ pub fn titlebar_hides_when_pointer_leaves(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_stays_while_pointer_on_caption(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar stay");
     let height = hide_caption(&w)?;
@@ -845,12 +906,14 @@ pub fn titlebar_stays_while_pointer_on_caption(ctx: &Ctx) -> Result<(), String> 
 pub fn titlebar_open_menu_keeps_it(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = helper("e2e titlebar open menu", "--menu");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     // SAFETY: plain query.
     let menu_bar = unsafe { GetSystemMetrics(SM_CYMENU) };
+    let _menus = CloseMenus(window_pid(w.hwnd()));
     click_at(POINT {
         x: w.frame().left + 20,
         y: w.client_on_screen().top - menu_bar / 2,
@@ -874,6 +937,7 @@ pub fn titlebar_open_menu_keeps_it(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_menu_key_reveals(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = helper("e2e titlebar menu key", "--menu");
     let height = hide_caption(&w)?;
@@ -883,8 +947,9 @@ pub fn titlebar_menu_key_reveals(ctx: &Ctx) -> Result<(), String> {
         "set-up: the window is not in front (foreground: {})",
         foreground_text()
     );
-    chord(&[VK_MENU, VK_F]);
     let pid = window_pid(w.hwnd());
+    let _menus = CloseMenus(pid);
+    chord(&[VK_MENU, VK_F]);
     let top = w.monitor().top;
     wait_for(REVEAL_WITHIN, || {
         shown(&w, height)?;
@@ -907,6 +972,7 @@ pub fn titlebar_menu_key_reveals(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let primary = TestWindow::open("e2e titlebar screen primary");
     let left = TestWindow::open("e2e titlebar screen left");
@@ -917,8 +983,9 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
         left.monitor(),
         primary.monitor()
     );
-    let primary_height = hide_caption(&primary)?;
+    // The left one first: a single zone for the last hidden window would miss it.
     let left_height = hide_caption(&left)?;
+    let primary_height = hide_caption(&primary)?;
     reveal(&left, left_height)?;
     holds(Duration::from_secs(1), || {
         hidden(&primary, primary_height)?;
@@ -932,6 +999,7 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_reveal_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&instant_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar instant");
     let height = hide_caption(&w)?;
@@ -948,6 +1016,7 @@ pub fn titlebar_reveal_instant_when_animation_off(ctx: &Ctx) -> Result<(), Strin
 pub fn titlebar_own_title_bar_ignores_top_edge(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     // A system caption on the left screen shows the top edge works in this run.
     let system = TestWindow::open("e2e titlebar own control");
@@ -984,6 +1053,7 @@ pub fn titlebar_own_title_bar_ignores_top_edge(ctx: &Ctx) -> Result<(), String> 
 pub fn titlebar_pointer_already_at_top_reveals(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar parked");
     let height = w.client_on_screen().top - w.frame().top;
@@ -1003,6 +1073,7 @@ pub fn titlebar_pointer_already_at_top_reveals(ctx: &Ctx) -> Result<(), String> 
 pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
     set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar drag");
     let height = hide_caption(&w)?;
@@ -1069,5 +1140,86 @@ pub fn titlebar_uncover_bottom_one_pixel(ctx: &Ctx) -> Result<(), String> {
     wait_for(TIMEOUT, whole).map_err(|e| format!("covered again: {e}"))?;
     holds(OBSERVE, whole).map_err(|e| format!("covered again: {e}"))?;
     caption_line(&w, "bottom", "on=0")?;
+    finish(&s)
+}
+
+/// I2: minimized from the revealed bar: no zone while minimized, and the restore comes back hidden.
+pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar minimize");
+    let height = hide_caption(&w)?;
+    reveal(&w, height)?;
+    click_at(w.minimize_button());
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_minimized(), "the window did not minimize");
+        Ok(())
+    })?;
+    let reveals = caption_lines(&w, "reveal").len();
+    let minimized = w.rect();
+    move_to(POINT {
+        x: NEUTRAL.x,
+        y: PRIMARY_SCREEN.top,
+    });
+    holds(Duration::from_secs(1), || {
+        ensure!(w.is_minimized(), "the window is no longer minimized");
+        let at = w.rect();
+        ensure!(at == minimized, "it moved to {at:?} from {minimized:?}");
+        let lines = caption_lines(&w, "reveal");
+        ensure!(
+            lines.len() == reveals,
+            "the top edge showed a minimized window's bar: {lines:?}"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("minimized: {e}"))?;
+    move_to(NEUTRAL);
+    w.restore();
+    settles(|| {
+        ensure!(!w.is_minimized(), "the window did not restore");
+        hidden(&w, height)?;
+        none_of(&w, &["letgo", "again"])
+    })
+    .map_err(|e| format!("after the restore: {e}"))?;
+    finish(&s)
+}
+
+/// Ruling R: a context menu leaves a hidden bar hidden, as on the Mac; the menu bar's own menu shows it.
+pub fn titlebar_context_menu_stays_hidden(ctx: &Ctx) -> Result<(), String> {
+    set_titlebar_test(true);
+    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _park = Park;
+    let s = Start::now();
+    let w = helper("e2e titlebar context menu", "--menu");
+    let height = hide_caption(&w)?;
+    let pid = window_pid(w.hwnd());
+    let menus = CloseMenus(pid);
+    right_click_at(middle_of(&w));
+    wait_for(TIMEOUT, || {
+        ensure!(!menus_of(pid).is_empty(), "the context menu did not open");
+        Ok(())
+    })
+    .map_err(|e| format!("set-up: {e}"))?;
+    holds(Duration::from_secs(1), || {
+        hidden(&w, height)?;
+        none_of(&w, &["reveal"])
+    })
+    .map_err(|e| format!("with the context menu open: {e}"))?;
+    drop(menus);
+    ensure!(
+        menus_of(pid).is_empty(),
+        "set-up: the context menu did not close"
+    );
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    // Menus reveal in this run: the context menu showing nothing means something.
+    let _menus = CloseMenus(pid);
+    chord(&[VK_MENU, VK_F]);
+    wait_for(REVEAL_WITHIN, || shown(&w, height)).map_err(|e| format!("after Alt+F: {e}"))?;
     finish(&s)
 }

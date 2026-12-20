@@ -1165,6 +1165,14 @@ mod driver {
             "titlebar_uncover_bottom_one_pixel",
             titlebar_uncover_bottom_one_pixel,
         ),
+        (
+            "titlebar_minimize_from_revealed_bar",
+            titlebar_minimize_from_revealed_bar,
+        ),
+        (
+            "titlebar_context_menu_stays_hidden",
+            titlebar_context_menu_stays_hidden,
+        ),
     ];
 
     /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
