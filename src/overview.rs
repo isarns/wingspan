@@ -29,8 +29,8 @@ use crate::anim;
 use crate::arrange::Snapshot;
 pub use crate::chrome::CHROME_CLASS;
 use crate::decide::{
-    AfterClose, OverviewKeys, after_close, lost_foreground, may_ask_foreground, overview_keys,
-    ticks_after,
+    AfterClose, OverviewKeys, after_close, input_counts, lost_foreground, may_ask_foreground,
+    overview_keys, ticks_after,
 };
 use crate::desktops;
 use crate::expose::{self, Ask, BarLine, Dropped, Input, Key, Look, Mode, Overview, Sent};
@@ -1188,7 +1188,7 @@ impl Ui {
         };
         // SAFETY: plain query into a struct whose size says so.
         let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
-        let input_since = known && ticks_after(last.dwTime, open.checked);
+        let input_since = known && input_counts(last.dwTime, open.checked);
         if ticks_after(looked, open.checked) {
             open.checked = looked;
         }

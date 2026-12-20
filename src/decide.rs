@@ -939,6 +939,14 @@ pub fn lost_foreground(
     false
 }
 
+/// How long before a look the last input still counts for a window that comes to the front: a shortcut's window (`Win+R`'s Run) can take a second on a busy PC.
+pub const INPUT_GRACE_MS: u32 = 1500;
+
+/// The last input, at `last`, came after the look at `checked` or less than [`INPUT_GRACE_MS`] before it; both on the `GetTickCount` clock.
+pub fn input_counts(last: u32, checked: u32) -> bool {
+    ticks_after(last.wrapping_add(INPUT_GRACE_MS), checked)
+}
+
 /// `last` comes after `since`, both on the `GetTickCount` clock, across its wrap.
 pub fn ticks_after(last: u32, since: u32) -> bool {
     (last.wrapping_sub(since) as i32) > 0
@@ -1064,6 +1072,16 @@ pub fn update_allowed(own: Option<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_a_second_before_a_look_still_counts() {
+        // Win+R at 1000, Run in front a second later: the look at 2000 checked since 1750.
+        assert!(input_counts(1000, 1750));
+        assert!(input_counts(1800, 1750));
+        assert!(!input_counts(100, 1750));
+        // Across the clock's wrap.
+        assert!(input_counts(u32::MAX - 100, 500));
+    }
 
     const MON: Bounds = Bounds {
         left: 0,
