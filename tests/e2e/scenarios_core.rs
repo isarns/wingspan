@@ -864,7 +864,8 @@ fn round_trip_straight(s: &Start, w: &TestWindow, work: RECT, drag: bool) -> Res
         )
     };
     let before = w.frame();
-    let mut mark = w.moves().len();
+    let start = w.moves().len();
+    let mut mark = start;
     if drag {
         w.drag_to_top();
         // The drag's own moves are not the Fill's.
@@ -872,7 +873,16 @@ fn round_trip_straight(s: &Start, w: &TestWindow, work: RECT, drag: bool) -> Res
     } else {
         w.double_click_title();
     }
-    filled(s, w, work).map_err(|e| format!("after {gesture}: {e}{}", story(mark)))?;
+    filled(s, w, work).map_err(|e| {
+        // No maximize, no Fill: Windows snapped elsewhere, or not at all.
+        let maximized = w.moves().iter().skip(start).any(|&(_, m)| m);
+        let setup = if maximized {
+            ""
+        } else {
+            "set-up: Windows never maximized it; "
+        };
+        format!("after {gesture}: {setup}{e}{}", story(mark))
+    })?;
     went_straight(w, mark, work).map_err(|e| format!("after {gesture}: {e}"))?;
     let mark = w.moves().len();
     w.double_click_title();
@@ -903,12 +913,18 @@ fn fill_with_appbar(ctx: &Ctx, edge: Edge) -> Result<(), String> {
     round_trip_straight(&s, &a, work, false)?;
     drop(a);
     let b = TestWindow::open("e2e fill appbar drag");
-    round_trip_straight(&s, &b, work, true)?;
+    // A failed drag still lets the left screen run: each says something of its own.
+    let dragged = round_trip_straight(&s, &b, work, true);
     drop(b);
     // There the primary's offset and the screen's own (none) differ: which one Windows means.
     let (c, left_work) = open_on_left_screen("e2e fill appbar left screen")?;
-    round_trip_straight(&s, &c, left_work, false)
-        .map_err(|e| format!("on the left screen: {e}"))?;
+    let left = round_trip_straight(&s, &c, left_work, false)
+        .map_err(|e| format!("on the left screen: {e}"));
+    if let (Err(a), Err(b)) = (&dragged, &left) {
+        return Err(format!("{a}; then {b}"));
+    }
+    dragged?;
+    left?;
     finish(&s)
 }
 

@@ -1039,11 +1039,12 @@ impl TestWindow {
         click_at(self.maximize_button());
     }
 
-    /// To the monitor's top edge, well left of the middle where Windows 11 offers snap layouts.
+    /// To the monitor's top edge, clear of Snap's corner and of the middle's snap layouts.
     pub fn drag_to_top(&self) {
-        let monitor = self.monitor();
+        let (monitor, work) = (self.monitor(), self.work_area());
         let top = POINT {
-            x: monitor.left + (monitor.right - monitor.left) / 5,
+            // As far from the work area's corner as with no left bar; nearer, Snap gives a quarter.
+            x: work.left + (monitor.right - monitor.left) / 5,
             y: monitor.top,
         };
         drag(self.caption_point(), top);
