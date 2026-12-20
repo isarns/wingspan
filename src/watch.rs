@@ -2062,6 +2062,11 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: In
     }
 }
 
+/// Animation is not `off`: a hidden title bar slides in and out (M11, R9).
+pub fn animates() -> bool {
+    STATE.with_borrow(|s| s.settings.animation != Animation::Off)
+}
+
 /// Rule 1 with `animation = mac`: the grow from its last restored frame to its monitor; `None`: instant.
 fn start_enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Option<Asked> {
     let key = hwnd.0 as isize;

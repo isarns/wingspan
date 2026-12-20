@@ -1,4 +1,4 @@
-//! The title bar in full screen: a system caption hidden above its screen, and put back.
+//! The title bar in full screen: a system caption hidden above its screen, shown at the top edge, and put back.
 
 use std::cell::RefCell;
 use std::fs;
@@ -16,20 +16,23 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    GUI_INMOVESIZE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetGUIThreadInfo, GetWindowLongPtrW,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUPOPUPEND,
+    EVENT_SYSTEM_MENUSTART, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
+    GUITHREADINFO, GWL_STYLE, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION,
-    SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOZORDER, SetTimer, SetWindowPlacement,
+    SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement,
     SetWindowPos, USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
 use crate::anim;
 use crate::decide::{
-    Bounds, Caption, Concealment, PLACE_SETTLE, Placing, Verdict, alone_vertically, caption_of,
-    covers_most, fullscreen_window, journal_text, lowered, parse_journal, placed, recover_to,
+    Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
+    alone_vertically, bar, bottom_short, caption_of, contains, covers_most, fullscreen_window,
+    hover, journal_text, lowered, parse_journal, placed, recover_to, slide_offset, top_edge,
     within_a_pixel,
 };
 use crate::desktops;
@@ -38,12 +41,20 @@ use crate::layout::Hwnd;
 use crate::log;
 use crate::motion::Rect;
 use crate::settings;
+use crate::watch;
+use crate::zones;
 
-/// Test hand-over (`WINGSPAN_TEST_TITLEBAR=1` only): `wParam` a window, `lParam` 1 hides, 0 releases.
+/// Test hand-over (`WINGSPAN_TEST_TITLEBAR=1` only): `wParam` a window, `lParam` 1 hides, 0 releases, 2/3 the bottom pixel.
 pub const WM_TITLEBAR_TEST: u32 = WM_APP + 21;
+
+/// Reads the pointer and moves the slides, while a show or hide is pending.
+pub const TITLEBAR_TIMER: usize = 20;
 
 /// Judges a placement once `PLACE_SETTLE` has passed with no event to do it (Ruling A).
 pub const SETTLE_TIMER: usize = 21;
+
+/// How often [`TITLEBAR_TIMER`] fires, in ms.
+const TICK: u32 = 15;
 
 /// Every move of another app's window: no z-order or focus change, and never waiting on the app.
 const MOVE: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(
@@ -55,6 +66,12 @@ const HIDE: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(MOVE.0 | SWP_NOSENDCHANG
 
 /// A put-back: the app sees the move and may adjust it, so it lands where the app accepts it.
 const PUT_BACK: SET_WINDOW_POS_FLAGS = MOVE;
+
+/// A slide step: the top only, so the app does not lay out again.
+const STEP: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(HIDE.0 | SWP_NOSIZE.0);
+
+/// The bottom pixel (Ruling M): the size only, so it composes with any slide step.
+const RESIZE: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(HIDE.0 | SWP_NOMOVE.0);
 
 /// A window whose caption wingspan holds above its screen.
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +90,29 @@ struct Held {
     tries: u32,
     /// A location change came since the last ask (Ruling A).
     moved: bool,
+    /// Where its bar is in the show/hide cycle; a system caption's only.
+    hover: Hover,
+    slide: Option<Slide>,
+    /// The client's bottom a pixel short, so Explorer shows that screen's taskbar (Ruling M).
+    uncovered: bool,
+}
+
+/// The bar sliding down or up: one top-only move at a time, each once the last has landed.
+#[derive(Debug, Clone, Copy)]
+struct Slide {
+    bar: Bar,
+    from: i32,
+    to: i32,
+    start: Instant,
+    /// `SLIDE`, or nothing when animation is off: what the log says (Ruling D).
+    planned: Duration,
+    /// The top last asked for, or `from`.
+    asked: i32,
+    /// The top before that move landed.
+    landed: i32,
+    /// When the last move was asked, or the slide began.
+    posted: Instant,
+    steps: u32,
 }
 
 #[derive(Default)]
@@ -88,6 +128,10 @@ struct State {
     watched: Vec<Concealment>,
     /// Set while any window is held or watched.
     hooks: Vec<HWINEVENTHOOK>,
+    /// [`TITLEBAR_TIMER`] runs.
+    ticking: bool,
+    /// The published zones: per screen, the window whose bar it shows and the strip.
+    zoned: Vec<(isize, Bounds)>,
 }
 
 thread_local! {
@@ -97,6 +141,7 @@ thread_local! {
 /// Puts back what a crashed run left above its screen, then reads the test flag; nothing else is set up.
 pub fn start(window: HWND) {
     recover();
+    zones::set_target(window);
     let test = std::env::var_os("WINGSPAN_TEST_TITLEBAR").is_some_and(|v| v == "1");
     STATE.with_borrow_mut(|s| {
         s.window = window;
@@ -107,12 +152,20 @@ pub fn start(window: HWND) {
     }
 }
 
-/// No more events and no timer; moves nothing.
+/// No more events, zones or timers; moves nothing.
 pub fn stop() {
-    let (window, hooks) = STATE.with_borrow_mut(|s| (s.window, std::mem::take(&mut s.hooks)));
+    let (window, hooks) = STATE.with_borrow_mut(|s| {
+        s.ticking = false;
+        s.zoned.clear();
+        (s.window, std::mem::take(&mut s.hooks))
+    });
     unhook(hooks);
+    zones::set(zones::TITLEBAR, &[]);
     // SAFETY: wingspan's own window; a timer that is not set just fails.
-    let _ = unsafe { KillTimer(window, SETTLE_TIMER) };
+    unsafe {
+        let _ = KillTimer(window, SETTLE_TIMER);
+        let _ = KillTimer(window, TITLEBAR_TIMER);
+    }
 }
 
 /// Places the window so its client is its screen: a system caption goes above it. Journaled first.
@@ -156,6 +209,9 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
         placing: Placing::Placed,
         tries: 0,
         moved: false,
+        hover: Hover::Hidden,
+        slide: None,
+        uncovered: false,
     };
     let mut journal = entries();
     journal.push(entry(&held));
@@ -178,6 +234,8 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
     held.placing = Placing::Asked(Instant::now());
     STATE.with_borrow_mut(|s| s.held.push(held));
     arm();
+    // Review Focus 4: a pointer already resting at the top edge starts the tick.
+    publish();
     let to = held.set;
     match caption {
         Caption::System { height } => log!(
@@ -209,6 +267,39 @@ pub fn release(key: Hwnd) {
     if watched || held.is_some() {
         after_change();
     }
+}
+
+/// Ruling M: the client's bottom a pixel short (`on`), so Explorer shows that screen's taskbar; false if not held.
+pub fn uncover_bottom(key: Hwnd, on: bool) -> bool {
+    let Some(held) = find(key) else {
+        return false;
+    };
+    if held.uncovered == on {
+        return true;
+    }
+    update(key, |h| {
+        h.uncovered = on;
+        h.placing = Placing::Asked(Instant::now());
+        h.moved = false;
+    });
+    // A failed write leaves the last journal: the same window, a pixel off, still recovered.
+    if let Err(e) = write_journal(&entries()) {
+        log!("caption journal: {e}");
+    }
+    let to = find(key).map_or(held.set, |h| target(&h));
+    if let Err(e) = place(HWND(key as *mut _), to, RESIZE) {
+        log!("caption: {e}");
+    }
+    arm();
+    log!(
+        "caption bottom hwnd={key:#x} on={} to={},{},{},{}",
+        u8::from(on),
+        to.left,
+        to.top,
+        to.right,
+        to.bottom
+    );
+    true
 }
 
 /// The window's rect is wingspan's to set while its caption is held.
@@ -331,8 +422,61 @@ pub fn on_test(wparam: WPARAM, lparam: LPARAM) {
                 None => skip(key, "measure"),
             };
         }
+        2 | 3 => {
+            uncover_bottom(key, lparam.0 == 2);
+        }
         _ => {}
     }
+}
+
+/// A zone crossing, or the last button let go: the tick reads the pointer itself.
+pub fn on_zone(wparam: WPARAM, _lparam: LPARAM) {
+    if wparam.0 >> 8 == usize::from(zones::TITLEBAR) {
+        start_tick();
+    }
+}
+
+/// Each zoned window's bar follows the pointer, each slide moves a step; stops once nothing is pending.
+pub fn on_timer() {
+    let now = Instant::now();
+    let mut at = POINT::default();
+    // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
+    let cursor = unsafe { GetCursorPos(&mut at) }.is_ok().then_some(at);
+    let zoned = STATE.with_borrow(|s| s.zoned.clone());
+    let mut changed = false;
+    for (key, zone) in zoned {
+        let Some(held) = find(key) else {
+            continue;
+        };
+        let gui = gui_flags(HWND(key as *mut _));
+        let pointer = Pointer {
+            inside: cursor.is_some_and(|p| contains(zone, p.x, p.y)),
+            pressed: zones::pressed() || gui & GUI_INMOVESIZE.0 != 0,
+            menu: gui & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0) != 0,
+        };
+        let (next, motion) = hover(held.hover, pointer, now);
+        if next != held.hover {
+            changed = true;
+            update(key, |h| h.hover = next);
+        }
+        if let Some(motion) = motion {
+            begin(key, motion, now);
+        }
+    }
+    let sliding: Vec<isize> = STATE.with_borrow(|s| {
+        s.held
+            .iter()
+            .filter(|h| h.slide.is_some())
+            .map(|h| h.hwnd)
+            .collect()
+    });
+    for key in sliding {
+        step(key, now);
+    }
+    if changed {
+        publish();
+    }
+    keep_ticking();
 }
 
 /// Judges each placement asked `PLACE_SETTLE` ago whose window moved since (Ruling A).
@@ -622,7 +766,7 @@ unsafe extern "system" fn add_screen(
     TRUE
 }
 
-/// Destroy, hide (and show) and location changes of every window; ours are skipped.
+/// Destroy, hide (and show), location, menu and cloak changes of every window; ours are skipped.
 fn hook() -> Result<(), String> {
     if STATE.with_borrow(|s| !s.hooks.is_empty()) {
         return Ok(());
@@ -631,6 +775,8 @@ fn hook() -> Result<(), String> {
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MENUPOPUPEND),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ] {
         // SAFETY: `on_event` is a WINEVENTPROC; out-of-context events come via our message loop.
         let hook = unsafe {
@@ -669,9 +815,12 @@ unsafe extern "system" fn on_event(
     hwnd: HWND,
     object: i32,
     child: i32,
-    _thread: u32,
+    thread: u32,
     _time: u32,
 ) {
+    if (EVENT_SYSTEM_MENUSTART..=EVENT_SYSTEM_MENUPOPUPEND).contains(&event) {
+        return on_menu(hwnd, thread);
+    }
     if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
@@ -704,8 +853,275 @@ unsafe extern "system" fn on_event(
             check(key);
             arm();
         }
+        // Another space: no zone, and a bar on screen goes straight back up.
+        EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => {
+            publish();
+            keep_ticking();
+        }
         _ => {}
     }
+}
+
+/// A menu of a zoned window opened or closed: the tick shows or hides its bar.
+fn on_menu(hwnd: HWND, thread: u32) {
+    let key = hwnd.0 as isize;
+    let zoned = STATE.with_borrow(|s| s.zoned.clone());
+    let ours = zoned.iter().any(|&(k, _)| {
+        // SAFETY: plain query.
+        k == key || unsafe { GetWindowThreadProcessId(HWND(k as *mut _), None) } == thread
+    });
+    if ours {
+        start_tick();
+    }
+}
+
+/// The bar is on screen: shown, or about to hide (Ruling F).
+fn bar_down(h: &Held) -> bool {
+    matches!(h.hover, Hover::Shown | Hover::Leaving(_))
+}
+
+fn height_of(h: &Held) -> i32 {
+    match h.caption {
+        Caption::System { height } => height,
+        Caption::Own => 0,
+    }
+}
+
+/// The window rect wanted now: `set`, lowered while the bar is down, a pixel short while uncovered.
+fn target(h: &Held) -> Bounds {
+    let set = bottom_short(h.set, h.uncovered);
+    if bar_down(h) {
+        lowered(set, height_of(h))
+    } else {
+        set
+    }
+}
+
+/// The client wanted now (Rulings F and M).
+fn wanted_client(h: &Held) -> Bounds {
+    let client = bottom_short(h.monitor, h.uncovered);
+    if bar_down(h) {
+        lowered(client, height_of(h))
+    } else {
+        client
+    }
+}
+
+/// Per screen, the last hidden uncloaked system caption gets a zone: its top edge, or its bar while down.
+/// Any other window's bar goes straight back up (another space, or no longer the screen's).
+fn publish() {
+    let held = STATE.with_borrow(|s| s.held.clone());
+    let mut picked: Vec<Held> = Vec::new();
+    for h in held.iter().rev() {
+        let system = matches!(h.caption, Caption::System { .. });
+        if system
+            && !picked.iter().any(|p| p.monitor == h.monitor)
+            && !anim::cloaked(HWND(h.hwnd as *mut _))
+        {
+            picked.push(*h);
+        }
+    }
+    for h in &held {
+        if !picked.iter().any(|p| p.hwnd == h.hwnd) {
+            straight_up(h.hwnd);
+        }
+    }
+    let zoned: Vec<(isize, Bounds)> = picked
+        .iter()
+        .map(|h| {
+            let zone = if bar_down(h) {
+                bar(h.monitor, height_of(h))
+            } else {
+                top_edge(h.monitor)
+            };
+            (h.hwnd, zone)
+        })
+        .collect();
+    if STATE.with_borrow(|s| s.zoned == zoned) {
+        return;
+    }
+    let rects: Vec<Bounds> = zoned.iter().map(|&(_, zone)| zone).collect();
+    STATE.with_borrow_mut(|s| s.zoned = zoned);
+    if zones::set(zones::TITLEBAR, &rects).contains(&true) {
+        start_tick();
+    }
+}
+
+/// Hidden at once, no slide; a bar on screen or on its way goes back to `set`.
+fn straight_up(key: isize) {
+    let Some(held) = find(key) else {
+        return;
+    };
+    if held.hover == Hover::Hidden && held.slide.is_none() {
+        return;
+    }
+    let moving = bar_down(&held) || held.slide.is_some();
+    update(key, |h| {
+        h.hover = Hover::Hidden;
+        h.slide = None;
+    });
+    if !moving {
+        return;
+    }
+    let Some(held) = find(key) else {
+        return;
+    };
+    if let Err(e) = place(HWND(key as *mut _), target(&held), HIDE) {
+        log!("caption: {e}");
+    }
+    update(key, |h| {
+        h.placing = Placing::Asked(Instant::now());
+        h.moved = false;
+    });
+    arm();
+}
+
+/// A slide toward the bar's end; one under way turns around from the top it last asked for.
+fn begin(key: isize, motion: Bar, now: Instant) {
+    let Some(held) = find(key) else {
+        return;
+    };
+    let height = height_of(&held);
+    let (from, to) = match motion {
+        Bar::Reveal => (held.set.top, held.set.top + height),
+        Bar::Conceal => (held.set.top + height, held.set.top),
+    };
+    let planned = if watch::animates() {
+        SLIDE
+    } else {
+        Duration::ZERO
+    };
+    let slide = match held.slide {
+        Some(old) => Slide {
+            bar: motion,
+            from: old.asked,
+            to,
+            start: now,
+            planned,
+            steps: 0,
+            ..old
+        },
+        None => Slide {
+            bar: motion,
+            from,
+            to,
+            start: now,
+            planned,
+            asked: from,
+            // Not there yet (a hide still landing): the first step waits for it.
+            landed: window_rect(HWND(key as *mut _)).map_or(from, |r| r.top),
+            posted: now,
+            steps: 0,
+        },
+    };
+    update(key, |h| h.slide = Some(slide));
+}
+
+/// The next step once the last landed; the end once the last is asked and the time is up.
+fn step(key: isize, now: Instant) {
+    let Some(held) = find(key) else {
+        return;
+    };
+    let Some(mut slide) = held.slide else {
+        return;
+    };
+    let hwnd = HWND(key as *mut _);
+    let Some(top) = window_rect(hwnd).map(|r| r.top) else {
+        return;
+    };
+    if top != slide.asked {
+        // Neither landed nor still on its way: someone else placed it, judged as any placement.
+        if top != slide.landed && now.saturating_duration_since(slide.posted) >= PLACE_SETTLE {
+            update(key, |h| {
+                h.slide = None;
+                h.placing = Placing::Asked(slide.posted);
+                h.moved = true;
+            });
+            check(key);
+            arm();
+        }
+        return;
+    }
+    let elapsed = now.saturating_duration_since(slide.start);
+    let want = if slide.planned.is_zero() {
+        slide.to
+    } else {
+        slide.from + slide_offset(slide.to - slide.from, elapsed)
+    };
+    if want != slide.asked {
+        let to = lowered(held.set, want - held.set.top);
+        if let Err(e) = place(hwnd, to, STEP) {
+            log!("caption: {e}");
+            return;
+        }
+        slide.landed = slide.asked;
+        slide.asked = want;
+        slide.posted = now;
+        slide.steps += 1;
+    }
+    if elapsed < slide.planned || slide.asked != slide.to {
+        return update(key, |h| h.slide = Some(slide));
+    }
+    update(key, |h| {
+        h.slide = None;
+        h.placing = Placing::Asked(now);
+        h.moved = true;
+    });
+    let what = match slide.bar {
+        Bar::Reveal => "reveal",
+        Bar::Conceal => "hide",
+    };
+    log!(
+        "caption {what} hwnd={key:#x} slide_ms={} steps={}",
+        slide.planned.as_millis(),
+        slide.steps
+    );
+    // Judged now if it landed, else by its landing's event or the settle timer.
+    check(key);
+    arm();
+}
+
+/// Starts [`TITLEBAR_TIMER`] if it is not running.
+fn start_tick() {
+    let (window, ticking) =
+        STATE.with_borrow_mut(|s| (s.window, std::mem::replace(&mut s.ticking, true)));
+    if !ticking {
+        // SAFETY: a timer of wingspan's own window, on its thread.
+        unsafe { SetTimer(window, TITLEBAR_TIMER, TICK, None) };
+    }
+}
+
+/// Killed once no window is waiting, leaving or sliding.
+fn keep_ticking() {
+    let (window, stop) = STATE.with_borrow_mut(|s| {
+        let pending = s
+            .held
+            .iter()
+            .any(|h| h.slide.is_some() || matches!(h.hover, Hover::Waiting(_) | Hover::Leaving(_)));
+        let stop = s.ticking && !pending;
+        if stop {
+            s.ticking = false;
+        }
+        (s.window, stop)
+    });
+    if stop {
+        // SAFETY: a timer of wingspan's own window, on its thread.
+        let _ = unsafe { KillTimer(window, TITLEBAR_TIMER) };
+    }
+}
+
+/// The `GUI_*` flags of the window's thread; 0 if unread.
+fn gui_flags(hwnd: HWND) -> u32 {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `gui` outlives them.
+    let read = unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
+    };
+    if read { gui.flags.0 } else { 0 }
 }
 
 /// A held window moved: the user's move lets go (R8); an app's undo is placed again (R7).
@@ -743,10 +1159,14 @@ fn check(key: isize) {
             true,
         );
     }
+    // Its own steps land one by one: judged once the slide ends.
+    if held.slide.is_some() {
+        return;
+    }
     let Some(client) = client_on_screen(hwnd) else {
         return;
     };
-    let matches = within_a_pixel(client, held.monitor);
+    let matches = within_a_pixel(client, wanted_client(&held));
     let (placing, verdict) = placed(held.placing, matches, held.tries, Instant::now());
     match verdict {
         Verdict::Fine | Verdict::Wait => update(key, |h| h.placing = placing),
@@ -776,6 +1196,10 @@ fn back_on_screen(hwnd: HWND, held: &Held, window: Bounds, frame: Bounds) -> Opt
 /// Ruling L: Windows gave a watched window its `set` back (an un-snap, a cancelled move), so the caption comes back.
 /// Only the top is matched: Windows clamps the height it gives back to the screen's max-track size.
 fn look(hwnd: HWND, watched: &Concealment) {
+    // Ruling N: never mid-drag.
+    if in_move_size(hwnd) {
+        return;
+    }
     let Some(window) = window_rect(hwnd) else {
         return;
     };
@@ -810,6 +1234,7 @@ fn again(hwnd: HWND, held: &Held) {
     let Some(m) = measure(hwnd) else {
         return;
     };
+    // The insets are the same uncovered or lowered: `set` stays the covered, hidden rect.
     let set = fullscreen_window(held.monitor, m.window, m.client);
     let tries = held.tries + 1;
     update(held.hwnd, |h| {
@@ -821,7 +1246,8 @@ fn again(hwnd: HWND, held: &Held) {
     if let Err(e) = write_journal(&entries()) {
         log!("caption journal: {e}");
     }
-    if let Err(e) = place(hwnd, set, HIDE) {
+    let to = find(held.hwnd).map_or(set, |h| target(&h));
+    if let Err(e) = place(hwnd, to, HIDE) {
         log!("caption: {e}");
     }
     update(held.hwnd, |h| h.placing = Placing::Asked(Instant::now()));
@@ -868,7 +1294,7 @@ fn put_back(hwnd: HWND, to: Bounds) -> Result<(), String> {
     }
 }
 
-/// The journal follows the held and watched windows; with none left, no events and no timer.
+/// The journal and the zones follow the held and watched windows; with none left, no events and no timers.
 fn after_change() {
     let journal = entries();
     if let Err(e) = write_journal(&journal) {
@@ -879,6 +1305,8 @@ fn after_change() {
         unhook(hooks);
     }
     arm();
+    publish();
+    keep_ticking();
 }
 
 fn place(hwnd: HWND, to: Bounds, flags: SET_WINDOW_POS_FLAGS) -> Result<(), String> {
@@ -988,7 +1416,7 @@ fn entry(held: &Held) -> Concealment {
     Concealment {
         hwnd: held.hwnd,
         pid: held.pid,
-        set: held.set,
+        set: bottom_short(held.set, held.uncovered),
         height: match held.caption {
             Caption::System { height } => height,
             Caption::Own => 0,

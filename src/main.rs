@@ -436,6 +436,16 @@ mod window {
                 wingspan::titlebar::on_settle();
                 LRESULT(0)
             }
+            // M11's tick: the pointer at a hidden bar, and the slides.
+            WM_TIMER if wparam.0 == wingspan::titlebar::TITLEBAR_TIMER => {
+                wingspan::titlebar::on_timer();
+                LRESULT(0)
+            }
+            // The mouse hook saw the pointer cross a zone (`zones::at`).
+            wingspan::zones::WM_ZONE => {
+                wingspan::titlebar::on_zone(wparam, lparam);
+                LRESULT(0)
+            }
             // The title-bar test hand-over (`WINGSPAN_TEST_TITLEBAR=1` only).
             wingspan::titlebar::WM_TITLEBAR_TEST => {
                 wingspan::titlebar::on_test(wparam, lparam);

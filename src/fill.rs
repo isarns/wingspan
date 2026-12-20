@@ -462,6 +462,7 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: with HC_ACTION, `lparam` points at this event's MSLLHOOKSTRUCT.
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        crate::zones::at(wparam.0 as u32, event.pt.x, event.pt.y);
         match wparam.0 as u32 {
             WM_LBUTTONDOWN => pressed(event),
             WM_MOUSEMOVE => moved(event),

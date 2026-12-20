@@ -1,0 +1,126 @@
+//! Strips of the screen the mouse hook watches; a crossing is posted to wingspan's window.
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::{Mutex, PoisonError, TryLockError};
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, PostMessageW, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+
+use crate::decide::{Bounds, contains};
+
+/// Posted on a crossing: `wParam` `owner << 8 | index`, `lParam` 1 entered, 0 left.
+pub const WM_ZONE: u32 = WM_APP + 20;
+
+/// M11's hidden title bars; M9 may take 2 for its bottom edge.
+pub const TITLEBAR: u8 = 1;
+
+/// The index posted (with `lParam` 0) once the last mouse button is let go.
+pub const LET_GO: usize = 0xFF;
+
+/// False while no zone is set: the hook returns at once.
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// wingspan's window.
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+/// One bit per mouse button held: left, right, middle.
+static PRESSED: AtomicU8 = AtomicU8::new(0);
+static ZONES: Mutex<Vec<Zone>> = Mutex::new(Vec::new());
+
+struct Zone {
+    owner: u8,
+    index: u8,
+    rect: Bounds,
+    inside: bool,
+}
+
+pub fn set_target(window: HWND) {
+    TARGET.store(window.0 as isize, Ordering::Relaxed);
+}
+
+/// Replaces `owner`'s zones; whether the pointer is inside each, now.
+pub fn set(owner: u8, rects: &[Bounds]) -> Vec<bool> {
+    let mut at = POINT::default();
+    // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
+    let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+    let inside: Vec<bool> = rects
+        .iter()
+        .map(|&r| known && contains(r, at.x, at.y))
+        .collect();
+    let mut zones = ZONES.lock().unwrap_or_else(PoisonError::into_inner);
+    zones.retain(|z| z.owner != owner);
+    zones.extend(
+        rects
+            .iter()
+            .zip(&inside)
+            .enumerate()
+            .map(|(i, (&rect, &inside))| Zone {
+                owner,
+                index: u8::try_from(i).unwrap_or(u8::MAX - 1),
+                rect,
+                inside,
+            }),
+    );
+    ARMED.store(!zones.is_empty(), Ordering::Relaxed);
+    inside
+}
+
+/// From the mouse hook, every event: never sends, never logs, never waits for the lock.
+pub fn at(message: u32, x: i32, y: i32) {
+    let bit = match message {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+        WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
+        _ => 0,
+    };
+    let let_go = match message {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            PRESSED.fetch_or(bit, Ordering::Relaxed);
+            false
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            PRESSED.fetch_and(!bit, Ordering::Relaxed) == bit
+        }
+        _ => false,
+    };
+    if !ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut zones = match ZONES.try_lock() {
+        Ok(zones) => zones,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
+    let mut told: u32 = 0;
+    for z in zones.iter_mut() {
+        let inside = contains(z.rect, x, y);
+        if inside != z.inside {
+            z.inside = inside;
+            post(target, z.owner, usize::from(z.index), inside);
+        }
+        // Once per owner: a press may have been what kept its bar.
+        if let_go && told & (1 << (z.owner & 31)) == 0 {
+            told |= 1 << (z.owner & 31);
+            post(target, z.owner, LET_GO, false);
+        }
+    }
+}
+
+/// A mouse button is held now.
+pub fn pressed() -> bool {
+    PRESSED.load(Ordering::Relaxed) != 0
+}
+
+fn post(target: HWND, owner: u8, index: usize, inside: bool) {
+    // SAFETY: plain call; a post never waits, and a failed one is a missed crossing only.
+    let _ = unsafe {
+        PostMessageW(
+            target,
+            WM_ZONE,
+            WPARAM(usize::from(owner) << 8 | index),
+            LPARAM(isize::from(inside)),
+        )
+    };
+}

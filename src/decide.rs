@@ -1158,6 +1158,14 @@ pub fn lowered(b: Bounds, by: i32) -> Bounds {
     }
 }
 
+/// `b` with its bottom a pixel short when `short`: Explorer then shows that screen's taskbar (M9).
+pub fn bottom_short(b: Bounds, short: bool) -> Bounds {
+    Bounds {
+        bottom: b.bottom - i32::from(short),
+        ..b
+    }
+}
+
 /// Height in pixels of the strip at a monitor's top that reveals the bar.
 pub const TOP_EDGE: i32 = 2;
 
@@ -4003,6 +4011,20 @@ mod tests {
         assert_eq!(
             lowered(rect(-8, -31, 1032, 776), 31),
             rect(-8, 0, 1032, 807)
+        );
+    }
+
+    #[test]
+    fn the_bottom_goes_a_pixel_short_and_back() {
+        let set = rect(-8, -31, 1032, 776);
+        assert_eq!(bottom_short(set, true), rect(-8, -31, 1032, 775));
+        assert_eq!(bottom_short(set, false), set);
+        assert_eq!(bottom_short(SCREEN, true), rect(0, 0, 1024, 767));
+        // Shown: lowered by the caption, still a pixel short.
+        assert_eq!(lowered(bottom_short(set, true), 31), rect(-8, 0, 1032, 806));
+        assert_eq!(
+            fullscreen_window(bottom_short(SCREEN, true), set, SCREEN),
+            bottom_short(set, true)
         );
     }
 

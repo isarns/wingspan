@@ -48,3 +48,5 @@ pub mod triggers;
 pub mod update;
 #[cfg(windows)]
 pub mod watch;
+#[cfg(windows)]
+pub mod zones;
