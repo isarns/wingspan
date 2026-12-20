@@ -25,7 +25,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DispatchMessageW, FindWindowExW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, MSG,
-    MSGFLT_ALLOW, PM_REMOVE, PeekMessageW, RegisterWindowMessageW, SetTimer, WM_TIMER,
+    MSGFLT_ALLOW, PM_REMOVE, PeekMessageW, RegisterWindowMessageW, SetTimer, WM_DISPLAYCHANGE,
+    WM_TIMER,
 };
 use windows::core::{PCWSTR, w};
 
@@ -55,10 +56,11 @@ static AUTO_HIDE: AtomicBool = AtomicBool::new(false);
 
 /// What the worker does, in order; every COM and `SHAppBarMessage` call is the worker's.
 enum Job {
-    /// Journaled first, then marked; skipped while the taskbar auto-hides.
+    /// Journaled first, then marked; skipped while the taskbar auto-hides; `note` is logged with the outcome.
     Mark {
         hwnd: Hwnd,
         pid: u32,
+        note: Option<String>,
     },
     Unmark {
         hwnd: Hwnd,
@@ -210,9 +212,13 @@ pub fn stop() {
     }
 }
 
-/// True for its two timers; acts on `TaskbarCreated` but returns false, so the tray sees it too.
+/// True for its two timers; acts on `TaskbarCreated` and `WM_DISPLAYCHANGE` but returns false, so others see them too.
 pub fn handle(window: HWND, msg: u32, wparam: WPARAM) -> bool {
     let (own, taskbar_created) = GLUE.with_borrow(|g| (g.window, g.taskbar_created));
+    // A new resolution moves a screen's bottom row, and `spaces` raises no event for it.
+    if msg == WM_DISPLAYCHANGE && window == own && running() {
+        refresh_monitors();
+    }
     if msg == WM_TIMER && window == own && wparam.0 == REVEAL_TIMER {
         poll();
         return true;
@@ -245,7 +251,15 @@ pub fn set_fullscreen(screen: &ScreenId, window: Option<Hwnd>) {
     match window {
         Some(hwnd) => {
             let pid = window_pid(hwnd);
-            send(Job::Mark { hwnd, pid });
+            let note = format!(
+                "screen={device} hwnd={hwnd:#x} app={}",
+                desktops::app_name(handle_of(hwnd))
+            );
+            send(Job::Mark {
+                hwnd,
+                pid,
+                note: Some(note),
+            });
             GLUE.with_borrow_mut(|g| {
                 g.hidden.insert(
                     device.clone(),
@@ -256,10 +270,6 @@ pub fn set_fullscreen(screen: &ScreenId, window: Option<Hwnd>) {
                     },
                 )
             });
-            log!(
-                "taskbar: hide screen={device} hwnd={hwnd:#x} app={}",
-                desktops::app_name(handle_of(hwnd))
-            );
         }
         None => {
             GLUE.with_borrow_mut(|g| g.hidden.remove(device));
@@ -484,7 +494,11 @@ fn marks_again() {
         return;
     }
     for (hwnd, pid) in marks {
-        send(Job::Mark { hwnd, pid });
+        send(Job::Mark {
+            hwnd,
+            pid,
+            note: None,
+        });
     }
     let (window, again) =
         GLUE.with_borrow_mut(|g| (g.window, g.remarks_left.replace(tray::RETRIES).is_some()));
@@ -535,7 +549,11 @@ fn remark_tick() {
     }
     send(Job::Reset);
     for (hwnd, pid) in marks {
-        send(Job::Mark { hwnd, pid });
+        send(Job::Mark {
+            hwnd,
+            pid,
+            note: None,
+        });
     }
 }
 
@@ -559,7 +577,7 @@ fn work(jobs: &Receiver<Job>, done: &Sender<()>) {
             Err(RecvTimeoutError::Disconnected) => Job::Quit,
         };
         match job {
-            Job::Mark { hwnd, pid } => worker.mark(Marked { hwnd, pid }),
+            Job::Mark { hwnd, pid, note } => worker.mark(Marked { hwnd, pid }, note.as_deref()),
             Job::Unmark { hwnd } => worker.unmark(hwnd),
             Job::Reveal { hwnd } => worker.set(hwnd, false, "reveal"),
             Job::Conceal { hwnd } => worker.set(hwnd, true, "conceal"),
@@ -607,8 +625,14 @@ impl Worker {
         }
     }
 
-    fn mark(&mut self, m: Marked) {
-        if auto_hides() || !is_window(m.hwnd) {
+    fn mark(&mut self, m: Marked, note: Option<&str>) {
+        if !is_window(m.hwnd) {
+            return;
+        }
+        if auto_hides() {
+            if let Some(note) = note {
+                log!("taskbar: left to Windows (auto-hide) {note}");
+            }
             return;
         }
         if !self.marked.contains(&m) {
@@ -618,13 +642,22 @@ impl Worker {
             }
             self.marked.push(m);
         }
-        self.call(m.hwnd, true, "mark");
+        if self.call(m.hwnd, true, "mark")
+            && let Some(note) = note
+        {
+            log!("taskbar: hide {note}");
+        }
     }
 
-    /// The journal keeps the line till the unmark takes or the window is gone or reused.
+    /// The journal keeps the line till the unmark takes or the window is gone or reused; unreadable, it is unmarked anyway.
     fn unmark(&mut self, hwnd: Hwnd) {
+        let ours = self.marked.iter().copied().find(|m| m.hwnd == hwnd);
         self.marked.retain(|m| m.hwnd != hwnd);
-        self.replay(|m| m.hwnd == hwnd, "unmark");
+        if self.replay(|m| m.hwnd == hwnd, "unmark").is_none()
+            && let Some(m) = ours.filter(|m| live_pid(m.hwnd) == Some(m.pid))
+        {
+            self.call(m.hwnd, false, "unmark");
+        }
     }
 
     /// A reveal or a conceal: only on a window this worker journaled.
@@ -637,21 +670,21 @@ impl Worker {
     /// Unmarks each line whose window still exists with that pid; a line whose unmark failed stays for the next replay.
     fn recover(&mut self) -> usize {
         self.marked.clear();
-        let n = self.replay(|_| true, "recover");
+        let n = self.replay(|_| true, "recover").unwrap_or(0);
         if n > 0 {
             log!("taskbar: recovered n={n}");
         }
         n
     }
 
-    /// Unmarks the journal's lines `which` picks and rewrites it with what stays.
-    fn replay(&mut self, which: impl Fn(Marked) -> bool, kind: &'static str) -> usize {
+    /// Unmarks the journal's lines `which` picks and rewrites it with what stays; `None` if it cannot be read.
+    fn replay(&mut self, which: impl Fn(Marked) -> bool, kind: &'static str) -> Option<usize> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
             Err(e) => {
                 self.failed("journal", &format!("{}: {e}", self.path.display()));
-                return 0;
+                return None;
             }
         };
         let lines = dock::parse_journal(&text);
@@ -659,7 +692,7 @@ impl Worker {
         if let Err(e) = rewrite(&self.path, &kept) {
             self.failed("journal", &format!("{}: {e}", self.path.display()));
         }
-        n
+        Some(n)
     }
 
     /// A failed call makes the object again and tries once more.

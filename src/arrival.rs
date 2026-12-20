@@ -62,7 +62,7 @@ pub(crate) use self::glue::entering;
 #[cfg(windows)]
 pub use self::glue::{WM_ARRIVAL, handle, set_window, wire};
 
-/// The `spaces` hook, and the message that shows or enters once the window is on its space.
+/// The `spaces` hook, and the message that enters once the window is on its space.
 #[cfg(windows)]
 mod glue {
     use std::cell::{Cell, RefCell};
@@ -176,7 +176,8 @@ mod glue {
         if enter || !front {
             return layout::Arrival::To(screen.clone(), normal);
         }
-        // Shown before it joins: it keeps the focus, so A never takes it. ponytail: Instant until M8 Task 4's focus hold lets it slide.
+        // Shown before it joins: it keeps the focus, so A never takes it.
+        // ponytail: an in-front arrival switches Instantly; Slide through M8's `spaces::hold_focus` (on the base now) is the upgrade.
         if let Err(e) = spaces::show(screen, normal, How::Instant) {
             log!("arrival failed {}: show: {e:?}; it stays", id(h));
         }

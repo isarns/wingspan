@@ -88,9 +88,9 @@ pub struct Marked {
     pub pid: u32,
 }
 
-/// The journal line written before a mark.
+/// The journal line written before a mark; the handle as unsigned hex, so every handle reads back.
 pub fn journal_line(m: Marked) -> String {
-    format!("mark {:#x} {}", m.hwnd, m.pid)
+    format!("mark {:#x} {}", m.hwnd as usize, m.pid)
 }
 
 /// Every well-formed `mark 0x<hex> <decimal>` line; anything else is skipped.
@@ -129,7 +129,7 @@ fn parse_line(line: &str) -> Option<Marked> {
     if mark != "mark" || parts.next().is_some() {
         return None;
     }
-    let hwnd = isize::from_str_radix(hwnd.strip_prefix("0x")?, 16).ok()?;
+    let hwnd = usize::from_str_radix(hwnd.strip_prefix("0x")?, 16).ok()? as isize;
     let pid = pid.parse().ok()?;
     Some(Marked { hwnd, pid })
 }
@@ -245,6 +245,22 @@ mod tests {
         );
         assert_eq!(parse_journal(&text), vec![a, b]);
         assert_eq!(parse_journal(""), vec![]);
+    }
+
+    #[test]
+    fn journal_round_trips_a_high_bit_handle() {
+        let m = Marked {
+            hwnd: -0x10,
+            pid: 7,
+        };
+        let line = journal_line(m);
+        assert_eq!(line, format!("mark {:#x} 7", usize::MAX - 0xf));
+        assert_eq!(parse_journal(&line), vec![m]);
+        let top = Marked {
+            hwnd: isize::MIN,
+            pid: 1,
+        };
+        assert_eq!(parse_journal(&journal_line(top)), vec![top]);
     }
 
     #[test]
