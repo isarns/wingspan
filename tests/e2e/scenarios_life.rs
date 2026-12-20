@@ -863,17 +863,22 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
 /// The pid of the scenario wingspan's last `keeper: started (pid N)` line, waited for.
 fn keeper_started(after: Option<u32>) -> Result<u32, String> {
     wait_for(TIMEOUT, || {
-        let pid = lines_starting("keeper: started (pid ")
-            .last()
-            .and_then(|l| {
-                l.strip_prefix("keeper: started (pid ")?
-                    .strip_suffix(')')?
-                    .parse()
-                    .ok()
-            })
-            .filter(|&pid| Some(pid) != after);
-        pid.ok_or_else(|| format!("no new `keeper: started (pid N)` line: {:?}", log_lines()))
+        keeper_pid(after)
+            .ok_or_else(|| format!("no new `keeper: started (pid N)` line: {:?}", log_lines()))
     })
+}
+
+/// The last `keeper: started (pid N)` line's pid, unless it is `after`.
+fn keeper_pid(after: Option<u32>) -> Option<u32> {
+    lines_starting("keeper: started (pid ")
+        .last()
+        .and_then(|l| {
+            l.strip_prefix("keeper: started (pid ")?
+                .strip_suffix(')')?
+                .parse()
+                .ok()
+        })
+        .filter(|&pid| Some(pid) != after)
 }
 
 /// After a kill: every window shown and `a` maximized back within 2 s, the journal empty, the keeper gone.
@@ -937,20 +942,15 @@ pub fn keeper_is_started_again(ctx: &Ctx) -> Result<(), String> {
         "set-up: the keeper (pid {first}) does not end"
     );
     let killed = Instant::now();
-    let second = {
-        let mut second = None;
-        wait_until(Duration::from_secs(70), || {
-            second = keeper_started(Some(first)).ok();
-            second.is_some()
-        });
-        second.ok_or_else(|| {
+    // One bound: a minute after the first start, plus the respawn's own start.
+    let second = wait_for(Duration::from_secs(70), || {
+        keeper_pid(Some(first)).ok_or_else(|| {
             format!(
-                "no new keeper {:?} after the first was killed: {:?}",
-                patient(Duration::from_secs(70)),
+                "no new keeper after the first was killed: {:?}",
                 lines_starting("keeper: ")
             )
-        })?
-    };
+        })
+    })?;
     let again = killed.elapsed();
     ensure!(
         process_alive(second),
@@ -1138,6 +1138,28 @@ pub fn explorer_down_leave_finishes_later(ctx: &Ctx) -> Result<(), String> {
         left_by(&id, "toggle").map(|_| ())
     })
     .map_err(|e| format!("with Explorer away: {e}"))?;
+    // Rule 1 paused while the shell is away: a maximize stays a maximize, and Fill still works.
+    let c = TestWindow::open("e2e shell down C");
+    let c_id = log_id(&c);
+    maximize_by_api(&c);
+    holds(OBSERVE, || {
+        ensure!(c.is_maximized(), "C is not maximized");
+        ensure!(!is_cloaked(c.hwnd()), "C is cloaked");
+        let enters = logged("enter", &c_id);
+        ensure!(enters.is_empty(), "wingspan entered C: {enters:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("C maximized with Explorer away: {e}"))?;
+    let skips = logged("skip", &c_id);
+    ensure!(
+        skips.iter().any(|l| l.ends_with("reason=shell-down")),
+        "no `skip {c_id} … reason=shell-down` line: {skips:?}"
+    );
+    let d = TestWindow::open("e2e shell down D");
+    let work = d.work_area();
+    d.double_click_title();
+    filled(&s, &d, work)
+        .map_err(|e| format!("D's title double-clicked with Explorer away: {e}"))?;
     let back = shell.start()?;
     wait_for(Duration::from_secs(30), || {
         ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
