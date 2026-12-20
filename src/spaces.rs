@@ -625,11 +625,14 @@ fn set_cloak(shell: &mut Option<Shell>, hwnd: HWND, hidden: bool) -> Result<(), 
 fn shell_call(h: Hwnd, hidden: bool) -> Option<Result<(), Failed>> {
     let mut shell = with(|s| s.shell.take())?;
     let done = set_cloak(&mut shell, handle(h), hidden);
+    let mut spare = Some(shell);
     with(|s| {
         if s.shell.is_none() {
-            s.shell = shell;
+            s.shell = spare.take().flatten();
         }
     });
+    // A connection not kept is released here, with no borrow held.
+    drop(spare);
     Some(done)
 }
 
@@ -1393,12 +1396,14 @@ pub(crate) fn on_taskbar_created() {
 /// One space per screen at once; what the new shell will not uncloak yet is tried again each second.
 fn after_shell_restart() {
     let shell = Shell::connect().ok();
-    with(|s| {
-        s.shell = shell;
+    let dead = with(|s| {
         s.restart = Some(Instant::now());
         s.gave_up = false;
         s.set_timer(SHELL_TIMER, SHELL_RETRY_EVERY);
+        std::mem::replace(&mut s.shell, shell)
     });
+    // The old Explorer's connection is released with no borrow held.
+    drop(dead);
     show_all("shell restart");
     retry_shell(false);
 }
@@ -1419,7 +1424,8 @@ fn retry_shell(again: bool) {
         .and_then(Result::ok);
     let answers = connected || fresh.is_some();
     if fresh.is_some() {
-        with(|s| s.shell = fresh);
+        let old = with(|s| std::mem::replace(&mut s.shell, fresh));
+        drop(old);
     }
     if again
         && answers
