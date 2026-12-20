@@ -1198,8 +1198,7 @@ impl TestWindow {
         }
     }
 
-    /// Since its last enter, wingspan's `caption conceal` or `skip` about it: whether it hid a system caption, and how
-    /// many caption lines about it came after; `Some((false, 0))` if it never entered, `None` if not decided yet.
+    /// Its `caption conceal`/`skip` since its last enter: (hid a system caption, caption lines after); `(false, 0)` never entered, `None` undecided.
     fn caption_said(&self) -> Option<(bool, usize)> {
         let id = log_id(self);
         let about = |l: &String| l.split(' ').any(|t| t == id);
