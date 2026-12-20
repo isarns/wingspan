@@ -417,8 +417,20 @@ pub struct WindowFacts {
     pub owned: bool,
     pub no_activate: bool,
     pub cloaked_by_other: bool,
-    /// The shell's own: its desktop window, `Progman`, `WorkerW` or a taskbar.
+    /// The shell's own: its desktop window, or one of [`shell_class`]'s (`Progman`, a taskbar, Start).
     pub shell: bool,
+}
+
+/// The shell's own top-level classes, never listed: the desktop's, the taskbars', and the core windows that host Start and search (which `spaces` never tracks).
+pub fn shell_class(class: &str) -> bool {
+    [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+    ]
+    .contains(&class)
 }
 
 /// Hidden by someone other than wingspan's spaces: another Windows desktop, the app's own cloak, the closed Start menu. A hidden space's windows are cloaked by `spaces` and still listed.
@@ -793,5 +805,22 @@ pub(crate) mod tests {
         assert!(cloaked_by_other(true, false));
         assert!(!cloaked_by_other(false, false));
         assert!(!cloaked_by_other(false, true));
+    }
+
+    #[test]
+    fn the_shells_own_windows_are_not_listed() {
+        for class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            // Start and search: `spaces` never tracks a top-level core window either.
+            "Windows.UI.Core.CoreWindow",
+        ] {
+            assert!(shell_class(class), "{class}");
+        }
+        for class in ["ApplicationFrameWindow", "Notepad", "CabinetWClass", ""] {
+            assert!(!shell_class(class), "{class}");
+        }
     }
 }

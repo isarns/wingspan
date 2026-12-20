@@ -329,14 +329,6 @@ fn listed_windows() -> Vec<HWND> {
         .collect()
 }
 
-/// The shell's own classes, never listed (with `GetShellWindow`'s window).
-const SHELL_CLASSES: [&str; 4] = [
-    "Progman",
-    "WorkerW",
-    "Shell_TrayWnd",
-    "Shell_SecondaryTrayWnd",
-];
-
 fn facts(hwnd: HWND, shell: &HWND) -> WindowFacts {
     // SAFETY: plain queries; a stale handle answers no.
     unsafe {
@@ -358,7 +350,7 @@ fn facts(hwnd: HWND, shell: &HWND) -> WindowFacts {
                 anim::cloaked(hwnd),
                 spaces::space_of(hwnd.0 as Hwnd).is_some(),
             ),
-            shell: hwnd == *shell || SHELL_CLASSES.contains(&class.as_str()),
+            shell: hwnd == *shell || arrange::shell_class(&class),
         }
     }
 }
