@@ -17,9 +17,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
-    GetAncestor, GetLayeredWindowAttributes, IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
-    PostMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
+    GW_OWNER, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindow, GetWindowLongW,
+    IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostThreadMessageW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST, WM_QUIT,
+    WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 use windows::core::w;
 use wingspan::anim::WATCHDOG;
@@ -458,11 +459,40 @@ fn closed(by: &str, closes_before: usize) -> Result<(), String> {
 }
 
 fn no_overview_windows() -> Result<(), String> {
-    for class in [CARDS_CLASS, BACKDROP_CLASS, CHROME_CLASS] {
-        let left = overview_windows(class);
-        ensure!(left.is_empty(), "overview windows left: {left:?}");
-    }
+    let classes = [CARDS_CLASS, BACKDROP_CLASS, CHROME_CLASS];
+    let left: Vec<String> = classes
+        .into_iter()
+        .flat_map(overview_windows)
+        .map(|(hwnd, rect)| leftover_text(hwnd, rect))
+        .collect();
+    ensure!(
+        left.is_empty(),
+        "overview windows left: {}",
+        left.join("; ")
+    );
     Ok(())
+}
+
+/// A window an overview left: whose, where, shown or not, its extended style and owner.
+fn leftover_text(hwnd: HWND, rect: RECT) -> String {
+    // SAFETY: plain queries; a stale handle answers zero.
+    let (shown, ex, owner) = unsafe {
+        (
+            IsWindowVisible(hwnd).as_bool(),
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+            GetWindow(hwnd, GW_OWNER).unwrap_or_default(),
+        )
+    };
+    format!(
+        "{} pid={} at={},{},{},{} shown={shown} ex={ex:#x} owner={}",
+        describe(hwnd),
+        window_pid(hwnd),
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        hex(owner)
+    )
 }
 
 fn rects(windows: &[&TestWindow]) -> Vec<(HWND, RECT)> {
