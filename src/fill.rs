@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -64,6 +64,9 @@ static ASKED: Mutex<Vec<(usize, isize, Instant)>> = Mutex::new(Vec::new());
 
 /// How long [`maximize_button`] waits for a window to say where its buttons are.
 const BUTTON_MS: u32 = 50;
+
+/// The longest a cover waits for a restore under way to land.
+const RESTORE_LANDS: Duration = Duration::from_millis(100);
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
@@ -940,20 +943,29 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
     let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
         .ok_or("no monitor")?;
     let target = from_win(monitor.rcMonitor);
-    let mut placement = placement_of(hwnd)?;
-    // SAFETY: plain queries.
-    let (maximized, minimized) = unsafe { (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
-    let measured = if maximized || minimized {
-        None
-    } else {
-        measure(hwnd)
-    };
     let work = from_win(monitor.rcWork);
-    // Holding the work area is a maximize or restore under way: its normal place is the one to keep.
-    let (back, back_from) = match measured {
-        Some((window, frame)) if !covers(window, work) && !covers(frame, work) => {
-            (to_workspace(window), "measured")
+    let holding =
+        |m: Option<(Bounds, Bounds)>| m.is_some_and(|(w, f)| covers(w, work) || covers(f, work));
+    // SAFETY: plain queries.
+    let state = || unsafe { (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
+    let started = Instant::now();
+    // Unmaximized at the maximized rect: a restore under way; till it lands its normal rect reads as that too.
+    let (maximized, measured) = loop {
+        let (maximized, minimized) = state();
+        let measured = if maximized || minimized {
+            None
+        } else {
+            measure(hwnd)
+        };
+        if maximized || minimized || !holding(measured) || started.elapsed() >= RESTORE_LANDS {
+            break (maximized, measured);
         }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let mut placement = placement_of(hwnd)?;
+    // Holding the work area is a maximize under way (or a normal window that size): its normal place is kept.
+    let (back, back_from) = match measured {
+        Some((window, _)) if !holding(measured) => (to_workspace(window), "measured"),
         _ => (from_win(placement.rcNormalPosition), "normal"),
     };
     let window = to_workspace(window_for(target, measured, border(hwnd)));
