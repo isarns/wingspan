@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
     GW_OWNER, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindow, GetWindowLongW,
     GetWindowRect, IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST,
-    WM_QUIT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
+    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
+    WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 use windows::core::w;
 use wingspan::anim::WATCHDOG;
@@ -2705,6 +2705,79 @@ pub fn alt_tab_held_inside_overview(ctx: &Ctx) -> Result<(), String> {
     shut?;
     went_to_hidden_space(&d1, &a, &b)?;
     b.close();
+    finish(&s)
+}
+
+/// Shown dialog-class top-level windows not wingspan's: the Run dialog is one, whatever its title in this language.
+fn shown_dialogs() -> Vec<HWND> {
+    overview_windows(w!("#32770"))
+        .into_iter()
+        .map(|(hwnd, _)| hwnd)
+        .filter(|&hwnd| {
+            is_window_visible(hwnd)
+                && !exe_name(window_pid(hwnd)).eq_ignore_ascii_case("wingspan.exe")
+        })
+        .collect()
+}
+
+/// Windows' own Win shortcuts reach it over the open overview, as over Task View: Win+R opens Run, and the overview closes as Run takes the foreground (R113).
+pub fn win_key_shortcuts_reach_windows_inside_overview(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e overview win shortcut");
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == w.hwnd()),
+        "set-up: {} has the foreground, not the driver's window",
+        foreground_text()
+    );
+    open_overview()?;
+    ensure!(
+        !said_keys_by_focus(),
+        "set-up: the overview took the keys by focus, so the hook's way goes untested"
+    );
+    let (before, closes) = (shown_dialogs(), close_lines().len());
+    chord(&[VK_LWIN, VIRTUAL_KEY(u16::from(b'R'))]);
+    let new = || -> Vec<HWND> {
+        shown_dialogs()
+            .into_iter()
+            .filter(|h| !before.contains(h))
+            .collect()
+    };
+    let run = wait_for(TIMEOUT, || {
+        let run = new().first().copied();
+        run.ok_or_else(|| {
+            format!(
+                "Win+R opened no Run dialog; {} has the foreground",
+                foreground_text()
+            )
+        })
+    });
+    let shut = run.and_then(|run| {
+        // SAFETY: plain query.
+        let owner = unsafe { GetWindow(run, GW_OWNER) }.unwrap_or_default();
+        note(format!(
+            "Run: {} {:?}, owner {}",
+            describe(run),
+            window_title(run),
+            describe(owner)
+        ));
+        wait_for(WATCHDOG, || {
+            let lines = close_lines();
+            let new = lines.get(closes..).unwrap_or_default();
+            ensure!(new.len() == 1, "new close lines {new:?}, want one");
+            no_overview_windows()?;
+            released()
+        })
+    });
+    let held = nothing_held();
+    for run in new() {
+        // SAFETY: posting to a window; a stale handle just fails.
+        let _ = unsafe { PostMessageW(run, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+    let gone = wait_until(TIMEOUT, || new().is_empty());
+    shut?;
+    held?;
+    ensure!(gone, "the Run dialog did not close at WM_CLOSE");
     finish(&s)
 }
 

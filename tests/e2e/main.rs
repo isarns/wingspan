@@ -393,6 +393,10 @@ mod driver {
         ),
         ("alt_tab_held_inside_overview", alt_tab_held_inside_overview),
         (
+            "win_key_shortcuts_reach_windows_inside_overview",
+            win_key_shortcuts_reach_windows_inside_overview,
+        ),
+        (
             "card_drag_to_other_screen_real",
             card_drag_to_other_screen_real,
         ),
