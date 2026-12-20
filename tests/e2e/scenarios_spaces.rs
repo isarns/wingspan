@@ -1,0 +1,597 @@
+//! M8's keys and follow: the keys switch the screen under the pointer; a hidden window brought up shows its space.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CLOAKED, EVENT_SYSTEM_FOREGROUND};
+use wingspan::look::CMD_ENABLED;
+
+use crate::checks::*;
+use crate::driver::*;
+use crate::input::*;
+use crate::scenarios_anim::{anim_lines, overlay, shown_since};
+use crate::scenarios_core::{maximize_by_api, on_left_screen, start_menu_stayed_shut};
+use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
+use crate::scenarios_tray::{command, logs};
+use crate::windows::*;
+
+/// The screen's first space.
+fn home_of(device: &str) -> Result<SpaceNo, String> {
+    strip_of(device)
+        .and_then(|strip| strip.spaces.first().map(|&(n, _)| n))
+        .ok_or_else(|| format!("no `spaces: {device}` line: {:?}", log_lines()))
+}
+
+/// The screen's last `spaces:` line says `space` is shown.
+fn shows(device: &str, space: SpaceNo) -> Result<(), String> {
+    let now = strip_of(device);
+    ensure!(
+        now.as_ref().is_some_and(|strip| strip.shown == space),
+        "the last `spaces: {device}` line says {now:?}, want space {space} shown"
+    );
+    Ok(())
+}
+
+/// Shown and focused, with `hidden` cloaked by the shell; one Windows desktop.
+fn in_front(w: &TestWindow, hidden: &[&TestWindow]) -> Result<(), String> {
+    ensure!(!is_cloaked(w.hwnd()), "{} is cloaked", named(w.hwnd()));
+    ensure!(
+        foreground() == w.hwnd(),
+        "{} is not focused (foreground: {})",
+        named(w.hwnd()),
+        foreground_text()
+    );
+    for h in hidden {
+        ensure!(
+            hidden_by_shell(h.hwnd()),
+            "{} is not cloaked",
+            named(h.hwnd())
+        );
+    }
+    one_desktop()
+}
+
+/// How many log lines are exactly `keys: <device> <what>`.
+fn keys_lines(device: &str, what: &str) -> usize {
+    let line = format!("keys: {device} {what}");
+    log_lines().iter().filter(|l| **l == line).count()
+}
+
+/// The screen shows `space`, `w` in front, `hidden` cloaked; the last `follow <w> by=…` line.
+fn followed(
+    device: &str,
+    space: SpaceNo,
+    w: &TestWindow,
+    hidden: &[&TestWindow],
+) -> Result<String, String> {
+    let id = log_id(w);
+    wait_for(TIMEOUT, || {
+        shows(device, space)?;
+        in_front(w, hidden)?;
+        let lines = logged("follow", &id);
+        let line = lines
+            .last()
+            .ok_or_else(|| format!("no `follow {id} by=…` line"))?;
+        ensure!(
+            matches!(field(line, "by"), Some("uncloak" | "foreground")),
+            "not `by=uncloak|foreground`: {line:?}"
+        );
+        Ok(line.clone())
+    })
+}
+
+/// A home window and a full screen on the primary screen: (screen's device, home, its space).
+fn home_and_full(h: &TestWindow, a: &TestWindow) -> Result<(String, SpaceNo, SpaceNo), String> {
+    let device = primary_screen().device;
+    ensure!(
+        !is_cloaked(h.hwnd()),
+        "set-up: {} is cloaked",
+        named(h.hwnd())
+    );
+    if foreground() != a.hwnd() {
+        a.activate();
+    }
+    maximize_by_api(a);
+    let space = full_screen(a).map_err(|e| format!("{}: {e}", a.title()))?;
+    Ok((device.clone(), home_of(&device)?, space))
+}
+
+pub fn keys_switch_screen_under_pointer(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let primary = primary_screen();
+    let lh = TestWindow::open("e2e left home");
+    let left = on_left_screen(&lh)?;
+    let mut l = TestWindow::open("e2e L");
+    on_left_screen(&l)?;
+    let h = TestWindow::open("e2e home");
+    let mut a = TestWindow::open("e2e A");
+    let (_, home, space_a) = home_and_full(&h, &a)?;
+    l.activate();
+    maximize_by_api(&l);
+    let space_l = full_screen_beside(&l, &[&h]).map_err(|e| format!("L: {e}"))?;
+    let left_home = home_of(&left.device)?;
+
+    let seen = ForegroundLog::start();
+    move_to(centre(primary.rect));
+    win_ctrl(VK_LEFT);
+    let first = wait_for(TIMEOUT, || {
+        ensure!(
+            keys_lines(&primary.device, "left") == 1,
+            "no one `keys: {} left` line",
+            primary.device
+        );
+        shows(&primary.device, home)?;
+        in_front(&h, &[&a])?;
+        shows(&left.device, space_l)?;
+        ensure!(
+            !is_cloaked(l.hwnd()) && covers(l.frame(), left.rect),
+            "L is not full screen and shown on the left screen"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("pointer on the primary screen: {e}"));
+
+    let second = first.and_then(|()| {
+        move_to(centre(left.rect));
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || {
+            ensure!(
+                keys_lines(&left.device, "left") == 1,
+                "no one `keys: {} left` line",
+                left.device
+            );
+            shows(&left.device, left_home)?;
+            in_front(&lh, &[&l, &a])?;
+            shows(&primary.device, home)?;
+            ensure!(
+                !is_cloaked(h.hwnd()),
+                "the primary's home window is cloaked"
+            );
+            Ok(())
+        })
+        .map_err(|e| format!("pointer on the left screen: {e}"))
+    });
+    let foregrounds = seen.stop();
+    second?;
+    start_menu_stayed_shut(&foregrounds)?;
+    ensure!(!start_menu_open(), "the Start menu is open");
+    note(format!(
+        "A on space {space_a}, L on space {space_l}; both screens went home"
+    ));
+    a.close();
+    l.close();
+    finish(&s)
+}
+
+/// With no space that way anywhere the keys are not taken: Windows gets them (one desktop: nothing).
+pub fn keys_pass_through_at_end(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e home only");
+    let seen = ForegroundLog::start();
+    let before = log_lines().len();
+    move_to(centre(primary.rect));
+    win_ctrl(VK_RIGHT);
+    win_ctrl(VK_LEFT);
+    thread::sleep(OBSERVE);
+    let foregrounds = seen.stop();
+    let lines = log_lines();
+    let acted: Vec<&String> = lines
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|l| {
+            l.starts_with("space shown")
+                || (l.starts_with("keys: ") && !l.starts_with("keys: hook"))
+        })
+        .collect();
+    ensure!(acted.is_empty(), "wingspan acted on the keys: {acted:?}");
+    one_desktop()?;
+    in_front(&h, &[])?;
+    start_menu_stayed_shut(&foregrounds)?;
+    finish(&s)
+}
+
+/// Paused from the menu, the keys still switch.
+pub fn keys_while_paused_switch(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let mut a = TestWindow::open("e2e paused A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    command(&app, CMD_ENABLED)?;
+    logs(r#"tray: tooltip "wingspan (paused)""#)?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            keys_lines(&device, "left") == 1,
+            "no one `keys: {device} left` line"
+        );
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("Win+Ctrl+Left: {e}"))?;
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            keys_lines(&device, "right") == 1,
+            "no one `keys: {device} right` line"
+        );
+        shows(&device, space_a)?;
+        in_front(&a, &[&h])
+    })
+    .map_err(|e| format!("Win+Ctrl+Right: {e}"))?;
+    a.close();
+    finish(&s)
+}
+
+/// `Win+↓` on a full-screen window leaves full screen as its own toggle would: never minimized.
+pub fn leave_by_win_down(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let a = TestWindow::open("e2e win down");
+    let old = a.frame();
+    let (device, _, _) = home_and_full(&h, &a)?;
+    win(VK_DOWN);
+    let line = left_full_screen(&a, old);
+    ensure!(!a.is_minimized(), "the window is minimized");
+    let line = line?;
+    ensure!(
+        keys_lines(&device, "leave") == 1,
+        "no one `keys: {device} leave` line: {:?}",
+        log_tail(10)
+    );
+    ensure!(!is_cloaked(h.hwnd()), "the home window is still cloaked");
+    note(line);
+    finish(&s)
+}
+
+/// `Win+↑` on a full-screen window does nothing (Windows would maximize it: a leave).
+pub fn win_up_on_full_screen_does_nothing(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let a = TestWindow::open("e2e win up full");
+    let old = a.frame();
+    let (device, _, space) = home_and_full(&h, &a)?;
+    let id = log_id(&a);
+    win(VK_UP);
+    thread::sleep(OBSERVE);
+    full_screen(&a).map_err(|e| format!("after Win+Up: {e}"))?;
+    let leaves = leave_lines(&id);
+    ensure!(leaves.is_empty(), "leave lines {leaves:?}");
+    let enters = enter_lines(&id);
+    ensure!(
+        enters.len() == 1 && entered_space(&id)? == space,
+        "enter lines {enters:?}, want one, space {space}"
+    );
+    ensure!(
+        keys_lines(&device, "stay") == 1,
+        "no one `keys: {device} stay` line: {:?}",
+        log_tail(10)
+    );
+    leave_by_api(&a);
+    left_full_screen(&a, old).map_err(|e| format!("A left: {e}"))?;
+    finish(&s)
+}
+
+/// Its taskbar button (per G4a); then a thumbnail of a group's flyout.
+pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let own = renamed_driver("e2e-follow.exe");
+    let grouped = renamed_driver("e2e-group.exe");
+    let in_group = |title: &str| {
+        TestWindow::open_helper(
+            title,
+            &Helper {
+                exe: Some(&grouped),
+                ..Default::default()
+            },
+        )
+    };
+    let group = [in_group("e2e follow G1"), in_group("e2e follow G2")];
+    let b = TestWindow::open_helper(
+        "e2e follow B",
+        &Helper {
+            exe: Some(&own),
+            ..Default::default()
+        },
+    );
+    let mut a = TestWindow::open("e2e follow A");
+    let (device, home, space_a) = home_and_full(&b, &a)?;
+    let button = wait_for_button(&b)?;
+    click_at(centre(button));
+    let line = followed(&device, home, &b, &[&a]).map_err(|e| format!("B's button: {e}"))?;
+    note(format!("its own button: {line}"));
+
+    // A's space again: home's three windows hidden.
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        shows(&device, space_a)?;
+        in_front(&a, &[&b, &group[0], &group[1]])
+    })
+    .map_err(|e| format!("set-up: back on A's space: {e}"))?;
+    let button = wait_for_button(&group[0])?;
+    let mut thumbnail = None;
+    for click in 1..=2 {
+        click_at(centre(button));
+        if wait_until(TIMEOUT, || {
+            thumbnail = shell_items()
+                .into_iter()
+                .filter(|item| item.name.starts_with("e2e follow G"))
+                .min_by_key(|item| (item.rect.left, item.rect.top));
+            thumbnail.is_some()
+        }) {
+            break;
+        }
+        note(format!(
+            "group button click {click}: no thumbnail named \"e2e follow G…\" ({})",
+            shell_views_text()
+        ));
+        let _closed = ViewClosed;
+        thread::sleep(Duration::from_secs(1));
+    }
+    let Some(thumbnail) = thumbnail else {
+        // The flyout cannot be read in this Explorer: only its own button was checked.
+        note("group flyout not read twice: the group case is not checked");
+        a.close();
+        return finish(&s);
+    };
+    let target = if thumbnail.name.starts_with(group[1].title()) {
+        &group[1]
+    } else {
+        &group[0]
+    };
+    thread::sleep(Duration::from_millis(300));
+    click_at(centre(thumbnail.rect));
+    let line = followed(&device, home, target, &[&a])
+        .map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
+    note(format!("group thumbnail {:?}: {line}", thumbnail.name));
+    a.close();
+    finish(&s)
+}
+
+/// `Alt+Tab` to the home window hidden behind a full screen (per G4b).
+pub fn follow_alt_tab(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e alt home");
+    let mut a = TestWindow::open("e2e alt A");
+    let (device, home, _) = home_and_full(&h, &a)?;
+    let closed = ViewClosed;
+    let (alt, list) = alt_tab_to(h.title());
+    drop(alt);
+    let line =
+        followed(&device, home, &h, &[&a]).map_err(|e| format!("{e} (Alt+Tab list: {list})"))?;
+    drop(closed);
+    note(line);
+    a.close();
+    finish(&s)
+}
+
+/// A click on the hidden window's Task View thumbnail (per G4c).
+pub fn follow_task_view(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e view home");
+    let mut a = TestWindow::open("e2e view A");
+    let (device, home, _) = home_and_full(&h, &a)?;
+    let closed = ViewClosed;
+    chord(&[VK_LWIN, VK_TAB]);
+    let find = || {
+        shell_items()
+            .into_iter()
+            .find(|item| item.name.starts_with(h.title()))
+    };
+    ensure!(
+        wait_until(TIMEOUT, || find().is_some()),
+        "set-up: no Task View item named {:?} ({})",
+        h.title(),
+        shell_views_text()
+    );
+    // Task View's opening animation moves its items for a moment.
+    thread::sleep(Duration::from_secs(1));
+    let item = find().ok_or("set-up: the Task View item went away")?;
+    click_at(centre(item.rect));
+    let line = followed(&device, home, &h, &[&a])?;
+    drop(closed);
+    note(line);
+    a.close();
+    finish(&s)
+}
+
+/// The home window's own program brings it to the front while a full screen is shown.
+pub fn follow_activation(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open_helper("e2e self activate", &Helper::default());
+    let mut a = TestWindow::open("e2e activation A");
+    let (device, home, _) = home_and_full(&b, &a)?;
+    ensure!(
+        hidden_by_shell(b.hwnd()),
+        "set-up: the home window is not cloaked"
+    );
+    b.take_foreground_itself();
+    let line = followed(&device, home, &b, &[&a])?;
+    note(line);
+    a.close();
+    finish(&s)
+}
+
+/// A second full screen made on home goes right of home, left of the first.
+pub fn second_full_screen_goes_right_of_shown(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let mut a = TestWindow::open("e2e A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("Win+Ctrl+Left: {e}"))?;
+    let mut b = TestWindow::open("e2e B");
+    maximize_by_api(&b);
+    let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    strip_is(
+        &device,
+        &Strip {
+            spaces: vec![(home, false), (space_b, true), (space_a, true)],
+            shown: space_b,
+        },
+    )?;
+    b.close();
+    a.close();
+    finish(&s)
+}
+
+/// No window is the foreground when it is cloaked; after each switch the focus is on the shown space.
+pub fn focus_moves_off_before_cloak(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e focus B");
+    let mut a = TestWindow::open("e2e focus A");
+    let (device, home, space_a) = home_and_full(&b, &a)?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&b, &[&a])
+    })
+    .map_err(|e| format!("set-up: Win+Ctrl+Left: {e}"))?;
+    let events = WinEvents::start()?;
+    let since = Instant::now();
+    for round in 1..=5 {
+        win_ctrl(VK_RIGHT);
+        wait_for(TIMEOUT, || {
+            shows(&device, space_a)?;
+            in_front(&a, &[&b])
+        })
+        .map_err(|e| format!("Win+Ctrl+Right {round}: {e}"))?;
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || {
+            shows(&device, home)?;
+            in_front(&b, &[&a])
+        })
+        .map_err(|e| format!("Win+Ctrl+Left {round}: {e}"))?;
+    }
+    // Late events of the last switch.
+    thread::sleep(Duration::from_millis(300));
+    let seen = events.since(since);
+    drop(events);
+    let ours = [a.hwnd().0 as isize, b.hwnd().0 as isize];
+    let mut front = b.hwnd().0 as isize;
+    let mut cloaks = 0;
+    let mut bad = Vec::new();
+    for event in &seen {
+        if event.kind == EVENT_SYSTEM_FOREGROUND {
+            front = event.hwnd;
+        } else if event.kind == EVENT_OBJECT_CLOAKED && ours.contains(&event.hwnd) {
+            cloaks += 1;
+            if event.hwnd == front {
+                bad.push(format!(
+                    "+{} ms {}",
+                    event.at.duration_since(since).as_millis(),
+                    describe(HWND(event.hwnd as *mut _))
+                ));
+            }
+        }
+    }
+    ensure!(
+        cloaks >= 10,
+        "set-up: {cloaks} EVENT_OBJECT_CLOAKED for A and B in 10 switches, want 10 or more"
+    );
+    ensure!(
+        bad.is_empty(),
+        "cloaked while the foreground window: {bad:?}"
+    );
+    note(format!(
+        "{cloaks} cloaks of A and B, none of the foreground window"
+    ));
+    a.close();
+    finish(&s)
+}
+
+/// S13: the overlay never takes the foreground, so the keyboard hook still hears the keys.
+pub fn keys_work_while_the_overlay_shows(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some("animation = mac\n"));
+    let s = Start::now();
+    overlay(&app)?;
+    let h = TestWindow::open("e2e overlay home");
+    let mut a = TestWindow::open("e2e overlay A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    let mut b = TestWindow::open("e2e overlay B");
+    maximize_by_api(&b);
+    let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    let mut c = TestWindow::open("e2e overlay C");
+    let id = log_id(&c);
+    move_to(centre(primary_screen().rect));
+
+    let seen = ForegroundLog::start();
+    let since = log_lines().len();
+    maximize_by_api(&c);
+    let up = shown_since(&id, since);
+    win_ctrl(VK_LEFT);
+    win_ctrl(VK_LEFT);
+    let pressed = log_lines().len();
+    let done = wait_for(TIMEOUT, || {
+        ensure!(
+            keys_lines(&device, "left") == 2,
+            "{} `keys: {device} left` lines, want 2",
+            keys_lines(&device, "left")
+        );
+        shows(&device, space_a)?;
+        in_front(&a, &[&h, &b, &c])
+    });
+    let foregrounds = seen.stop();
+    ensure!(up, "set-up: no `anim: shown {id}` line: {:?}", anim_lines());
+    let over_first = log_lines()
+        .get(since..pressed)
+        .unwrap_or_default()
+        .iter()
+        .any(|l| l.starts_with("anim: over ") && l.split(' ').any(|word| word == id));
+    ensure!(
+        !over_first,
+        "set-up: C's flight was over before both keys were sent: {:?}",
+        anim_lines()
+    );
+    done?;
+    let space_c = entered_space(&id)?;
+    strip_is(
+        &device,
+        &Strip {
+            spaces: vec![
+                (home, false),
+                (space_a, true),
+                (space_b, true),
+                (space_c, true),
+            ],
+            shown: space_a,
+        },
+    )?;
+    let ours: Vec<String> = foregrounds
+        .iter()
+        .filter(|&&f| window_pid(f) == app.pid())
+        .map(|&f| describe(f))
+        .collect();
+    ensure!(
+        ours.is_empty(),
+        "wingspan's windows took the foreground: {ours:?}"
+    );
+    c.close();
+    b.close();
+    a.close();
+    finish(&s)
+}

@@ -2036,7 +2036,7 @@ pub fn drag_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// The window on the left screen; with one screen, a set-up failure.
-fn on_left_screen(w: &TestWindow) -> Result<Screen, String> {
+pub fn on_left_screen(w: &TestWindow) -> Result<Screen, String> {
     let left = left_screen().ok_or("set-up: no screen left of the primary")?;
     w.place(left.rect.left + 124, left.rect.top + 100, 640, 420);
     ensure!(

@@ -67,7 +67,7 @@ pub fn overlay_of(pid: u32) -> Option<HWND> {
 }
 
 /// Also waits for its animation thread to be ready (enters are instant until then).
-fn overlay(app: &App) -> Result<HWND, String> {
+pub fn overlay(app: &App) -> Result<HWND, String> {
     wait_for(TIMEOUT, || {
         let overlay =
             overlay_of(app.pid()).ok_or_else(|| "wingspan has no overlay window".to_owned())?;
@@ -621,7 +621,7 @@ fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, Str
 }
 
 /// Waits (every [`LOOK_EVERY`]) for `anim: shown` about `id` from line `since`; whether it came.
-fn shown_since(id: &str, since: usize) -> bool {
+pub fn shown_since(id: &str, since: usize) -> bool {
     let shown = format!("anim: shown {id} ");
     look_until(TIMEOUT, || {
         log_lines()

@@ -1262,6 +1262,12 @@ impl TestWindow {
         }
     }
 
+    /// Its own program brings it to the front (`SetForegroundWindow`, tried every 50 ms till it works).
+    pub fn take_foreground_itself(&self) {
+        // SAFETY: posting to a window of this test; no pointers.
+        let _ = unsafe { PostMessageW(self.hwnd, TAKE_FOREGROUND, WPARAM(0), LPARAM(0)) };
+    }
+
     /// A `--resize-after-ms` helper says it shrank its window to 800x600.
     pub fn resized(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -1592,6 +1598,8 @@ const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
 const REMAXIMIZE: u32 = WM_APP + 3;
 /// Result: both steps' µs in the high 32 bits, the small µs in the low 32 bits.
 const SHRINK_AND_COVER: u32 = WM_APP + 4;
+/// Posted to a test window: it takes the foreground itself, as a program activating itself would.
+const TAKE_FOREGROUND: u32 = WM_APP + 5;
 /// How long [`TestWindow::shrink_and_cover`] keeps the window small: well short of `RESTORE_SETTLE`.
 const RESIZED_PAUSE: Duration = Duration::from_millis(30);
 
@@ -2264,6 +2272,20 @@ extern "system" fn test_window_proc(
             };
             return LRESULT(((us(started.elapsed()) << 32) | us(small.elapsed())) as isize);
         }
+    }
+    if msg == TAKE_FOREGROUND {
+        if !take_foreground(hwnd) {
+            // SAFETY: a timer of this thread's own window; WM_TIMER comes through its pump.
+            unsafe {
+                SetTimer(
+                    hwnd,
+                    SELF_ACTIVATE_TIMER,
+                    SELF_ACTIVATE_EVERY.as_millis() as u32,
+                    None,
+                )
+            };
+        }
+        return LRESULT(0);
     }
     if msg == MAXIMIZE_THEN_DESTROY {
         // SAFETY: calls on this thread's own window.

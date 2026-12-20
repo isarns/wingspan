@@ -50,6 +50,8 @@ mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
+mod scenarios_spaces;
+#[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
@@ -88,6 +90,7 @@ mod driver {
     use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
+    use crate::scenarios_spaces::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
@@ -257,6 +260,30 @@ mod driver {
         ),
         ("new_window_joins_shown_space", new_window_joins_shown_space),
         ("dialog_follows_owner", dialog_follows_owner),
+        (
+            "keys_switch_screen_under_pointer",
+            keys_switch_screen_under_pointer,
+        ),
+        ("keys_pass_through_at_end", keys_pass_through_at_end),
+        ("keys_while_paused_switch", keys_while_paused_switch),
+        ("leave_by_win_down", leave_by_win_down),
+        (
+            "win_up_on_full_screen_does_nothing",
+            win_up_on_full_screen_does_nothing,
+        ),
+        ("follow_taskbar_click", follow_taskbar_click),
+        ("follow_alt_tab", follow_alt_tab),
+        ("follow_task_view", follow_task_view),
+        ("follow_activation", follow_activation),
+        (
+            "second_full_screen_goes_right_of_shown",
+            second_full_screen_goes_right_of_shown,
+        ),
+        ("focus_moves_off_before_cloak", focus_moves_off_before_cloak),
+        (
+            "keys_work_while_the_overlay_shows",
+            keys_work_while_the_overlay_shows,
+        ),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (

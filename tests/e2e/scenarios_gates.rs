@@ -193,7 +193,7 @@ fn window_rect(hwnd: HWND) -> RECT {
     rect
 }
 
-fn centre(rect: RECT) -> POINT {
+pub fn centre(rect: RECT) -> POINT {
     POINT {
         x: (rect.left + rect.right) / 2,
         y: (rect.top + rect.bottom) / 2,
@@ -209,10 +209,10 @@ fn title_of(hwnd: HWND) -> String {
 
 /// A window event as the log saw it arrive.
 #[derive(Clone, Copy)]
-struct Event {
-    kind: u32,
-    hwnd: isize,
-    at: Instant,
+pub struct Event {
+    pub kind: u32,
+    pub hwnd: isize,
+    pub at: Instant,
 }
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
@@ -239,13 +239,13 @@ unsafe extern "system" fn on_event(
 }
 
 /// Cloak, uncloak and foreground events from a hook thread, stamped as they arrive; one at a time.
-struct WinEvents {
+pub struct WinEvents {
     thread: u32,
     pump: Option<JoinHandle<()>>,
 }
 
 impl WinEvents {
-    fn start() -> Result<WinEvents, String> {
+    pub fn start() -> Result<WinEvents, String> {
         EVENTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -297,7 +297,7 @@ impl WinEvents {
     }
 
     /// Everything from `since` on.
-    fn since(&self, since: Instant) -> Vec<Event> {
+    pub fn since(&self, since: Instant) -> Vec<Event> {
         EVENTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -400,7 +400,7 @@ fn button_of(w: &TestWindow) -> Option<RECT> {
 }
 
 /// [`button_of`] within [`TIMEOUT`]; the error lists the buttons there are.
-fn wait_for_button(w: &TestWindow) -> Result<RECT, String> {
+pub fn wait_for_button(w: &TestWindow) -> Result<RECT, String> {
     let mut button = None;
     if wait_until(TIMEOUT, || {
         button = button_of(w);
@@ -435,7 +435,7 @@ fn taskbar_click(
 }
 
 /// Esc while a shell view (Alt+Tab, Task View) has the foreground, when dropped.
-struct ViewClosed;
+pub struct ViewClosed;
 
 impl Drop for ViewClosed {
     fn drop(&mut self) {
@@ -450,10 +450,10 @@ impl Drop for ViewClosed {
 }
 
 /// Alt held down until dropped.
-struct AltHeld;
+pub struct AltHeld;
 
 impl AltHeld {
-    fn down() -> AltHeld {
+    pub fn down() -> AltHeld {
         send(&[key(VK_MENU, false)], "Alt down");
         AltHeld
     }
@@ -1217,7 +1217,7 @@ fn list_items() -> Vec<String> {
 ///
 /// UI Automation reads the list only the first time Alt+Tab opens in an Explorer: later its
 /// host window shows with nothing named in it, so the list is then empty, with why.
-fn alt_tab_to(title: &str) -> (AltHeld, String) {
+pub fn alt_tab_to(title: &str) -> (AltHeld, String) {
     let alt = AltHeld::down();
     send(&[key(VK_TAB, false), key(VK_TAB, true)], "Tab");
     let mut list = Vec::new();

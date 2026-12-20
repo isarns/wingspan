@@ -240,6 +240,16 @@ pub fn chord(keys: &[VIRTUAL_KEY]) {
     send(&inputs, "keys");
 }
 
+/// `Win+Ctrl+<arrow>`, as one [`chord`].
+pub fn win_ctrl(arrow: VIRTUAL_KEY) {
+    chord(&[VK_LWIN, VK_CONTROL, arrow]);
+}
+
+/// `Win+<arrow>`, as one [`chord`].
+pub fn win(arrow: VIRTUAL_KEY) {
+    chord(&[VK_LWIN, arrow]);
+}
+
 /// Names what it let go of: a scenario must never leave a key or button held.
 pub fn release_held_input() -> Vec<&'static str> {
     const WATCHED: [(VIRTUAL_KEY, &str); 7] = [
