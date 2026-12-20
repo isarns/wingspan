@@ -15,7 +15,7 @@ Maximize a window on Windows 11 and it goes full screen on a space of its own, r
 - Press the maximize button of a full-screen window again and it goes back to the space it came from, at its old size. Close it, or hide it to the tray, and you go back there if you were looking at it. Its space is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
 - Hidden windows are never lost: wingspan shows them all when it quits, crashes or Explorer restarts, and **Show all windows** in the tray menu does it at any time.
-- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): every window on every screen, with each screen's desktops in a bar along its top. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
+- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): the windows on every screen's shown desktop, with each screen's desktops in a bar along its top. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
 - Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
@@ -42,7 +42,7 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 ## How it behaves
 
 - **Spaces:** a space is a set of windows on one screen. Each screen starts with one and shows one at a time; wingspan hides the windows of the others. They stay in the taskbar and in `Alt+Tab`. It all happens on one Windows desktop, so Task View shows one.
-- **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new space, right of the one its screen shows, and that screen goes there. The window covers the whole screen and keeps its title bar. The taskbar stays on top of its bottom edge; hide it as in [Mac-like setup](#mac-like-setup). The other screens do not change.
+- **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new space, right of the one its screen shows, and that screen goes there. The window covers the whole screen and keeps its title bar. The taskbar stays on top of its bottom edge; hide it as in [Mac-like setup](#mac-like-setup). The other screens do not change. Mission Control's bar shows the new space with the app's name.
 - **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. It covers the screen it is on, apart from the taskbar, with no gaps. It is not maximized, so its maximize button still takes it full screen. Double-click its title bar again and it goes back to the size it had (after a drag, to where the drag began). Drag it by its title bar and it gets that size back around the pointer, which keeps its place across the title bar; the window stays on the screen. A filled window with no size to give back (its own normal size is the screen's work area) moves at full size, and a click that does not move past Windows' drag distance changes nothing.
 - **Opens maximized:** a window that opens maximized (the app remembered it), or maximizes itself within about a second of opening, is filled instead. So is a window that is maximized when wingspan starts. Double-click its title bar for its normal size.
 - **Leave full screen** (the maximize button again, a double-click on the title bar, or `Win+↓`): the window goes back to the space it came from, at its old place and size, and its own space is removed. If you were looking at it, you go back with it. After a click this takes about a tenth of a second longer, so an app that changes its size for a moment stays full screen. `Win+↑` does nothing on a full-screen window.
@@ -76,7 +76,7 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 
 `Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The swipe and the button show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows.
 
-- **Cards:** every window, live. Click one to go to it. Move the pointer along the top of a screen to open its bar of desktops.
+- **Cards:** the windows on each screen's shown desktop, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of desktops.
 - **Drag a card** to a desktop in the bar, to **+** for a new desktop, or to the other screen.
 - **×** on a desktop removes it. A full-screen desktop has an exit button instead, which takes its window out of full screen.
 - **Quick Look:** `Space` on a card enlarges it.
@@ -84,6 +84,8 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 - `Win+Ctrl+←` and `Win+Ctrl+→` switch the desktop of the screen under the pointer, with Mission Control open.
 - `Esc`, or `Win+Tab` again, closes it.
 - `Alt+Tab` closes it and hands over to Windows' app switcher. Picking a window on another desktop goes to that desktop.
+- Windows' own `Win` shortcuts, such as `Win+R` or `Win+Shift+S`, still work, as does `Ctrl+Shift+Esc`. `Win` with an arrow or `Tab` stays Mission Control's.
+- While wingspan is paused, `Win+Tab`, the swipe and the Task View button open Windows' own Task View again.
 
 ## The tray
 
