@@ -178,7 +178,7 @@ pub fn at_old_size(old: Bounds, now: Bounds, work: Bounds) -> Bounds {
     }
 }
 
-/// Moved at full size (`now` is `monitor`'s size, ±1 px): the old size there; else `None`, as it is.
+/// Moved at full size (`monitor`'s width ±1 px, its height or taller): the old size there; else `None`.
 pub fn after_moved_off(
     old: Bounds,
     now: Bounds,
@@ -187,7 +187,8 @@ pub fn after_moved_off(
 ) -> Option<Bounds> {
     let size = |b: Bounds| (b.right - b.left, b.bottom - b.top);
     let ((w, h), (mw, mh)) = (size(now), size(monitor));
-    (w.abs_diff(mw) <= 1 && h.abs_diff(mh) <= 1).then(|| at_old_size(old, now, work_now))
+    // Taller: a caption M11 had moved above the screen, shown again.
+    (w.abs_diff(mw) <= 1 && h + 1 >= mh).then(|| at_old_size(old, now, work_now))
 }
 
 /// Full monitor rect, no `WS_CAPTION`: a window merely filling a taskbar-less monitor keeps one.
@@ -1429,6 +1430,52 @@ mod tests {
             bottom: 600,
         };
         assert_eq!(after_moved_off(old, resized, monitor, work), None);
+    }
+
+    #[test]
+    fn a_move_at_full_width_takes_its_old_size_when_taller() {
+        let monitor = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 768,
+        };
+        let work = Bounds {
+            bottom: 728,
+            ..monitor
+        };
+        let old = Bounds {
+            left: 100,
+            top: 100,
+            right: 700,
+            bottom: 500,
+        };
+        // M11's concealed caption, shown again: the frame is a caption (31 px) taller than the monitor.
+        let taller = Bounds {
+            left: 200,
+            top: 119,
+            right: 1224,
+            bottom: 918,
+        };
+        assert_eq!(
+            after_moved_off(old, taller, monitor, work),
+            Some(Bounds {
+                left: 200,
+                top: 119,
+                right: 800,
+                bottom: 519
+            })
+        );
+        let narrower = Bounds {
+            right: 1200,
+            ..taller
+        };
+        assert_eq!(after_moved_off(old, narrower, monitor, work), None);
+        let shorter = Bounds {
+            bottom: 819,
+            ..taller
+        };
+        assert_eq!(after_moved_off(old, shorter, monitor, work), None);
     }
 
     #[test]
