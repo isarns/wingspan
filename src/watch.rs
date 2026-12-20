@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::anim::{self, Animator, WATCHDOG};
+use crate::arrival;
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
     arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
@@ -1429,8 +1430,11 @@ fn handle(hwnd: HWND, seen: Seen) {
         if !destroyed && counts(hwnd) {
             let mut first = WindowState::first_sight(hwnd, Some(seen.first));
             let maximized_at = seen.moved.unwrap_or(seen.first);
+            // M9's own full screen is on its way: no open-big fill, no late maximize.
+            let entering = arrival::entering(hwnd);
             // Shown, then first moved past its grace while wingspan was held up: that maximize.
-            let late = maximized_late(read(hwnd, false).maximized, seen.first, seen.moved_first);
+            let late = !entering
+                && maximized_late(read(hwnd, false).maximized, seen.first, seen.moved_first);
             first.was_maximized &= !late;
             STATE.with_borrow_mut(|s| s.windows.insert(key, first.clone()));
             if late {
@@ -1442,7 +1446,7 @@ fn handle(hwnd: HWND, seen: Seen) {
                         ..seen
                     },
                 );
-            } else {
+            } else if !entering {
                 let since = maximized_at.saturating_duration_since(seen.first);
                 fill_first_seen(hwnd, first, seen.first, "opened maximized", Some(since));
             }

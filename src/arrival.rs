@@ -58,12 +58,14 @@ pub fn normal_space(spaces: &[Space], shown: SpaceId) -> Option<SpaceId> {
 }
 
 #[cfg(windows)]
+pub(crate) use self::glue::entering;
+#[cfg(windows)]
 pub use self::glue::{WM_ARRIVAL, handle, set_window, wire};
 
 /// The `spaces` hook, and the message that shows or enters once the window is on its space.
 #[cfg(windows)]
 mod glue {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -87,6 +89,13 @@ mod glue {
     thread_local! {
         /// wingspan's window, which gets [`WM_ARRIVAL`].
         static WINDOW: Cell<isize> = const { Cell::new(0) };
+        /// Sent to their own full screen, till the posted [`ENTER`] is handled.
+        static ENTERING: RefCell<Vec<Hwnd>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Its own full screen is on its way: M7's open-big fill yields to it (M9-R10).
+    pub(crate) fn entering(hwnd: HWND) -> bool {
+        ENTERING.with_borrow(|e| e.contains(&(hwnd.0 as Hwnd)))
     }
 
     /// Registers the hook; `main.rs` calls it before anything can raise one.
@@ -159,6 +168,9 @@ mod glue {
             );
             return layout::Arrival::Join;
         }
+        if action == Some(ENTER) {
+            ENTERING.with_borrow_mut(|e| e.push(h));
+        }
         log!(
             "arrival {} app={} screen={} to={to}",
             id(h),
@@ -181,12 +193,21 @@ mod glue {
             return false;
         }
         let h = lparam.0 as Hwnd;
+        if wparam.0 == ENTER {
+            ENTERING.with_borrow_mut(|e| e.retain(|&x| x != h));
+        }
         let Some((screen, space)) = spaces::space_of(h) else {
             return true;
         };
         let done = match wparam.0 {
             SHOW => show_normal(&screen, space),
-            ENTER => spaces::enter_full_screen(h, How::Slide).map(|_| ()),
+            ENTER => spaces::enter_full_screen(h, How::Slide)
+                .map(|_| ())
+                .or_else(|e| {
+                    // Never left cloaked on a hidden space: its normal space is shown.
+                    log!("arrival failed {}: enter: {e:?}; its space is shown", id(h));
+                    show_normal(&screen, space)
+                }),
             _ => Ok(()),
         };
         if let Err(e) = done {
