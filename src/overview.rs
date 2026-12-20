@@ -39,7 +39,7 @@ use crate::motion::Rect;
 use crate::overview_spaces;
 use crate::overview_windows::{self as screens, Event, ScreenWindows};
 pub use crate::overview_windows::{BACKDROP_CLASS, CARDS_CLASS};
-use crate::triggers::{self, Chord};
+use crate::triggers::{self, Chord, Routed};
 
 /// Posted to wingspan's window: news from the overview thread is waiting ([`on_news`]).
 pub const WM_OVERVIEW: u32 = WM_APP + 41;
@@ -224,7 +224,6 @@ pub fn toggle(chord: Chord, by: &str) {
     let mode = match chord {
         Chord::Mission => Mode::Mission,
         Chord::AppWindows => Mode::AppWindows,
-        Chord::Escape => return,
         // M8's chords go to `watch::on_chord`, never here.
         Chord::SpaceLeft | Chord::SpaceRight | Chord::LeaveFullScreen | Chord::KeepFullScreen => {
             return;
@@ -325,10 +324,11 @@ fn next_app(back: bool) {
     }
 }
 
-/// The hook's `Esc`, taken the whole time the overview is open.
-pub fn on_escape() {
-    if OPEN.load(Ordering::SeqCst) {
-        send(Command::Key(Key::Esc));
+/// A key the hook routed to the open overview, as its own window would have read it.
+pub fn on_key(key: Routed) {
+    let read = expose::key_of(key.vk, key.up, key.repeat, key.held.shift);
+    if let Some(key) = read.filter(|_| OPEN.load(Ordering::SeqCst)) {
+        send(Command::Key(key));
     }
 }
 
@@ -338,7 +338,7 @@ pub fn close_now(why: &str) {
     let instant = why != "toggle";
     if OPEN.swap(false, Ordering::SeqCst) {
         log!("overview: close by={why}");
-        keys::take_escape(false);
+        keys::route(false);
     } else if !(instant && SHOWN.load(Ordering::SeqCst)) {
         return;
     }
@@ -708,8 +708,8 @@ impl Ui {
         }
         SHOWN.store(true, Ordering::SeqCst);
         log!("overview: {}", expose::open_text(mode, app, by, made.len()));
-        // The hook takes Esc the whole time it is open: one path, whoever has the foreground.
-        keys::take_escape(true);
+        // The hook takes the keyboard the whole time it is open, whoever has the foreground.
+        keys::route(true);
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![None; made.len()];
@@ -798,7 +798,7 @@ impl Ui {
         log!("overview: unavailable: {why}");
         OPEN.store(false, Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
-        keys::take_escape(false);
+        keys::route(false);
         self.tell(News::Unavailable);
     }
 
@@ -1081,8 +1081,8 @@ impl Ui {
         {
             log!("overview: close by={by}");
         }
-        // Esc is Windows' again as the close starts, not once its animation ends.
-        keys::take_escape(false);
+        // The keyboard is Windows' again as the close starts, not once its animation ends.
+        keys::route(false);
         // SAFETY: the thread timer set at open.
         let _ = unsafe { KillTimer(None, open.timer) };
         if open.animating {

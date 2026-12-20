@@ -41,6 +41,28 @@ pub enum Key {
     Alt(bool),
 }
 
+/// The keys the overview reads, from a key event: an auto-repeat of `Esc`, `Space`, `Return` or `Alt` is dropped, and only `Alt`'s up counts.
+pub fn key_of(vk: u16, up: bool, repeat: bool, shift: bool) -> Option<Key> {
+    // Alt as the hook sees it (left, right) and as a window does.
+    let alt = matches!(vk, 0x12 | 0xA4 | 0xA5);
+    if up {
+        return alt.then_some(Key::Alt(false));
+    }
+    let once = |k| (!repeat).then_some(k);
+    match vk {
+        _ if alt => once(Key::Alt(true)),
+        0x1B => once(Key::Esc),
+        0x20 => once(Key::Space),
+        0x0D => once(Key::Return),
+        0x25 => Some(Key::Left),
+        0x27 => Some(Key::Right),
+        0x26 => Some(Key::Up),
+        0x28 => Some(Key::Down),
+        0x09 => Some(if shift { Key::BackTab } else { Key::Tab }),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     Move(i32, i32),
@@ -3211,5 +3233,22 @@ mod tests {
         assert!(!o.stack(0).top.is_empty());
         o.step(Input::Tick(100 + DROP_WAIT_MS));
         assert!(o.stack(0).top.is_empty());
+    }
+
+    #[test]
+    fn keys_read_as_the_overview_reads_them() {
+        assert_eq!(key_of(0x1B, false, false, false), Some(Key::Esc));
+        assert_eq!(key_of(0x1B, false, true, false), None);
+        assert_eq!(key_of(0x1B, true, false, false), None);
+        assert_eq!(key_of(0x25, false, true, false), Some(Key::Left));
+        assert_eq!(key_of(0x09, false, false, true), Some(Key::BackTab));
+        assert_eq!(key_of(0x09, false, false, false), Some(Key::Tab));
+        // Alt from the hook (left, right) and from a window, down once and up.
+        for alt in [0x12, 0xA4, 0xA5] {
+            assert_eq!(key_of(alt, false, false, false), Some(Key::Alt(true)));
+            assert_eq!(key_of(alt, false, true, false), None);
+            assert_eq!(key_of(alt, true, true, false), Some(Key::Alt(false)));
+        }
+        assert_eq!(key_of(0x41, false, false, false), None);
     }
 }

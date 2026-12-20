@@ -17,8 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST,
@@ -33,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::chrome::{Chrome, Scene};
-use crate::expose::{Input, Key, Mini, Motion, Part, Source, level};
+use crate::expose::{Input, Mini, Motion, Part, Source, key_of, level};
 use crate::log;
 use crate::motion::Rect;
 
@@ -726,27 +725,6 @@ fn pointer(hwnd: HWND, lparam: LPARAM) -> (i32, i32) {
     (point.x, point.y)
 }
 
-/// The keys the overview reads; an auto-repeat of `Esc`, `Space` or `Return` is dropped.
-fn key(vk: u16, repeat: bool) -> Option<Key> {
-    let once = |k| (!repeat).then_some(k);
-    match vk {
-        v if v == VK_ESCAPE.0 => once(Key::Esc),
-        v if v == VK_SPACE.0 => once(Key::Space),
-        v if v == VK_RETURN.0 => once(Key::Return),
-        v if v == VK_LEFT.0 => Some(Key::Left),
-        v if v == VK_RIGHT.0 => Some(Key::Right),
-        v if v == VK_UP.0 => Some(Key::Up),
-        v if v == VK_DOWN.0 => Some(Key::Down),
-        v if v == VK_TAB.0 => {
-            // SAFETY: plain query of this thread's keyboard state.
-            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-            Some(if shift { Key::BackTab } else { Key::Tab })
-        }
-        v if v == VK_MENU.0 => once(Key::Alt(true)),
-        _ => None,
-    }
-}
-
 /// Takes the mouse and keys; every press gets its release, even when the capture is lost.
 extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
@@ -775,14 +753,14 @@ extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 push(Event::Input(Input::Release(x, y)));
             }
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             let repeat = lparam.0 & (1 << 30) != 0;
-            if let Some(k) = key(wparam.0 as u16, repeat) {
+            // SAFETY: plain query of this thread's keyboard state.
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            if let Some(k) = key_of(wparam.0 as u16, up, repeat, shift) {
                 push(Event::Input(Input::Key(k)));
             }
-        }
-        WM_KEYUP | WM_SYSKEYUP if wparam.0 == usize::from(VK_MENU.0) => {
-            push(Event::Input(Input::Key(Key::Alt(false))));
         }
         WM_ACTIVATEAPP => push(Event::Active(wparam.0 != 0)),
         // A double-click's second click must not take the foreground back from the window just activated.

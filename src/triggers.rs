@@ -10,8 +10,6 @@ pub enum Chord {
     Mission = 1,
     /// App Exposé: the front app's windows.
     AppWindows = 2,
-    /// Esc, taken only while the overview is open.
-    Escape = 3,
     /// M8's, from 8 on: a space left or right on the screen under the pointer.
     SpaceLeft = 8,
     SpaceRight = 9,
@@ -38,6 +36,8 @@ pub enum Verdict {
     Swallow,
     /// Nobody else sees it; wingspan's window is told.
     Act(Chord),
+    /// Nobody else sees it; the open overview gets it, with the modifiers `held` as it came; `repeat`: its key was down already.
+    Route { held: Held, repeat: bool },
 }
 
 pub const VK_TAB: u16 = 0x09;
@@ -56,6 +56,9 @@ pub const MARK: usize = 0x5753_4B59;
 /// The chords Mission Control arms.
 pub const OVERVIEW_CHORDS: &[Chord] = &[Chord::Mission, Chord::AppWindows];
 
+/// In the hook's armed mask, past every [`Chord::bit`]: the open overview takes the keyboard ([`routed`]).
+pub const ROUTED: u32 = 1 << 31;
+
 const WIN: Held = Held {
     win: true,
     ctrl: false,
@@ -63,14 +66,12 @@ const WIN: Held = Held {
     shift: false,
 };
 const WIN_CTRL: Held = Held { ctrl: true, ..WIN };
-const NO_MODS: Held = Held { win: false, ..WIN };
 
 /// Every chord, each modifier matched exactly; another milestone adds a line.
 pub const CHORDS: &[(Held, u16, Chord)] = &[
     (WIN, VK_TAB, Chord::Mission),
     (WIN_CTRL, VK_UP, Chord::Mission),
     (WIN_CTRL, VK_DOWN, Chord::AppWindows),
-    (NO_MODS, VK_ESCAPE, Chord::Escape),
     (WIN_CTRL, VK_LEFT, Chord::SpaceLeft),
     (WIN_CTRL, VK_RIGHT, Chord::SpaceRight),
     (WIN, VK_DOWN, Chord::LeaveFullScreen),
@@ -120,11 +121,51 @@ pub fn word(c: Chord) -> &'static str {
     match c {
         Chord::Mission => "mission",
         Chord::AppWindows => "app-windows",
-        Chord::Escape => "escape",
         Chord::SpaceLeft => "space-left",
         Chord::SpaceRight => "space-right",
         Chord::LeaveFullScreen => "leave-full-screen",
         Chord::KeepFullScreen => "keep-full-screen",
+    }
+}
+
+/// While the overview is open it takes every key but Win, Ctrl and Shift, so chords still come and nothing sticks; Print Screen and the media keys stay Windows'.
+pub fn routed(vk: u16) -> bool {
+    !matches!(vk, 0x5B | 0x5C | 0x10 | 0x11 | 0xA0..=0xA3 | 0x2C | 0xA6..=0xB7)
+}
+
+/// A key the hook routed to the overview, as `keys::WM_ROUTED` carries it in `wParam`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Routed {
+    pub vk: u16,
+    pub up: bool,
+    pub repeat: bool,
+    pub held: Held,
+}
+
+impl Routed {
+    pub fn to_wparam(self) -> usize {
+        let h = self.held;
+        let bits = [self.up, self.repeat, h.win, h.ctrl, h.alt, h.shift];
+        let flags = bits
+            .iter()
+            .enumerate()
+            .fold(0, |all, (i, &on)| all | (usize::from(on) << i));
+        usize::from(self.vk) | flags << 16
+    }
+
+    pub fn from_wparam(wparam: usize) -> Routed {
+        let on = |i: usize| wparam >> (16 + i) & 1 != 0;
+        Routed {
+            vk: wparam as u16,
+            up: on(0),
+            repeat: on(1),
+            held: Held {
+                win: on(2),
+                ctrl: on(3),
+                alt: on(4),
+                shift: on(5),
+            },
+        }
     }
 }
 
@@ -225,7 +266,7 @@ impl Seen {
         }
     }
 
-    /// One key event; `armed` has a [`Chord::bit`] per armed chord. A `marked` one is only noted.
+    /// One key event; `armed` has a [`Chord::bit`] per armed chord, and [`ROUTED`] while the overview is open. A `marked` one is only noted.
     pub fn event(&mut self, vk: u16, up: bool, marked: bool, armed: u32) -> Verdict {
         let held = self.mods.held();
         let was_down = self.down.has(vk);
@@ -235,10 +276,20 @@ impl Seen {
             return Verdict::Pass;
         }
         // A repeat of a press that went on goes on, its up too, whatever the modifiers now.
-        let armed = !was_down && chord(held, vk).is_some_and(|c| armed & c.bit() != 0);
-        let verdict = verdict(held, vk, up, self.swallowed.has(vk), armed);
+        let chord_armed = !was_down && chord(held, vk).is_some_and(|c| armed & c.bit() != 0);
+        let swallowed = self.swallowed.has(vk);
+        let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
+        // A chord keeps its way; a press that went on before the open keeps going on, its up too.
+        let route = armed & ROUTED != 0 && routed(vk) && (swallowed || !was_down);
+        if route && !matches!(verdict, Verdict::Act(_)) {
+            verdict = Verdict::Route {
+                held,
+                repeat: was_down,
+            };
+        }
         match verdict {
             Verdict::Act(_) => self.swallowed.set(vk, true),
+            Verdict::Route { .. } => self.swallowed.set(vk, !up),
             Verdict::Swallow if up => self.swallowed.set(vk, false),
             _ => {}
         }
@@ -407,7 +458,6 @@ mod tests {
         assert_eq!(chord(WIN_CTRL, VK_TAB), None);
         assert_eq!(Chord::from_wparam(1), Some(Chord::Mission));
         assert_eq!(Chord::from_wparam(2), Some(Chord::AppWindows));
-        assert_eq!(Chord::from_wparam(3), Some(Chord::Escape));
         assert_eq!(Chord::from_wparam(0), None);
         assert_eq!(Chord::from_wparam(99), None);
         assert_ne!(Chord::Mission.bit(), Chord::AppWindows.bit());
@@ -418,49 +468,12 @@ mod tests {
     fn words_for_the_log() {
         assert_eq!(word(Chord::Mission), "mission");
         assert_eq!(word(Chord::AppWindows), "app-windows");
-        assert_eq!(word(Chord::Escape), "escape");
-    }
-
-    #[test]
-    fn escape_is_taken_alone_and_only_while_armed() {
-        assert_eq!(chord(NONE, VK_ESCAPE), Some(Chord::Escape));
-        assert_eq!(
-            verdict(NONE, VK_ESCAPE, false, false, true),
-            Verdict::Act(Chord::Escape)
-        );
-        assert_eq!(verdict(NONE, VK_ESCAPE, false, false, false), Verdict::Pass);
-        for held in [
-            WIN,
-            WIN_CTRL,
-            Held {
-                shift: true,
-                ..NONE
-            },
-            Held { alt: true, ..NONE },
-        ] {
-            assert_eq!(chord(held, VK_ESCAPE), None, "{held:?}");
-        }
-        let mut seen = Seen::new();
-        assert_eq!(
-            seen.event(VK_ESCAPE, false, false, Chord::Mission.bit()),
-            Verdict::Pass
-        );
-        seen.event(VK_ESCAPE, true, false, Chord::Mission.bit());
-        assert_eq!(
-            seen.event(VK_ESCAPE, false, false, Chord::Escape.bit()),
-            Verdict::Act(Chord::Escape)
-        );
-        assert_eq!(
-            seen.event(VK_ESCAPE, true, false, Chord::Escape.bit()),
-            Verdict::Swallow
-        );
     }
 
     #[test]
     fn only_win_chords_tap_the_mask() {
         assert!(Chord::Mission.needs_mask());
         assert!(Chord::AppWindows.needs_mask());
-        assert!(!Chord::Escape.needs_mask());
     }
 
     #[test]
@@ -499,7 +512,7 @@ mod tests {
         assert_eq!(down.held(), NONE);
     }
 
-    const ALL: u32 = u32::MAX;
+    const ALL: u32 = Chord::Mission.bit() | Chord::AppWindows.bit();
     const LWIN: u16 = 0x5B;
     const LSHIFT: u16 = 0xA0;
 
@@ -605,6 +618,110 @@ mod tests {
             seen.event(VK_TAB, false, false, ALL),
             Verdict::Act(Chord::Mission)
         );
+    }
+
+    const OPEN: u32 = ALL | ROUTED;
+    const LALT: u16 = 0xA4;
+
+    fn routed_as(held: Held, repeat: bool) -> Verdict {
+        Verdict::Route { held, repeat }
+    }
+
+    #[test]
+    fn the_open_overview_takes_a_letter() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(NONE, false));
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(NONE, true));
+        assert_eq!(seen.event(0x41, true, false, OPEN), routed_as(NONE, true));
+        // Closed: the next press is Windows' again.
+        assert_eq!(seen.event(0x41, false, false, ALL), Verdict::Pass);
+    }
+
+    #[test]
+    fn alt_is_taken_both_ways_and_rides_along() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        let alt = Held { alt: true, ..NONE };
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, OPEN),
+            routed_as(alt, false)
+        );
+        assert_eq!(
+            seen.event(VK_ESCAPE, true, false, OPEN),
+            routed_as(alt, true)
+        );
+        assert_eq!(seen.event(LALT, true, false, OPEN), routed_as(alt, true));
+    }
+
+    #[test]
+    fn win_ctrl_and_shift_pass_and_chords_keep_their_way() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LSHIFT, false, false, OPEN), Verdict::Pass);
+        let shift = Held {
+            shift: true,
+            ..NONE
+        };
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            routed_as(shift, false)
+        );
+        seen.event(VK_TAB, true, false, OPEN);
+        assert_eq!(seen.event(LSHIFT, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LWIN, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(0xA2, false, false, OPEN), Verdict::Pass);
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, OPEN),
+            Verdict::Act(Chord::AppWindows)
+        );
+        assert_eq!(seen.event(0xA2, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LWIN, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_routed_press_still_swallows_its_up_after_the_close() {
+        let mut seen = Seen::new();
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, OPEN),
+            routed_as(NONE, false)
+        );
+        // The overview closed meanwhile: the repeat and the up stay off the app behind.
+        assert_eq!(seen.event(VK_ESCAPE, false, false, ALL), Verdict::Swallow);
+        assert_eq!(seen.event(VK_ESCAPE, true, false, ALL), Verdict::Swallow);
+        assert_eq!(seen.event(VK_ESCAPE, false, false, ALL), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_press_from_before_the_open_keeps_going_on() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(0x41, false, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(0x41, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(0x41, true, false, OPEN), Verdict::Pass);
+        // Print Screen and the volume keys stay Windows'.
+        assert_eq!(seen.event(0x2C, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(0xAF, false, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_routed_key_fits_in_a_wparam() {
+        let key = Routed {
+            vk: 0xA4,
+            up: true,
+            repeat: false,
+            held: Held {
+                win: true,
+                ctrl: false,
+                alt: true,
+                shift: true,
+            },
+        };
+        assert_eq!(Routed::from_wparam(key.to_wparam()), key);
+        let plain = Routed {
+            vk: 0x1B,
+            up: false,
+            repeat: true,
+            held: NONE,
+        };
+        assert_eq!(Routed::from_wparam(plain.to_wparam()), plain);
     }
 
     #[test]

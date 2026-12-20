@@ -1,4 +1,4 @@
-//! wingspan's one low-level keyboard hook: takes the chords in `triggers::CHORDS` while armed.
+//! wingspan's one low-level keyboard hook: takes the chords in `triggers::CHORDS` while armed, and the open overview's keys.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -28,13 +28,16 @@ use windows::core::{PCWSTR, w};
 
 use crate::decide::{forget_eaten, hook_lost, raw_key_missed};
 use crate::log;
-use crate::triggers::{Chord, MARK, MASK_VK, Seen, Verdict};
+use crate::triggers::{Chord, MARK, MASK_VK, ROUTED, Routed, Seen, Verdict};
 
 /// Posted to wingspan's window for a taken chord; `wParam` is the [`Chord`].
 pub const WM_KEYS: u32 = WM_APP + 40;
 
 /// Posted to the hook thread: set the hook again; `wParam` says why ([`AGAIN`]).
 const WM_SET_AGAIN: u32 = WM_APP + 42;
+
+/// Posted to wingspan's window for a key routed to the open overview; `wParam` is a [`Routed`].
+pub const WM_ROUTED: u32 = WM_APP + 44;
 
 /// Why the hook is set again, as `WM_SET_AGAIN`'s `wParam` gives it.
 const AGAIN: [&str; 3] = [
@@ -128,9 +131,13 @@ pub fn waits() -> bool {
     POSTED.load(Ordering::SeqCst) != 0
 }
 
-/// `Esc` while the overview is open: the hook takes it, whoever has the foreground, and tells wingspan's window.
-pub fn take_escape(on: bool) {
-    arm(&[Chord::Escape], on);
+/// While the overview is open the hook takes the keyboard for it ([`crate::triggers::routed`]) and tells wingspan's window each key.
+pub fn route(on: bool) {
+    if on {
+        ARMED.fetch_or(ROUTED, Ordering::Relaxed);
+    } else {
+        ARMED.fetch_and(!ROUTED, Ordering::Relaxed);
+    }
 }
 
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
@@ -339,23 +346,32 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
         event.dwExtraInfo == MARK,
         ARMED.load(Ordering::Relaxed),
     );
-    let mut masks = false;
-    let told = match verdict {
-        Verdict::Act(chord) => {
-            masks = chord.needs_mask();
-            let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
-            // Before the post: the main thread may read it at once.
-            POSTED.fetch_add(1, Ordering::SeqCst);
-            // SAFETY: posting to wingspan's window; no pointers. Not posted: the chord stays stock.
-            let posted =
-                unsafe { PostMessageW(window, WM_KEYS, WPARAM(chord as usize), LPARAM(0)) };
-            if posted.is_err() {
-                POSTED.fetch_sub(1, Ordering::SeqCst);
-                seen.untake(vk);
-            }
-            posted.is_ok()
+    let (message, wparam, masks) = match verdict {
+        Verdict::Act(chord) => (WM_KEYS, chord as usize, chord.needs_mask()),
+        // Win let go after a routed key must not open Start either.
+        Verdict::Route { held, repeat } => {
+            let key = Routed {
+                vk,
+                up,
+                repeat,
+                held,
+            };
+            (WM_ROUTED, key.to_wparam(), held.win && !up)
         }
-        Verdict::Swallow | Verdict::Pass => false,
+        Verdict::Swallow | Verdict::Pass => (0, 0, false),
+    };
+    let told = message != 0 && {
+        let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+        let chord = u32::from(message == WM_KEYS);
+        // Before the post: the main thread may read it at once.
+        POSTED.fetch_add(chord, Ordering::SeqCst);
+        // SAFETY: posting to wingspan's window; no pointers. Not posted: the key stays stock.
+        let posted = unsafe { PostMessageW(window, message, WPARAM(wparam), LPARAM(0)) };
+        if posted.is_err() {
+            POSTED.fetch_sub(chord, Ordering::SeqCst);
+            seen.untake(vk);
+        }
+        posted.is_ok()
     };
     // Before the tap, which comes back through this hook.
     SEEN.set(seen);

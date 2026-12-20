@@ -459,9 +459,13 @@ mod window {
                         | Chord::LeaveFullScreen
                         | Chord::KeepFullScreen),
                     ) => wingspan::watch::on_chord(chord),
-                    Some(Chord::Escape) => wingspan::overview::on_escape(),
                     None => {}
                 }
+                LRESULT(0)
+            }
+            wingspan::keys::WM_ROUTED => {
+                let key = wingspan::triggers::Routed::from_wparam(wparam.0);
+                wingspan::overview::on_key(key);
                 LRESULT(0)
             }
             // The overview thread's news: asks to apply, snapshots wanted.
