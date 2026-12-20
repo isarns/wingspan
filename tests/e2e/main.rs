@@ -1578,10 +1578,12 @@ mod driver {
             }
         }
         if DIAG.load(Ordering::Relaxed) {
-            const SAID: [&str; 4] = [
+            const SAID: [&str; 6] = [
                 "overview: asked ",
                 "overview: open ",
                 "overview: close by=",
+                "overview: close took ",
+                "overview: swept ",
                 "keys: ",
             ];
             for line in log_text()
