@@ -2573,7 +2573,7 @@ fn focus_left(moved: &TestWindow, front: &TestWindow) -> Result<(), String> {
 /// "+", A dragged onto Desktop 2, `Esc`: A is cloaked and B shown; Desktop 2 clicked later shows A where it was and hides B.
 pub fn card_drag_to_desktop_real(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
-    let app = App::start(&ctx.app);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let (a, mut b) = a_and_b(work1, "real move")?;
     let a_rect = a.rect();
@@ -2606,8 +2606,6 @@ pub fn card_drag_to_desktop_real(ctx: &Ctx) -> Result<(), String> {
     let now = a.rect();
     ensure!(now == a_rect, "A moved to {now:?} from {a_rect:?}");
     asked_ok(&format!("overview: ask show screen={d1} space=1"))?;
-    // M8 keeps a closed cloaked window in its journal till its next switch: quit first, so none is closed hidden.
-    app.quit();
     b.close();
     finish(&s)
 }
@@ -2675,15 +2673,13 @@ fn went_to_hidden_space(d1: &str, a: &TestWindow, b: &TestWindow) -> Result<(), 
 /// Alt+Tab in the open overview is Windows' switcher's (R102): closed by=alt-tab, the hold let go, and its pick A, on a hidden Desktop 2, has the foreground with that space shown; no key stays held. The space switch waits on M8's follow.
 pub fn alt_tab_inside_overview_goes_to_hidden_space(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
-    let app = App::start(&ctx.app);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let (a, mut b, closes) = hidden_second_then_open(&d1, work1, "real alt tab")?;
     // One batch: Tab's and Alt's ups reach the hook before the keys it hands over.
     chord(&[VK_MENU, VK_TAB]);
     closed("alt-tab", closes)?;
     went_to_hidden_space(&d1, &a, &b)?;
-    // M8 keeps a closed cloaked window in its journal till its next switch: quit first, so none is closed hidden.
-    app.quit();
     b.close();
     finish(&s)
 }
@@ -2694,7 +2690,7 @@ const KEY_GAP: Duration = Duration::from_millis(50);
 /// The same, as a hand types it: Alt held while Tab goes down and up, each its own send; closed with Alt still down and Windows' switcher up; then Alt let go picks A.
 pub fn alt_tab_held_inside_overview(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
-    let app = App::start(&ctx.app);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let (a, mut b, closes) = hidden_second_then_open(&d1, work1, "real alt held")?;
     send(&[key(VK_MENU, false)], "Alt down");
@@ -2706,8 +2702,6 @@ pub fn alt_tab_held_inside_overview(ctx: &Ctx) -> Result<(), String> {
     send(&[key(VK_MENU, true)], "Alt up");
     shut?;
     went_to_hidden_space(&d1, &a, &b)?;
-    // M8 keeps a closed cloaked window in its journal till its next switch: quit first, so none is closed hidden.
-    app.quit();
     b.close();
     finish(&s)
 }
@@ -2805,7 +2799,7 @@ fn moved_across(rect: RECT, from: RECT, to: RECT) -> RECT {
 /// The left screen given a Desktop 2, then A dragged onto its windows area: in its work area at the same relative place, shown, on its shown space; `Win+Ctrl+→` there then hides A with C, DISPLAY1's B never touched.
 pub fn card_drag_to_other_screen_real(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, work2)) = two_screens()?;
-    let app = App::start(&ctx.app);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     // The driver's windows: C first, so A ends in front.
     let (mut c, _) = open_on_left_screen("e2e real screen c")?;
@@ -2871,8 +2865,6 @@ pub fn card_drag_to_other_screen_real(ctx: &Ctx) -> Result<(), String> {
     switched?;
     b_alone?;
     nothing_held()?;
-    // M8 keeps a closed cloaked window in its journal till its next switch: quit first, so none is closed hidden.
-    app.quit();
     a.close();
     c.close();
     finish(&s)
@@ -2881,7 +2873,7 @@ pub fn card_drag_to_other_screen_real(ctx: &Ctx) -> Result<(), String> {
 /// A dropped on "+": a new Desktop 2 holds A, the foreground stays put while open, and A is cloaked after the close; B stays shown.
 pub fn card_drag_to_plus_real(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
-    let app = App::start(&ctx.app);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let (mut a, b) = a_and_b(work1, "real plus")?;
     let first = open_expanded(&d1, work1)?;
@@ -2921,8 +2913,6 @@ pub fn card_drag_to_plus_real(ctx: &Ctx) -> Result<(), String> {
     })?;
     focus_left(&a, &b)?;
     shows(b.client_middle(), TEAL, "B, on Desktop 1")?;
-    // M8 keeps a closed cloaked window in its journal till its next switch: quit first, so none is closed hidden.
-    app.quit();
     a.close();
     finish(&s)
 }
@@ -2930,7 +2920,7 @@ pub fn card_drag_to_plus_real(ctx: &Ctx) -> Result<(), String> {
 /// A1 on Desktop 1, A2 moved to a new Desktop 2 (cloaked), A1 in front: App windows shows both; `Return` on A2 shows Desktop 2 and gives A2 the foreground.
 pub fn app_windows_other_space_real(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
-    let app = App::start(&ctx.app);
+    let _app = App::start(&ctx.app);
     let s = Start::now();
     let (mut a1, a2) = a_and_b(work1, "real apps")?;
     drag_to_new_desktop(&d1, work1, &a2)?;
@@ -2985,8 +2975,6 @@ pub fn app_windows_other_space_real(ctx: &Ctx) -> Result<(), String> {
         hex(a2.hwnd())
     ))?;
     shoot("picked");
-    // M8 keeps a closed cloaked window in its journal till its next switch: quit first, so none is closed hidden.
-    app.quit();
     a1.close();
     finish(&s)
 }
