@@ -745,7 +745,7 @@ pub fn titlebar_fullscreen_kill_watchdog_uncovers(ctx: &Ctx) -> Result<(), Strin
     finish(&s)
 }
 
-/// Ruling Z3: the tray's Show all windows with A's caption hidden: `release_all` puts it back first, then M8 maximizes A back.
+/// Ruling Z3: the tray's Show all windows with A's caption hidden: `release_all` puts it back during Show all, and M8 maximizes A back.
 pub fn titlebar_fullscreen_show_all_uncovers(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
