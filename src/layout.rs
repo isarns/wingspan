@@ -575,6 +575,38 @@ pub fn follow(layout: &Layout, hwnd: Hwnd, expected: &[Hwnd]) -> Option<(ScreenI
     (layout.strip(&screen)?.shown != space).then_some((screen, space))
 }
 
+/// Where a change puts the focus (P5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusRule {
+    /// This window: an enter, a leave by its own toggle, a follow.
+    Window(Hwnd),
+    /// The top window of the space the change shows.
+    Top,
+    /// Left alone, unless the foreground window is hidden: then the top of its screen's shown space.
+    Keep,
+}
+
+/// What [`aim`] picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aim {
+    Window(Hwnd),
+    /// The top window of the rule's space.
+    Top,
+}
+
+/// `held`: the overview holds the focus (S17); `hidden`: the foreground is being hidden; `on_target`: it is on the rule's space.
+pub fn aim(rule: FocusRule, held: bool, hidden: bool, on_target: bool) -> Option<Aim> {
+    if held {
+        return None;
+    }
+    match rule {
+        FocusRule::Window(h) => Some(Aim::Window(h)),
+        FocusRule::Top if !on_target => Some(Aim::Top),
+        FocusRule::Keep if hidden && !on_target => Some(Aim::Top),
+        FocusRule::Top | FocusRule::Keep => None,
+    }
+}
+
 /// How a window counts (P6, Alt+Tab's rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Member {
@@ -919,6 +951,88 @@ mod tests {
             }),
             Member::No
         );
+    }
+
+    #[test]
+    fn the_focus_moves_by_the_rule_unless_held() {
+        let instant = FocusRule::Keep; // show(Instant)
+        let slide = FocusRule::Top; // show(Slide)
+        let leave = FocusRule::Window(7); // leave_full_screen
+        assert_eq!(aim(instant, false, false, false), None);
+        assert_eq!(aim(instant, false, true, false), Some(Aim::Top));
+        assert_eq!(aim(slide, false, false, false), Some(Aim::Top));
+        assert_eq!(aim(slide, false, true, true), None, "already on it");
+        // move_window: Keep, with the foreground hidden.
+        assert_eq!(aim(FocusRule::Keep, false, true, false), Some(Aim::Top));
+        assert_eq!(aim(leave, false, false, false), Some(Aim::Window(7)));
+        assert_eq!(aim(leave, false, true, true), Some(Aim::Window(7)));
+        for rule in [instant, slide, FocusRule::Keep, leave] {
+            for (hidden, on_target) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_eq!(
+                    aim(rule, true, hidden, on_target),
+                    None,
+                    "held: {rule:?} hidden={hidden} on_target={on_target}"
+                );
+            }
+        }
+    }
+
+    /// M10's `listed` rule, copied: what its overview shows.
+    fn listed_by_overview(t: [bool; 10]) -> bool {
+        let [
+            visible,
+            root,
+            own,
+            empty,
+            no_activate,
+            cloaked_by_other,
+            shell,
+            app_window,
+            tool,
+            owned,
+        ] = t;
+        visible
+            && root
+            && !own
+            && !empty
+            && !no_activate
+            && !cloaked_by_other
+            && !shell
+            && (app_window || (!tool && !owned))
+    }
+
+    #[test]
+    fn every_window_the_overview_lists_has_a_space() {
+        for bits in 0u32..1 << 11 {
+            let t: [bool; 10] = std::array::from_fn(|i| bits & (1 << i) != 0);
+            let owner_visible = bits & (1 << 10) != 0;
+            if !listed_by_overview(t) {
+                continue;
+            }
+            let [
+                visible,
+                root,
+                own,
+                _,
+                no_activate,
+                cloaked_by_other,
+                shell,
+                app,
+                tool,
+                owned,
+            ] = t;
+            let traits = Traits {
+                candidate: visible && root && !own && !shell,
+                cloaked_by_other,
+                app_window: app,
+                no_activate,
+                tool_window: tool,
+                owner: owned.then_some(9),
+                owner_visible: owned && owner_visible,
+            };
+            assert_ne!(place(classify(traits), true), Place::Nowhere, "{traits:?}");
+        }
     }
 
     #[test]

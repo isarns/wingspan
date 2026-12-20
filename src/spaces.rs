@@ -1,6 +1,6 @@
 //! The `spaces` contract: each screen's own ordered list of spaces, shown and hidden with the shell's cloak.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -35,7 +35,8 @@ use crate::desktops;
 use crate::fill;
 use crate::hooks::Registry;
 use crate::layout::{
-    Change, Hidden, Layout, Member, Place, Traits, classify, journal_text, parse_journal, place,
+    Aim, Change, FocusRule, Hidden, Layout, Member, Place, Traits, aim, classify, journal_text,
+    parse_journal, place,
 };
 use crate::log;
 
@@ -112,6 +113,8 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// [`hold_focus`]: no change moves the foreground.
+    static HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `f` on the state while ready; never call a hook, a listener or `apply` inside.
@@ -224,13 +227,32 @@ pub fn is_away() -> bool {
     false
 }
 
+/// While on, no change moves the foreground (M10's overview, S17); show-all and quit turn it off.
+pub fn hold_focus(on: bool) {
+    if HELD.replace(on) != on {
+        log!("focus: {}", if on { "held" } else { "released" });
+    }
+}
+
+/// Focuses the top window of the space the screen shows, unless the foreground is on it already.
+pub fn focus_shown(screen: &ScreenId) {
+    let Some(space) = shown(screen) else {
+        return;
+    };
+    // SAFETY: plain query.
+    let foreground = unsafe { GetForegroundWindow() };
+    if space_of(raw(foreground)) != Some((screen.clone(), space)) {
+        let _ = focus(top_window(screen, space), Instant::now());
+    }
+}
+
 /// Shows a space on its screen; `How::Instant` leaves the foreground alone unless the foreground
 /// window would be hidden; `How::Slide` focuses the target space's top window.
 pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesError> {
     let (before, change) = change(|l| l.show(screen, space))?;
     let rule = match how {
-        How::Slide => Focus::Top,
-        How::Instant => Focus::Keep,
+        How::Slide => FocusRule::Top,
+        How::Instant => FocusRule::Keep,
     };
     apply(before, change, rule, how).map(|_| ())
 }
@@ -242,7 +264,7 @@ pub fn move_window(hwnd: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), 
     if &from != screen {
         move_across(handle(hwnd), &from, screen);
     }
-    apply(before, change, Focus::Keep, How::Instant).map(|_| ())
+    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
 }
 
 /// A normal space at the end of the screen's list; not shown.
@@ -252,14 +274,14 @@ pub fn new_space(screen: &ScreenId) -> Result<SpaceId, SpacesError> {
         made = Some(l.new_space(screen)?);
         Ok(listed(screen))
     })?;
-    apply(before, change, Focus::Keep, How::Instant)?;
+    apply(before, change, FocusRule::Keep, How::Instant)?;
     made.ok_or(SpacesError::NoScreen)
 }
 
 /// A normal space that is not the first; its windows go to `to` (normal, same screen).
 pub fn remove_space(screen: &ScreenId, space: SpaceId, to: SpaceId) -> Result<(), SpacesError> {
     let (before, change) = change(|l| l.remove_space(screen, space, to))?;
-    apply(before, change, Focus::Keep, How::Instant).map(|_| ())
+    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
 }
 
 /// The first slot stays normal.
@@ -268,7 +290,7 @@ pub fn move_space(screen: &ScreenId, space: SpaceId, to_index: usize) -> Result<
         l.move_space(screen, space, to_index)?;
         Ok(listed(screen))
     })?;
-    apply(before, change, Focus::Keep, How::Instant).map(|_| ())
+    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
 }
 
 /// Full screen on its own space right of the one shown; maximized or not (old place = its restore rect, else its rect).
@@ -284,6 +306,8 @@ pub fn leave_full_screen(hwnd: Hwnd, _how: How) -> Result<(), SpacesError> {
 /// Uncloak everything, full-screen windows maximized with their old place, one space per screen;
 /// `why` is one of `"quit"`, `"menu"`, `"session end"`, `"shell restart"`, `"update"`.
 pub fn show_all(why: &str) {
+    // Before the hooks and the focus given back.
+    hold_focus(false);
     if ready().is_err() {
         return;
     }
@@ -304,7 +328,7 @@ pub fn show_all(why: &str) {
     for &(h, _) in &ended {
         run_before_leave(h);
     }
-    let shown = match apply(before, change, Focus::Keep, How::Instant) {
+    let shown = match apply(before, change, FocusRule::Keep, How::Instant) {
         Ok(applied) => applied.shown,
         Err(e) => {
             log!("show all: {why}: {e:?}");
@@ -408,17 +432,6 @@ fn change(
     .ok_or(SpacesError::NotReady)?
 }
 
-/// Where the focus goes in a change (P5).
-#[derive(Debug, Clone, Copy)]
-enum Focus {
-    /// This window: an enter, or a leave by its own toggle.
-    Window(HWND),
-    /// The top window of the space the change shows.
-    Top,
-    /// Left alone, unless the foreground window is hidden: then as `Top`.
-    Keep,
-}
-
 /// What `apply` did.
 struct Applied {
     focused: Option<Result<Focused, String>>,
@@ -427,7 +440,12 @@ struct Applied {
 }
 
 /// Makes the cloaks match the layout: journal, uncloak, focus, cloak, journal; then the log and events.
-fn apply(before: Layout, change: Change, rule: Focus, how: How) -> Result<Applied, SpacesError> {
+fn apply(
+    before: Layout,
+    change: Change,
+    rule: FocusRule,
+    how: How,
+) -> Result<Applied, SpacesError> {
     apply_then(before, change, rule, how, |_| {})
 }
 
@@ -435,7 +453,7 @@ fn apply(before: Layout, change: Change, rule: Focus, how: How) -> Result<Applie
 fn apply_then(
     before: Layout,
     change: Change,
-    rule: Focus,
+    rule: FocusRule,
     how: How,
     first: impl FnOnce(&Option<Result<Focused, String>>),
 ) -> Result<Applied, SpacesError> {
@@ -652,28 +670,28 @@ fn cloak(h: Hwnd) {
     }
 }
 
-fn move_focus(rule: Focus, change: &Change, hide: &[Hwnd]) -> Option<Result<Focused, String>> {
-    // SAFETY: plain query.
-    let foreground = unsafe { GetForegroundWindow() };
-    let top = |at: Option<(ScreenId, SpaceId)>| {
-        let (screen, space) = at?;
-        if space_of(raw(foreground)) == Some((screen.clone(), space)) {
-            return None;
-        }
-        Some(focus(top_window(&screen, space), Instant::now()))
+/// The focus as [`aim`] says, after the uncloaks and before the cloaks.
+fn move_focus(rule: FocusRule, change: &Change, hide: &[Hwnd]) -> Option<Result<Focused, String>> {
+    // SAFETY: plain queries.
+    let (foreground, root) = unsafe {
+        let foreground = GetForegroundWindow();
+        (foreground, GetAncestor(foreground, GA_ROOTOWNER))
     };
-    match rule {
-        Focus::Window(hwnd) => Some(focus(hwnd, Instant::now())),
-        Focus::Top => top(change.shown.first().cloned()),
-        Focus::Keep => {
-            // SAFETY: plain query.
-            let root = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
-            if !hide.contains(&raw(foreground)) && !hide.contains(&raw(root)) {
-                return None;
-            }
-            let screen = space_of(raw(root)).map(|x| x.0)?;
+    let hidden = hide.contains(&raw(foreground)) || hide.contains(&raw(root));
+    let target = match rule {
+        FocusRule::Top => change.shown.first().cloned(),
+        FocusRule::Keep => space_of(raw(root)).and_then(|(screen, _)| {
             let space = shown(&screen)?;
-            top(Some((screen, space)))
+            Some((screen, space))
+        }),
+        FocusRule::Window(_) => None,
+    };
+    let on_target = target.is_some() && space_of(raw(foreground)) == target;
+    match aim(rule, HELD.get(), hidden, on_target)? {
+        Aim::Window(h) => Some(focus(handle(h), Instant::now())),
+        Aim::Top => {
+            let (screen, space) = target?;
+            Some(focus(top_window(&screen, space), Instant::now()))
         }
     }
 }
@@ -833,7 +851,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         .first()
         .map(|x| x.0.0.clone())
         .unwrap_or_default();
-    match apply(before, change, Focus::Window(hwnd), how) {
+    match apply(before, change, FocusRule::Window(raw(hwnd)), how) {
         Ok(applied) => {
             let waited = covered.waited.map_or_else(String::new, |(spent, landed)| {
                 let landed = if landed { "yes" } else { "no" };
@@ -914,9 +932,9 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why) -> Result<(), SpacesError> {
     })?;
     with(|s| s.full.retain(|f| f.hwnd != h));
     let rule = match why {
-        Why::Toggle | Why::WinDown => Focus::Window(hwnd),
-        Why::Closed => Focus::Top,
-        Why::Moved(_) | Why::Screen => Focus::Keep,
+        Why::Toggle | Why::WinDown => FocusRule::Window(raw(hwnd)),
+        Why::Closed => FocusRule::Top,
+        Why::Moved(_) | Why::Screen => FocusRule::Keep,
     };
     let refused = refused.map_or_else(String::new, |e| format!(" failed: {e}"));
     let say = |focused: &Option<Result<Focused, String>>| {
@@ -1159,7 +1177,7 @@ fn screens_changed() {
         log!("leave {} reason=screen", id(h));
     }
     log!("spaces: screens changed ({count} screens)");
-    if let Err(e) = apply(before, change, Focus::Keep, How::Instant) {
+    if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
         log!("spaces: screens changed: {e:?}");
     }
 }
@@ -1262,7 +1280,7 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
             match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
                 Ok((before, change)) => {
                     with(|s| s.owners.push((h, root)));
-                    if let Err(e) = apply(before, change, Focus::Keep, How::Instant) {
+                    if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
                         log!("spaces: {} joins its owner: {e:?}", id(h));
                     }
                 }
@@ -1302,7 +1320,7 @@ fn follow_screen(hwnd: HWND, known: &ScreenId) {
         return;
     };
     if let Ok((before, change)) = change(|l| l.move_window(h, &now, space))
-        && let Err(e) = apply(before, change, Focus::Keep, How::Instant)
+        && let Err(e) = apply(before, change, FocusRule::Keep, How::Instant)
     {
         log!("spaces: {} to {}: {e:?}", id(h), now.0);
     }

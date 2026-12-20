@@ -503,6 +503,7 @@ pub fn shutdown() -> bool {
 
 fn quit() {
     let was = STATE.with_borrow(|s| s.phase);
+    spaces::hold_focus(false);
     halt();
     if was == Phase::Ready {
         spaces::show_all("quit");
