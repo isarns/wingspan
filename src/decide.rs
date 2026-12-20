@@ -765,6 +765,18 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
+/// A step of one foreground ask ([`FOCUS_ASK`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusStep {
+    /// An empty input: Windows lets the last input's sender take the foreground.
+    Unlock,
+    /// `SetForegroundWindow`.
+    Ask,
+}
+
+/// Every ask, the first too, unlocks first (P34): a retry often misses [`FOCUS_BUDGET`] on a slow machine.
+pub const FOCUS_ASK: [FocusStep; 2] = [FocusStep::Unlock, FocusStep::Ask];
+
 /// Ends each desktop name wingspan gave (before M8), read when old desktops are folded in; invisible in Task View.
 pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
 
@@ -2729,6 +2741,11 @@ mod tests {
         assert!(!may_request_focus(3, ms(0)), "three requests are the most");
         assert_eq!(FOCUS_REQUESTS, 3);
         assert_eq!(FOCUS_BUDGET, ms(60));
+    }
+
+    #[test]
+    fn unlock_is_sent_before_the_first_set_foreground_window() {
+        assert_eq!(FOCUS_ASK, [FocusStep::Unlock, FocusStep::Ask]);
     }
 
     #[test]

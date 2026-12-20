@@ -31,8 +31,8 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, STORE_FRAME_CLASS, after_moved_off, at_old_size, away_after, may_request_focus,
-    shell_gone, view_late,
+    Bounds, FOCUS_ASK, FocusStep, STORE_FRAME_CLASS, after_moved_off, at_old_size, away_after,
+    may_request_focus, shell_gone, view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -2076,7 +2076,7 @@ fn screen_info(monitor: HMONITOR) -> Option<(Screen, bool)> {
     })
 }
 
-/// Retries follow an empty mouse event: Windows gives the foreground to the last input's sender.
+/// Each ask follows an empty mouse event: Windows gives the foreground to the last input's sender.
 pub(crate) fn focus(hwnd: HWND, since: Instant) -> Result<Focused, String> {
     let mut requests = Vec::new();
     loop {
@@ -2098,17 +2098,22 @@ pub(crate) fn focus(hwnd: HWND, since: Instant) -> Result<Focused, String> {
                 requests,
             });
         }
-        // SAFETY: plain calls; a refusal leaves the foreground as it was.
-        let granted = unsafe {
-            if !requests.is_empty() {
-                let empty = INPUT {
-                    r#type: INPUT_MOUSE,
-                    ..Default::default()
-                };
-                SendInput(&[empty], size_of::<INPUT>() as i32);
+        let mut granted = false;
+        for step in FOCUS_ASK {
+            // SAFETY: plain calls; a refusal leaves the foreground as it was.
+            unsafe {
+                match step {
+                    FocusStep::Unlock => {
+                        let empty = INPUT {
+                            r#type: INPUT_MOUSE,
+                            ..Default::default()
+                        };
+                        SendInput(&[empty], size_of::<INPUT>() as i32);
+                    }
+                    FocusStep::Ask => granted = SetForegroundWindow(hwnd).as_bool(),
+                }
             }
-            SetForegroundWindow(hwnd).as_bool()
-        };
+        }
         requests.push(elapsed);
         if granted {
             return Ok(Focused {
