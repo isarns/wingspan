@@ -301,20 +301,18 @@ pub fn owns_geometry(hwnd: Hwnd) -> bool {
 }
 
 /// M8's leave: no longer managed, left where it is for M8 to put back; it may hide again (Ruling C).
+/// A Ruling L watch stays: Windows may still give `set` back (an un-snap, a cancelled move) after M8 let go.
 pub fn forget(key: Hwnd) {
     STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
-    let watched = unwatch(key);
-    let held = take(key);
-    if let Some(held) = &held {
-        // SAFETY: plain query. Ruling B: M8 moves no hidden window (closed to it), so its caption comes back first.
-        if exists(key) && !unsafe { IsWindowVisible(HWND(key as *mut _)) }.as_bool() {
-            uncover(key, held.plain, "letgo");
-        }
-        log!("caption letgo hwnd={key:#x} reason=forget");
+    let Some(held) = take(key) else {
+        return;
+    };
+    // SAFETY: plain query. Ruling B: M8 moves no hidden window (closed to it), so its caption comes back first.
+    if exists(key) && !unsafe { IsWindowVisible(HWND(key as *mut _)) }.as_bool() {
+        uncover(key, held.plain, "letgo");
     }
-    if watched || held.is_some() {
-        after_change();
-    }
+    log!("caption letgo hwnd={key:#x} reason=forget");
+    after_change();
 }
 
 /// Quit: every held caption back at `plain`, and a watched one still above its screen; never waits.
