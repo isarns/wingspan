@@ -904,19 +904,51 @@ fn left_clean(windows: &[&TestWindow], before: &[(HWND, RECT)]) -> Result<(), St
     unchanged(windows, before)
 }
 
-/// Show all windows closes an open overview before it shows anything (R120). The menu's command is posted: the overview covers the tray.
+/// Show all windows closes an open overview before it shows anything (R120): its close line comes before the show-all line, and A, hidden on Desktop 2, shows. The menu's command is posted: the overview covers the tray.
 pub fn show_all_closes_overview(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
     let app = App::start(&ctx.app);
     let s = Start::now();
-    let _w = TestWindow::open("e2e overview show all");
-    open_overview()?;
-    let closes = close_lines().len();
+    let (mut a, mut b, closes) = hidden_second_then_open(&d1, work1, "show all")?;
     command(&app, look::CMD_SHOW_ALL)?;
-    closed("show-all", closes)?;
+    // `show_all` lets go of the hold before its hooks run, so no `focus: released` follows the close line.
+    let want = vec!["overview: close by=show-all".to_owned()];
+    wait_for(WATCHDOG, || {
+        let lines = close_lines();
+        let new = lines.get(closes..).unwrap_or_default();
+        ensure!(
+            new == want.as_slice(),
+            "new close lines {new:?}, want {want:?}"
+        );
+        no_overview_windows()?;
+        let last = last_hold();
+        ensure!(
+            last.as_deref() == Some("focus: released"),
+            "the last hold line is {last:?}, not `focus: released`"
+        );
+        Ok(())
+    })?;
+    let shown = wait_for(TIMEOUT, || show_all_line("menu"))?;
+    let lines = log_lines();
+    let close = lines.iter().rposition(|l| *l == want[0]);
+    let show = lines.iter().rposition(|l| *l == shown);
     ensure!(
-        log_lines().iter().any(|l| l == "menu: show all windows"),
+        matches!((close, show), (Some(c), Some(w)) if c < w),
+        "the close line (at {close:?}) does not come before {shown:?} (at {show:?})"
+    );
+    ensure!(
+        lines.iter().any(|l| l == "menu: show all windows"),
         "no `menu: show all windows` line"
     );
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !is_cloaked(a.hwnd()),
+            "A, hidden on Desktop 2, is still cloaked after show all"
+        );
+        Ok(())
+    })?;
+    a.close();
+    b.close();
     finish(&s)
 }
 
