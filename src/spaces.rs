@@ -1051,6 +1051,79 @@ pub(crate) fn uncloaked(hwnd: HWND) {
     with(|s| s.expected.retain(|&(x, _)| x != raw(hwnd)));
 }
 
+/// What told a follow (m8-gates G4): the shell uncloaked the window, or it came in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    Uncloak,
+    Foreground,
+}
+
+impl By {
+    fn word(self) -> &'static str {
+        match self {
+            By::Uncloak => "uncloak",
+            By::Foreground => "foreground",
+        }
+    }
+
+    /// Still so: shown by someone else, or in front.
+    fn holds(self, hwnd: HWND) -> bool {
+        match self {
+            By::Uncloak => !is_shell_cloaked(hwnd),
+            // SAFETY: plain query.
+            By::Foreground => hwnd == unsafe { GetForegroundWindow() },
+        }
+    }
+}
+
+impl State {
+    /// The window, or its root owner, if wingspan hid it: the one whose space a follow shows.
+    fn hid(&self, hwnd: HWND) -> Option<Hwnd> {
+        if self.cloaked.contains(&raw(hwnd)) {
+            return Some(raw(hwnd));
+        }
+        // SAFETY: plain query.
+        let root = raw(unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
+        self.cloaked.contains(&root).then_some(root)
+    }
+}
+
+/// At its event: a window wingspan hid that someone else showed or brought in front; never wingspan's own uncloak.
+pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
+    let h = raw(hwnd);
+    let hid = with(|s| {
+        let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
+        !ours && s.hid(hwnd).is_some()
+    });
+    hid == Some(true) && by.holds(hwnd)
+}
+
+/// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
+pub(crate) fn follow(hwnd: HWND, by: By) {
+    // Looked at again: wingspan may have shown or hidden it meanwhile (no loop).
+    if is_away() || !by.holds(hwnd) {
+        return;
+    }
+    let target = with(|s| {
+        let member = s.hid(hwnd)?;
+        let expected: Vec<Hwnd> = s.expected.iter().map(|&(x, _)| x).collect();
+        crate::layout::follow(&s.layout, member, &expected)
+    });
+    let Some(Some((screen, space))) = target else {
+        return;
+    };
+    let h = raw(hwnd);
+    let say = |focused: &Option<Result<Focused, String>>| {
+        log!("follow {} by={}{}", id(h), by.word(), note(focused));
+    };
+    let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
+        apply_then(before, change, FocusRule::Window(h), How::Slide, say)
+    });
+    if let Err(e) = done {
+        log!("follow {} by={}: {e:?}", id(h), by.word());
+    }
+}
+
 /// The spaces chords armed for what is true now (P17); after every change and foreground event.
 pub(crate) fn arm_keys() {
     // SAFETY: plain query.
