@@ -940,8 +940,9 @@ pub fn full_screen_with_an_appbar_on_the_primary(ctx: &Ctx) -> Result<(), String
         let old = w.frame();
         maximize_by_api(w);
         full_screen(w).map_err(|e| format!("{name}: {e}"))?;
-        w.click_maximize_button();
-        left_full_screen(w, old).map_err(|e| format!("{name}, left by the button: {e}"))?;
+        // The cover spans the monitor: on the primary the topmost appbar lies over its buttons.
+        leave_by_api(w);
+        left_full_screen(w, old).map_err(|e| format!("{name}, left: {e}"))?;
     }
     // Both full screen again, then a quit: each maximized back, restoring to what Windows held.
     let mut held = Vec::new();
