@@ -313,6 +313,7 @@ mod driver {
             "overview_hung_app_still_closes",
             overview_hung_app_still_closes,
         ),
+        ("show_all_closes_overview", show_all_closes_overview),
         ("quit_while_overview_open", quit_while_overview_open),
         ("killed_while_overview_open", killed_while_overview_open),
         ("bar_collapsed_then_expanded", bar_collapsed_then_expanded),

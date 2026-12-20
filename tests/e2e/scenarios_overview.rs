@@ -41,7 +41,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::open_on_left_screen;
 use crate::scenarios_life::{ELEVATED_TITLE, run_elevated, show_all_line};
-use crate::scenarios_tray::windows_light;
+use crate::scenarios_tray::{command, windows_light};
 use crate::windows::*;
 
 /// What `overview::toggle` logs first for a chord the keyboard hook took.
@@ -902,6 +902,22 @@ pub fn overview_hung_app_still_closes(ctx: &Ctx) -> Result<(), String> {
 fn left_clean(windows: &[&TestWindow], before: &[(HWND, RECT)]) -> Result<(), String> {
     wait_for(TIMEOUT, no_overview_windows)?;
     unchanged(windows, before)
+}
+
+/// Show all windows closes an open overview before it shows anything (R120). The menu's command is posted: the overview covers the tray.
+pub fn show_all_closes_overview(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let _w = TestWindow::open("e2e overview show all");
+    open_overview()?;
+    let closes = close_lines().len();
+    command(&app, look::CMD_SHOW_ALL)?;
+    closed("show-all", closes)?;
+    ensure!(
+        log_lines().iter().any(|l| l == "menu: show all windows"),
+        "no `menu: show all windows` line"
+    );
+    finish(&s)
 }
 
 /// Quit (the tray's Quit posts the same `WM_CLOSE`): the overview closes first, then wingspan ends.
