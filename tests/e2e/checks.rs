@@ -1210,6 +1210,17 @@ pub struct Bar {
     /// The collapsed bar's are its labels.
     pub previews: Vec<RECT>,
     pub plus: Option<RECT>,
+    /// Per space, the windows it holds (none before wingspan logged them).
+    pub windows: Vec<Vec<usize>>,
+}
+
+impl Bar {
+    /// Space `space` holds `window`.
+    pub fn holds(&self, space: usize, window: HWND) -> bool {
+        self.windows
+            .get(space)
+            .is_some_and(|all| all.contains(&(window.0 as usize)))
+    }
 }
 
 /// The latest `overview: bar` line wingspan logged for `device` since its last `overview: open`.
@@ -1228,14 +1239,15 @@ pub fn overview_bar(device: &str) -> Result<Bar, String> {
     parse_bar(line).ok_or_else(|| format!("unreadable bar line: {line:?}"))
 }
 
-/// `expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none>`; a label may hold spaces.
+/// `expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none> windows=<0x…,0x…|…>`; a label may hold spaces.
 fn parse_bar(line: &str) -> Option<Bar> {
     let rest = line.strip_prefix("expanded=")?;
     let (expanded, rest) = rest.split_once(" shown=")?;
     let (shown, rest) = rest.split_once(" labels=")?;
     let (labels, rest) = rest.rsplit_once(" ids=")?;
     let (ids, rest) = rest.split_once(" previews=")?;
-    let (previews, plus) = rest.split_once(" plus=")?;
+    let (previews, rest) = rest.split_once(" plus=")?;
+    let (plus, windows) = rest.split_once(" windows=").unwrap_or((rest, ""));
     let list = |text: &str, by: char| -> Vec<String> {
         let parts = text.split(by).map(str::to_owned);
         parts.filter(|p| !p.is_empty()).collect()
@@ -1246,6 +1258,14 @@ fn parse_bar(line: &str) -> Option<Bar> {
         "none" => None,
         r => Some(rect(r)?),
     };
+    let hex = |h: &str| usize::from_str_radix(h.strip_prefix("0x")?, 16).ok();
+    let windows: Option<Vec<Vec<usize>>> = match windows {
+        "" => Some(Vec::new()),
+        all => all
+            .split('|')
+            .map(|space| list(space, ',').iter().map(|h| hex(h)).collect())
+            .collect(),
+    };
     Some(Bar {
         expanded: expanded.parse().ok()?,
         shown: shown.parse().ok()?,
@@ -1253,6 +1273,7 @@ fn parse_bar(line: &str) -> Option<Bar> {
         ids: ids?,
         previews: previews?,
         plus,
+        windows: windows?,
     })
 }
 

@@ -2,11 +2,13 @@
 
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DWM_CLOAKED_SHELL;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -18,9 +20,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
     GW_OWNER, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindow, GetWindowLongW,
-    IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostThreadMessageW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST, WM_QUIT,
-    WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
+    GetWindowRect, IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST,
+    WM_QUIT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 use windows::core::w;
 use wingspan::anim::WATCHDOG;
@@ -420,6 +422,7 @@ fn overview_opened(open: impl FnOnce() -> Result<(), String>, stays: bool) -> Re
         Ok(ours)
     })
     .and_then(|ours| wait_for(TIMEOUT, open_landed).map(|()| ours))
+    .and_then(|ours| held().map(|()| ours))
 }
 
 /// The open's animation is over, so a probe right after it sees what stays: each backdrop opaque, and the frames line logged if there are cards.
@@ -444,7 +447,7 @@ fn open_landed() -> Result<(), String> {
     Ok(())
 }
 
-/// Closed `by` within the watchdog: one new close line, and none of the overview's windows left.
+/// Closed `by` within the watchdog: one new close line, none of the overview's windows left, and the foreground given back to `spaces`.
 fn closed(by: &str, closes_before: usize) -> Result<(), String> {
     let want = vec![format!("overview: close by={by}")];
     wait_for(WATCHDOG, || {
@@ -454,8 +457,40 @@ fn closed(by: &str, closes_before: usize) -> Result<(), String> {
             new == want.as_slice(),
             "new close lines {new:?}, want {want:?}"
         );
-        no_overview_windows()
+        no_overview_windows()?;
+        released()
     })
+}
+
+/// The last `focus:` line of `spaces`' hold.
+fn last_hold() -> Option<String> {
+    let lines = log_lines();
+    lines.into_iter().rfind(|l| l.starts_with("focus: "))
+}
+
+/// `spaces` holds the foreground still while the overview is open: its last `focus:` line says `held`.
+fn held() -> Result<(), String> {
+    let last = last_hold();
+    ensure!(
+        last.as_deref() == Some("focus: held"),
+        "the overview is open, but the last hold line is {last:?}, not `focus: held`"
+    );
+    Ok(())
+}
+
+/// `focus: released` came after the last close line: `spaces` moves the foreground again.
+fn released() -> Result<(), String> {
+    let lines = log_lines();
+    let close = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: close by="));
+    let after = close.map_or(&lines[..0], |i| &lines[i + 1..]);
+    ensure!(
+        after.iter().any(|l| l == "focus: released"),
+        "no `focus: released` line after the close; last hold line {:?}",
+        last_hold()
+    );
+    Ok(())
 }
 
 fn no_overview_windows() -> Result<(), String> {
@@ -1057,12 +1092,9 @@ pub fn bar_collapsed_then_expanded(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// One bar per screen; a window covering its screen is a full-screen space there, named for its app, its preview its picture.
+/// One bar per screen; a window gone full screen there is a full-screen space, named for its app, its preview its picture.
 pub fn bar_is_per_screen_and_lists_fullscreen_by_app(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, work2)) = two_screens()?;
-    let all = screens();
-    let monitor2 = all.iter().find(|s| s.0 == d2).map(|s| s.1);
-    let monitor2 = monitor2.ok_or_else(|| format!("set-up: no {d2} in {all:?}"))?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let teal = 0x00C0C0;
@@ -1073,17 +1105,8 @@ pub fn bar_is_per_screen_and_lists_fullscreen_by_app(ctx: &Ctx) -> Result<(), St
             ..Helper::default()
         },
     );
-    full.place(
-        monitor2.left,
-        monitor2.top,
-        monitor2.right - monitor2.left,
-        monitor2.bottom - monitor2.top,
-    );
-    ensure!(
-        wait_until(TIMEOUT, || full.rect() == monitor2),
-        "set-up: the helper {:?} does not cover {d2}'s monitor {monitor2:?}",
-        full.rect()
-    );
+    full.place(work2.left + 120, work2.top + 120, 640, 420);
+    let old = go_full_screen(&full)?;
     shows(full.client_middle(), teal, "set-up: the helper")?;
     move_to(POINT {
         x: work1.left + 12,
@@ -1105,6 +1128,7 @@ pub fn bar_is_per_screen_and_lists_fullscreen_by_app(ctx: &Ctx) -> Result<(), St
     let closes = close_lines().len();
     chord(&[VK_ESCAPE]);
     closed("esc", closes)?;
+    leave_full_screen(&full, old)?;
     finish(&s)
 }
 
@@ -1408,12 +1432,9 @@ pub fn bar_drag_reorders(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A full-screen space's rest shows the exit button, and its click asks to leave full screen.
+/// A full-screen space's rest shows the exit button, and its click leaves full screen: the space leaves the bar, the overview stays.
 pub fn bar_exit_fullscreen_button(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, work2)) = two_screens()?;
-    let all = screens();
-    let monitor2 = all.iter().find(|s| s.0 == d2).map(|s| s.1);
-    let monitor2 = monitor2.ok_or_else(|| format!("set-up: no {d2} in {all:?}"))?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let full = TestWindow::open_helper(
@@ -1423,17 +1444,8 @@ pub fn bar_exit_fullscreen_button(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
-    full.place(
-        monitor2.left,
-        monitor2.top,
-        monitor2.right - monitor2.left,
-        monitor2.bottom - monitor2.top,
-    );
-    ensure!(
-        wait_until(TIMEOUT, || full.rect() == monitor2),
-        "set-up: the helper {:?} does not cover {d2}'s monitor {monitor2:?}",
-        full.rect()
-    );
+    full.place(work2.left + 120, work2.top + 120, 640, 420);
+    let old = go_full_screen(&full)?;
     move_to(POINT {
         x: work1.left + 12,
         y: work1.bottom - 12,
@@ -1465,21 +1477,16 @@ pub fn bar_exit_fullscreen_button(ctx: &Ctx) -> Result<(), String> {
     shows(on_disc(preview), CLOSE_DISC, "the exit button's disc")?;
     shoot("exit");
     buttons_are(&want)?;
+    let closes = close_lines().len();
     click_at(corner(preview));
-    // Spent by the click till the snapshot after the ask, then shown again: the ask was applied.
-    let again = [want[0].clone(), want[0].clone()];
-    wait_for(TIMEOUT, || {
-        let lines = button_lines();
-        ensure!(
-            lines == again,
-            "close-button lines {lines:?}, want {again:?}"
-        );
-        Ok(())
-    })?;
+    bar_is(&d2, "Desktop alone", |b| b.labels == ["Desktop"])?;
+    back_from_full_screen(&full, old)?;
     asked_ok(&format!(
         "overview: ask leave-fullscreen hwnd={}",
         hex(full.hwnd())
     ))?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
     close_with_esc()?;
     finish(&s)
 }
@@ -1887,9 +1894,6 @@ pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
 /// A screen showing a full-screen space takes no window: A's card springs back and no move is asked.
 pub fn card_drag_to_fullscreen_refused(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, work2)) = two_screens()?;
-    let all = screens();
-    let monitor1 = all.iter().find(|s| s.0 == d1).map(|s| s.1);
-    let monitor1 = monitor1.ok_or_else(|| format!("set-up: no {d1} in {all:?}"))?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let pink = 0xFF00FF;
@@ -1904,17 +1908,8 @@ pub fn card_drag_to_fullscreen_refused(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
-    full.place(
-        monitor1.left,
-        monitor1.top,
-        monitor1.right - monitor1.left,
-        monitor1.bottom - monitor1.top,
-    );
-    ensure!(
-        wait_until(TIMEOUT, || full.rect() == monitor1),
-        "set-up: the helper {:?} does not cover {d1}'s monitor {monitor1:?}",
-        full.rect()
-    );
+    full.place(work1.left + 120, work1.top + 120, 640, 420);
+    let old = go_full_screen(&full)?;
     park(work2);
     open_overview()?;
     let app = test_app_name();
@@ -1942,6 +1937,7 @@ pub fn card_drag_to_fullscreen_refused(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     close_with_esc()?;
+    leave_full_screen(&full, old)?;
     finish(&s)
 }
 
@@ -2098,6 +2094,383 @@ pub fn bar_preview_follows_drag(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     close_with_esc()?;
+    finish(&s)
+}
+
+/// `w` full screen by its maximize button, as `spaces` makes it: its own space, shown, right of the one shown before. Its frame before.
+fn go_full_screen(w: &TestWindow) -> Result<RECT, String> {
+    let old = w.frame();
+    w.activate();
+    in_front(w)?;
+    w.click_maximize_button();
+    full_screen(w).map_err(|e| format!("set-up: {} did not go full screen: {e}", hex(w.hwnd())))?;
+    Ok(old)
+}
+
+/// `w` leaves full screen by its maximize button: back at `old`, in front, its screen's windows shown.
+fn leave_full_screen(w: &TestWindow, old: RECT) -> Result<(), String> {
+    w.click_maximize_button();
+    left_full_screen(w, old)
+        .map(|_| ())
+        .map_err(|e| format!("leaving full screen: {e}"))
+}
+
+/// `w` left full screen while the overview stays open: framed at `old` again, shown, not maximized.
+fn back_from_full_screen(w: &TestWindow, old: RECT) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let frame = w.frame();
+        ensure!(!w.is_maximized(), "{} is still maximized", hex(w.hwnd()));
+        ensure!(
+            near_by(frame, old, 1),
+            "{}'s frame is {frame:?}, want {old:?} as before full screen",
+            hex(w.hwnd())
+        );
+        ensure!(!is_cloaked(w.hwnd()), "{} is cloaked", hex(w.hwnd()));
+        Ok(())
+    })
+}
+
+const PINK: u32 = 0xFF00FF;
+const TEAL: u32 = 0x00C0C0;
+const AMBER: u32 = 0xFFC000;
+
+/// H (pink) left and A (teal) right on `work1`, B (amber) on the left screen; then A full screen by its maximize button. A's frame before.
+fn a_full_screen(work1: RECT) -> Result<(TestWindow, TestWindow, TestWindow, RECT), String> {
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let size = (wide * 3 / 10, tall / 3);
+    let at = |quarter: i32| POINT {
+        x: work1.left + wide * quarter / 4,
+        y: work1.top + tall / 2,
+    };
+    let h = coloured("e2e real h", PINK, at(1), size)?;
+    let a = coloured("e2e real a", TEAL, at(3), size)?;
+    let (b, _) = open_on_left_screen("e2e real b")?;
+    b.paint(AMBER);
+    shows(b.client_middle(), AMBER, "set-up: B")?;
+    let old = go_full_screen(&a)?;
+    Ok((h, a, b, old))
+}
+
+/// A window looked at every 20 ms on a thread of its own: whether it was cloaked, and its rect.
+struct Watched {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Vec<(bool, RECT)>>,
+}
+
+impl Watched {
+    fn start(w: &TestWindow) -> Watched {
+        let hwnd = w.hwnd().0 as isize;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let h = HWND(hwnd as *mut _);
+            let mut seen = Vec::new();
+            loop {
+                let mut r = RECT::default();
+                // SAFETY: plain query into a RECT that outlives it.
+                let _ = unsafe { GetWindowRect(h, &mut r) };
+                seen.push((is_cloaked(h), r));
+                if flag.load(Ordering::SeqCst) {
+                    return seen;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Watched { stop, thread }
+    }
+
+    /// Never cloaked, always at `rect`, at every look.
+    fn untouched(self, rect: RECT) -> Result<(), String> {
+        self.stop.store(true, Ordering::SeqCst);
+        let seen = self
+            .thread
+            .join()
+            .map_err(|_| "the watch thread panicked".to_owned())?;
+        let cloaked = seen.iter().filter(|s| s.0).count();
+        let moved = seen.iter().map(|s| s.1).find(|&r| r != rect);
+        note(format!("watched {} times", seen.len()));
+        ensure!(cloaked == 0, "cloaked at {cloaked} of {} looks", seen.len());
+        ensure!(moved.is_none(), "left {rect:?} for {moved:?}");
+        Ok(())
+    }
+}
+
+/// `device`'s latest cards are exactly `want`'s windows, within `TIMEOUT`.
+fn cards_are(device: &str, want: &[&TestWindow]) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let cards = overview_cards_now(device)?;
+        let have: Vec<HWND> = cards.iter().map(|c| c.0).collect();
+        let wanted: Vec<HWND> = want.iter().map(|w| w.hwnd()).collect();
+        ensure!(
+            have.len() == wanted.len() && wanted.iter().all(|h| have.contains(h)),
+            "{device}'s cards {cards:?}, want only {wanted:?}"
+        );
+        Ok(())
+    })
+}
+
+/// Wingspan's real full-screen space: DISPLAY1 lists Desktop and A's app with A's card alone, Desktop still holding H though it is hidden; DISPLAY2 is B's.
+pub fn overview_real_fullscreen_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (h, a, b, old) = a_full_screen(work1)?;
+    park(work2);
+    open_overview()?;
+    let app = test_app_name();
+    let want = ["Desktop", app.as_str()];
+    let one = bar_is(&d1, &format!("{}, A's shown", want.join("|")), |b| {
+        b.labels == want && b.shown == 1
+    })?;
+    ensure!(
+        one.holds(0, h.hwnd()) && one.holds(1, a.hwnd()),
+        "{d1}'s bar does not have H {} on Desktop and A {} on its own space: {one:?}",
+        hex(h.hwnd()),
+        hex(a.hwnd())
+    );
+    cards_are(&d1, &[&a])?;
+    bar_is(&d2, "Desktop", |b| b.labels == ["Desktop"])?;
+    cards_are(&d2, &[&b])?;
+    shoot("real-full-screen");
+    close_with_esc()?;
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// From A's full-screen space, a click on DISPLAY1's Desktop preview shows Desktop: A cloaked, H shown and in front; B never touched.
+pub fn bar_click_switches_real_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (h, mut a, b, _) = a_full_screen(work1)?;
+    let b_rect = b.rect();
+    let bar = open_expanded(&d1, work1)?;
+    let app = test_app_name();
+    ensure!(
+        bar.labels == ["Desktop", app.as_str()] && bar.shown == 1 && bar.previews.len() == 2,
+        "set-up: {d1}'s bar {bar:?}"
+    );
+    let watched = Watched::start(&b);
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[0]));
+    let switched = closed("preview", closes).and_then(|()| {
+        wait_for(TIMEOUT, || {
+            let flags = cloak_flags(a.hwnd());
+            ensure!(
+                flags == DWM_CLOAKED_SHELL,
+                "A's DWMWA_CLOAKED is {flags}, want {DWM_CLOAKED_SHELL}"
+            );
+            ensure!(!is_cloaked(h.hwnd()), "H is still cloaked");
+            Ok(())
+        })?;
+        shows(h.client_middle(), PINK, "H, shown")?;
+        in_front(&h).map_err(|e| format!("Desktop's top window: {e}"))
+    });
+    let b_alone = watched.untouched(b_rect).map_err(|e| format!("B: {e}"));
+    switched?;
+    b_alone?;
+    asked_ok(&format!("overview: ask show screen={d1} space=0"))?;
+    a.close();
+    finish(&s)
+}
+
+/// "+", then Desktop 2: DISPLAY1's windows are cloaked; the overview again lists them on Desktop 1, and × on Desktop 2 brings them back, the overview open.
+pub fn bar_plus_then_close_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let h = coloured(
+        "e2e real plus h",
+        PINK,
+        POINT {
+            x: work1.left + wide / 3,
+            y: work1.top + tall / 2,
+        },
+        (wide / 3, tall / 3),
+    )?;
+    let (b, _) = open_on_left_screen("e2e real plus b")?;
+    open_expanded(&d1, work1)?;
+    let bar = add_desktop(&d1)?;
+    asked_ok(&format!("overview: ask new-space screen={d1} with=none"))?;
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[1]));
+    closed("preview", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(h.hwnd()), "H on Desktop 1 is not cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B on the other screen is cloaked");
+        Ok(())
+    })?;
+    let bar = open_expanded(&d1, work1)?;
+    ensure!(
+        bar.labels == ["Desktop 1", "Desktop 2"] && bar.shown == 1,
+        "{d1}'s bar after the switch: {bar:?}"
+    );
+    ensure!(
+        bar.holds(0, h.hwnd()),
+        "hidden Desktop 1 does not hold H {}: {bar:?}",
+        hex(h.hwnd())
+    );
+    let preview = bar.previews[1];
+    move_to(centre(preview));
+    let want = [button_line(&d1, 1, "close")];
+    wait_for(TIMEOUT, || {
+        let lines = button_lines();
+        ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
+        Ok(())
+    })?;
+    let closes = close_lines().len();
+    click_at(corner(preview));
+    let lone = bar_is(&d1, "Desktop alone, shown", |b| {
+        b.labels == ["Desktop"] && b.shown == 0
+    })?;
+    ensure!(lone.holds(0, h.hwnd()), "Desktop lost H: {lone:?}");
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "H is still cloaked");
+        Ok(())
+    })?;
+    shows(h.client_middle(), PINK, "H, back")?;
+    asked_ok(&format!("overview: ask remove-space screen={d1} space=1"))?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// A's exit button: A is back at its frame and shown, its space gone from the bar, and the overview stays open.
+pub fn bar_exit_fullscreen_real(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (h, a, _b, old) = a_full_screen(work1)?;
+    let bar = open_expanded(&d1, work1)?;
+    let app = test_app_name();
+    ensure!(
+        bar.labels == ["Desktop", app.as_str()] && bar.previews.len() == 2,
+        "set-up: {d1}'s bar {bar:?}"
+    );
+    let preview = bar.previews[1];
+    move_to(centre(preview));
+    let want = [button_line(&d1, 1, "exit")];
+    wait_for(TIMEOUT, || {
+        let lines = button_lines();
+        ensure!(lines == want, "close-button lines {lines:?}, want {want:?}");
+        Ok(())
+    })?;
+    let closes = close_lines().len();
+    click_at(corner(preview));
+    let lone = bar_is(&d1, "Desktop alone", |b| b.labels == ["Desktop"])?;
+    ensure!(
+        lone.holds(0, a.hwnd()) && lone.holds(0, h.hwnd()),
+        "Desktop does not hold A and H: {lone:?}"
+    );
+    back_from_full_screen(&a, old)?;
+    ensure!(!is_cloaked(h.hwnd()), "H is still cloaked");
+    asked_ok(&format!(
+        "overview: ask leave-fullscreen hwnd={}",
+        hex(a.hwnd())
+    ))?;
+    left_by(&log_id(&a), "toggle")?;
+    holds(OBSERVE, || {
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        held()
+    })?;
+    close_with_esc()?;
+    finish(&s)
+}
+
+/// `Win+Ctrl+→` in the open overview shows DISPLAY1's next space behind it: its cards change and it stays open; after `Esc` that space is shown; DISPLAY2 is left alone. Waits on M8's arrows.
+pub fn win_ctrl_arrow_inside_overview(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, _)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (h, mut a, b, _) = a_full_screen(work1)?;
+    // Back on Desktop, A's space right of it.
+    let bar = open_expanded(&d1, work1)?;
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[0]));
+    closed("preview", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "set-up: H is still cloaked");
+        ensure!(hidden_by_shell(a.hwnd()), "set-up: A is not cloaked");
+        Ok(())
+    })?;
+    park(work1);
+    open_overview()?;
+    cards_are(&d1, &[&h])?;
+    cards_are(&d2, &[&b])?;
+    let b_rect = b.rect();
+    let watched = Watched::start(&b);
+    let closes = close_lines().len();
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    let inside = cards_are(&d1, &[&a])
+        .map_err(|e| format!("after Win+Ctrl+Right (waits on M8's arrows): {e}"))
+        .and_then(|()| {
+            let lines = close_lines();
+            ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+            cards_are(&d2, &[&b])?;
+            held()
+        });
+    let shown = inside.and_then(|()| {
+        close_with_esc()?;
+        wait_for(TIMEOUT, || {
+            ensure!(!is_cloaked(a.hwnd()), "A's space is not shown");
+            ensure!(hidden_by_shell(h.hwnd()), "H on Desktop is not cloaked");
+            Ok(())
+        })
+    });
+    let b_alone = watched.untouched(b_rect).map_err(|e| format!("B: {e}"));
+    let _ = close_stock();
+    if !overview_windows(CARDS_CLASS).is_empty() {
+        chord(&[VK_ESCAPE]);
+    }
+    shown?;
+    b_alone?;
+    nothing_held()?;
+    a.close();
+    finish(&s)
+}
+
+/// A window on a space not shown closes while the overview is open: it leaves that space's preview, and no card has it.
+pub fn overview_sees_spaces_changed(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let mut c = coloured(
+        "e2e real gone c",
+        AMBER,
+        POINT {
+            x: work1.left + wide / 2,
+            y: work1.top + tall / 4,
+        },
+        (wide / 4, tall / 4),
+    )?;
+    let (h, a, _b, old) = a_full_screen(work1)?;
+    park(work2);
+    open_overview()?;
+    let bar = bar_is(&d1, "Desktop holding H and C", |b| {
+        b.holds(0, h.hwnd()) && b.holds(0, c.hwnd())
+    })?;
+    ensure!(bar.shown == 1, "set-up: A's space is not shown: {bar:?}");
+    let gone = c.hwnd();
+    let closes = close_lines().len();
+    c.close();
+    bar_is(&d1, "Desktop without C", |b| {
+        b.holds(0, h.hwnd()) && !b.holds(0, gone)
+    })?;
+    for device in [&d1, &d2] {
+        let cards = overview_cards_now(device)?;
+        ensure!(
+            cards.iter().all(|card| card.0 != gone),
+            "{device} still lays out the closed C: {cards:?}"
+        );
+    }
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    close_with_esc()?;
+    leave_full_screen(&a, old)?;
     finish(&s)
 }
 

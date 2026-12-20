@@ -371,6 +371,21 @@ mod driver {
             "app_windows_right_after_a_close",
             app_windows_right_after_a_close,
         ),
+        (
+            "overview_real_fullscreen_space",
+            overview_real_fullscreen_space,
+        ),
+        (
+            "bar_click_switches_real_space",
+            bar_click_switches_real_space,
+        ),
+        ("bar_plus_then_close_real", bar_plus_then_close_real),
+        ("bar_exit_fullscreen_real", bar_exit_fullscreen_real),
+        (
+            "win_ctrl_arrow_inside_overview",
+            win_ctrl_arrow_inside_overview,
+        ),
+        ("overview_sees_spaces_changed", overview_sees_spaces_changed),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
