@@ -16,7 +16,9 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
     WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SetTimer, WM_APP,
+};
 
 use crate::spaces::{self, SHELL_RETRY_EVERY, SHELL_RETRY_FOR};
 use crate::update::exit_code_text;
@@ -35,9 +37,18 @@ const RESPAWN_EVERY: Duration = Duration::from_secs(60);
 /// How long a clean quit waits for the keeper it ended.
 const END_WITHIN_MS: u32 = 1000;
 
+/// `code 1`, `code 0xC0000409`: a process's exit code as the keeper's log lines give it.
+fn code_text(code: i32) -> String {
+    exit_code_text(code).replacen("exit ", "", 1)
+}
+
 /// The keeper process: waits for wingspan `parent` to end, then shows what its journal still lists; the exit code.
 pub fn run(parent: u32) -> i32 {
     log::init_appending();
+    let mut msg = MSG::default();
+    // Input-idle at once: Windows' app-starting cursor stops waiting for a window that never comes.
+    // SAFETY: `msg` outlives the call; nothing is removed from the (empty) queue.
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
     // SAFETY: plain call; the handle is closed below.
     let ended = match unsafe {
         OpenProcess(
@@ -52,7 +63,7 @@ pub fn run(parent: u32) -> i32 {
             let mut code = 0u32;
             let known = GetExitCodeProcess(process, &mut code).is_ok();
             let _ = CloseHandle(process);
-            known.then(|| exit_code_text(code as i32))
+            known.then(|| code_text(code as i32))
         },
         // It ended before the keeper looked.
         Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => None,
@@ -67,7 +78,7 @@ pub fn run(parent: u32) -> i32 {
     }
     log!(
         "keeper: wingspan ended ({}); {} to show",
-        ended.as_deref().unwrap_or("exit code unknown"),
+        ended.as_deref().unwrap_or("code unknown"),
         entries.len()
     );
     let since = Instant::now();
@@ -152,6 +163,7 @@ thread_local! {
 /// Starts the keeper and watches it; `WINGSPAN_TEST_NO_KEEPER=1` (the journal's own tests) starts none.
 pub fn start(window: HWND) {
     if std::env::var_os("WINGSPAN_TEST_NO_KEEPER").is_some_and(|v| v == "1") {
+        log!("keeper: not started: WINGSPAN_TEST_NO_KEEPER is set");
         return;
     }
     KEEPING.with_borrow_mut(|k| k.window = window);
@@ -212,7 +224,7 @@ pub fn on_ended() {
         .ok()
         .flatten()
         .and_then(|status| status.code())
-        .map_or_else(|| "exit code unknown".to_owned(), exit_code_text);
+        .map_or_else(|| "code unknown".to_owned(), code_text);
     let since = spawned.map_or(RESPAWN_EVERY, |at| at.elapsed());
     let after = RESPAWN_EVERY.saturating_sub(since);
     log!(
@@ -245,8 +257,22 @@ pub fn on_timer() {
     }
 }
 
-/// At a clean quit, every window shown: no keeper outlives wingspan (nor holds its exe at an update).
-pub fn stop() {
+/// At a clean quit: ended, unless the journal still lists windows and no update needs wingspan's exe free.
+pub fn stop(handing_over: bool) {
+    let listed = spaces::journal_now().1.len();
+    if listed > 0 && !handing_over {
+        log!("keeper: left running for {listed} still listed");
+        // Not ended: dropping the `Child` leaves the process to replay once wingspan is gone.
+        let _ = forget();
+        return;
+    }
+    if let Some(child) = forget() {
+        end(child);
+    }
+}
+
+/// No more respawns, waits or timers; the keeper, if any, handed back.
+fn forget() -> Option<Child> {
     let (window, child, wait, timer) = KEEPING.with_borrow_mut(|k| {
         k.stopped = true;
         (
@@ -261,7 +287,5 @@ pub fn stop() {
         let _ = unsafe { KillTimer(window, RESPAWN_TIMER) };
     }
     unregister(wait);
-    if let Some(child) = child {
-        end(child);
-    }
+    child
 }

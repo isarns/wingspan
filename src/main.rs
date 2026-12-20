@@ -346,10 +346,11 @@ mod window {
                     return LRESULT(0);
                 }
                 if wingspan::watch::shutdown() {
-                    // Every window shown and the journal empty: the keeper is not needed.
-                    wingspan::keeper::stop();
+                    let handing_over = wingspan::update::hands_over_at_quit();
+                    // Ended before a hand-over (it must not hold the old exe); kept if windows are still listed.
+                    wingspan::keeper::stop(handing_over);
                     // For an update the mutex goes first: Explorer may be slow to drop the icon.
-                    if wingspan::update::hands_over_at_quit() {
+                    if handing_over {
                         wingspan::log!(
                             "update: hand-over: letting go of the single-instance mutex"
                         );
