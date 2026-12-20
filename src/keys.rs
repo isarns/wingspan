@@ -1,7 +1,7 @@
 //! wingspan's one low-level keyboard hook: takes the chords in `triggers::CHORDS` while armed, and the open overview's keys.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -51,6 +51,9 @@ const CHECK_MS: u32 = 3000;
 
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
+
+/// The hook thread is in its loop: set once the hook is, cleared when the thread ends.
+static LIVE: AtomicBool = AtomicBool::new(false);
 
 /// wingspan's window, which `WM_KEYS` goes to.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -102,9 +105,7 @@ pub fn start(window: HWND) {
 
 /// The hook thread runs (Windows may still drop the hook; it is set again at the first key it missed).
 pub fn running() -> bool {
-    HOOK.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+    LIVE.load(Ordering::SeqCst)
 }
 
 pub fn stop() {
@@ -184,6 +185,7 @@ fn run(sent: Sender<Result<u32, String>>) {
     let listener = listen();
     // SAFETY: plain call; a thread timer: its `WM_TIMER` comes to this loop.
     let _ = unsafe { SetTimer(None, 0, CHECK_MS, None) };
+    LIVE.store(true, Ordering::SeqCst);
     // SAFETY: plain query.
     let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
     let mut may_lose = true;
@@ -227,6 +229,7 @@ fn run(sent: Sender<Result<u32, String>>) {
             }
         }
     };
+    LIVE.store(false, Ordering::SeqCst);
     // SAFETY: the hook and the window this thread made.
     unsafe {
         let _ = UnhookWindowsHookEx(hook);
