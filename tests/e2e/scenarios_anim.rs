@@ -2818,19 +2818,20 @@ pub fn keys_work_during_the_slide(ctx: &Ctx) -> Result<(), String> {
     let primary = primary_screen();
     let h = TestWindow::open("e2e slide twice home");
     let mut a = TestWindow::open("e2e slide twice A");
-    let (device, home, _space_a) = home_and_full(&h, &a)?;
     let mut b = TestWindow::open("e2e slide twice B");
-    maximize_by_api(&b);
-    let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    // B's space right of home, then A's between them: home, A, B.
+    let (device, home, space_b) = home_and_full(&h, &b)?;
     move_to(centre(primary.rect));
-    slides_over(app.pid())?;
-    win_ctrl(VK_LEFT);
-    win_ctrl(VK_LEFT);
-    wait_for(TIMEOUT, || {
-        shows(&device, home)?;
-        in_front(&h, &[&a, &b])
-    })
-    .map_err(|e| format!("set-up: Win+Ctrl+Left twice: {e}"))?;
+    let back_home = || {
+        slides_over(app.pid())?;
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || shows(&device, home))
+    };
+    back_home().map_err(|e| format!("set-up: from B: {e}"))?;
+    a.activate();
+    maximize_by_api(&a);
+    full_screen(&a).map_err(|e| format!("set-up: A: {e}"))?;
+    back_home().map_err(|e| format!("set-up: from A: {e}"))?;
     slides_over(app.pid())?;
     let overlay = overlay_of(app.pid()).ok_or("set-up: no overlay")?;
 
