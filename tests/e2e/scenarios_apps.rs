@@ -1,6 +1,5 @@
 //! Real apps: File Explorer, whose title bar is a child window, and Google Chrome.
 
-use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
@@ -374,9 +373,6 @@ pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Entries in the busy folder: Explorer, just sent there, answers nothing for a while.
-const BUSY_ENTRIES: usize = 400;
-
 /// From Enter in the address bar to the double-click: Explorer is busy with the folder by then.
 const ENTER_TO_CLICK: Duration = Duration::from_millis(20);
 
@@ -386,41 +382,17 @@ const BUSY_MS: u128 = 50;
 /// The probe and the watch after the double-click give up after this.
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
-/// `%TEMP%\wingspan-e2e-busy-{pid}`, [`BUSY_ENTRIES`] empty files; removed on drop if this run made it.
-struct BusyFolder {
-    dir: PathBuf,
-    made: bool,
-}
-
-impl BusyFolder {
-    fn make() -> Result<BusyFolder, String> {
-        let dir = std::env::temp_dir().join(format!("wingspan-e2e-busy-{}", std::process::id()));
-        let failed = |e: std::io::Error| format!("set-up: make {}: {e}", dir.display());
-        let made = !dir.exists();
-        fs::create_dir_all(&dir).map_err(failed)?;
-        // From here a failure drops it, so a folder this run made is removed.
-        let folder = BusyFolder {
-            dir: dir.clone(),
-            made,
-        };
-        for n in 0..BUSY_ENTRIES {
-            let file = dir.join(format!("entry {n:03}.txt"));
-            if !file.exists() {
-                fs::write(&file, b"").map_err(failed)?;
-            }
-        }
-        Ok(folder)
-    }
-}
-
-impl Drop for BusyFolder {
-    fn drop(&mut self) {
-        if self.made
-            && let Err(e) = fs::remove_dir_all(&self.dir)
-        {
-            note(format!("could not remove {}: {e}", self.dir.display()));
-        }
-    }
+/// A folder Explorer is busy with for a while: `WINGSPAN_E2E_BUSY_DIR` if set, else System32.
+fn busy_folder() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("WINGSPAN_E2E_BUSY_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let root = std::env::var_os("SystemRoot").filter(|root| !root.is_empty());
+            PathBuf::from(root.unwrap_or_else(|| r"C:\Windows".into())).join("System32")
+        });
+    ensure!(dir.is_dir(), "set-up: no busy folder {}", dir.display());
+    Ok(dir)
 }
 
 /// Keys go to the window in front: it must be `w` or a window of it, else a set-up failure.
@@ -469,7 +441,7 @@ fn time_hit_test(hwnd: HWND, at: POINT) -> JoinHandle<(Option<Duration>, Duratio
 
 /// A File Explorer busy with a folder it was just sent to still fills on a title double-click.
 pub fn fill_busy_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    let folder = BusyFolder::make()?;
+    let folder = busy_folder()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (w, _closes) = open(&EXPLORER)?;
@@ -487,7 +459,7 @@ pub fn fill_busy_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String>
     chord(&[VK_MENU, VK_D]);
     thread::sleep(Duration::from_millis(300));
     in_front(&w)?;
-    type_text(&folder.dir.display().to_string());
+    type_text(&folder.display().to_string());
     thread::sleep(Duration::from_millis(200));
     let frame = w.frame();
     let spot = POINT {
@@ -525,7 +497,8 @@ pub fn fill_busy_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String>
         format!("{} ms", t.as_millis())
     });
     let timing = format!(
-        "; spot ({}, {}) on {:#x}, Explorer answered a hit-test after the double-click in {answered}; maximized {} and first moved {} after the double-click; frame before {}",
+        " in {}; spot ({}, {}) on {:#x}, Explorer answered a hit-test after the double-click in {answered}; maximized {} and first moved {} after the double-click; frame before {}",
+        folder.display(),
         spot.x,
         spot.y,
         under.0 as usize,
