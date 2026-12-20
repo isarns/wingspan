@@ -224,7 +224,7 @@ impl Down {
         }
     }
 
-    /// The Alt down, left first: its up is the one Windows will get.
+    /// The Alt a hand-over sends down: the left one if held, else the right; that key's own up later lets it go.
     fn alt(self) -> u16 {
         if self.0 & 0b1_0000 != 0 { 0xA4 } else { 0xA5 }
     }
@@ -280,8 +280,10 @@ pub struct Seen {
     routed: Keys,
     /// Alt+Tab was handed to Windows: the keyboard is Windows' till Alt goes up.
     handed: bool,
-    /// The hand-over's keys are on their way: a key that would go on goes behind them.
-    handing: bool,
+    /// Keys the hook sent for a hand-over, or sent again, not back yet: while any is out, a key that would go on goes behind them.
+    flying: u32,
+    /// Checks that found keys still out; at the second they count as lost.
+    waited: u32,
 }
 
 impl Seen {
@@ -292,7 +294,8 @@ impl Seen {
             swallowed: Keys::new(),
             routed: Keys::new(),
             handed: false,
-            handing: false,
+            flying: 0,
+            waited: 0,
         }
     }
 
@@ -302,10 +305,11 @@ impl Seen {
         let was_down = self.down.has(vk);
         self.mods.note(vk, up);
         self.down.set(vk, !up);
-        self.handed &= self.mods.held().alt;
+        // One sent key back; any other marked key (a tap, Task View's Esc) ends the wait at most a key early.
+        self.flying = self.flying.saturating_sub(u32::from(marked));
+        // Windows has the keyboard till Alt goes up, counted once the hand-over's own Alt is back.
+        self.handed &= self.flying > 0 || self.mods.held().alt;
         if marked {
-            // The hand-over's Tab is the last of its keys; those resent come after it.
-            self.handing &= vk != VK_TAB || up;
             return Verdict::Pass;
         }
         // Once handed over, Windows has the keyboard as if the overview were closed.
@@ -315,7 +319,8 @@ impl Seen {
             for alt in [0x12, 0xA4, 0xA5] {
                 self.untake(alt);
             }
-            (self.handed, self.handing) = (true, true);
+            self.handed = true;
+            self.sent(2);
             return Verdict::HandOver {
                 alt: self.mods.alt(),
             };
@@ -345,7 +350,10 @@ impl Seen {
                 self.swallowed.set(vk, false);
                 self.routed.set(vk, false);
             }
-            Verdict::Pass if self.handing => return Verdict::Resend,
+            Verdict::Pass if self.flying > 0 => {
+                self.sent(1);
+                return Verdict::Resend;
+            }
             _ => {}
         }
         verdict
@@ -357,18 +365,31 @@ impl Seen {
         self.routed.set(vk, false);
     }
 
-    /// Windows refused a hand-over's keys: none is on its way, so no key waits behind them.
-    pub fn unsent(&mut self) {
-        self.handing = false;
+    /// `keys` more are out; a wait that starts has seen no check yet.
+    fn sent(&mut self, keys: u32) {
+        if self.flying == 0 {
+            self.waited = 0;
+        }
+        self.flying = self.flying.saturating_add(keys);
     }
 
-    /// Each check, and the hook set again: keys let go unseen (the secure desktop, a dropped hook) are dropped, as `down` says; a press the hook swallowed stays, as Windows never saw it. A hand-over's keys not back by now never come.
+    /// Windows refused `keys` of those sent: they never come back, so nothing waits for them.
+    pub fn unsent(&mut self, keys: u32) {
+        self.flying = self.flying.saturating_sub(keys);
+    }
+
+    /// Each check, and the hook set again: keys let go unseen (the secure desktop, a dropped hook) are dropped, as `down` says; a press the hook swallowed stays, as Windows never saw it. Keys sent and still out at a second check are lost.
     pub fn still(&mut self, down: impl Fn(u16) -> bool) {
         let swallowed = self.swallowed;
         self.mods = self.mods.still(&down, swallowed);
         self.down = self.down.still(|vk| down(vk) || swallowed.has(vk));
-        self.handed &= self.mods.held().alt;
-        self.handing = false;
+        if self.flying > 0 {
+            self.waited += 1;
+            if self.waited >= 2 {
+                self.flying = 0;
+            }
+        }
+        self.handed &= self.flying > 0 || self.mods.held().alt;
     }
 }
 
@@ -938,18 +959,75 @@ mod tests {
             seen.event(VK_TAB, false, false, OPEN),
             Verdict::HandOver { alt: LALT }
         );
-        seen.unsent();
+        seen.unsent(2);
         assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
         assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
     }
 
     #[test]
-    fn a_check_ends_the_wait_for_hand_over_keys_that_never_came() {
+    fn a_check_before_the_hand_over_keys_come_keeps_waiting_and_a_second_ends_it() {
         let mut seen = Seen::new();
         seen.event(LALT, false, false, OPEN);
         seen.event(VK_TAB, false, false, OPEN);
+        // A check in the gap: Windows has not had them yet, so it says Alt is up; they may still come.
         seen.still(|_| false);
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Resend);
+        // Still out at the next check: lost, and the wait ends.
+        seen.still(|_| false);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_key_waits_for_every_copy_still_out() {
+        // Queued: X, the hand-over's Alt and Tab, then Y; X is resent behind them, and Y must not pass it.
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Resend);
+        handed_back(&mut seen, LALT);
+        assert_eq!(seen.event(0x41, false, false, OPEN), Verdict::Resend);
+        assert_eq!(seen.event(VK_TAB, true, true, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(0x41, false, true, OPEN), Verdict::Pass);
+        // Nothing out: keys go straight on, Windows' still while Alt is held.
+        assert_eq!(seen.event(0x41, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_key_routed_before_the_hand_over_keeps_its_up_off_windows() {
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        let alt = Held { alt: true, ..NONE };
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(alt, false));
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        // Windows never saw A go down: its up is swallowed, not sent behind the hand-over.
+        assert_eq!(seen.event(0x41, true, false, OPEN), Verdict::Swallow);
+        handed_back(&mut seen, LALT);
+        assert_eq!(seen.event(0x41, false, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn both_alts_held_go_to_windows_and_it_keeps_the_keyboard_till_the_last() {
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        seen.event(RALT, false, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        handed_back(&mut seen, LALT);
         assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(RALT, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
     }
 
     #[test]

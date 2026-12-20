@@ -13,7 +13,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_RMENU,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_PACKET,
+    VK_RMENU,
 };
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -48,6 +49,9 @@ const AGAIN: [&str; 3] = [
     "set again after unlock",
     "set again after resume",
 ];
+
+/// Alt's scan code; with `KEYEVENTF_EXTENDEDKEY` it is the right Alt's.
+const ALT_SCAN: u16 = 0x38;
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
@@ -407,17 +411,24 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
             } else {
                 KEYBD_EVENT_FLAGS(0)
             };
-            if !send(&[marked(alt, 0, side), copy(event)]) {
-                let mut seen = SEEN.get();
-                seen.unsent();
-                SEEN.set(seen);
-            }
+            send_counted(&[marked(alt, ALT_SCAN, side), copy(event)]);
             true
         }
         // Not sent again: it goes on now, out of turn rather than lost.
-        Verdict::Resend => send(&[copy(event)]),
+        Verdict::Resend => send_counted(&[copy(event)]),
         _ => told || verdict == Verdict::Swallow,
     }
+}
+
+/// Sends keys `Seen` counts as out; those Windows refused are taken off, as they never come back. True if it took them all.
+fn send_counted(keys: &[INPUT]) -> bool {
+    let refused = (keys.len() as u32).saturating_sub(send(keys));
+    if refused > 0 {
+        let mut seen = SEEN.get();
+        seen.unsent(refused);
+        SEEN.set(seen);
+    }
+    refused == 0
 }
 
 /// One tap of [`MASK_VK`]: Windows sees a key while Win is down.
@@ -428,14 +439,18 @@ fn mask() {
     ]);
 }
 
-/// `event` again, marked: the same key, scan code and side, down or up.
+/// `event` again: the same key, scan code and side, down or up; its own `dwExtraInfo` gives way to [`MARK`], only while a hand-over's keys are out.
 fn copy(event: &KBDLLHOOKSTRUCT) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
-    if event.flags.0 & LLKHF_EXTENDED.0 != 0 {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
     if event.flags.0 & LLKHF_UP.0 != 0 {
         flags |= KEYEVENTF_KEYUP;
+    }
+    // A character sent as Unicode (an IME, another program's SendInput): its UTF-16 unit rides in the scan code.
+    if event.vkCode == u32::from(VK_PACKET.0) {
+        return marked(0, event.scanCode as u16, flags | KEYEVENTF_UNICODE);
+    }
+    if event.flags.0 & LLKHF_EXTENDED.0 != 0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
     }
     marked(event.vkCode as u16, event.scanCode as u16, flags)
 }
@@ -456,9 +471,8 @@ fn marked(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// True if Windows took every key, in order, with nobody else's between them.
-fn send(keys: &[INPUT]) -> bool {
+/// How many keys Windows took, in order, with nobody else's between them.
+fn send(keys: &[INPUT]) -> u32 {
     // SAFETY: plain input call; each key comes back through this hook, marked, and goes on.
-    let sent = unsafe { SendInput(keys, size_of::<INPUT>() as i32) };
-    sent as usize == keys.len()
+    unsafe { SendInput(keys, size_of::<INPUT>() as i32) }
 }
