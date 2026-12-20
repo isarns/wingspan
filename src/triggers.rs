@@ -332,9 +332,10 @@ impl Seen {
                 .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));
         let swallowed = self.swallowed.has(vk);
         let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
-        // Windows' own Win shortcuts and Ctrl+Shift+Esc go on as if it were closed, their repeats and up too: not the arrows (they would snap the hidden window in front), not Tab (Task View), not Alt, which stays the overview's, nor anything with an Alt it took, which Windows never saw.
+        // Windows' own Win shortcuts and Ctrl+Shift+Esc go on as if it were closed, their repeats and up too: not the arrows (they would snap the hidden window in front), not Tab (Task View), not the overview's own Esc, Return and Space (Windows claims none with Win alone, so they would reach the hidden window in front; Win+Ctrl+Return is Narrator's), not Alt, which stays the overview's, nor anything with an Alt it took, which Windows never saw.
         let alts = [0x12, 0xA4, 0xA5];
-        let windows_own = ((held.win && !matches!(vk, VK_TAB | VK_LEFT..=VK_DOWN))
+        let overviews = matches!(vk, VK_ESCAPE | 0x20) || (vk == 0x0D && !held.ctrl);
+        let windows_own = ((held.win && !matches!(vk, VK_TAB | VK_LEFT..=VK_DOWN) && !overviews)
             || (vk == VK_ESCAPE && held.ctrl && held.shift))
             && !alts.contains(&vk)
             && !alts.iter().any(|&alt| self.swallowed.has(alt));
@@ -1174,9 +1175,16 @@ mod tests {
     }
 
     #[test]
-    fn win_esc_passes_in_the_open_overview() {
-        let mut seen = Seen::new();
-        assert_eq!(win_with(&mut seen, &[], VK_ESCAPE), Verdict::Pass);
+    fn the_overviews_own_keys_stay_its_with_win_held() {
+        // Esc, Return and Space are the overview's: with Win held Windows claims none, so they would reach the hidden window in front.
+        for vk in [VK_ESCAPE, 0x0D, 0x20] {
+            let mut seen = Seen::new();
+            assert_eq!(
+                win_with(&mut seen, &[], vk),
+                routed_as(WIN, false),
+                "{vk:#x}"
+            );
+        }
     }
 
     #[test]

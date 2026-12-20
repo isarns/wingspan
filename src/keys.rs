@@ -217,7 +217,12 @@ fn run(sent: Sender<Result<u32, String>>) {
                 let mut seen = SEEN.get();
                 seen.still(is_down);
                 SEEN.set(seen);
-                let lost = hook_lost(&mut may_lose, TYPED.replace(false), SAW.replace(false));
+                let saw = SAW.replace(false);
+                if saw {
+                    // Called since the last check: it works, whatever a re-set kept failing at.
+                    HEALTHY.store(true, Ordering::SeqCst);
+                }
+                let lost = hook_lost(&mut may_lose, TYPED.replace(false), saw);
                 if lost {
                     let (new, ok) = set_again(hook, AGAIN[0], &mut tries);
                     hook = new;
