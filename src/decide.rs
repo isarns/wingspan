@@ -765,7 +765,7 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
-/// A step of one foreground ask ([`FOCUS_ASK`]).
+/// A step of one foreground ask ([`ask_steps`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusStep {
     /// An empty input: Windows lets the last input's sender take the foreground.
@@ -774,8 +774,10 @@ pub enum FocusStep {
     Ask,
 }
 
-/// Every ask, the first too, unlocks first (P34): a retry often misses [`FOCUS_BUDGET`] on a slow machine.
-pub const FOCUS_ASK: [FocusStep; 2] = [FocusStep::Unlock, FocusStep::Ask];
+/// Any ask, the first (0) too, unlocks first (P34): a retry often misses [`FOCUS_BUDGET`] on a slow machine.
+pub fn ask_steps(_asked: u32) -> &'static [FocusStep] {
+    &[FocusStep::Unlock, FocusStep::Ask]
+}
 
 /// Ends each desktop name wingspan gave (before M8), read when old desktops are folded in; invisible in Task View.
 pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
@@ -788,8 +790,7 @@ pub fn is_own_desktop_name(name: &str) -> bool {
     name.ends_with(MARKER)
 }
 
-/// wingspan's Windows desktop and whether the user is away from it, after a look at the current one.
-/// `current`: `None` if winvd cannot say (nothing changes); `ours_listed`: whether ours still exists.
+/// wingspan's desktop and whether away from it, after a look; `current` `None`: winvd silent, nothing changes.
 pub fn away_after<T: PartialEq + Copy>(
     ours: T,
     away: bool,
@@ -2745,7 +2746,14 @@ mod tests {
 
     #[test]
     fn unlock_is_sent_before_the_first_set_foreground_window() {
-        assert_eq!(FOCUS_ASK, [FocusStep::Unlock, FocusStep::Ask]);
+        assert_eq!(ask_steps(0), [FocusStep::Unlock, FocusStep::Ask], "first");
+        for asked in 1..FOCUS_REQUESTS {
+            assert_eq!(
+                ask_steps(asked),
+                [FocusStep::Unlock, FocusStep::Ask],
+                "retry {asked}"
+            );
+        }
     }
 
     #[test]

@@ -295,6 +295,8 @@ fn begin() -> Result<(), String> {
     spaces::record_existing();
     record_existing(STATE.with_borrow(|s| s.at_login));
     if let Err(e) = hook() {
+        // The start may have hidden folded-in windows: shown again before wingspan stops.
+        spaces::show_all("hook failed");
         spaces::stop();
         return Err(format!("window events unavailable: {e}"));
     }

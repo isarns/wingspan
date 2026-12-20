@@ -31,7 +31,7 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, FOCUS_ASK, FocusStep, STORE_FRAME_CLASS, after_moved_off, at_old_size, away_after,
+    Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_old_size, away_after,
     may_request_focus, shell_gone, view_late,
 };
 use crate::desktops;
@@ -40,7 +40,7 @@ use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
     Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim,
-    armed, can_step, classify, journal_entries, journal_text, key_do, migrate as fold,
+    armed, can_step, classify, holds_focus, journal_entries, journal_text, key_do, migrate as fold,
     parse_journal, place,
 };
 use crate::log;
@@ -731,7 +731,7 @@ fn move_focus(rule: FocusRule, change: &Change, hide: &[Hwnd]) -> Option<Result<
         FocusRule::Window(_) => None,
     };
     let on_target = target.is_some() && space_of(raw(foreground)) == target;
-    match aim(rule, HELD.get(), hidden, on_target)? {
+    match aim(rule, holds_focus(HELD.get(), is_away()), hidden, on_target)? {
         Aim::Window(h) => Some(focus(handle(h), Instant::now())),
         Aim::Top => {
             let (screen, space) = target?;
@@ -1411,9 +1411,10 @@ pub(crate) fn migrate() -> usize {
     let found = desktops::old_desktops();
     let here = desktops::current().ok();
     with(|s| s.desktop = here);
+    let count = || desktops::api_ok().map_or(0, |n| n as usize);
     let skipped = |e: &str| {
         log!("migrate: skipped: {e}");
-        desktops::api_ok().map_or(0, |n| n as usize)
+        count()
     };
     let (old, at) = match found {
         Ok(found) => found,
@@ -1426,20 +1427,28 @@ pub(crate) fn migrate() -> usize {
         return old.len();
     };
     let folded = fold(&old, at, &ids);
-    // Moved first: on the desktop shown, the shell shows them; the hides below are wingspan's own.
+    // Every winvd step that can skip comes before the first cloak: an error here hides nothing.
     let elsewhere = old.iter().enumerate().filter(|&(d, _)| d != at);
     for &(h, ..) in elsewhere.flat_map(|(_, desk)| &desk.windows) {
-        if let Err(e) = desktops::move_here(handle(h)) {
+        if let Err(e) = desktops::move_here(handle(h), here) {
             return skipped(&e);
         }
     }
-    // Whatever was not moved lands on the shown space, visible.
-    let removed = match desktops::remove_others(here) {
-        Ok(n) => n,
-        Err(e) => return skipped(&e),
+    // Hidden at once (journal, then cloak), so a folded-in window barely shows.
+    let Some(before) = with(|s| std::mem::replace(&mut s.layout, folded.layout)) else {
+        return old.len();
     };
-    let mut layout = folded.layout;
+    let all = Change {
+        changed: ids,
+        ..Change::default()
+    };
+    if let Err(e) = apply(before, all, FocusRule::Keep, How::Instant) {
+        log!("migrate: skipped: {e:?}");
+        return old.len();
+    }
+    // Covered while hidden; one not maximized after all, or refused, goes to the normal space it came from (P37).
     let mut full = Vec::new();
+    let mut fell = Vec::new();
     for &h in &folded.full_screen {
         // SAFETY: plain query.
         let maximized = unsafe { IsZoomed(handle(h)) }.as_bool();
@@ -1451,14 +1460,29 @@ pub(crate) fn migrate() -> usize {
                 settled: false,
                 corrected: false,
             }),
-            // Not maximized after all, or refused: a normal window on the normal space left of it.
             other => {
                 if let Some(Err(e)) = other {
                     log!("migrate: {} stays normal: {e}", id(h));
                 }
-                let _ = layout.end_full_screen(h, false);
+                fell.push(h);
             }
         }
+    }
+    with(|s| {
+        s.full.extend(&full);
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"));
+    });
+    let mut landed = Vec::new();
+    for h in fell {
+        let had = space_of(h);
+        let done = change(|l| l.end_full_screen(h, false)).and_then(|(before, change)| {
+            apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+        });
+        if let Err(e) = done {
+            log!("migrate: {}: {e:?}", id(h));
+        }
+        landed.push((had, space_of(h)));
     }
     // Landed before rule 7 reads them: a cover seen as a restore would be a leave.
     wait_zoomed(
@@ -1466,28 +1490,17 @@ pub(crate) fn migrate() -> usize {
         false,
         COVER_LANDS,
     );
-    let Some(before) = with(|s| {
-        s.full.extend(&full);
-        std::mem::replace(&mut s.layout, layout)
-    }) else {
-        return 1;
-    };
-    let change = Change {
-        changed: ids,
-        ..Change::default()
-    };
-    if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
-        // The journal refused: nothing is hidden; the full screens are maximized back where they were.
-        with(|s| s.full.clear());
-        for f in &full {
-            let _ = fill::maximize_back(handle(f.hwnd), f.back);
-        }
-        log!("migrate: skipped: {e:?}");
-        return 1;
-    }
+    // P36: past the first cloak a winvd error is only logged; the windows are here, journalled and placed.
+    let removed = desktops::remove_others(here);
     for (d, spaces) in folded.became.iter().enumerate() {
         let whose = if old[d].marked { "wingspan" } else { "yours" };
         for (screen, space) in spaces {
+            let had = Some((screen.clone(), *space));
+            let (screen, space) = landed
+                .iter()
+                .find(|(was, _)| *was == had)
+                .and_then(|(_, now)| now.clone())
+                .unwrap_or((screen.clone(), *space));
             log!(
                 "migrate: desktop {} ({whose}) -> {} space {}",
                 d + 1,
@@ -1496,11 +1509,19 @@ pub(crate) fn migrate() -> usize {
             );
         }
     }
-    log!("migrate: removed {removed} desktops");
-    1
+    match removed {
+        Ok(n) => {
+            log!("migrate: removed {n} desktops");
+            1
+        }
+        Err(e) => {
+            log!("migrate: removed 0 desktops: {e}");
+            count()
+        }
+    }
 }
 
-/// A cloak or uncloak event: one wingspan did not make may be a desktop switch, looked at once they stop.
+/// A cloak or uncloak event wingspan did not make may be a desktop switch: looked at once they stop.
 pub(crate) fn cloak_changed(hwnd: HWND, cloaked: bool) {
     let h = raw(hwnd);
     with(|s| {
@@ -1509,7 +1530,7 @@ pub(crate) fn cloak_changed(hwnd: HWND, cloaked: bool) {
         } else {
             s.expected.iter().any(|&(x, _)| x == h)
         };
-        if s.desktop.is_some() && !ours {
+        if !ours {
             s.set_timer(DESKTOP_TIMER, DESKTOP_DEBOUNCE);
         }
     });
@@ -1517,10 +1538,15 @@ pub(crate) fn cloak_changed(hwnd: HWND, cloaked: bool) {
 
 /// A look at the Windows desktop: true if the user just went away or came back (then [`rescan`]).
 pub(crate) fn check_desktop() -> bool {
-    let Some((Some(ours), away)) = with(|s| (s.desktop, s.away)) else {
+    let Some((ours, away)) = with(|s| (s.desktop, s.away)) else {
         return false;
     };
     let now = desktops::current().ok();
+    // Unknown at the start (winvd silent): the first one seen is ours.
+    let Some(ours) = ours else {
+        with(|s| s.desktop = now);
+        return false;
+    };
     let listed = now.is_none() || now == Some(ours) || desktops::exists(ours);
     let (mine, away_now) = away_after(ours, away, now, listed);
     with(|s| {
@@ -2099,7 +2125,7 @@ pub(crate) fn focus(hwnd: HWND, since: Instant) -> Result<Focused, String> {
             });
         }
         let mut granted = false;
-        for step in FOCUS_ASK {
+        for step in ask_steps(requests.len() as u32) {
             // SAFETY: plain calls; a refusal leaves the foreground as it was.
             unsafe {
                 match step {

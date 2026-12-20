@@ -595,6 +595,11 @@ pub enum Aim {
     Top,
 }
 
+/// No focus move: the overview holds it (S17), or the user is on another Windows desktop (a move could pull them back).
+pub fn holds_focus(overview: bool, away: bool) -> bool {
+    overview || away
+}
+
 /// `held`: the overview holds the focus (S17); `hidden`: the foreground is being hidden; `on_target`: it is on the rule's space.
 pub fn aim(rule: FocusRule, held: bool, hidden: bool, on_target: bool) -> Option<Aim> {
     if held {
@@ -1124,6 +1129,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn no_focus_move_while_away() {
+        // A leave on wingspan's desktop while the user is on another one.
+        let leave = FocusRule::Window(7);
+        assert_eq!(aim(leave, holds_focus(false, true), false, false), None);
+        assert_eq!(
+            aim(FocusRule::Keep, holds_focus(false, true), true, false),
+            None
+        );
+        assert_eq!(
+            aim(FocusRule::Top, holds_focus(false, true), false, false),
+            None
+        );
+        assert!(holds_focus(true, false), "the overview holds it too");
+        assert_eq!(
+            aim(leave, holds_focus(false, false), false, false),
+            Some(Aim::Window(7))
+        );
     }
 
     /// M10's `listed` rule, copied: what its overview shows.

@@ -141,9 +141,8 @@ fn pinned(hwnd: HWND) -> bool {
     winvd::is_pinned_window(hwnd).unwrap_or(false) || winvd::is_pinned_app(hwnd).unwrap_or(false)
 }
 
-/// To the desktop on screen.
-pub fn move_here(hwnd: HWND) -> Result<(), String> {
-    let here = current()?;
+/// To `here`, the desktop on screen.
+pub fn move_here(hwnd: HWND, here: GUID) -> Result<(), String> {
     step("move here", winvd::move_window_to_desktop(here, &hwnd)).map_err(|e| e.to_string())
 }
 
