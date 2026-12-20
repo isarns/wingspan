@@ -1214,6 +1214,24 @@ mod tests {
     }
 
     #[test]
+    fn a_window_the_shell_refused_at_start_stays_listed() {
+        // At start no window is in a space yet; one the shell would not show is still wingspan's.
+        let l = two();
+        let pid = |h: Hwnd| 100 + h as u32;
+        let listed = journal_entries(&l, &[7], &[], pid);
+        assert_eq!(
+            listed,
+            [Entry {
+                hwnd: 7,
+                pid: 107,
+                hidden: Some(Hidden::Cloak),
+                full: None
+            }]
+        );
+        assert!(journal_entries(&l, &[], &[], pid).is_empty());
+    }
+
+    #[test]
     fn a_window_closed_while_hidden_leaves_the_journal() {
         let mut l = two();
         l.add_window(1, &s(1));

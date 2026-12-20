@@ -1331,17 +1331,41 @@ pub(crate) fn replay_journal() {
     let mut shell = with(|s| s.shell.take()).flatten();
     let done = replay(&entries, &mut shell);
     let now = Instant::now();
-    with(|s| {
-        s.shell = shell;
+    let refused = refused(&done.rest);
+    let old = with(|s| {
         s.maximized.extend(done.maximized.iter().map(|&h| (h, now)));
+        // Still wingspan's to show: listed, and shown by the next `apply` the shell retry runs.
+        s.cloaked.extend(&refused);
+        if !refused.is_empty() {
+            s.restart = Some(now);
+            s.gave_up = false;
+            s.set_timer(SHELL_TIMER, SHELL_RETRY_EVERY);
+        }
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"));
+        std::mem::replace(&mut s.shell, shell)
     });
+    drop(old);
     // Landed before the window events are hooked: rule 7 then sees them maximized (P14).
     wait_maximized(&done.maximized);
     if !entries.is_empty() {
         log!("start: journal: {} shown", done.shown);
     }
-    write_journal(&[]).unwrap_or_else(|e| log!("spaces: journal: {e}"));
+    if !refused.is_empty() {
+        log!(
+            "start: journal: the shell refused {}; tried again each second",
+            refused.len()
+        );
+    }
     run_after_replay(&entries);
+}
+
+/// The cloaked windows a replay could not show yet.
+fn refused(rest: &[Entry]) -> Vec<Hwnd> {
+    rest.iter()
+        .filter(|e| e.hidden == Some(Hidden::Cloak))
+        .map(|e| e.hwnd)
+        .collect()
 }
 
 fn taskbar() -> Option<(Hwnd, u32)> {
