@@ -342,9 +342,16 @@ fn said_no_foreground() -> bool {
     since.iter().any(|l| l == "overview: no foreground")
 }
 
-/// Whether wingspan said `overview: keys by focus:` since its last `open` line: its own window reads the keys, not the hook.
+/// Whether wingspan said `overview: keys by focus:` since its last `asked` line (it comes before the `open` line): its own window reads the keys, not the hook.
 fn said_keys_by_focus() -> bool {
-    !since_open("overview: keys by focus: ").is_empty()
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: asked "))
+        .map_or(lines.len(), |i| i + 1);
+    lines[from..]
+        .iter()
+        .any(|l| l.starts_with("overview: keys by focus: "))
 }
 
 /// Win+Tab, then settled (see [`overview_opened`]).

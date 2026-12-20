@@ -697,6 +697,21 @@ impl Ui {
             // Closed again, or quit, before it opened: no windows.
             return;
         }
+        // SAFETY: plain query; none of its windows exists yet.
+        let in_front = unsafe { GetForegroundWindow() };
+        let above = (!in_front.is_invalid())
+            .then(|| desktops::runs_above(in_front))
+            .flatten();
+        let mut pid = 0;
+        // SAFETY: plain queries; `pid` outlives them.
+        let own = !in_front.is_invalid()
+            && unsafe { GetWindowThreadProcessId(in_front, Some(&mut pid)) } != 0
+            && pid == unsafe { GetCurrentProcessId() };
+        let keyboard = overview_keys(keys::running(), own, above);
+        // Before the open line: a test reads it as this open's.
+        if let OverviewKeys::Focus(why) = keyboard {
+            log!("overview: keys by focus: {why}");
+        }
         let instant = !animates();
         let mut made = Vec::new();
         for screen in &snapshot.screens {
@@ -711,22 +726,8 @@ impl Ui {
         }
         SHOWN.store(true, Ordering::SeqCst);
         log!("overview: {}", expose::open_text(mode, app, by, made.len()));
-        // SAFETY: plain query; none of its windows shows yet.
-        let in_front = unsafe { GetForegroundWindow() };
-        let above = (!in_front.is_invalid())
-            .then(|| desktops::runs_above(in_front))
-            .flatten();
-        let mut pid = 0;
-        // SAFETY: plain queries; `pid` outlives them.
-        let own = !in_front.is_invalid()
-            && unsafe { GetWindowThreadProcessId(in_front, Some(&mut pid)) } != 0
-            && pid == unsafe { GetCurrentProcessId() };
-        let keyboard = overview_keys(keys::running(), own, above);
         // The hook takes the keyboard the whole time it is open; where it cannot see the window in front, the overview's own window does.
         keys::route(keyboard == OverviewKeys::Route);
-        if let OverviewKeys::Focus(why) = keyboard {
-            log!("overview: keys by focus: {why}");
-        }
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![None; made.len()];
