@@ -332,8 +332,15 @@ impl Seen {
                 .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));
         let swallowed = self.swallowed.has(vk);
         let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
+        // Windows' own Win shortcuts and Ctrl+Shift+Esc go on as if it were closed, their repeats and up too: not the arrows (they would snap the hidden window in front), not Tab (Task View), not Alt, which stays the overview's, nor anything with an Alt it took, which Windows never saw.
+        let alts = [0x12, 0xA4, 0xA5];
+        let windows_own = ((held.win && !matches!(vk, VK_TAB | VK_LEFT..=VK_DOWN))
+            || (vk == VK_ESCAPE && held.ctrl && held.shift))
+            && !alts.contains(&vk)
+            && !alts.iter().any(|&alt| self.swallowed.has(alt));
         // A chord keeps its way, its repeats too; a press that went on before the open keeps going on, its up too, and so does an up whose press the hook never saw.
-        let route = open && routed(vk) && (self.routed.has(vk) || (!was_down && !up));
+        let fresh = !was_down && !up && !windows_own;
+        let route = open && routed(vk) && (self.routed.has(vk) || fresh);
         if route && !matches!(verdict, Verdict::Act(_)) {
             verdict = Verdict::Route {
                 held,
@@ -1135,6 +1142,180 @@ mod tests {
             routed_as(WIN, true)
         );
         assert_eq!(seen.event(LWIN, true, false, OPEN | SPACES), Verdict::Pass);
+    }
+
+    const LCTRL: u16 = 0xA2;
+    const OPEN_ALL: u32 = OPEN | SPACES;
+
+    /// The overview open, Win and `mods` held, then `vk` pressed.
+    fn win_with(seen: &mut Seen, mods: &[u16], vk: u16) -> Verdict {
+        for &m in [LWIN].iter().chain(mods) {
+            assert_eq!(seen.event(m, false, false, OPEN_ALL), Verdict::Pass);
+        }
+        seen.event(vk, false, false, OPEN_ALL)
+    }
+
+    #[test]
+    fn win_shift_s_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[LSHIFT], 0x53), Verdict::Pass);
+    }
+
+    #[test]
+    fn win_plus_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], 0xBB), Verdict::Pass);
+    }
+
+    #[test]
+    fn win_esc_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], VK_ESCAPE), Verdict::Pass);
+    }
+
+    #[test]
+    fn win_ctrl_enter_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[LCTRL], 0x0D), Verdict::Pass);
+    }
+
+    #[test]
+    fn win_v_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], 0x56), Verdict::Pass);
+    }
+
+    #[test]
+    fn win_r_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], 0x52), Verdict::Pass);
+    }
+
+    #[test]
+    fn win_left_stays_the_open_overviews() {
+        // Windows would snap the window in front, hidden behind the overview.
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], VK_LEFT), routed_as(WIN, false));
+        let shift = Held { shift: true, ..WIN };
+        let mut seen = Seen::new();
+        assert_eq!(
+            win_with(&mut seen, &[LSHIFT], VK_LEFT),
+            routed_as(shift, false)
+        );
+    }
+
+    #[test]
+    fn win_tab_is_still_the_chord_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(
+            win_with(&mut seen, &[], VK_TAB),
+            Verdict::Act(Chord::Mission)
+        );
+        // Win+Shift+Tab is no chord, and Task View's: still the overview's.
+        let shift = Held { shift: true, ..WIN };
+        let mut seen = Seen::new();
+        assert_eq!(
+            win_with(&mut seen, &[LSHIFT], VK_TAB),
+            routed_as(shift, false)
+        );
+    }
+
+    #[test]
+    fn win_ctrl_right_still_acts_in_the_open_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(
+            win_with(&mut seen, &[LCTRL], VK_RIGHT),
+            Verdict::Act(Chord::SpaceRight)
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_esc_passes_in_the_open_overview() {
+        let mut seen = Seen::new();
+        seen.event(LCTRL, false, false, OPEN_ALL);
+        seen.event(LSHIFT, false, false, OPEN_ALL);
+        assert_eq!(seen.event(VK_ESCAPE, false, false, OPEN_ALL), Verdict::Pass);
+        assert_eq!(seen.event(VK_ESCAPE, true, false, OPEN_ALL), Verdict::Pass);
+    }
+
+    #[test]
+    fn plain_esc_is_still_the_open_overviews() {
+        let mut seen = Seen::new();
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, OPEN_ALL),
+            routed_as(NONE, false)
+        );
+        let ctrl = Held { ctrl: true, ..NONE };
+        let mut seen = Seen::new();
+        seen.event(LCTRL, false, false, OPEN_ALL);
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, OPEN_ALL),
+            routed_as(ctrl, false)
+        );
+    }
+
+    #[test]
+    fn alt_tab_is_still_handed_over_after_a_win_shortcut() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], 0x52), Verdict::Pass);
+        assert_eq!(seen.event(0x52, true, false, OPEN_ALL), Verdict::Pass);
+        assert_eq!(seen.event(LWIN, true, false, OPEN_ALL), Verdict::Pass);
+        assert_eq!(
+            seen.event(LALT, false, false, OPEN_ALL),
+            routed_as(NONE, false)
+        );
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN_ALL),
+            Verdict::HandOver { alt: LALT }
+        );
+    }
+
+    #[test]
+    fn a_passed_win_shortcut_keeps_its_repeats_and_up_on_windows() {
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], 0x52), Verdict::Pass);
+        assert_eq!(seen.event(0x52, false, false, OPEN_ALL), Verdict::Pass);
+        // Win let go first: its repeats and up still go on.
+        assert_eq!(seen.event(LWIN, true, false, OPEN_ALL), Verdict::Pass);
+        assert_eq!(seen.event(0x52, false, false, OPEN_ALL), Verdict::Pass);
+        assert_eq!(seen.event(0x52, true, false, OPEN_ALL), Verdict::Pass);
+        // Nothing left behind: R alone is the overview's again.
+        assert_eq!(
+            seen.event(0x52, false, false, OPEN_ALL),
+            routed_as(NONE, false)
+        );
+    }
+
+    #[test]
+    fn win_with_alt_the_overview_took_stays_the_overviews() {
+        // Windows never saw that Alt: Win+Alt+R would reach it as Win+R.
+        let mut seen = Seen::new();
+        assert_eq!(
+            seen.event(LALT, false, false, OPEN_ALL),
+            routed_as(NONE, false)
+        );
+        let alt = Held { alt: true, ..WIN };
+        assert_eq!(win_with(&mut seen, &[], 0x52), routed_as(alt, false));
+    }
+
+    #[test]
+    fn alt_after_win_stays_the_overviews() {
+        // Alt is the overview's whatever is held: a tap must not reach the app behind (its menu).
+        let mut seen = Seen::new();
+        assert_eq!(win_with(&mut seen, &[], LALT), routed_as(WIN, false));
+        let alt = Held { alt: true, ..WIN };
+        assert_eq!(
+            seen.event(0x52, false, false, OPEN_ALL),
+            routed_as(alt, false)
+        );
+        assert_eq!(
+            seen.event(0x52, true, false, OPEN_ALL),
+            routed_as(alt, true)
+        );
+        assert_eq!(
+            seen.event(LALT, true, false, OPEN_ALL),
+            routed_as(alt, true)
+        );
     }
 
     #[test]

@@ -387,7 +387,7 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
     );
     let (message, wparam, masks) = match verdict {
         Verdict::Act(chord) => (WM_KEYS, chord as usize, chord.needs_mask()),
-        // Win let go after a routed key must not open Start either.
+        // Win let go after a routed key must not open Start either; a Win shortcut that goes on needs no tap, as Windows saw its key.
         Verdict::Route { held, repeat } => {
             let key = Routed {
                 vk,
