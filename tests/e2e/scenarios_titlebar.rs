@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_F, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RIGHT, VK_SPACE,
+    VK_DOWN, VK_ESCAPE, VK_F, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetMenuBarInfo, GetSystemMetrics, GetWindowRect, IsWindowVisible, MENUBARINFO,
-    OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE, SW_SHOWNOACTIVATE, SetCursorPos,
+    FindWindowExW, GetMenuBarInfo, GetMenuState, GetSystemMetrics, GetWindowRect, IsWindowVisible,
+    MENUBARINFO, MF_BYPOSITION, MF_HILITE, OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SetCursorPos,
 };
 use windows::core::{PCWSTR, w};
 use wingspan::decide::{FIGHT_TRIES, FILL_SETTLE, HIDE_DELAY, PLACE_SETTLE, REVEAL_DWELL, SLIDE};
@@ -20,7 +22,8 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_apps::{CHROME, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
-use crate::scenarios_life::{QUIT_WITHIN, maximized_back};
+use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_maximized};
+use crate::scenarios_tray::{open_menu, shown_menu};
 use crate::windows::*;
 
 /// The screen left of the primary one, found by its position (its device name changes).
@@ -667,6 +670,8 @@ pub fn titlebar_quit_uncovers_captions(ctx: &Ctx) -> Result<(), String> {
 
 /// After a crash the next start puts the window back to its rect from before, removes the journal; M8 maximizes it back.
 pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
+    // No keeper: it would put the caption back before the next start (Z2 has it).
+    set_no_keeper(true);
     let app = App::start(&ctx.app);
     let s = Start::now();
     let journal = journal_of(&app);
@@ -696,8 +701,102 @@ pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Ruling Z2: killed with A's caption hidden, M8's keeper maximizes A back; `after_replay` → `recover` leaves its caption on screen.
+pub fn titlebar_fullscreen_kill_watchdog_uncovers(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !lines_starting("keeper: started (pid ").is_empty(),
+            "no `keeper: started` line: {:?}",
+            log_lines()
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("set-up: {e}"))?;
+    let a = TestWindow::open("e2e titlebar keeper A");
+    let before = a.rect();
+    hide_caption(&a)?;
+    ensure!(
+        journal.is_file(),
+        "set-up: no journal at {} with a caption hidden",
+        journal.display()
+    );
+    app.kill();
+    settles(|| {
+        maximized_back("A", &a, before)?;
+        caption_on_screen(&a)?;
+        ensure!(
+            !lines_starting("keeper: shown").is_empty(),
+            "no `keeper: shown` line: {:?}",
+            lines_starting("keeper: ")
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
+    no_journal(&journal)?;
+    // Concern 3: whichever lands first, M8's maximize or `recover`'s put-back, the end is the same.
+    note(format!(
+        "{}; recover lines {:?}",
+        lines_starting("keeper: ").join("; "),
+        caption_lines(&a, "recover")
+    ));
+    finish(&s)
+}
+
+/// Ruling Z3: the tray's Show all windows with A's caption hidden: `release_all` puts it back first, then M8 maximizes A back.
+pub fn titlebar_fullscreen_show_all_uncovers(ctx: &Ctx) -> Result<(), String> {
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = TestWindow::open("e2e titlebar show all A");
+    let id = log_id(&a);
+    let before = a.rect();
+    hide_caption(&a)?;
+    let menu = open_menu(&app)?;
+    let (handle, shown) = shown_menu(menu)?;
+    let at = shown
+        .iter()
+        .position(|i| i.text == "Show all windows")
+        .ok_or_else(|| format!("no Show all windows in the menu: {shown:?}"))?;
+    // Up from nothing picks the last item, and each Up the one above (as menu_show_all_windows).
+    for _ in at..shown.len() {
+        chord(&[VK_UP]);
+    }
+    wait_for(TIMEOUT, || {
+        // SAFETY: plain query; a gone menu answers u32::MAX, never "selected".
+        let state = unsafe { GetMenuState(handle, at as u32, MF_BYPOSITION) };
+        ensure!(
+            state != u32::MAX && state & MF_HILITE.0 != 0,
+            "Up does not select Show all windows"
+        );
+        Ok(())
+    })?;
+    chord(&[VK_RETURN]);
+    settles(|| {
+        shown_maximized(&s, &[("A", &a, before)])?;
+        caption_on_screen(&a)
+    })
+    .map_err(|e| format!("after Show all windows: {e}"))?;
+    let lines = log_lines();
+    let uncover = format!("caption uncover {id} reason=quit");
+    let first = lines.iter().position(|l| l.starts_with(&uncover));
+    let show = lines.iter().position(|l| l.starts_with("show all: "));
+    ensure!(
+        matches!((first, show), (Some(u), Some(m)) if u < m),
+        "want `{uncover}` before `show all: …`: {:?}",
+        lines
+            .iter()
+            .filter(|l| l.starts_with("caption ") || l.starts_with("show all: "))
+            .collect::<Vec<_>>()
+    );
+    ensure!(app.is_running(), "wingspan ended");
+    finish(&s)
+}
+
 /// Review Focus 5: minimized while hidden, then killed; a restore after the next start shows the caption.
 pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
+    set_no_keeper(true);
     let app = App::start(&ctx.app);
     let s = Start::now();
     let journal = journal_of(&app);

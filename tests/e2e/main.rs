@@ -1130,6 +1130,14 @@ mod driver {
             titlebar_minimized_kill_then_restart_uncovers,
         ),
         (
+            "titlebar_fullscreen_kill_watchdog_uncovers",
+            titlebar_fullscreen_kill_watchdog_uncovers,
+        ),
+        (
+            "titlebar_fullscreen_show_all_uncovers",
+            titlebar_fullscreen_show_all_uncovers,
+        ),
+        (
             "titlebar_busy_app_quit_does_not_wait",
             titlebar_busy_app_quit_does_not_wait,
         ),
