@@ -21,8 +21,8 @@ const OTHER_EXE: &str = "e2e-other.exe";
 /// The control's app, which no scenario excludes.
 const CONTROL_EXE: &str = "e2e-control.exe";
 
-/// When A opens its later window: well after A is full screen (opening and the enter take ~3 s).
-const LATER: Duration = Duration::from_secs(5);
+/// When A opens its later window: well after A is full screen (opening and the enter take ~3 s; at 5 s, 1 run in 20 was early).
+const LATER: Duration = Duration::from_secs(8);
 
 /// A (the full-screen app) in its own process with `flags`, placed on `on` if given, full screen.
 fn full_screen_a(title: &str, flags: &[&str], on: Option<&Screen>) -> Result<TestWindow, String> {
@@ -190,6 +190,16 @@ impl Timeline {
             seen.iter().for_each(note);
         }
         done
+    }
+}
+
+impl Drop for Timeline {
+    /// An early return or a caught panic stops the sampler too; after [`Timeline::finish`] it is stopped already.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(seen) = self.seen.take() {
+            let _ = seen.join();
+        }
     }
 }
 
