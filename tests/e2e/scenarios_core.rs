@@ -560,8 +560,10 @@ pub fn fill_too_slow_is_full_screen(ctx: &Ctx) -> Result<(), String> {
     );
     let old = w.frame();
     w.double_click_title();
+    // An instant enter covers it within milliseconds: the poll may only see the cover.
     ensure!(
-        wait_until(busy + TIMEOUT, || w.is_maximized()),
+        wait_until(busy + TIMEOUT, || w.is_maximized()
+            || covers(w.frame(), w.monitor())),
         "set-up: the window did not maximize"
     );
     full_screen(&w)?;
