@@ -2479,6 +2479,42 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_of_a_full_screen_space_drags_out_of_it() {
+        let mut space = full(8, 9, "Notepad");
+        space.windows.push(window(10, r(-700, 200, -400, 400)));
+        let mut snap = with_spaces(two_screens(), 1, &[space]);
+        snap.screens[1].shown = 1;
+        let desktop = Target::Preview {
+            screen: 1,
+            space: 0,
+        };
+        let to_desktop = Ask::MoveWindow {
+            hwnd: 10,
+            screen: 1,
+            space: 0,
+        };
+        assert_eq!(drag(snap.clone(), 10, desktop), [to_desktop]);
+        let other_screen = Ask::MoveWindow {
+            hwnd: 10,
+            screen: 0,
+            space: 0,
+        };
+        let wallpaper = Target::Wallpaper { screen: 0 };
+        assert_eq!(drag(snap.clone(), 10, wallpaper), [other_screen]);
+        let with = Ask::NewSpace {
+            screen: 1,
+            with: Some(10),
+        };
+        assert_eq!(drag(snap.clone(), 10, Target::Plus { screen: 1 }), [with]);
+        // Its own space is shown, so a drop on it is no move.
+        let home = Target::Preview {
+            screen: 1,
+            space: 1,
+        };
+        assert!(drag(snap, 10, home).is_empty());
+    }
+
+    #[test]
     fn minis_stack_the_desktop_then_windows_back_to_front() {
         let monitor = r(0, 0, 1024, 768);
         let preview = r(100, 10, 228, 106);
