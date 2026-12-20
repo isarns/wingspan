@@ -127,9 +127,27 @@ pub struct Bounds {
     pub bottom: i32,
 }
 
+/// What Windows adds to a `WINDOWPLACEMENT` rect on this screen: its own bars at top and left.
+pub fn workspace_offset(monitor: Bounds, work: Bounds) -> (i32, i32) {
+    (work.left - monitor.left, work.top - monitor.top)
+}
+
 /// Full monitor rect, no `WS_CAPTION`: a window merely filling a taskbar-less monitor keeps one.
 pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool {
     window == monitor && !has_caption
+}
+
+/// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor.
+pub fn seen_fullscreen(
+    fullscreen: bool,
+    flag: bool,
+    frame: Option<Bounds>,
+    target: Option<Bounds>,
+    settled: Option<Bounds>,
+) -> bool {
+    let filled_there =
+        frame.is_some() && target.is_some_and(|target| filled_still(flag, frame, target, settled));
+    fullscreen && !filled_there
 }
 
 /// How a Fill puts a window back later.
@@ -148,19 +166,73 @@ pub enum Plan {
     Back(Back),
 }
 
-/// `before`: its frame now, if known; `fresh`: how to come back from here ([`back_to`]).
+/// `filled`: wingspan's flag ([`filled_still`]); `before`: its frame now; `fresh`: [`back_to`].
 pub fn fill_plan(
+    filled: bool,
     before: Option<Bounds>,
     work: Bounds,
     fresh: Option<Back>,
     remembered: Option<Back>,
 ) -> Plan {
-    if before == Some(work) {
+    // The frame test stays for a window its app sized to the work area itself (M7.1-R6).
+    if filled || before == Some(work) {
         // Already filled: back to where it was, as a double-click does on the Mac.
         remembered.map_or(Plan::Fill(work, None), Plan::Back)
     } else {
         Plan::Fill(work, fresh.or(remembered))
     }
+}
+
+/// The filled flag survives while the frame is within a pixel of `target` or `settled`, or unknown.
+pub fn filled_still(
+    flag: bool,
+    frame: Option<Bounds>,
+    target: Bounds,
+    settled: Option<Bounds>,
+) -> bool {
+    flag && frame.is_none_or(|frame| {
+        within_a_pixel(frame, target) || settled.is_some_and(|at| within_a_pixel(frame, at))
+    })
+}
+
+/// What a turn saw of a window wingspan may have filled, for [`filled_after`].
+#[derive(Debug, Clone, Copy)]
+pub struct FilledFacts {
+    /// The filled flag as the turn found it.
+    pub flag: bool,
+    /// Its Fill is on its way: not yet seen normal, or its one correction not yet seen.
+    pub settling: bool,
+    /// Since the Fill, by the clock: settling is over at [`SETTLE_CAP`].
+    pub age: Duration,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub gone: bool,
+    /// Its frame now, if DWM says.
+    pub frame: Option<Bounds>,
+    /// What its Fill asked for; `None`: no Fill to be filled by.
+    pub target: Option<Bounds>,
+    /// The frame DWM reported once its Fill settled.
+    pub settled: Option<Bounds>,
+}
+
+/// The flag after a turn: kept while the Fill settles unless minimized or gone; else [`filled_still`].
+pub fn filled_after(f: FilledFacts) -> bool {
+    let Some(target) = f.target else {
+        return false;
+    };
+    // Settling, it is maximized still or off target before its one correction: neither counts.
+    let settling = f.settling && f.age < SETTLE_CAP;
+    let flag = f.flag && !f.gone && !f.minimized && (settling || !f.maximized);
+    let frame = f.frame.filter(|_| !settling && !f.maximized);
+    filled_still(flag, frame, target, f.settled)
+}
+
+/// A Fill settles this long at most, by the clock: a held-up wingspan sees only old event times.
+pub const SETTLE_CAP: Duration = FILL_SETTLE.saturating_mul(2);
+
+/// The one correction after a Fill: any frame off its target, `age` (by the clock) under the cap.
+pub fn correct_wanted(frame: Bounds, target: Bounds, age: Duration) -> bool {
+    age < SETTLE_CAP && frame != target
 }
 
 /// Opened or dragged: its normal place, which Windows set from before the drag; else its frame.
@@ -203,6 +275,12 @@ pub fn frame_to_window(target: Bounds, window: Bounds, frame: Bounds) -> Bounds 
 
 /// Window rect framing `target`: borders from a `measured` (window, frame), else a standard frame's.
 pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i32) -> Bounds {
+    let (window, frame) = borders(measured, border);
+    frame_to_window(target, window, frame)
+}
+
+/// A (window, frame) pair whose difference is the borders: `measured` if believable, else standard.
+fn borders(measured: Option<(Bounds, Bounds)>, border: i32) -> (Bounds, Bounds) {
     // `border` on every side but the caption's.
     let standard = (
         Bounds {
@@ -219,7 +297,7 @@ pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i3
         },
     );
     // A pair from two places (its normal place from before a drag, its frame after) is no border.
-    let (window, frame) = measured
+    measured
         .filter(|(window, frame)| {
             [
                 frame.left - window.left,
@@ -230,8 +308,7 @@ pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i3
             .iter()
             .all(|edge| (0..=2 * border).contains(edge))
         })
-        .unwrap_or(standard);
-    frame_to_window(target, window, frame)
+        .unwrap_or(standard)
 }
 
 /// A window rect's frame, standard borders assumed: [`window_for`] with no measure, undone.
@@ -241,6 +318,156 @@ pub fn standard_frame(window: Bounds, border: i32) -> Bounds {
         top: window.top,
         right: window.right - border,
         bottom: window.bottom - border,
+    }
+}
+
+/// The size a Fill remembers, as a visible frame (a placement is a window rect: [`standard_frame`]).
+pub fn remembered_size(back: Back, border: i32) -> (i32, i32) {
+    let frame = match back {
+        Back::Frame(f) => f,
+        Back::Placement(p) => standard_frame(p, border),
+    };
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+
+/// Where a filled window goes when its title bar is dragged away (M7.1-R1): `None` = leave it.
+pub fn drag_away(
+    filled: Bounds,
+    remembered: (i32, i32),
+    pointer: (i32, i32),
+    monitor: Bounds,
+    work: Bounds,
+) -> Option<Bounds> {
+    let (fw, fh) = (filled.right - filled.left, filled.bottom - filled.top);
+    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+    if fw <= 0 || fh <= 0 || ww <= 0 || wh <= 0 || remembered.0 <= 0 || remembered.1 <= 0 {
+        return None;
+    }
+    if remembered.0.abs_diff(ww) <= 1 && remembered.1.abs_diff(wh) <= 1 {
+        return None;
+    }
+    let (w, h) = (remembered.0.min(ww), remembered.1.min(wh));
+    let (dx, dy) = (
+        (pointer.0 - filled.left).clamp(0, fw),
+        (pointer.1 - filled.top).max(0),
+    );
+    // Rounded to the nearest pixel, in integers.
+    let in_new = (i64::from(dx) * i64::from(w) * 2 + i64::from(fw)) / (2 * i64::from(fw));
+    let left =
+        (pointer.0 - in_new as i32).clamp(monitor.left, (monitor.right - w).max(monitor.left));
+    let top = (pointer.1 - dy.min(h - 1)).clamp(monitor.top, (monitor.bottom - h).max(monitor.top));
+    Some(Bounds {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    })
+}
+
+/// [`remembered_size`], a placement less the window's own borders (`measured`: window, frame).
+pub fn remembered_size_framed(back: Back, measured: (Bounds, Bounds), border: i32) -> (i32, i32) {
+    let Back::Placement(p) = back else {
+        return remembered_size(back, border);
+    };
+    // A custom frame has no borders: the standard guess would shrink it at every round trip.
+    let (window, frame) = borders(Some(measured), border);
+    let across = (frame.left - window.left) + (window.right - frame.right);
+    let down = (frame.top - window.top) + (window.bottom - frame.bottom);
+    (p.right - p.left - across, p.bottom - p.top - down)
+}
+
+/// A filled window the mouse hook may drag away (M7.1-R1), as the main thread last saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Armed {
+    pub window: isize,
+    /// Its visible frame, filled.
+    pub filled: Bounds,
+    /// Its window rect, read with `filled`: the two give its borders ([`window_for`]).
+    pub rect: Bounds,
+    /// The visible size its Fill remembers ([`remembered_size_framed`]).
+    pub remembered: (i32, i32),
+    /// Its standard border, for a pair [`window_for`] does not believe.
+    pub border: i32,
+    pub monitor: Bounds,
+    pub work: Bounds,
+}
+
+/// The hook arms a window filled, not excluded, normal and shown, with a size back, while on.
+pub fn arm_with(
+    filled: bool,
+    excluded: bool,
+    maximized: bool,
+    shown: bool,
+    enabled: bool,
+    back: Option<Back>,
+) -> Option<Back> {
+    back.filter(|_| filled && !excluded && !maximized && shown && enabled)
+}
+
+/// Moved past half the drag size (`SM_CXDRAG`, `SM_CYDRAG`) from the press: a drag, not a click.
+pub fn past_drag_rect(press: (i32, i32), at: (i32, i32), width: i32, height: i32) -> bool {
+    at.0.abs_diff(press.0) > (width / 2).unsigned_abs()
+        || at.1.abs_diff(press.1) > (height / 2).unsigned_abs()
+}
+
+/// The first drag move came within `wait` ms of the press (tick times, which wrap).
+pub fn drag_in_time(pressed_ms: u32, moved_ms: u32, wait: u32) -> bool {
+    moved_ms.wrapping_sub(pressed_ms) <= wait
+}
+
+/// A caption press, not maximized, enabled (Windows moves it), its thread not yet in its move loop.
+pub fn may_drag_away(
+    caption: Option<bool>,
+    zoomed: bool,
+    enabled: bool,
+    looping: Option<bool>,
+) -> bool {
+    // A loop running already (a held press) puts the full size back at its next move (C21).
+    caption == Some(true) && !zoomed && enabled && looping == Some(false)
+}
+
+/// The frame and window rect for a drag from `press` (M7.1-R1); `None`: leave the window as it is.
+pub fn drag_away_rects(
+    armed: &Armed,
+    rect_now: Bounds,
+    press: (i32, i32),
+) -> Option<(Bounds, Bounds)> {
+    // Moved or sized since it was armed: no longer filled as wingspan saw it.
+    if !within_a_pixel(rect_now, armed.rect) {
+        return None;
+    }
+    let frame = drag_away(
+        armed.filled,
+        armed.remembered,
+        press,
+        armed.monitor,
+        armed.work,
+    )?;
+    // A remembered size of at least the work area: nothing to resize.
+    if within_a_pixel(frame, armed.filled) {
+        return None;
+    }
+    let window = window_for(frame, Some((armed.rect, armed.filled)), armed.border);
+    Some((frame, window))
+}
+
+/// A frame in one 64-bit message parameter: four 16-bit edges, as `MAKELPARAM` packs a point.
+pub fn pack_frame(b: Bounds) -> i64 {
+    let edge = |value: i32, shift: u32| {
+        let cut = value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        i64::from(cut as u16) << shift
+    };
+    edge(b.left, 0) | edge(b.top, 16) | edge(b.right, 32) | edge(b.bottom, 48)
+}
+
+/// [`pack_frame`], undone.
+pub fn unpack_frame(packed: i64) -> Bounds {
+    let edge = |shift: u32| i32::from((packed >> shift) as u16 as i16);
+    Bounds {
+        left: edge(0),
+        top: edge(16),
+        right: edge(32),
+        bottom: edge(48),
     }
 }
 
@@ -279,9 +506,17 @@ pub fn just_filled(
     })
 }
 
-/// First seen maximized, by a turn whose events span more than [`OPEN_GRACE`]: wingspan was held up.
-pub fn maximized_late(maximized: bool, first: Instant, last: Instant) -> bool {
-    maximized && opening_at(first, last).is_none()
+/// First seen maximized and first moved past [`OPEN_GRACE`]: maximized by hand while held up.
+pub fn maximized_late(maximized: bool, first: Instant, moved_first: Option<Instant>) -> bool {
+    maximized && moved_first.is_some_and(|moved| opening_at(first, moved).is_none())
+}
+
+/// The earlier of two moves; unlike `Option::min`, a move wins over none.
+pub fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,11 +605,82 @@ pub fn spends_gesture(was_maximized: bool, maximized: bool, minimized: bool, gon
     gone || minimized || maximized != was_maximized
 }
 
+/// A double-click's hit-test this young may still name a gesture: a maximize waits for it, once.
+pub const HIT_PENDING: Duration = Duration::from_millis(300);
+
+/// How long that maximize waits before it is decided again ([`HIT_PENDING`]).
+pub const HIT_WAIT: Duration = Duration::from_millis(30);
+
+/// An answer later than this names no gesture: the hit-test is dropped.
+pub const HIT_LIFE: Duration = Duration::from_secs(1);
+
+/// One window's answer to a caption hit-test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Caption,
+    Other,
+    /// No answer: the send failed (a hung or gone window's ticket is dropped after [`HIT_LIFE`]).
+    Missing,
+}
+
+/// The answers so far from the window under the pointer (`child`) and its root; `None`: asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hits {
+    pub child: Option<Hit>,
+    pub root: Option<Hit>,
+}
+
+/// Child, then root (R21): `Some(true)` caption, `Some(false)` none, `None` still waiting.
+pub fn resolve(hits: Hits, same_window: bool) -> Option<bool> {
+    let caption = |hit: Option<Hit>| hit == Some(Hit::Caption);
+    // A root caption needs no child: after the child's no it is the answer anyway.
+    if caption(hits.child) || (!same_window && caption(hits.root)) {
+        Some(true)
+    } else if hits.child.is_some() && (same_window || hits.root.is_some()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A press's answers (C39): `Some(true)` only on a title bar the root draws itself, `None` waiting.
+pub fn press_caption(hits: Hits, same_window: bool) -> Option<bool> {
+    let caption = |hit: Option<Hit>| hit == Some(Hit::Caption);
+    if same_window {
+        return hits.child.map(|hit| hit == Hit::Caption);
+    }
+    // A child caption is a title bar of its own (File Explorer): it moves as it is.
+    if caption(hits.child) || hits.root.is_some_and(|hit| hit != Hit::Caption) {
+        Some(false)
+    } else if hits.child.is_some() && hits.root.is_some() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Some hit-test asked of `window` (`open`: root, when asked) is younger than [`HIT_PENDING`].
+pub fn hit_pending_on(
+    open: impl IntoIterator<Item = (isize, Instant)>,
+    window: isize,
+    now: Instant,
+) -> bool {
+    open.into_iter()
+        .any(|(on, asked)| on == window && now.saturating_duration_since(asked) < HIT_PENDING)
+}
+
 /// Each check: the pointer moved unseen, so set the hook again; once till it sees an event (UIPI).
 pub fn hook_lost(armed: &mut bool, moved: bool, saw: bool) -> bool {
     let lost = *armed && moved && !saw;
     *armed = saw || (*armed && !lost);
     lost
+}
+
+/// After a loss: a failed re-set leaves it armed, so the next check tries again.
+pub fn rearm(armed: &mut bool, lost: bool, reset_ok: bool) {
+    if lost && !reset_ok {
+        *armed = true;
+    }
 }
 
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
@@ -539,6 +845,300 @@ pub fn update_allowed(own: Option<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MON: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+    };
+    const WORK: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 760,
+    };
+
+    fn away(remembered: (i32, i32), pointer: (i32, i32)) -> Option<Bounds> {
+        drag_away(WORK, remembered, pointer, MON, WORK)
+    }
+
+    #[test]
+    fn drag_away_keeps_the_pointers_fraction_along_the_title() {
+        // Middle of the title: the new window's middle is under the pointer.
+        assert_eq!(away((400, 300), (500, 12)), Some(rect(300, 0, 700, 300)));
+        // Quarter along: 100 px in.
+        assert_eq!(away((400, 300), (250, 12)), Some(rect(150, 0, 550, 300)));
+    }
+
+    #[test]
+    fn drag_away_at_the_edges_keeps_the_pointer_on_the_edge() {
+        assert_eq!(away((400, 300), (0, 12)), Some(rect(0, 0, 400, 300)));
+        assert_eq!(away((400, 300), (1000, 12)), Some(rect(600, 0, 1000, 300)));
+    }
+
+    #[test]
+    fn drag_away_keeps_the_distance_from_the_top() {
+        let got = away((400, 300), (500, 12)).unwrap();
+        assert_eq!(12, 12 - got.top);
+        // Never more than the new height minus one.
+        let short = drag_away(rect(0, 0, 1000, 760), (400, 100), (500, 500), MON, WORK).unwrap();
+        assert_eq!(short.top, 500 - 99);
+    }
+
+    #[test]
+    fn drag_away_stays_inside_the_monitor() {
+        // Top clamp: filled window starts above the pointer's row by a lot.
+        let got = drag_away(rect(0, 0, 1000, 760), (400, 300), (500, 900), MON, WORK).unwrap();
+        assert_eq!(got.bottom, 800);
+        assert_eq!(got.top, 500);
+        // Second monitor at negative coordinates.
+        let mon2 = rect(-1024, 0, 0, 768);
+        let work2 = rect(-1024, 0, 0, 728);
+        let got = drag_away(work2, (400, 300), (0, 10), mon2, work2).unwrap();
+        assert_eq!(got, rect(-400, 0, 0, 300));
+        let got = drag_away(work2, (400, 300), (-1030, 10), mon2, work2).unwrap();
+        assert_eq!(got.left, -1024);
+    }
+
+    #[test]
+    fn drag_away_cuts_a_big_remembered_size_to_the_work_area() {
+        let got = away((1500, 900), (500, 12)).unwrap();
+        assert_eq!((got.right - got.left, got.bottom - got.top), (1000, 760));
+        assert_eq!(got, rect(0, 0, 1000, 760));
+        // Only one side too big: cut that side only.
+        let got = away((1500, 300), (500, 12)).unwrap();
+        assert_eq!((got.right - got.left, got.bottom - got.top), (1000, 300));
+    }
+
+    #[test]
+    fn drag_away_does_nothing_for_a_size_that_is_already_the_work_area() {
+        assert_eq!(away((1000, 760), (500, 12)), None);
+        assert_eq!(away((1001, 759), (500, 12)), None);
+        assert!(away((1002, 760), (500, 12)).is_some());
+        assert!(away((1000, 300), (500, 12)).is_some());
+    }
+
+    #[test]
+    fn drag_away_does_nothing_for_zero_sizes() {
+        assert_eq!(away((0, 300), (500, 12)), None);
+        assert_eq!(away((400, 0), (500, 12)), None);
+        assert_eq!(
+            drag_away(rect(5, 5, 5, 50), (400, 300), (5, 10), MON, WORK),
+            None
+        );
+        assert_eq!(
+            drag_away(WORK, (400, 300), (500, 12), MON, rect(0, 0, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn drag_away_survives_a_stale_pointer() {
+        let got = away((400, 300), (-5000, -5000)).unwrap();
+        assert_eq!(got, rect(0, 0, 400, 300));
+        let got = away((400, 300), (9000, 9000)).unwrap();
+        assert_eq!(got, rect(600, 500, 1000, 800));
+    }
+
+    #[test]
+    fn remembered_size_is_the_frames_size() {
+        let f = Back::Frame(rect(10, 20, 410, 320));
+        assert_eq!(remembered_size(f, 8), (400, 300));
+        // A placement is a window rect: its frame has no side/bottom borders.
+        let p = Back::Placement(rect(100, 100, 516, 408));
+        assert_eq!(remembered_size(p, 8), (400, 300));
+    }
+
+    #[test]
+    fn remembered_size_framed_takes_the_windows_own_borders() {
+        // A custom frame (Terminal, Chrome): its window rect is its frame.
+        let custom = (rect(0, 0, 1024, 720), rect(0, 0, 1024, 720));
+        let p = Back::Placement(rect(100, 100, 500, 400));
+        assert_eq!(remembered_size_framed(p, custom, 8), (400, 300));
+        // A standard frame: 7 px left, right and bottom, as measured.
+        let plain = (rect(-7, 0, 1031, 727), rect(0, 0, 1024, 720));
+        let p = Back::Placement(rect(100, 100, 514, 407));
+        assert_eq!(remembered_size_framed(p, plain, 8), (400, 300));
+        // A pair that is no border (measured at two places): the standard guess.
+        let astray = (rect(-300, 0, 1031, 727), rect(0, 0, 1024, 720));
+        let p = Back::Placement(rect(100, 100, 516, 408));
+        assert_eq!(remembered_size_framed(p, astray, 8), (400, 300));
+        // A frame is a frame, whatever the borders.
+        let f = Back::Frame(rect(10, 20, 410, 320));
+        assert_eq!(remembered_size_framed(f, custom, 8), (400, 300));
+        assert_eq!(remembered_size_framed(f, plain, 8), (400, 300));
+    }
+
+    #[test]
+    fn past_drag_rect_is_a_move_past_half_the_drag_size() {
+        let press = (400, 15);
+        // SM_CXDRAG = SM_CYDRAG = 4: 2 px either way is still a click.
+        for (x, y) in [
+            (400, 15),
+            (402, 15),
+            (398, 15),
+            (400, 17),
+            (400, 13),
+            (402, 17),
+        ] {
+            assert!(!past_drag_rect(press, (x, y), 4, 4), "({x}, {y})");
+        }
+        for (x, y) in [(403, 15), (397, 15), (400, 18), (400, 12), (550, 215)] {
+            assert!(past_drag_rect(press, (x, y), 4, 4), "({x}, {y})");
+        }
+        // Each axis by its own size.
+        assert!(!past_drag_rect(press, (404, 15), 8, 2));
+        assert!(past_drag_rect(press, (400, 17), 8, 2));
+        // At negative coordinates (a screen left of the primary).
+        assert!(!past_drag_rect((-600, 15), (-602, 15), 4, 4));
+        assert!(past_drag_rect((-600, 15), (-603, 15), 4, 4));
+        // Far apart, no overflow.
+        assert!(past_drag_rect((i32::MIN, 0), (i32::MAX, 0), 4, 4));
+    }
+
+    #[test]
+    fn drag_in_time_is_within_the_wait_on_the_tick_clock() {
+        assert!(drag_in_time(1000, 1000, 500));
+        assert!(drag_in_time(1000, 1500, 500));
+        assert!(!drag_in_time(1000, 1501, 500));
+        // Across the wrap of the 49.7-day tick count.
+        assert!(drag_in_time(u32::MAX - 100, 200, 500));
+        assert!(!drag_in_time(u32::MAX - 100, 400, 500));
+    }
+
+    #[test]
+    fn may_drag_away_only_a_caption_press_before_the_move_loop() {
+        assert!(may_drag_away(Some(true), false, true, Some(false)));
+        // Not yet answered, or not the caption: unknown means nothing (C2).
+        assert!(!may_drag_away(None, false, true, Some(false)));
+        assert!(!may_drag_away(Some(false), false, true, Some(false)));
+        // Maximized meanwhile: Windows' own drag gives it back.
+        assert!(!may_drag_away(Some(true), true, true, Some(false)));
+        // Disabled by its modal dialog: Windows will not move it, so it would shrink in place.
+        assert!(!may_drag_away(Some(true), false, false, Some(false)));
+        // A held press: the loop runs already and would undo the resize (C21).
+        assert!(!may_drag_away(Some(true), false, true, Some(true)));
+        assert!(!may_drag_away(Some(true), false, true, None));
+    }
+
+    /// A plain window filled to a 1024 × 720 work area: 7 px borders left, right and bottom.
+    fn armed_plain() -> Armed {
+        Armed {
+            window: 0x1234,
+            filled: rect(0, 0, 1024, 720),
+            rect: rect(-7, 0, 1031, 727),
+            remembered: (626, 413),
+            border: 8,
+            monitor: rect(0, 0, 1024, 768),
+            work: rect(0, 0, 1024, 720),
+        }
+    }
+
+    #[test]
+    fn drag_away_rects_give_the_frame_and_its_window() {
+        let armed = armed_plain();
+        // Middle of the title: 313 px of the 626 left of the pointer.
+        let (frame, window) = drag_away_rects(&armed, armed.rect, (512, 15)).unwrap();
+        assert_eq!(frame, rect(199, 0, 825, 413));
+        assert_eq!(window, rect(192, 0, 832, 420));
+        // A custom frame: its window is its frame.
+        let custom = Armed {
+            rect: armed.filled,
+            ..armed
+        };
+        let (frame, window) = drag_away_rects(&custom, custom.rect, (512, 15)).unwrap();
+        assert_eq!(frame, rect(199, 0, 825, 413));
+        assert_eq!(window, frame);
+        // On a screen left of the primary.
+        let left = Armed {
+            filled: rect(-1024, 0, 0, 728),
+            rect: rect(-1031, 0, 7, 735),
+            monitor: rect(-1024, 0, 0, 768),
+            work: rect(-1024, 0, 0, 728),
+            ..armed
+        };
+        let (frame, window) = drag_away_rects(&left, left.rect, (-512, 15)).unwrap();
+        assert_eq!(frame, rect(-825, 0, -199, 413));
+        assert_eq!(window, rect(-832, 0, -192, 420));
+    }
+
+    #[test]
+    fn drag_away_rects_leave_a_window_moved_since_it_was_armed() {
+        let armed = armed_plain();
+        let moved = Bounds {
+            left: armed.rect.left + 40,
+            right: armed.rect.right + 40,
+            ..armed.rect
+        };
+        assert_eq!(drag_away_rects(&armed, moved, (512, 15)), None);
+        // DPI rounding: a pixel off is the same place.
+        let rounded = Bounds {
+            right: armed.rect.right + 1,
+            ..armed.rect
+        };
+        assert!(drag_away_rects(&armed, rounded, (512, 15)).is_some());
+    }
+
+    #[test]
+    fn drag_away_rects_leave_a_window_with_nothing_to_resize() {
+        // At least the work area on both sides: cut to it, which is where it is.
+        let big = Armed {
+            remembered: (1500, 900),
+            ..armed_plain()
+        };
+        assert_eq!(drag_away_rects(&big, big.rect, (512, 15)), None);
+        // Within a pixel of the work area.
+        let same = Armed {
+            remembered: (1023, 721),
+            ..armed_plain()
+        };
+        assert_eq!(drag_away_rects(&same, same.rect, (512, 15)), None);
+        // Too wide only: still a resize, to the work area's width.
+        let wide = Armed {
+            remembered: (1500, 413),
+            ..armed_plain()
+        };
+        let (frame, _) = drag_away_rects(&wide, wide.rect, (512, 15)).unwrap();
+        assert_eq!(frame, rect(0, 0, 1024, 413));
+    }
+
+    #[test]
+    fn arm_with_needs_a_filled_normal_shown_window_and_its_size() {
+        let back = Some(Back::Frame(rect(160, 120, 786, 533)));
+        assert_eq!(arm_with(true, false, false, true, true, back), back);
+        // Not filled (moved, put back, never filled by wingspan).
+        assert_eq!(arm_with(false, false, false, true, true, back), None);
+        // Excluded since its Fill, or its program runs above wingspan (elevated): stock Windows.
+        assert_eq!(arm_with(true, true, false, true, true, back), None);
+        // Maximized: Windows' own drag gives it back.
+        assert_eq!(arm_with(true, false, true, true, true, back), None);
+        // Minimized, hidden, gone, or DWM does not say where it is.
+        assert_eq!(arm_with(true, false, false, false, true, back), None);
+        // Paused: stock Windows.
+        assert_eq!(arm_with(true, false, false, true, false, back), None);
+        // No size to give back (filled at start with no normal place of its own).
+        assert_eq!(arm_with(true, false, false, true, true, None), None);
+    }
+
+    #[test]
+    fn a_frame_packs_into_one_message_parameter() {
+        for frame in [
+            rect(199, 0, 825, 413),
+            rect(-825, 0, -199, 413),
+            rect(-1024, -300, 0, 0),
+            rect(i32::from(i16::MIN), -1, i32::from(i16::MAX), 32000),
+        ] {
+            assert_eq!(unpack_frame(pack_frame(frame)), frame);
+        }
+        // Past 16 bits (no screen is that big): each edge is cut, never wrapped.
+        let huge = rect(-40000, 0, 40000, 70000);
+        let edge = (i32::from(i16::MIN), i32::from(i16::MAX));
+        assert_eq!(
+            unpack_frame(pack_frame(huge)),
+            rect(edge.0, 0, edge.1, edge.1)
+        );
+    }
 
     #[test]
     fn opening_is_judged_by_when_the_events_happened() {
@@ -840,6 +1440,120 @@ mod tests {
         assert!(!spends_gesture(true, true, false, false)); // still maximized
     }
 
+    fn hits(child: Option<Hit>, root: Option<Hit>) -> Hits {
+        Hits { child, root }
+    }
+
+    #[test]
+    fn a_child_caption_is_a_caption_before_the_root_answers() {
+        assert_eq!(resolve(hits(Some(Hit::Caption), None), false), Some(true));
+        assert_eq!(
+            resolve(hits(Some(Hit::Caption), Some(Hit::Other)), false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_press_drags_away_only_by_a_title_bar_the_root_draws() {
+        use Hit::{Caption, Missing, Other};
+        // The root under the pointer: its one answer (in the child's place) decides.
+        assert_eq!(press_caption(hits(Some(Caption), None), true), Some(true));
+        assert_eq!(press_caption(hits(Some(Other), None), true), Some(false));
+        assert_eq!(press_caption(hits(Some(Missing), None), true), Some(false));
+        assert_eq!(press_caption(hits(None, None), true), None);
+        // A child that passes the press on (a label in a title bar the root draws): the root's.
+        assert_eq!(
+            press_caption(hits(Some(Other), Some(Caption)), false),
+            Some(true)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Missing), Some(Caption)), false),
+            Some(true)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Other), Some(Other)), false),
+            Some(false)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Other), Some(Missing)), false),
+            Some(false)
+        );
+        // A title bar that is a window of its own (File Explorer, Terminal): it moves as it is.
+        assert_eq!(
+            press_caption(hits(Some(Caption), Some(Other)), false),
+            Some(false)
+        );
+        assert_eq!(
+            press_caption(hits(Some(Caption), Some(Caption)), false),
+            Some(false)
+        );
+        assert_eq!(press_caption(hits(Some(Caption), None), false), Some(false));
+        // A root's caption waits for the child; a root's no needs no child.
+        assert_eq!(press_caption(hits(None, Some(Caption)), false), None);
+        assert_eq!(press_caption(hits(Some(Other), None), false), None);
+        assert_eq!(press_caption(hits(None, Some(Other)), false), Some(false));
+    }
+
+    #[test]
+    fn a_child_with_no_caption_waits_for_the_root() {
+        for child in [Hit::Other, Hit::Missing] {
+            // Missing (the send failed) behaves as Other.
+            assert_eq!(resolve(hits(Some(child), None), false), None, "{child:?}");
+            assert_eq!(
+                resolve(hits(Some(child), Some(Hit::Caption)), false),
+                Some(true),
+                "{child:?}"
+            );
+            assert_eq!(
+                resolve(hits(Some(child), Some(Hit::Other)), false),
+                Some(false),
+                "{child:?}"
+            );
+            assert_eq!(
+                resolve(hits(Some(child), Some(Hit::Missing)), false),
+                Some(false),
+                "{child:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_caption_needs_no_child_answer() {
+        // Either way it is a caption: a child caption, or the root's after a child's no.
+        assert_eq!(resolve(hits(None, Some(Hit::Caption)), false), Some(true));
+        // A root's no still waits for the child.
+        assert_eq!(resolve(hits(None, Some(Hit::Other)), false), None);
+        assert_eq!(resolve(hits(None, Some(Hit::Missing)), false), None);
+    }
+
+    #[test]
+    fn the_same_window_resolves_on_its_one_answer() {
+        assert_eq!(resolve(hits(Some(Hit::Caption), None), true), Some(true));
+        assert_eq!(resolve(hits(Some(Hit::Other), None), true), Some(false));
+        assert_eq!(resolve(hits(Some(Hit::Missing), None), true), Some(false));
+        assert_eq!(resolve(hits(None, None), true), None);
+    }
+
+    #[test]
+    fn nothing_answered_is_still_waiting() {
+        assert_eq!(resolve(Hits::default(), false), None);
+        assert_eq!(resolve(Hits::default(), true), None);
+    }
+
+    #[test]
+    fn a_hit_test_is_pending_on_its_root_while_young() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let open = [(7, t), (8, t + ms(100))];
+        assert!(hit_pending_on(open, 7, t + ms(299)));
+        assert!(!hit_pending_on(open, 7, t + HIT_PENDING));
+        assert!(hit_pending_on(open, 8, t + ms(350)));
+        assert!(!hit_pending_on(open, 9, t));
+        assert!(!hit_pending_on([], 7, t));
+        // Asked a tick after the clock read: still young.
+        assert!(hit_pending_on([(7, t + ms(5))], 7, t));
+    }
+
     #[test]
     fn a_lost_hook_is_set_again_once_till_it_sees_an_event() {
         let mut armed = true;
@@ -854,6 +1568,25 @@ mod tests {
         // An event seen arms it again.
         assert!(!hook_lost(&mut armed, false, true));
         assert!(hook_lost(&mut armed, true, false));
+    }
+
+    #[test]
+    fn a_failed_reset_is_tried_again_at_the_next_check() {
+        let mut armed = true;
+        assert!(hook_lost(&mut armed, true, false));
+        rearm(&mut armed, true, false);
+        assert!(hook_lost(&mut armed, true, false));
+        rearm(&mut armed, true, false);
+        assert!(hook_lost(&mut armed, true, false));
+        // It worked: disarmed till an event is seen.
+        rearm(&mut armed, true, true);
+        assert!(!hook_lost(&mut armed, true, false));
+        assert!(!hook_lost(&mut armed, false, true));
+        assert!(hook_lost(&mut armed, true, false));
+        // Not lost: nothing changes.
+        let mut idle = false;
+        rearm(&mut idle, false, false);
+        assert!(!idle);
     }
 
     #[test]
@@ -902,16 +1635,56 @@ mod tests {
     }
 
     #[test]
-    fn maximized_late_needs_a_turn_spanning_the_grace() {
+    fn maximized_late_needs_a_first_move_past_the_grace() {
         let t = Instant::now();
         let ms = Duration::from_millis;
-        // Opened maximized: one event, or a few close together.
-        assert!(!maximized_late(true, t, t));
-        assert!(!maximized_late(true, t, t + ms(999)));
+        // Opened maximized: one event, or a first move close after it.
+        assert!(!maximized_late(true, t, None));
+        assert!(!maximized_late(true, t, Some(t)));
+        assert!(!maximized_late(true, t, Some(t + ms(999))));
         // Shown, then maximized by hand while wingspan was held up.
-        assert!(maximized_late(true, t, t + ms(1000)));
-        assert!(maximized_late(true, t, t + ms(1500)));
-        assert!(!maximized_late(false, t, t + ms(1500)));
+        assert!(maximized_late(true, t, Some(t + ms(1000))));
+        assert!(maximized_late(true, t, Some(t + ms(1500))));
+        assert!(!maximized_late(false, t, Some(t + ms(1500))));
+    }
+
+    /// A held-up turn's location changes, merged as the watcher merges them: (first, last).
+    fn turn(moves: &[Instant]) -> (Option<Instant>, Option<Instant>) {
+        moves.iter().fold((None, None), |(first, last), &at| {
+            (earliest(first, Some(at)), last.max(Some(at)))
+        })
+    }
+
+    #[test]
+    fn a_held_up_turn_is_judged_by_its_first_move() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // Shown at t, maximized at 0.2 s, the app still moving it at 1.4 s: opened maximized.
+        let (first, last) = turn(&[t + ms(200), t + ms(800), t + ms(1400)]);
+        assert_eq!(first, Some(t + ms(200)));
+        assert_eq!(last, Some(t + ms(1400)));
+        assert!(!maximized_late(true, t, first));
+        // Queued out of order (a stale stamp counts as now): still the earliest.
+        let (first, _) = turn(&[t + ms(1400), t + ms(200)]);
+        assert!(!maximized_late(true, t, first));
+        // Shown, first moved at 1.3 s: maximized by hand while wingspan was held up.
+        let (first, _) = turn(&[t + ms(1300), t + ms(1600)]);
+        assert!(maximized_late(true, t, first));
+        // A turn with one event: as before.
+        assert!(!maximized_late(true, t, turn(&[]).0));
+        assert!(!maximized_late(true, t, turn(&[t]).0));
+        assert!(maximized_late(true, t, turn(&[t + ms(1300)]).0));
+    }
+
+    #[test]
+    fn earliest_keeps_a_move_over_none() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(earliest(None, None), None);
+        assert_eq!(earliest(None, Some(t)), Some(t));
+        assert_eq!(earliest(Some(t), None), Some(t));
+        assert_eq!(earliest(Some(t + ms(5)), Some(t)), Some(t));
+        assert_eq!(earliest(Some(t), Some(t + ms(5))), Some(t));
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
@@ -930,31 +1703,215 @@ mod tests {
         let normal = Back::Placement(rect(150, 80, 960, 700));
         let before = Some(rect(200, 100, 1000, 700));
         assert_eq!(
-            fill_plan(before, work, Some(small), None),
+            fill_plan(false, before, work, Some(small), None),
             Plan::Fill(work, Some(small))
         );
         assert_eq!(
-            fill_plan(Some(work), work, None, Some(small)),
+            fill_plan(false, Some(work), work, None, Some(small)),
             Plan::Back(small)
         );
         assert_eq!(
-            fill_plan(Some(work), work, None, Some(normal)),
+            fill_plan(false, Some(work), work, None, Some(normal)),
             Plan::Back(normal)
         );
         assert_eq!(
-            fill_plan(Some(work), work, None, None),
+            fill_plan(false, Some(work), work, None, None),
             Plan::Fill(work, None)
         );
         // Opened maximized: its normal place.
         assert_eq!(
-            fill_plan(None, work, Some(normal), None),
+            fill_plan(false, None, work, Some(normal), None),
             Plan::Fill(work, Some(normal))
         );
         // Nothing new to remember: the old place stays.
         assert_eq!(
-            fill_plan(before, work, None, Some(normal)),
+            fill_plan(false, before, work, None, Some(normal)),
             Plan::Fill(work, Some(normal))
         );
+    }
+
+    #[test]
+    fn fill_plan_knows_a_filled_window_by_its_flag() {
+        let work = rect(0, 0, 1024, 720);
+        let normal = Back::Placement(rect(150, 80, 960, 700));
+        let small = Back::Frame(rect(200, 100, 1000, 700));
+        // A custom frame DWM measures 6 px off the work area: filled by wingspan, so back.
+        let off = Some(rect(0, 0, 1024, 714));
+        assert_eq!(
+            fill_plan(true, off, work, Some(small), Some(normal)),
+            Plan::Back(normal)
+        );
+        // Not filled by wingspan, at a frame off the work area: filled, as before.
+        assert_eq!(
+            fill_plan(false, off, work, Some(small), Some(normal)),
+            Plan::Fill(work, Some(small))
+        );
+        // Sized to the work area by its app (no flag): still put back, as today.
+        assert_eq!(
+            fill_plan(false, Some(work), work, Some(small), Some(normal)),
+            Plan::Back(normal)
+        );
+        // Filled, frame unknown: back; nothing remembered: filled again.
+        assert_eq!(
+            fill_plan(true, None, work, None, Some(small)),
+            Plan::Back(small)
+        );
+        assert_eq!(
+            fill_plan(true, off, work, None, None),
+            Plan::Fill(work, None)
+        );
+    }
+
+    #[test]
+    fn filled_still_while_at_its_target_or_where_it_settled() {
+        let work = rect(0, 0, 1024, 720);
+        let settled = rect(0, 0, 1022, 714);
+        // At the target, within a pixel (DPI rounding).
+        assert!(filled_still(true, Some(work), work, None));
+        assert!(filled_still(true, Some(rect(-1, 1, 1023, 721)), work, None));
+        // Where DWM said it settled (a custom frame, or an app sizing itself in steps).
+        assert!(filled_still(true, Some(settled), work, Some(settled)));
+        assert!(filled_still(
+            true,
+            Some(rect(1, 0, 1023, 715)),
+            work,
+            Some(settled)
+        ));
+        // Unknown frame: kept.
+        assert!(filled_still(true, None, work, Some(settled)));
+        // Moved or resized elsewhere: no longer filled.
+        assert!(!filled_still(true, Some(settled), work, None));
+        assert!(!filled_still(
+            true,
+            Some(rect(0, 0, 1024, 718)),
+            work,
+            Some(settled)
+        ));
+        assert!(!filled_still(
+            true,
+            Some(rect(200, 100, 1000, 700)),
+            work,
+            Some(settled)
+        ));
+        // Never set, never kept.
+        assert!(!filled_still(false, Some(work), work, Some(work)));
+        assert!(!filled_still(false, None, work, None));
+    }
+
+    #[test]
+    fn correct_wanted_off_target_and_before_the_cap() {
+        let target = rect(0, 0, 1024, 720);
+        let soon = Duration::from_millis(50);
+        // Off target, soon after the Fill: corrected.
+        assert!(correct_wanted(rect(-8, 0, 1032, 728), target, soon));
+        assert!(correct_wanted(rect(0, 0, 1024, 722), target, soon));
+        // A pixel off (border guess 8, real 7) is corrected too: exact, as the owner's Mac.
+        assert!(correct_wanted(rect(-1, 0, 1025, 721), target, soon));
+        assert!(correct_wanted(rect(1, -1, 1023, 721), target, soon));
+        // On target: nothing to correct.
+        assert!(!correct_wanted(target, target, soon));
+        // By the clock, not event times: past 2 × FILL_SETTLE, never.
+        let cap = FILL_SETTLE * 2;
+        assert_eq!(SETTLE_CAP, cap);
+        assert!(correct_wanted(
+            rect(-8, 0, 1032, 728),
+            target,
+            cap - Duration::from_millis(1)
+        ));
+        assert!(!correct_wanted(rect(-8, 0, 1032, 728), target, cap));
+        assert!(!correct_wanted(
+            rect(-8, 0, 1032, 728),
+            target,
+            Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn filled_after_keeps_the_flag_while_the_fill_settles() {
+        let work = rect(0, 0, 1024, 720);
+        let guessed = rect(-8, 0, 1032, 728); // before its one correction
+        let settled = rect(0, 0, 1022, 714);
+        let soon = Duration::from_millis(300);
+        let settling = FilledFacts {
+            flag: true,
+            settling: true,
+            age: soon,
+            maximized: false,
+            minimized: false,
+            gone: false,
+            frame: Some(guessed),
+            target: Some(work),
+            settled: Some(guessed),
+        };
+        let settled_at = |frame| FilledFacts {
+            settling: false,
+            frame: Some(frame),
+            settled: Some(settled),
+            ..settling
+        };
+        // Settling: maximized still (the Fill on its way), or off target before its correction.
+        assert!(filled_after(FilledFacts {
+            maximized: true,
+            frame: Some(rect(-8, -8, 1032, 728)),
+            ..settling
+        }));
+        assert!(filled_after(settling));
+        assert!(filled_after(FilledFacts {
+            settled: None,
+            ..settling
+        }));
+        // Settled: kept at the target or where it settled, or with the frame unknown.
+        assert!(filled_after(settled_at(settled)));
+        assert!(filled_after(settled_at(work)));
+        assert!(filled_after(FilledFacts {
+            frame: None,
+            ..settled_at(work)
+        }));
+        // Settled: elsewhere, or maximized, it is no longer filled.
+        assert!(!filled_after(settled_at(guessed)));
+        assert!(!filled_after(settled_at(rect(200, 100, 1000, 700))));
+        assert!(!filled_after(FilledFacts {
+            maximized: true,
+            ..settled_at(settled)
+        }));
+        // Past the clock cap it has settled, whatever the state says: off target, cleared.
+        let late = FilledFacts {
+            age: SETTLE_CAP,
+            settled: None,
+            ..settling
+        };
+        assert!(!filled_after(late));
+        assert!(!filled_after(FilledFacts {
+            maximized: true,
+            ..late
+        }));
+        assert!(filled_after(FilledFacts {
+            frame: Some(work),
+            ..late
+        }));
+        // A correction never seen by the cap: where it was corrected from is where it settled.
+        assert!(filled_after(FilledFacts {
+            settled: Some(guessed),
+            ..late
+        }));
+        // Minimized or gone, even while settling: cleared.
+        assert!(!filled_after(FilledFacts {
+            minimized: true,
+            ..settling
+        }));
+        assert!(!filled_after(FilledFacts {
+            gone: true,
+            ..settling
+        }));
+        // Never set, or no Fill to be filled by: not filled.
+        assert!(!filled_after(FilledFacts {
+            flag: false,
+            ..settling
+        }));
+        assert!(!filled_after(FilledFacts {
+            target: None,
+            ..settled_at(work)
+        }));
     }
 
     #[test]
@@ -1034,6 +1991,42 @@ mod tests {
     }
 
     #[test]
+    fn window_for_edge_cases() {
+        let target = Bounds {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 728,
+        };
+        let at = |left, top, right, bottom| Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        // No border: a standard frame is the target itself; a measure with no border is exact.
+        assert_eq!(window_for(target, None, 0), target);
+        let same = at(100, 100, 500, 400);
+        assert_eq!(window_for(target, Some((same, same)), 0), target);
+        // A window whose frame is its rect has no border: exact, whatever `border` says.
+        let window = at(100, 100, 500, 400);
+        assert_eq!(window_for(target, Some((window, window)), 8), target);
+        // A negative edge (the frame outside the window on the left) is no border.
+        let outside_left = at(95, 100, 492, 392);
+        let standard = at(-8, 0, 1032, 736);
+        assert_eq!(
+            window_for(target, Some((window, outside_left)), 8),
+            standard
+        );
+        // A frame outside its rect on every side is no border.
+        let outside = at(90, 90, 510, 410);
+        assert_eq!(window_for(target, Some((window, outside)), 8), standard);
+        // More than twice the border on one edge is no border.
+        let wide = at(120, 100, 492, 392);
+        assert_eq!(window_for(target, Some((window, wide)), 8), standard);
+    }
+
+    #[test]
     fn standard_frame_undoes_window_for() {
         let window = Bounds {
             left: 160,
@@ -1087,7 +2080,7 @@ mod tests {
             bottom: 600,
         };
         assert_eq!(
-            fill_plan(Some(before), work2, None, None),
+            fill_plan(false, Some(before), work2, None, None),
             Plan::Fill(work2, None)
         );
     }
@@ -1253,6 +2246,24 @@ mod tests {
     };
 
     #[test]
+    fn workspace_offset_is_the_screens_own_bars() {
+        let primary = rect(0, 0, 1024, 720);
+        // A bar at the primary's top, then at its left.
+        assert_eq!(workspace_offset(primary, rect(0, 100, 1024, 720)), (0, 100));
+        assert_eq!(workspace_offset(primary, rect(100, 0, 1024, 720)), (100, 0));
+        // A taskbar at the bottom moves nothing.
+        assert_eq!(workspace_offset(primary, rect(0, 0, 1024, 672)), (0, 0));
+        // A secondary without a bar adds nothing, whatever the primary has.
+        let right = rect(1024, 0, 2944, 1080);
+        assert_eq!(workspace_offset(right, right), (0, 0));
+        // A secondary left of the primary, at negative x: without a bar, then with one at its top.
+        let left = rect(-1024, 0, 0, 720);
+        assert_eq!(workspace_offset(left, left), (0, 0));
+        assert_eq!(workspace_offset(left, rect(-1024, 40, 0, 720)), (0, 40));
+        assert_eq!(workspace_offset(left, rect(-974, 0, 0, 720)), (50, 0));
+    }
+
+    #[test]
     fn exactly_the_monitor_without_a_title_bar_is_fullscreen() {
         // A borderless video window, or a browser after F11 (zoomed or not).
         assert!(is_fullscreen(MONITOR, MONITOR, false));
@@ -1311,6 +2322,25 @@ mod tests {
             ..MONITOR
         };
         assert!(!is_fullscreen(work_area, MONITOR, false));
+    }
+
+    #[test]
+    fn a_window_filled_to_a_taskbar_less_monitor_is_not_fullscreen() {
+        let m = Some(MONITOR);
+        let off = Some(Bounds { left: 2, ..MONITOR });
+        // (fullscreen by its look, flag, frame, target, settled)
+        assert!(!seen_fullscreen(false, true, m, m, None));
+        assert!(seen_fullscreen(true, false, m, m, None)); // never filled: its look counts
+        assert!(!seen_fullscreen(true, true, m, m, None)); // where its Fill put it
+        let a_pixel_off = Some(Bounds {
+            right: 1023,
+            ..MONITOR
+        });
+        assert!(!seen_fullscreen(true, true, m, a_pixel_off, None));
+        assert!(!seen_fullscreen(true, true, m, off, m)); // where its Fill settled
+        assert!(seen_fullscreen(true, true, m, off, None)); // elsewhere: the app's own
+        assert!(seen_fullscreen(true, true, None, m, None)); // DWM silent: cannot tell
+        assert!(seen_fullscreen(true, true, m, None, None)); // no Fill to be filled by
     }
 
     #[test]

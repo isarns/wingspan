@@ -42,6 +42,8 @@ mod scenarios_autostart;
 #[cfg(windows)]
 mod scenarios_core;
 #[cfg(windows)]
+mod scenarios_drag;
+#[cfg(windows)]
 mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
@@ -82,6 +84,7 @@ mod driver {
     use crate::scenarios_apps::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
+    use crate::scenarios_drag::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_switches::*;
@@ -114,13 +117,32 @@ mod driver {
         ("fill_by_drag_to_top", fill_by_drag_to_top),
         ("fill_toggles_back", fill_toggles_back),
         ("fill_by_drag_toggles_back", fill_by_drag_toggles_back),
+        (
+            "fill_by_drag_borderless_toggles_back",
+            fill_by_drag_borderless_toggles_back,
+        ),
+        (
+            "fill_by_drag_borderless_stepped_toggles_back",
+            fill_by_drag_borderless_stepped_toggles_back,
+        ),
+        (
+            "fill_borderless_filled_window_toggles_back",
+            fill_borderless_filled_window_toggles_back,
+        ),
         ("fill_slow_app", fill_slow_app),
         ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
+        ("fill_late_hit_test", fill_late_hit_test),
+        (
+            "fill_hung_hit_test_does_not_hold_the_hook",
+            fill_hung_hit_test_does_not_hold_the_hook,
+        ),
         ("fill_on_left_screen", fill_on_left_screen),
         (
             "fill_by_drag_to_top_on_left_screen",
             fill_by_drag_to_top_on_left_screen,
         ),
+        ("fill_with_left_appbar", fill_with_left_appbar),
+        ("fill_with_top_appbar", fill_with_top_appbar),
         ("filled_then_button_enters", filled_then_button_enters),
         (
             "filled_then_quick_button_enters",
@@ -135,11 +157,55 @@ mod driver {
         ),
         ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
         (
+            "fill_busy_explorer_by_title_double_click",
+            fill_busy_explorer_by_title_double_click,
+        ),
+        (
+            "fill_explorer_drag_moves_as_before",
+            fill_explorer_drag_moves_as_before,
+        ),
+        (
             "fill_chrome_by_title_double_click",
             fill_chrome_by_title_double_click,
         ),
+        (
+            "fill_drag_away_gives_back_its_size",
+            fill_drag_away_gives_back_its_size,
+        ),
+        (
+            "fill_drag_away_keeps_pointer_fraction",
+            fill_drag_away_keeps_pointer_fraction,
+        ),
+        (
+            "fill_click_on_title_keeps_it_filled",
+            fill_click_on_title_keeps_it_filled,
+        ),
+        (
+            "fill_drag_away_after_drag_to_top",
+            fill_drag_away_after_drag_to_top,
+        ),
+        ("fill_drag_away_custom_frame", fill_drag_away_custom_frame),
+        (
+            "fill_drag_away_then_top_fills_again",
+            fill_drag_away_then_top_fills_again,
+        ),
+        (
+            "fill_drag_away_unknown_size_moves_as_before",
+            fill_drag_away_unknown_size_moves_as_before,
+        ),
+        ("fill_drag_away_second_screen", fill_drag_away_second_screen),
+        (
+            "fill_drag_away_held_press_moves_as_before",
+            fill_drag_away_held_press_moves_as_before,
+        ),
+        ("fill_drag_away_slow_start", fill_drag_away_slow_start),
+        (
+            "fill_click_with_tiny_move_keeps_it_filled",
+            fill_click_with_tiny_move_keeps_it_filled,
+        ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),
+        ("hook_reset_is_retried", hook_reset_is_retried),
         (
             "unseen_moves_set_the_hook_again_once",
             unseen_moves_set_the_hook_again_once,
@@ -245,7 +311,15 @@ mod driver {
         ("moved_off_own_forgets", moved_off_own_forgets),
         ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
         ("opens_maximized_fills", opens_maximized_fills),
+        (
+            "opens_maximized_then_borderless",
+            opens_maximized_then_borderless,
+        ),
         ("maximized_at_start_is_filled", maximized_at_start_is_filled),
+        (
+            "start_fills_windows_on_other_desktops",
+            start_fills_windows_on_other_desktops,
+        ),
         (
             "opens_maximized_excluded_stays",
             opens_maximized_excluded_stays,
@@ -379,8 +453,8 @@ mod driver {
             handover_replaces_older_installed_copy,
         ),
         (
-            "login_start_leaves_opening_windows_alone",
-            login_start_leaves_opening_windows_alone,
+            "login_start_does_not_enter_opening_windows",
+            login_start_does_not_enter_opening_windows,
         ),
         (
             "animated_enter_matches_instant",
@@ -427,6 +501,10 @@ mod driver {
         (
             "open_maximized_during_animation_fills",
             open_maximized_during_animation_fills,
+        ),
+        (
+            "opens_maximized_while_held_up",
+            opens_maximized_while_held_up,
         ),
         ("check_finds_newer", check_finds_newer),
         ("check_up_to_date", check_up_to_date),
@@ -601,6 +679,39 @@ mod driver {
                         }
                     }
                 }
+                "--custom-frame" => options.helper.custom_frame = true,
+                "--size-step" => {
+                    let px = value(&mut args, "--size-step", "pixels")?;
+                    match px.parse() {
+                        Ok(px) if px > 0 => options.helper.size_step = Some(px),
+                        _ => return Err(format!("--size-step needs pixels above 0, not {px:?}")),
+                    }
+                }
+                "--borderless-after-ms" => {
+                    let ms = value(&mut args, "--borderless-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => options.helper.borderless_after = Some(Duration::from_millis(ms)),
+                        Err(_) => {
+                            return Err(format!(
+                                "--borderless-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
+                "--hit-test-ms" => {
+                    let ms = value(&mut args, "--hit-test-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) if ms > 0 => {
+                            options.helper.hit_test = Some(Duration::from_millis(ms));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "--hit-test-ms needs milliseconds above 0, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
+                "--captionless" => options.helper.captionless = true,
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"
@@ -979,6 +1090,7 @@ mod driver {
         set_update_url(None);
         set_no_fill_hook(false);
         set_fill_hook_lost(false);
+        set_fill_hook_fail_sets(0);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1038,6 +1150,12 @@ mod driver {
         }
         if let Some(value) = left.run_value {
             problems.push(format!("had to remove the `wingspan` Run value {value:?}"));
+        }
+        if let Some(what) = left.appbar {
+            problems.push(format!("had to clear an appbar: {what}"));
+        }
+        if let Some(what) = left.taskbar {
+            problems.push(format!("had to put the taskbar back: {what}"));
         }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));
@@ -1340,6 +1458,14 @@ mod driver {
         FILL_HOOK_LOST.store(on, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_FILL_HOOK_FAIL_SETS=N` to the wingspans the scenario starts (0: none).
+    static FILL_HOOK_FAIL_SETS: AtomicU32 = AtomicU32::new(0);
+
+    /// Until the scenario ends: the first `n` re-sets of wingspan's mouse hook fail.
+    pub fn set_fill_hook_fail_sets(n: u32) {
+        FILL_HOOK_FAIL_SETS.store(n, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1379,6 +1505,10 @@ mod driver {
         } else {
             command.env_remove("WINGSPAN_TEST_FILL_HOOK_LOST");
         }
+        match FILL_HOOK_FAIL_SETS.load(Ordering::Relaxed) {
+            0 => command.env_remove("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS"),
+            n => command.env("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS", n.to_string()),
+        };
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

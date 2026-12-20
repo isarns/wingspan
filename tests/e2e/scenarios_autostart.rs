@@ -935,8 +935,8 @@ pub fn handover_replaces_older_installed_copy(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Still opening for wingspan, so left alone; without `--login` it would enter at once.
-pub fn login_start_leaves_opening_windows_alone(ctx: &Ctx) -> Result<(), String> {
+/// Still opening for wingspan, so not entered; without `--login` it would enter at once.
+pub fn login_start_does_not_enter_opening_windows(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e at login");
     fresh_folders(Some(&default_settings()));

@@ -2056,3 +2056,259 @@ impl Drop for HeldOverlay {
         }
     }
 }
+
+/// B maximizes itself this soon after it shows, well within the grace (as the brief's 300 ms).
+const OPENS_MAXIMIZED_AFTER: Duration = Duration::from_millis(300);
+
+/// B goes on moving this long after: an app settling, its last move well past the grace.
+const MOVES_ON_FOR: Duration = Duration::from_millis(1100);
+
+/// B2 and C are maximized "by hand" this long after they begin to show.
+const BY_HAND_AFTER: Duration = Duration::from_millis(2000);
+
+/// wingspan is paused this long from before C shows: over well before C's maximize.
+const PAUSED_FOR: Duration = Duration::from_millis(1500);
+
+/// Paused, then held by A's enter, wingspan judges an opening window by its first move (R19).
+pub fn opens_maximized_while_held_up(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    overlay(&app)?;
+    let pid = app.pid();
+    let a = TestWindow::open("e2e A holds the turn");
+    let held = set_up_tries(&s, || held_up_turn(pid, &s, &a))?;
+    restore_by_api(&a);
+    back_home(&a, s.home, &s.desktops, None).map_err(|e| format!("A restored: {e}"))?;
+    filled(&s, &held.b, held.b.work_area()).map_err(|e| format!("B: {e}"))?;
+    left_maximized(&held.b2, s.home).map_err(|e| format!("B2 at the end: {e}"))?;
+    note(&held.story);
+    let c = set_up_tries(&s, || hand_maximize_after_pause(pid, &s, &a))?;
+    restore_by_api(&c);
+    back_home(&c, s.home, &s.desktops, None).map_err(|e| format!("C restored: {e}"))?;
+    drop((held, c, a));
+    // A clean quit: a wingspan still paused would not answer it.
+    app.quit();
+    finish(&s)
+}
+
+/// What a held-up turn left: B filled (checked once home is back), B2 maximized, and the story.
+struct HeldUp {
+    b: TestWindow,
+    b2: TestWindow,
+    story: String,
+}
+
+/// Paused: A maximized, B opens maximized and moves on, B2 maximized by hand; A's enter then holds.
+fn held_up_turn(pid: u32, s: &Start, a: &TestWindow) -> Result<Result<HeldUp, String>, String> {
+    if foreground() != a.hwnd() {
+        a.activate();
+    }
+    let a_id = log_id(a);
+    let since = log_lines().len();
+    let lines_since = || {
+        let mut lines = log_lines();
+        lines.split_off(since.min(lines.len()))
+    };
+    let about = |id: &str| -> Vec<String> {
+        lines_since()
+            .into_iter()
+            .filter(|l| l.split(' ').any(|word| word == id))
+            .collect()
+    };
+    let paused = Suspended::process(pid)?;
+    maximize_by_api(a);
+    let a_maximized = wait_until(TIMEOUT, || a.is_maximized());
+    let b = TestWindow::open_maximizing_after(
+        "e2e B opens maximized while held up",
+        OPENS_MAXIMIZED_AFTER,
+        MOVES_ON_FOR,
+    );
+    let b2 = TestWindow::open_maximizing_after(
+        "e2e B2 maximized by hand while held up",
+        BY_HAND_AFTER,
+        Duration::ZERO,
+    );
+    let scripted = wait_until(TIMEOUT, || b.awake() && b2.awake());
+    // Their maximizes took the foreground: A's maximize must stay a foreground one, to be entered.
+    let a_in_front = a.set_foreground() && wait_until(TIMEOUT, || foreground() == a.hwnd());
+    let front = foreground_text();
+    let paused_ms = paused.resume()?.as_millis();
+    let ms =
+        |d: Option<Duration>| d.map_or("never".to_owned(), |d| format!("{} ms", d.as_millis()));
+    let (b_max, b_until, b2_max) = (b.maximized_after(), b.moved_until(), b2.maximized_after());
+    let timing = format!(
+        "B maximized itself {} after it began to show and last moved {} after; B2 was maximized {} after it began to show",
+        ms(b_max),
+        ms(b_until),
+        ms(b2_max)
+    );
+    let early = |d: Option<Duration>| d.is_some_and(|d| d + GRACE_MARGIN < OPEN_GRACE);
+    let late = |d: Option<Duration>| d.is_some_and(|d| d >= OPEN_GRACE + GRACE_MARGIN);
+    let miss = if !a_maximized {
+        Some("A did not maximize".to_owned())
+    } else if !scripted {
+        Some(format!(
+            "B or B2 did not finish its steps in time: {timing}"
+        ))
+    } else if !(early(b_max) && late(b_until) && late(b2_max)) {
+        Some(format!(
+            "not clear of wingspan's grace of {} ms by {} ms: {timing}",
+            OPEN_GRACE.as_millis(),
+            GRACE_MARGIN.as_millis()
+        ))
+    } else if !a_in_front {
+        Some(format!(
+            "A did not get the foreground back (foreground: {front}), so its maximize is no foreground one"
+        ))
+    } else {
+        None
+    };
+    if let Some(why) = miss {
+        return Ok(Err(give_up(why, a, [b, b2])));
+    }
+    // A's enter animates: its turn lasts till the animation is over, and all that came waits.
+    let asked = format!("anim: asked {a_id} ");
+    if !wait_until(TIMEOUT, || {
+        lines_since().iter().any(|l| l.starts_with(&asked))
+    }) {
+        let why = format!(
+            "A's enter was not animated, so nothing held the turn: {:?}",
+            about(&a_id)
+        );
+        return Ok(Err(give_up(why, a, [b, b2])));
+    }
+    let own = entered(a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
+    let opened = |id: &str| {
+        let prefix = format!("opened maximized {id} ");
+        lines_since().into_iter().find(|l| l.starts_with(&prefix))
+    };
+    let span = |line: &str| {
+        line.split(' ')
+            .find_map(|word| word.strip_prefix("ms="))
+            .and_then(|ms| ms.parse::<u128>().ok())
+            .unwrap_or(0)
+    };
+    let grace = OPEN_GRACE.as_millis();
+    // B: shown, maximized within its grace, moved on past it; all in the one held-up turn.
+    let b_id = log_id(&b);
+    wait_until(OBSERVE, || opened(&b_id).is_some());
+    let Some(b_line) = opened(&b_id) else {
+        let place = match desktop_of(b.hwnd()) {
+            Some(d) if d == s.home => "on home",
+            Some(d) if d == own => "on A's own desktop",
+            _ => "elsewhere",
+        };
+        return Err(format!(
+            "{timing}, all while wingspan was paused ({paused_ms} ms); held up by A's enter, wingspan did not judge B as opening (no `opened maximized` line for B within {:?}): it took B's maximize for a later one by hand; B is {} {place}, fill lines {:?}; B's lines: {:?}",
+            patient(OBSERVE),
+            if b.is_maximized() {
+                "maximized"
+            } else {
+                "not maximized"
+            },
+            logged("fill", &b_id),
+            about(&b_id)
+        ));
+    };
+    if span(&b_line) < grace {
+        let why = format!(
+            "B's turn spanned less than the grace ({b_line}): its events were not all held up behind A's enter"
+        );
+        return Ok(Err(give_up(why, a, [b, b2])));
+    }
+    // B2: shown, then maximized by hand past its grace; held up too, it is no opening window.
+    let b2_id = log_id(&b2);
+    let b2_alone = holds(OBSERVE, || left_maximized(&b2, s.home));
+    if let Some(line) = opened(&b2_id) {
+        if span(&line) < grace {
+            let why = format!(
+                "B2's turn spanned less than the grace ({line}): its events were not all held up behind A's enter"
+            );
+            return Ok(Err(give_up(why, a, [b, b2])));
+        }
+        return Err(format!(
+            "{timing}, all while wingspan was paused ({paused_ms} ms); wingspan judged B2 as opening by a move before its maximize ({line}), so it filled a maximize by hand; B2's lines: {:?}",
+            about(&b2_id)
+        ));
+    }
+    b2_alone.map_err(|e| {
+        format!("B2, maximized by hand {} after it began to show while wingspan was paused, was not left alone: {e}", ms(b2_max))
+    })?;
+    let story = format!(
+        "{timing}; wingspan paused {paused_ms} ms, then held by A's enter; B: {b_line}; B2 left alone"
+    );
+    Ok(Ok(HeldUp { b, b2, story }))
+}
+
+/// Maximized on `home`, never filled or entered: a background maximize by hand, left alone.
+fn left_maximized(w: &TestWindow, home: GUID) -> Result<(), String> {
+    let id = log_id(w);
+    ensure!(w.is_maximized(), "the window is not maximized");
+    ensure!(desktop_of(w.hwnd()) == Some(home), "the window left home");
+    let fills = logged("fill", &id);
+    ensure!(fills.is_empty(), "wingspan filled it: {fills:?}");
+    let enters = logged("enter", &id);
+    ensure!(enters.is_empty(), "wingspan entered it: {enters:?}");
+    Ok(())
+}
+
+/// A missed try: its windows closed, A restored (if wingspan entered it, it takes it home).
+fn give_up(why: String, a: &TestWindow, windows: [TestWindow; 2]) -> String {
+    drop(windows);
+    if a.is_maximized() {
+        restore_by_api(a);
+    }
+    why
+}
+
+/// Paused from before C shows till before C is maximized by hand: that maximize is entered.
+fn hand_maximize_after_pause(
+    pid: u32,
+    s: &Start,
+    a: &TestWindow,
+) -> Result<Result<TestWindow, String>, String> {
+    // C's maximize takes the foreground only while the driver has it.
+    if foreground() != a.hwnd() {
+        a.activate();
+    }
+    let paused = Suspended::process(pid)?;
+    let c = TestWindow::open_maximizing_after(
+        "e2e C maximized by hand after a pause",
+        BY_HAND_AFTER,
+        Duration::ZERO,
+    );
+    thread::sleep(PAUSED_FOR.saturating_sub(c.appeared().elapsed()));
+    let paused_ms = paused.resume()?.as_millis();
+    let went_on = c.appeared().elapsed();
+    let done = wait_until(TIMEOUT, || c.awake());
+    let after = c.maximized_after();
+    if !done || after.is_none_or(|after| went_on + GRACE_MARGIN > after) {
+        drop(c);
+        return Ok(Err(format!(
+            "wingspan went on {} ms after C showed, not well before C's maximize ({:?} after)",
+            went_on.as_millis(),
+            after
+        )));
+    }
+    let after = after.unwrap_or_default().as_millis();
+    if let Err(e) = entered(&c, s.home, &s.desktops) {
+        // Its show handled only after its maximize (a stall past the pause): judged as opening.
+        let prefix = format!("opened maximized {} ", log_id(&c));
+        if let Some(line) = log_lines().into_iter().find(|l| l.starts_with(&prefix)) {
+            drop(c);
+            return Ok(Err(format!(
+                "wingspan saw C's show only after its maximize at {after} ms ({line}), though it went on {} ms after C showed",
+                went_on.as_millis()
+            )));
+        }
+        return Err(format!(
+            "C, maximized by hand {after} ms after it began to show, {} ms after wingspan went on (paused {paused_ms} ms): {e}",
+            went_on.as_millis()
+        ));
+    }
+    note(format!(
+        "C maximized {after} ms after it began to show, wingspan paused {paused_ms} ms till {} ms after: entered",
+        went_on.as_millis()
+    ));
+    Ok(Ok(c))
+}

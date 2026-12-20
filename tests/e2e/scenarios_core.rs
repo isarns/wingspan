@@ -4,16 +4,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
-};
+use windows::Win32::Graphics::Gdi::MONITORINFO;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SetCursorPos,
     WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
 };
 use windows::core::GUID;
-use wingspan::decide::{FILL_SETTLE, GESTURE_WINDOW, is_own_desktop_name, own_desktop_name};
+use wingspan::decide::{
+    Bounds, FILL_SETTLE, GESTURE_WINDOW, HIT_LIFE, is_own_desktop_name, own_desktop_name,
+    within_a_pixel,
+};
 use wingspan::settings::Animation;
 
 use crate::checks::*;
@@ -256,11 +257,20 @@ pub fn maximize_by_win_up(ctx: &Ctx) -> Result<(), String> {
 
 /// Each edge within a pixel (DPI rounding).
 pub fn near(a: RECT, b: RECT) -> bool {
-    near_by(a, b, 1)
+    within_a_pixel(bounds(a), bounds(b))
+}
+
+pub fn bounds(r: RECT) -> Bounds {
+    Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
 }
 
 /// Each edge within `slack` pixels.
-fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
+pub fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
     [
         (a.left, b.left),
         (a.top, b.top),
@@ -271,15 +281,29 @@ fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
     .all(|(x, y)| x.abs_diff(*y) <= slack)
 }
 
+/// [`near`], but the right and bottom edges may also fall up to `short` px inside.
+fn near_short(frame: RECT, work: RECT, short: i32) -> bool {
+    let within = |edge: i32, want: i32, inside: i32| (want - inside - 1..=want + 1).contains(&edge);
+    within(frame.left, work.left, 0)
+        && within(frame.top, work.top, 0)
+        && within(frame.right, work.right, short)
+        && within(frame.bottom, work.bottom, short)
+}
+
 /// A normal window whose frame is `work`, on home, no desktop added, filled once.
 pub fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
+    filled_short(s, w, work, 0)
+}
+
+/// [`filled`] for an app that sizes itself in steps: right and bottom up to `short` px inside.
+fn filled_short(s: &Start, w: &TestWindow, work: RECT, short: i32) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");
         let frame = w.frame();
         ensure!(
-            near(frame, work),
-            "the window's frame is {frame:?}, want the work area {work:?}"
+            near_short(frame, work, short),
+            "the window's frame is {frame:?}, want the work area {work:?} (right, bottom up to {short} px inside)"
         );
         ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
         at_start(s)?;
@@ -311,20 +335,11 @@ pub fn unfilled(s: &Start, w: &TestWindow, before: RECT, slack: u32) -> Result<(
 
 /// The work area of a screen left of the primary (negative x), if there is one.
 fn left_screen() -> Option<RECT> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries; `info` outlives them.
-    unsafe {
-        let monitor = MonitorFromPoint(POINT { x: -512, y: 384 }, MONITOR_DEFAULTTONULL);
-        (!monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool())
-            .then_some(info.rcWork)
-    }
+    monitor_info_at(POINT { x: -512, y: 384 }).map(|m| m.rcWork)
 }
 
 /// A test window moved onto the left screen; with one screen, a set-up failure.
-fn open_on_left_screen(title: &str) -> Result<(TestWindow, RECT), String> {
+pub fn open_on_left_screen(title: &str) -> Result<(TestWindow, RECT), String> {
     let work = left_screen().ok_or("set-up: no screen left of the primary")?;
     let w = TestWindow::open(title);
     w.place(work.left + 160, work.top + 120, 640, 420);
@@ -385,6 +400,159 @@ pub fn fill_by_drag_toggles_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A `--custom-frame` helper (as Terminal, Chrome): DWM must measure it unlike a standard frame.
+pub fn open_custom_frame(title: &str, flags: &[&str]) -> Result<TestWindow, String> {
+    let w = TestWindow::open_helper(
+        title,
+        &Helper {
+            flags,
+            ..Helper::default()
+        },
+    );
+    let (rect, frame) = (w.rect(), w.frame());
+    let insets = [
+        frame.left - rect.left,
+        frame.top - rect.top,
+        rect.right - frame.right,
+        rect.bottom - frame.bottom,
+    ];
+    note(format!(
+        "{title}: window {rect:?}, frame {frame:?}, frame inside it by {insets:?} (l, t, r, b)"
+    ));
+    // A standard frame: invisible borders left, right and bottom, as wide, none at the top.
+    let standard =
+        insets[0] > 0 && insets[1] == 0 && insets[2] == insets[0] && insets[3] == insets[0];
+    ensure!(
+        w.custom_frame() && !standard,
+        "set-up: DWM measures the custom frame as a standard one: window {rect:?}, frame {frame:?}"
+    );
+    Ok(w)
+}
+
+/// What a custom-frame Fill failure needs: the frames, the work area, and the window's log lines.
+pub fn fill_story(w: &TestWindow, work: RECT) -> String {
+    let id = log_id(w);
+    let lines: Vec<String> = log_lines()
+        .into_iter()
+        .filter(|line| line.split(' ').any(|token| token == id))
+        .collect();
+    format!(
+        "; frame {:?}, window {:?}, work area {work:?}, maximized {}; its log lines: {lines:?}",
+        w.frame(),
+        w.rect(),
+        w.is_maximized()
+    )
+}
+
+/// A custom-frame window dragged to the top is filled; a double-click puts it back where it was.
+pub fn fill_by_drag_borderless_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = open_custom_frame("e2e fill drag borderless", &["--custom-frame"])?;
+    let (before, work) = (w.frame(), w.work_area());
+    w.drag_to_top();
+    filled(&s, &w, work).map_err(|e| format!("after the drag: {e}{}", fill_story(&w, work)))?;
+    w.double_click_title();
+    unfilled(&s, &w, before, 0)
+        .map_err(|e| format!("after the double-click: {e}{}", fill_story(&w, work)))?;
+    finish(&s)
+}
+
+/// The stepped window's steps: 1024 × 720 (the VM's work area) is no multiple of them.
+const SIZE_STEP: i32 = 7;
+
+/// In steps (a terminal's cells) its Fill lands a few pixels short of the work area: still filled.
+pub fn fill_by_drag_borderless_stepped_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let step = SIZE_STEP.to_string();
+    let w = open_custom_frame(
+        "e2e fill drag stepped",
+        &["--custom-frame", "--size-step", &step],
+    )?;
+    let (before, work) = (w.frame(), w.work_area());
+    w.drag_to_top();
+    filled_short(&s, &w, work, SIZE_STEP - 1)
+        .map_err(|e| format!("after the drag: {e}{}", fill_story(&w, work)))?;
+    // What the flag is for: DWM measures the filled window off the work area.
+    let frame = w.frame();
+    ensure!(
+        !near(frame, work),
+        "set-up: filled exactly to the work area {work:?}, so nothing off it to test"
+    );
+    note(format!("filled at {frame:?}, the work area is {work:?}"));
+    w.double_click_title();
+    unfilled(&s, &w, before, 0)
+        .map_err(|e| format!("after the double-click: {e}{}", fill_story(&w, work)))?;
+    finish(&s)
+}
+
+/// DISPLAY2 if its work area is its whole monitor, else the primary with the taskbar hiding.
+fn taskbar_less_screen() -> Result<(RECT, Option<AutoHide>), String> {
+    let whole = |m: &MONITORINFO| m.rcWork == m.rcMonitor;
+    if let Some(left) = monitor_info_at(POINT { x: -512, y: 384 }).filter(whole) {
+        note(format!(
+            "DISPLAY2 has no taskbar: work area {}",
+            rect_text(left.rcWork)
+        ));
+        return Ok((left.rcMonitor, None));
+    }
+    if let Some(primary) = primary_monitor().filter(whole) {
+        note(format!(
+            "the primary has no taskbar: work area {}",
+            rect_text(primary.rcWork)
+        ));
+        return Ok((primary.rcMonitor, None));
+    }
+    let hiding = AutoHide::primary()?;
+    let primary = primary_monitor().ok_or("set-up: no primary monitor")?;
+    Ok((primary.rcMonitor, Some(hiding)))
+}
+
+/// A caption-less window filled to a taskbar-less screen looks fullscreen: it still toggles back.
+pub fn fill_borderless_filled_window_toggles_back(ctx: &Ctx) -> Result<(), String> {
+    // Before wingspan starts: it reads the work area at each Fill, but the screen is set up first.
+    let (monitor, _hiding) = taskbar_less_screen()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = open_custom_frame(
+        "e2e fill caption-less toggles",
+        &["--custom-frame", "--captionless"],
+    )?;
+    ensure!(
+        !w.has_caption(),
+        "set-up: the --captionless window still has WS_CAPTION"
+    );
+    w.place(monitor.left + 160, monitor.top + 120, 640, 420);
+    let (before, work) = (w.frame(), w.work_area());
+    ensure!(
+        work == monitor,
+        "set-up: the window's work area is {}, want its whole monitor {}",
+        rect_text(work),
+        rect_text(monitor)
+    );
+    w.double_click_title();
+    filled(&s, &w, work)
+        .map_err(|e| format!("after the first double-click: {e}{}", fill_story(&w, work)))?;
+    // What R20 is about: exactly its monitor and no caption, as a fullscreen window looks.
+    let rect = w.rect();
+    ensure!(
+        rect == monitor && !w.has_caption(),
+        "set-up: filled at {} (caption: {}), not exactly its monitor {} with no caption, so nothing to test",
+        rect_text(rect),
+        w.has_caption(),
+        rect_text(monitor)
+    );
+    note(format!(
+        "filled at {}: its whole monitor, no caption",
+        rect_text(rect)
+    ));
+    w.double_click_title();
+    unfilled(&s, &w, before, 1)
+        .map_err(|e| format!("after the second double-click: {e}{}", fill_story(&w, work)))?;
+    finish(&s)
+}
+
 /// A busy app that maximizes 1.5 s after the double-click: still the double-click's, a Fill.
 pub fn fill_slow_app(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -435,6 +603,187 @@ pub fn fill_too_slow_is_full_screen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Four times the 50 ms the hook once waited for each hit-test, and well within [`HIT_LIFE`].
+const LATE_HIT_TEST: Duration = Duration::from_millis(200);
+
+/// Its hit-test lines in wingspan's log (asked again later, answered late, unanswered).
+fn hit_test_lines(w: &TestWindow) -> Vec<String> {
+    lines_starting(&format!("fill: hit-test on {} ", log_id(w)))
+}
+
+/// The app answers wingspan's hit-test late, but answers: the double-click is still a Fill.
+pub fn fill_late_hit_test(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let ms = LATE_HIT_TEST.as_millis().to_string();
+    let w = TestWindow::open_helper(
+        "e2e fill late hit-test",
+        &Helper {
+            flags: &["--hit-test-ms", &ms],
+            ..Helper::default()
+        },
+    );
+    let work = w.work_area();
+    // The driver's own check of the caption point is one of the late hit-tests.
+    let point = w.caption_point();
+    let asked = w.sent_hit_tests();
+    double_click_at(point);
+    ensure!(
+        wait_until(TIMEOUT, || w.sent_hit_tests() > asked),
+        "set-up: wingspan never asked the window to hit-test the double-click ({asked} asked, all the driver's)"
+    );
+    filled(&s, &w, work).map_err(|e| {
+        format!(
+            "{e}; its hit-test lines {:?}{}",
+            hit_test_lines(&w),
+            fill_story(&w, work)
+        )
+    })?;
+    note(format!(
+        "answered {} ms late; its hit-test lines: {:?}",
+        LATE_HIT_TEST.as_millis(),
+        hit_test_lines(&w)
+    ));
+    finish(&s)
+}
+
+/// Past [`HIT_LIFE`] and under Windows' 5 s "not responding": a hung app's hit-test.
+const HUNG_HIT_TEST: Duration = Duration::from_millis(4000);
+
+/// A dragged window lands this soon after the button is let go, or the input lagged.
+const NO_LAG: Duration = Duration::from_millis(500);
+
+/// Wingspan's hook thread checks every 3 s: by this long after the last move, it has looked.
+const HOOK_LOOKED: Duration = Duration::from_millis(3500);
+
+/// A hung app's hit-test holds nothing: another window drags at once, and the hook stays set.
+pub fn fill_hung_hit_test_does_not_hold_the_hook(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e dragged while one hangs");
+    b.place(540, 380, 420, 300);
+    let ms = HUNG_HIT_TEST.as_millis().to_string();
+    let h = TestWindow::open_helper(
+        "e2e hung hit-test",
+        &Helper {
+            flags: &["--hit-test-ms", &ms],
+            ..Helper::default()
+        },
+    );
+    h.place(40, 40, 440, 300);
+    let h_id = log_id(&h);
+    // Both found first: the driver's own hit-test of the hung window takes as long as wingspan's.
+    let from = b.caption_point();
+    let at = h.caption_point();
+    let asked = h.sent_hit_tests();
+    let start = b.rect();
+    let (dx, dy) = (-60, 30);
+    let to = POINT {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let want = RECT {
+        left: start.left + dx,
+        top: start.top + dy,
+        right: start.right + dx,
+        bottom: start.bottom + dy,
+    };
+    double_click_at(at);
+    let clicked = Instant::now();
+    // Across the screen to the other window, as a mouse goes.
+    for step in 1..=10 {
+        move_to(POINT {
+            x: at.x + (from.x - at.x) * step / 10,
+            y: at.y + (from.y - at.y) * step / 10,
+        });
+        thread::sleep(Duration::from_millis(10));
+    }
+    drag_holding(from, to, || Ok(()))?;
+    let let_go = Instant::now();
+    let mut seen = b.rect();
+    let landed = wait_until(NO_LAG, || {
+        seen = b.rect();
+        near_by(seen, want, 2)
+    });
+    let lag = let_go.elapsed();
+    let hung_for = clicked.elapsed();
+    ensure!(
+        landed,
+        "the other window, dragged by ({dx}, {dy}) from {}, is at {} {} ms after the button was let go, want {}: the input lagged",
+        rect_text(start),
+        rect_text(seen),
+        lag.as_millis(),
+        rect_text(want)
+    );
+    ensure!(
+        foreground() == b.hwnd(),
+        "the other window's title press did not bring it to the front (foreground: {})",
+        foreground_text()
+    );
+    ensure!(
+        h.sent_hit_tests() > asked,
+        "set-up: wingspan never asked the hung window to hit-test the double-click ({asked} asked, all the driver's)"
+    );
+    ensure!(
+        hung_for < HUNG_HIT_TEST && !h.is_maximized(),
+        "set-up: the drag ended {} ms after the double-click (maximized: {}), not while the {} ms hit-test hung",
+        hung_for.as_millis(),
+        h.is_maximized(),
+        HUNG_HIT_TEST.as_millis()
+    );
+    note(format!(
+        "the other window landed {} ms after its button was let go, {} ms after the double-click on the hung one",
+        lag.as_millis(),
+        hung_for.as_millis()
+    ));
+    // Awake again it takes its double-click: maximized, as no gesture came in time.
+    ensure!(
+        wait_until(HUNG_HIT_TEST + TIMEOUT, || h.is_maximized()),
+        "the hung window did not maximize once awake; its log lines: {:?}",
+        hit_test_lines(&h)
+    );
+    let dropped = wait_for(TIMEOUT, || {
+        let lines = hit_test_lines(&h);
+        ensure!(
+            !lines.is_empty(),
+            "no `fill: hit-test on {h_id} … no Fill` line for its hit-test, {} ms late",
+            HUNG_HIT_TEST.as_millis()
+        );
+        Ok(lines)
+    })?;
+    note(format!("{dropped:?}"));
+    thread::sleep(HOOK_LOOKED.saturating_sub(let_go.elapsed()));
+    let lost = lines_starting("fill: hook lost");
+    ensure!(lost.is_empty(), "the hook was lost: {lost:?}");
+    let fills = logged("fill", &h_id);
+    ensure!(
+        fills.is_empty(),
+        "the hung window was filled, though its answer came after {} ms: {fills:?}",
+        HIT_LIFE.as_millis()
+    );
+    // Full screen as without wingspan's Fill: its own desktop if in front, else left alone.
+    let entered_h = !logged("enter", &h_id).is_empty();
+    note(format!(
+        "the hung window, maximized: {}",
+        if entered_h {
+            "entered (it was in front)"
+        } else {
+            "left alone (the other window was in front)"
+        }
+    ));
+    restore_by_api(&h);
+    if entered_h {
+        back_home(&h, s.home, &s.desktops, None)
+            .map_err(|e| format!("the hung window, restored: {e}"))?;
+    } else {
+        ensure!(
+            wait_until(TIMEOUT, || !h.is_maximized()),
+            "set-up: the hung window did not restore"
+        );
+    }
+    finish(&s)
+}
+
 /// At negative x, where workspace and screen coordinates could be mixed up.
 pub fn fill_on_left_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -455,6 +804,223 @@ pub fn fill_by_drag_to_top_on_left_screen(ctx: &Ctx) -> Result<(), String> {
     w.drag_to_top();
     filled(&s, &w, work)?;
     finish(&s)
+}
+
+/// An appbar's room: clear of the test windows (from 160, 120) and their captions.
+const APPBAR_PX: i32 = 100;
+
+/// A Fill's border guess (8 px against a real 7) lands this close; a wrong offset lands 100 px off.
+const LANDING_SLACK: u32 = 2;
+
+/// Its moves since move `mark`, for a failure.
+fn moves_since(w: &TestWindow, mark: usize) -> Vec<String> {
+    let moves = w.moves();
+    moves[mark.min(moves.len())..]
+        .iter()
+        .map(|&(r, maximized)| format!("{}{}", rect_text(r), if maximized { " max" } else { "" }))
+        .collect()
+}
+
+/// Since move `mark`: every normal rect near where it ended (a correction hides a wrong landing).
+fn went_straight(w: &TestWindow, mark: usize, work: RECT) -> Result<(), String> {
+    let moves = w.moves();
+    let since = &moves[mark.min(moves.len())..];
+    ensure!(
+        !since.is_empty(),
+        "set-up: its window procedure saw no move since the gesture"
+    );
+    let end = w.rect();
+    // A maximized rect covers the work area, even if its style says so a step late.
+    let covers = |r: RECT| {
+        r.left <= work.left && r.top <= work.top && r.right >= work.right && r.bottom >= work.bottom
+    };
+    let astray: Vec<String> = since
+        .iter()
+        .filter(|&&(r, maximized)| !maximized && !covers(r) && !near_by(r, end, LANDING_SLACK))
+        .map(|&(r, _)| rect_text(r))
+        .collect();
+    ensure!(
+        astray.is_empty(),
+        "the window passed {astray:?} on its way to {} (work area {}); its moves since: {:?}",
+        rect_text(end),
+        rect_text(work),
+        moves_since(w, mark)
+    );
+    Ok(())
+}
+
+/// Filled by a double-click (or a drag to the top), back by a double-click: straight, exactly.
+fn round_trip_straight(s: &Start, w: &TestWindow, work: RECT, drag: bool) -> Result<(), String> {
+    let gesture = if drag {
+        "a drag to the top"
+    } else {
+        "a double-click"
+    };
+    let story = |mark| {
+        format!(
+            "{}; its moves since: {:?}",
+            fill_story(w, work),
+            moves_since(w, mark)
+        )
+    };
+    let before = w.frame();
+    let start = w.moves().len();
+    let mut mark = start;
+    if drag {
+        w.drag_to_top();
+        // The drag's own moves are not the Fill's.
+        mark = w.moves().len();
+    } else {
+        w.double_click_title();
+    }
+    filled(s, w, work).map_err(|e| {
+        // No maximize, no Fill: Windows snapped elsewhere, or not at all.
+        let maximized = w.moves().iter().skip(start).any(|&(_, m)| m);
+        let setup = if maximized {
+            ""
+        } else {
+            "set-up: Windows never maximized it; "
+        };
+        format!("after {gesture}: {setup}{e}{}", story(mark))
+    })?;
+    went_straight(w, mark, work).map_err(|e| format!("after {gesture}: {e}"))?;
+    let mark = w.moves().len();
+    w.double_click_title();
+    unfilled(s, w, before, 0)
+        .map_err(|e| format!("after {gesture}, a double-click: {e}{}", story(mark)))?;
+    went_straight(w, mark, work).map_err(|e| format!("after {gesture}, a double-click: {e}"))?;
+    Ok(())
+}
+
+/// The primary's work area starts `APPBAR_PX` in on `edge`: what `WINDOWPLACEMENT` is offset by.
+fn fill_with_appbar(ctx: &Ctx, edge: Edge) -> Result<(), String> {
+    let _bar = Appbar::reserve(edge, APPBAR_PX)?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let a = TestWindow::open("e2e fill appbar double click");
+    let (work, monitor) = (a.work_area(), a.monitor());
+    let offset = (work.left - monitor.left, work.top - monitor.top);
+    let want = match edge {
+        Edge::Left => (APPBAR_PX, 0),
+        Edge::Top => (0, APPBAR_PX),
+    };
+    ensure!(
+        offset == want,
+        "set-up: the window's work area {} is in from its monitor {} by {offset:?}, want {want:?}",
+        rect_text(work),
+        rect_text(monitor)
+    );
+    round_trip_straight(&s, &a, work, false)?;
+    drop(a);
+    let b = TestWindow::open("e2e fill appbar drag");
+    // A failed drag still lets the left screen run: each says something of its own.
+    let dragged = round_trip_straight(&s, &b, work, true);
+    drop(b);
+    // There the primary's offset and the screen's own (none) differ: which one Windows means.
+    let (c, left_work) = open_on_left_screen("e2e fill appbar left screen")?;
+    let left = round_trip_straight(&s, &c, left_work, false)
+        .map_err(|e| format!("on the left screen: {e}"));
+    if let (Err(a), Err(b)) = (&dragged, &left) {
+        return Err(format!("{a}; then {b}"));
+    }
+    dragged?;
+    left?;
+    finish(&s)
+}
+
+pub fn fill_with_left_appbar(ctx: &Ctx) -> Result<(), String> {
+    fill_with_appbar(ctx, Edge::Left)
+}
+
+pub fn fill_with_top_appbar(ctx: &Ctx) -> Result<(), String> {
+    fill_with_appbar(ctx, Edge::Top)
+}
+
+/// When the helper drops its caption: before wingspan's Fill can land, and well after it has.
+const BORDERLESS_AFTER_MS: [u64; 2] = [50, 400];
+
+/// Smaller than this, a window counts as lost.
+const LOST_SIZE: (i32, i32) = (200, 150);
+
+/// Past its monitor's edges by more than this, a window counts as lost.
+const LOST_SLACK: i32 = 16;
+
+/// Hidden, minimized, cloaked, shrunk or off its monitor: nowhere a user would find it.
+fn lost(look: &Look, monitor: RECT) -> bool {
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = look.frame;
+    !look.shown
+        || right - left < LOST_SIZE.0
+        || bottom - top < LOST_SIZE.1
+        || left < monitor.left - LOST_SLACK
+        || top < monitor.top - LOST_SLACK
+        || right > monitor.right + LOST_SLACK
+        || bottom > monitor.bottom + LOST_SLACK
+}
+
+/// Opens maximized, then drops its caption (an app taking over its frame): filled all the same.
+pub fn opens_maximized_then_borderless(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    for ms in BORDERLESS_AFTER_MS {
+        opened_then_borderless(&s, ms)
+            .map_err(|e| format!("caption dropped after {ms} ms: {e}"))?;
+    }
+    finish(&s)
+}
+
+/// One `--borderless-after-ms` window: filled, never entered, and in view from its first frame on.
+fn opened_then_borderless(s: &Start, ms: u64) -> Result<(), String> {
+    let title = format!("e2e opens maximized then borderless {ms}");
+    let watch = FrameWatch::start(&title);
+    let after = ms.to_string();
+    let w = TestWindow::open_helper(
+        &title,
+        &Helper {
+            flags: &["--borderless-after-ms", &after],
+            ..Helper::default()
+        },
+    );
+    let (work, monitor) = (w.work_area(), w.monitor());
+    let dropped = wait_for(TIMEOUT, || {
+        let said = w
+            .borderless_after()
+            .ok_or("the helper did not drop its caption")?;
+        ensure!(
+            !w.has_caption(),
+            "the helper says it dropped its caption, but the window has one"
+        );
+        Ok(said)
+    })
+    .map_err(|e| format!("set-up: {e}"))?;
+    let ended = filled(s, &w, work);
+    let looks = watch.stop();
+    let seen: Vec<String> = looks.iter().map(ToString::to_string).collect();
+    ended.map_err(|e| format!("{e}{}; frames seen: {seen:?}", fill_story(&w, work)))?;
+    let first = looks
+        .iter()
+        .position(|l| l.shown)
+        .ok_or_else(|| format!("the watch never saw the window shown: {seen:?}"))?;
+    if let Some(gone) = looks[first..].iter().find(|l| lost(l, monitor)) {
+        return Err(format!(
+            "lost at {gone} (monitor {}): hidden, minimized, cloaked, under {LOST_SIZE:?} px or over {LOST_SLACK} px off it; frames seen: {seen:?}",
+            rect_text(monitor)
+        ));
+    }
+    let landed = looks
+        .windows(2)
+        .find(|pair| pair[0].maximized && !pair[1].maximized)
+        .map(|pair| pair[1].ms);
+    let bare = looks.iter().find(|l| !l.caption).map(|l| l.ms);
+    note(format!(
+        "{ms} ms: the helper dropped its caption {} ms after it began to show; watched: the Fill landed at {landed:?} ms, the caption went at {bare:?} ms",
+        dropped.as_millis()
+    ));
+    Ok(())
 }
 
 /// The maximize button still gives a filled window its own desktop; restored, it is filled again.
@@ -685,6 +1251,51 @@ pub fn hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
             log_lines()
         );
     }
+    finish(&s)
+}
+
+/// Two failed re-sets cost two more checks (3 s each) before the third works.
+const HOOK_RETRIES: Duration = Duration::from_secs(25);
+
+/// A re-set that fails is tried again at every check, with one `failed` line, until it works.
+pub fn hook_reset_is_retried(ctx: &Ctx) -> Result<(), String> {
+    set_fill_hook_lost(true);
+    set_fill_hook_fail_sets(2);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e hook retried");
+    let r = w.rect();
+    let spots = [
+        POINT {
+            x: (r.left + r.right) / 2 - 60,
+            y: (r.top + r.bottom) / 2,
+        },
+        POINT {
+            x: (r.left + r.right) / 2 + 60,
+            y: (r.top + r.bottom) / 2 + 30,
+        },
+    ];
+    let mut moves = 0usize;
+    ensure!(
+        wait_until(HOOK_RETRIES, || {
+            move_to(spots[moves % 2]);
+            moves += 1;
+            thread::sleep(Duration::from_millis(100));
+            !lines_starting("fill: hook set again after").is_empty()
+        }),
+        "no `fill: hook set again after N tries` line while the pointer moved: {:?}",
+        log_lines()
+    );
+    let failed: Vec<String> = log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("fill: hook ") && l.contains(": failed"))
+        .collect();
+    ensure!(
+        failed.len() == 1,
+        "want one `failed` line for the run of failures, found {failed:?}"
+    );
+    w.double_click_title();
+    filled(&s, &w, w.work_area()).map_err(|e| format!("after the hook was set again: {e}"))?;
     finish(&s)
 }
 

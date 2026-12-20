@@ -393,6 +393,96 @@ pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Maximized on another desktop when wingspan starts: filled there; it and the user stay put.
+pub fn start_fills_windows_on_other_desktops(ctx: &Ctx) -> Result<(), String> {
+    let home = current();
+    let other = new_desktop()?;
+    go_to(other);
+    let w = TestWindow::open_helper(
+        "e2e maximized on another desktop",
+        &Helper {
+            flags: &["--show-maximized"],
+            ..Helper::default()
+        },
+    );
+    ensure!(
+        w.is_maximized(),
+        "set-up: the window did not open maximized"
+    );
+    ensure!(
+        desktop_of(w.hwnd()) == Some(other),
+        "set-up: the window did not open on the other desktop"
+    );
+    go_to(home);
+    let s = Start::now();
+    ensure!(
+        s.desktops == [home, other],
+        "set-up: desktops {}, want {}",
+        order(&s.desktops),
+        order(&[home, other])
+    );
+    ensure!(
+        wait_until(TIMEOUT, || is_cloaked(w.hwnd())),
+        "set-up: the window still shows on home"
+    );
+    let work = w.work_area();
+    let _app = App::start(&ctx.app);
+    let id = log_id(&w);
+    // What tells whether wingspan saw it at all (`maximized at start`) and what it did.
+    let story = || {
+        let lines: Vec<String> = log_lines()
+            .into_iter()
+            .filter(|l| l.starts_with("ready:") || l.split(' ').any(|t| t == id))
+            .collect();
+        format!(
+            "; maximized {}, on {:?} (other {:08X}), cloaked {}, frame {:?}, work area {}; log lines: {lines:?}",
+            w.is_maximized(),
+            desktop_of(w.hwnd()).map(|d| format!("{:08X}", d.data1)),
+            other.data1,
+            is_cloaked(w.hwnd()),
+            frame_of(w.hwnd()).map(rect_text),
+            rect_text(work)
+        )
+    };
+    let in_place = || {
+        ensure!(!w.is_maximized(), "the window is still maximized");
+        let frame = frame_of(w.hwnd()).ok_or("DWM gives no frame for it")?;
+        ensure!(
+            near(frame, work),
+            "the window's frame is {}, want the work area {}",
+            rect_text(frame),
+            rect_text(work)
+        );
+        ensure!(
+            desktop_of(w.hwnd()) == Some(other),
+            "the window left its own desktop"
+        );
+        Ok(())
+    };
+    settles(|| {
+        in_place()?;
+        at_start(&s)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        let fills = logged("fill", &id);
+        ensure!(fills.len() == 1, "fill lines {fills:?}, want one");
+        Ok(())
+    })
+    .map_err(|e| format!("from home: {e}{}", story()))?;
+    // Filled as the user will see it there.
+    go_to(other);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            w.is_visible() && !is_cloaked(w.hwnd()),
+            "the window does not show on its desktop"
+        );
+        in_place()
+    })
+    .map_err(|e| format!("on its desktop: {e}{}", story()))?;
+    go_to(home);
+    finish(&s)
+}
+
 pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();

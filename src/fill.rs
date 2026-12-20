@@ -1,6 +1,7 @@
 //! Fill: which maximize a Fill gesture asked for (a mouse hook), and filling a maximized window.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -8,8 +9,8 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -20,24 +21,26 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
-    MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SM_CXDOUBLECLK, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDOUBLECLK, SMTO_ABORTIFHUNG,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST,
-    WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
-    WTS_SESSION_UNLOCK, WindowFromPoint,
+    MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYDOUBLECLK, SM_CYDRAG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageCallbackW, SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
 use crate::anim;
 use crate::decide::{
-    Back, Bounds, Click, Gesture, Plan, back_to, fill_plan, frame_to_window, gesture_on, hook_lost,
-    is_double_click, note_gesture, standard_frame, window_for, within_a_pixel,
+    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, drag_away_rects,
+    drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on, hook_lost,
+    is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect, press_caption, rearm,
+    remembered_size_framed, resolve, standard_frame, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -51,14 +54,23 @@ static PRESS: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
-/// How long the hook waits for each window it asks to hit-test a double-click's second press.
-const HIT_TEST_MS: u32 = 50;
+/// Open hit-tests ([`Ticket`]) for the main thread ([`hit_pending`]): ticket, root window, asked.
+static ASKED: Mutex<Vec<(usize, isize, Instant)>> = Mutex::new(Vec::new());
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
 
 /// Posted to the hook thread: set the hook again; `wParam` says why ([`AGAIN`]).
 const WM_SET_AGAIN: u32 = WM_APP + 7;
+
+/// Posted to wingspan's window by a drag-away (M7.1-R1): `wParam` the window, `lParam` its frame.
+pub const WM_FILL_DRAG: u32 = WM_APP + 8;
+
+/// Filled windows the hook may drag away, as the main thread last saw them ([`arm`]); taken on use.
+static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
+
+/// wingspan's window, for [`WM_FILL_DRAG`].
+static MAIN: AtomicIsize = AtomicIsize::new(0);
 
 /// Why the hook is set again, as `WM_SET_AGAIN`'s `wParam` gives it.
 const AGAIN: [&str; 3] = [
@@ -67,15 +79,71 @@ const AGAIN: [&str; 3] = [
     "set again after resume",
 ];
 
+/// What a caption hit-test is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// A title-bar double-click: a Fill gesture, which a maximize may wait for ([`hit_pending`]).
+    DoubleClick,
+    /// A press on an armed window: a drag of a caption the root draws gives its size back ([`moved`]).
+    Press,
+}
+
+impl Ask {
+    /// What an answer too late, or none, means, for the log.
+    fn missed(self) -> &'static str {
+        match self {
+            Ask::DoubleClick => "no Fill",
+            Ask::Press => "no drag-away",
+        }
+    }
+}
+
+/// A caption hit-test on its way: asked of the window under the pointer, then of its root (R21).
+struct Ticket {
+    id: usize,
+    /// The root window: what a caption under the pointer is a gesture on.
+    window: HWND,
+    asked: Instant,
+    /// The root is the window under the pointer: its one answer is the child's.
+    same_window: bool,
+    hits: Hits,
+    ask: Ask,
+}
+
+/// A left-button press on an armed window, kept on the hook thread till its first drag move.
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    /// Its hit-test's [`Ticket`].
+    ticket: usize,
+    /// The root window pressed on.
+    window: HWND,
+    at: POINT,
+    /// The press's tick time (`MSLLHOOKSTRUCT::time`).
+    at_ms: u32,
+    /// `SM_CXDRAG` and `SM_CYDRAG` at the press.
+    drag: (i32, i32),
+    /// The double-click time: about when Windows' click-or-drag wait ends by itself.
+    wait: u32,
+    /// Its hit-test's answer: `Some(true)` caption; `None` none yet.
+    caption: Option<bool>,
+}
+
 thread_local! {
     /// On the hook thread: the press a next one may make a double-click with.
     static PRESSED: Cell<Option<Click>> = const { Cell::new(None) };
     /// On the hook thread: the hook was called since the last check.
     static SAW: Cell<bool> = const { Cell::new(false) };
+    /// On the hook thread: hit-tests asked and not yet resolved; [`on_answer`] finds them by id.
+    static TICKETS: RefCell<Vec<Ticket>> = const { RefCell::new(Vec::new()) };
+    /// On the hook thread: the next ticket's id.
+    static NEXT_TICKET: Cell<usize> = const { Cell::new(0) };
+    /// On the hook thread: the press on an armed window, till its button is let go or it drags.
+    static PRESSED_ARMED: Cell<Option<Press>> = const { Cell::new(None) };
 }
 
 /// Without the hook every maximize is full screen (today's behaviour); a failure is logged once.
 pub fn start(window: HWND) {
+    MAIN.store(window.0 as isize, Ordering::Relaxed);
     if std::env::var_os("WINGSPAN_TEST_NO_FILL_HOOK").is_some_and(|v| v == "1") {
         log!("fill: hook unavailable: WINGSPAN_TEST_NO_FILL_HOOK is set");
         return;
@@ -101,6 +169,7 @@ pub fn start(window: HWND) {
 }
 
 pub fn stop() {
+    disarm_all();
     let Some((id, handle)) = HOOK.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
@@ -115,6 +184,16 @@ pub fn gesture(window: isize) -> Option<(Gesture, Instant)> {
     gesture_on(
         &GESTURES.lock().unwrap_or_else(PoisonError::into_inner),
         window,
+    )
+}
+
+/// A double-click's hit-test on root `window` is still on its way ([`hit_pending_on`]).
+pub fn hit_pending(window: isize) -> bool {
+    let asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    hit_pending_on(
+        asked.iter().map(|&(_, on, at)| (on, at)),
+        window,
+        Instant::now(),
     )
 }
 
@@ -146,6 +225,46 @@ pub fn closing(window: HWND) {
     let _ = unsafe { WTSUnRegisterSessionNotification(window) };
 }
 
+/// The hook may drag `hwnd` away now (M7.1-R1): filled where it is, with `back` to give its size.
+pub fn arm(hwnd: HWND, back: Back) {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries; `rect` outlives them. Read together with the frame: they give the borders.
+    let read = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    let filled = anim::frame_bounds(hwnd).map(bounds);
+    // SAFETY: plain query.
+    let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    let (Some(filled), Some(monitor), true) = (filled, monitor, read) else {
+        disarm(hwnd);
+        return;
+    };
+    let (rect, border) = (from_win(rect), border(hwnd));
+    let entry = Armed {
+        window: hwnd.0 as isize,
+        filled,
+        rect,
+        remembered: remembered_size_framed(back, (rect, filled), border),
+        border,
+        monitor: from_win(monitor.rcMonitor),
+        work: from_win(monitor.rcWork),
+    };
+    let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+    armed.retain(|a| a.window != entry.window);
+    armed.push(entry);
+}
+
+/// Not filled any more (or gone): a drag of `hwnd` moves it as it is.
+pub fn disarm(hwnd: HWND) {
+    ARMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|a| a.window != hwnd.0 as isize);
+}
+
+/// Paused, stopped or quitting: no drag gives any window its size back.
+pub fn disarm_all() {
+    ARMED.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
 /// Sends its thread id once the hook is set (or why not), then pumps until `WM_QUIT`.
 fn run(sent: Sender<Result<u32, String>>) {
     let mut msg = MSG::default();
@@ -155,6 +274,7 @@ fn run(sent: Sender<Result<u32, String>>) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
     }
+    let mut tries = 0u32;
     let mut hook = match set_hook() {
         Ok(hook) => hook,
         Err(e) => {
@@ -163,8 +283,7 @@ fn run(sent: Sender<Result<u32, String>>) {
         }
     };
     if std::env::var_os("WINGSPAN_TEST_FILL_HOOK_LOST").is_some_and(|v| v == "1") {
-        // As Windows removes a hook that took too long: without a word.
-        // SAFETY: the hook this thread set.
+        // SAFETY: the hook this thread set; removed as Windows removes a slow one, without a word.
         let _ = unsafe { UnhookWindowsHookEx(hook) };
     }
     // SAFETY: plain call; a thread timer: its `WM_TIMER` comes to this loop.
@@ -173,8 +292,7 @@ fn run(sent: Sender<Result<u32, String>>) {
     let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
     let mut was = cursor_at();
     let mut armed = true;
-    // The hook is called from inside GetMessageW.
-    // SAFETY: `msg` outlives each call.
+    // SAFETY: `msg` outlives each call; the hook is called from inside GetMessageW.
     let ended = loop {
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             0 => break None,
@@ -183,26 +301,41 @@ fn run(sent: Sender<Result<u32, String>>) {
         }
         match msg.message {
             WM_TIMER => {
+                drop_unanswered();
                 let saw = SAW.replace(false);
                 let now = cursor_at();
                 let moved = now.is_some() && was.is_some() && now != was;
                 was = now;
-                if hook_lost(&mut armed, moved, saw) {
-                    hook = set_again(hook, AGAIN[0]);
+                let lost = hook_lost(&mut armed, moved, saw);
+                if lost {
+                    let (new, ok) = set_again(hook, AGAIN[0], &mut tries);
+                    hook = new;
+                    rearm(&mut armed, lost, ok);
                 }
             }
-            WM_SET_AGAIN => hook = set_again(hook, AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0])),
+            WM_SET_AGAIN => {
+                let why = AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0]);
+                let (new, ok) = set_again(hook, why, &mut tries);
+                hook = new;
+                // Failed: armed again, so each check after the pointer moves tries once more.
+                rearm(&mut armed, true, ok);
+            }
             _ => {}
         }
     };
     // SAFETY: the hook this thread set.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+    // Their answers will never be read: nothing waits for them any more.
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner).clear();
     if let Some(e) = ended {
         log!("fill: hook stopped: {e}; every maximize is full screen");
     }
 }
 
 fn set_hook() -> Result<HHOOK, String> {
+    if let Some(e) = test_failure() {
+        return Err(e);
+    }
     // SAFETY: plain calls; `on_mouse` matches HOOKPROC and lives as long as the exe.
     unsafe {
         GetModuleHandleW(None).and_then(|module| {
@@ -212,20 +345,42 @@ fn set_hook() -> Result<HHOOK, String> {
     .map_err(|e| format!("SetWindowsHookExW: {e}"))
 }
 
+/// Test only: with `WINGSPAN_TEST_FILL_HOOK_FAIL_SETS=N`, the N calls after the first fail.
+fn test_failure() -> Option<String> {
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let fails: u32 = std::env::var("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS")
+        .ok()?
+        .parse()
+        .ok()?;
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    (1..=fails)
+        .contains(&call)
+        .then(|| "SetWindowsHookExW: test failure".to_string())
+}
+
 /// A new hook first, so none is missing meanwhile; then the old one goes, if Windows left it.
-fn set_again(old: HHOOK, why: &str) -> HHOOK {
+fn set_again(old: HHOOK, why: &str, tries: &mut u32) -> (HHOOK, bool) {
     match set_hook() {
         Ok(new) => {
             if new != old {
                 // SAFETY: the hook this thread set; removed by Windows already, this fails.
                 let _ = unsafe { UnhookWindowsHookEx(old) };
             }
-            log!("fill: hook {why}");
-            new
+            if *tries == 0 {
+                log!("fill: hook {why}");
+            } else {
+                log!("fill: hook set again after {} tries", *tries + 1);
+            }
+            *tries = 0;
+            (new, true)
         }
         Err(e) => {
-            log!("fill: hook {why}: failed: {e}");
-            old
+            // Said once per run of failures.
+            if *tries == 0 {
+                log!("fill: hook {why}: failed: {e}");
+            }
+            *tries += 1;
+            (old, false)
         }
     }
 }
@@ -236,7 +391,7 @@ fn cursor_at() -> Option<POINT> {
     unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
 }
 
-/// Returns at once except on a double-click's second press, which waits for at most two hit-tests.
+/// Returns at once, always: a hit-test's answer comes later ([`on_answer`]).
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     SAW.set(true);
     if code == HC_ACTION as i32 {
@@ -244,7 +399,12 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         match wparam.0 as u32 {
             WM_LBUTTONDOWN => pressed(event),
-            WM_LBUTTONUP => released(event.pt),
+            WM_MOUSEMOVE => moved(event),
+            WM_LBUTTONUP => {
+                // Let go before a drag: only a click, which changes nothing (M7.1-R1).
+                PRESSED_ARMED.set(None);
+                released(event.pt);
+            }
             _ => {}
         }
     }
@@ -259,6 +419,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     let under = unsafe { WindowFromPoint(at) };
     // SAFETY: plain query.
     let window = unsafe { GetAncestor(under, GA_ROOT) };
+    PRESSED_ARMED.set(None);
     if window.is_invalid() || ours(window) {
         PRESSED.set(None);
         return;
@@ -271,9 +432,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
         y: at.y,
         window: window.0 as isize,
     };
-    let Some(first) = PRESSED.replace(Some(click)) else {
-        return;
-    };
+    let first = PRESSED.replace(Some(click));
     // SAFETY: plain queries.
     let (limit, width, height) = unsafe {
         (
@@ -282,39 +441,190 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
             GetSystemMetrics(SM_CYDOUBLECLK),
         )
     };
-    if !is_double_click(first, click, limit, width, height) {
+    if !first.is_some_and(|first| is_double_click(first, click, limit, width, height)) {
+        // A double-click's second press is Windows' maximize, never a drag-away.
+        if is_armed(window) {
+            pressed_armed(under, window, at, event.time);
+        }
         return;
     }
     // A third press starts a new pair, as in Windows.
     PRESSED.set(None);
-    // There a double-click restores: no Fill to note, no window to wait on.
-    // SAFETY: plain query.
-    if unsafe { IsZoomed(window) }.as_bool() || crate::watch::fullscreen(window) {
+    // SAFETY: plain query; zoomed, a double-click restores (no Fill), and full-screen has no caption (M7.1-R3).
+    if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
+    ask_caption(next_ticket(), under, window, at, Ask::DoubleClick);
+}
+
+fn is_armed(window: HWND) -> bool {
+    ARMED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|a| a.window == window.0 as isize)
+}
+
+/// Only noted, and its hit-test asked: nothing changes unless it becomes a drag ([`moved`]).
+fn pressed_armed(under: HWND, window: HWND, at: POINT, at_ms: u32) {
+    let ticket = next_ticket();
+    // SAFETY: plain queries.
+    let (drag, wait) = unsafe {
+        (
+            (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)),
+            GetDoubleClickTime(),
+        )
+    };
+    // Before the ask: a send that fails is answered at once.
+    PRESSED_ARMED.set(Some(Press {
+        ticket,
+        window,
+        at,
+        at_ms,
+        drag,
+        wait,
+        caption: None,
+    }));
+    ask_caption(ticket, under, window, at, Ask::Press);
+}
+
+fn next_ticket() -> usize {
+    NEXT_TICKET.replace(NEXT_TICKET.get().wrapping_add(1))
+}
+
+/// Asks `under`, then `window` (its root), if `at` is on a caption; never waits ([`answered`]).
+fn ask_caption(id: usize, under: HWND, window: HWND, at: POINT, ask: Ask) {
+    let same_window = under == window;
+    let asked = Instant::now();
+    if ask == Ask::DoubleClick {
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, window.0 as isize, asked));
+    }
+    TICKETS.with_borrow_mut(|tickets| {
+        tickets.push(Ticket {
+            id,
+            window,
+            asked,
+            same_window,
+            hits: Hits::default(),
+            ask,
+        });
+    });
     // The window under the pointer first: Explorer's title bar is a child; only it says caption.
-    if on_caption(under, at) || (under != window && on_caption(window, at)) {
-        note(Gesture::TitleDoubleClick, window);
+    let child_asked = send_hit_test(under, at, id, false);
+    let root_asked = same_window || send_hit_test(window, at, id, true);
+    if !child_asked {
+        answered(id, false, Hit::Missing);
+    }
+    if !root_asked {
+        answered(id, true, Hit::Missing);
     }
 }
 
-fn on_caption(window: HWND, at: POINT) -> bool {
+/// `WM_NCHITTEST`, not waited for: [`on_answer`] runs when this thread next pumps.
+fn send_hit_test(window: HWND, at: POINT, id: usize, root: bool) -> bool {
     // MAKELPARAM(x, y): screen x in the low word, y in the high word.
     let point = ((u32::from(at.y as u16) << 16) | u32::from(at.x as u16)) as isize;
-    let mut hit = 0usize;
-    // SAFETY: plain call; `hit` outlives it.
-    let answered = unsafe {
-        SendMessageTimeoutW(
+    // The ticket and which window: [`on_answer`] gets it back.
+    let data = (id << 1) | usize::from(root);
+    // SAFETY: plain call; `on_answer` matches SENDASYNCPROC and lives as long as the exe.
+    unsafe {
+        SendMessageCallbackW(
             window,
             WM_NCHITTEST,
             WPARAM(0),
             LPARAM(point),
-            SMTO_ABORTIFHUNG,
-            HIT_TEST_MS,
-            Some(&mut hit),
+            Some(on_answer),
+            data,
         )
+    }
+    .is_ok()
+}
+
+/// Run by `GetMessageW` on the hook thread, never inside the hook: one window's answer.
+unsafe extern "system" fn on_answer(_window: HWND, _message: u32, data: usize, result: LRESULT) {
+    let hit = if result.0 == HTCAPTION as isize {
+        Hit::Caption
+    } else {
+        Hit::Other
     };
-    answered.0 != 0 && hit == HTCAPTION as usize
+    answered(data >> 1, data & 1 == 1, hit);
+}
+
+/// Resolved ([`resolve`]) or too late ([`HIT_LIFE`]): the ticket ends; a closed one is ignored.
+fn answered(id: usize, root: bool, hit: Hit) {
+    let ended = TICKETS.with_borrow_mut(|tickets| {
+        let at = tickets.iter().position(|t| t.id == id)?;
+        let ticket = &mut tickets[at];
+        let slot = if root {
+            &mut ticket.hits.root
+        } else {
+            &mut ticket.hits.child
+        };
+        *slot = Some(hit);
+        let late = ticket.asked.elapsed() >= HIT_LIFE;
+        let caption = match (late, ticket.ask) {
+            (true, _) => false,
+            (false, Ask::DoubleClick) => resolve(ticket.hits, ticket.same_window)?,
+            (false, Ask::Press) => press_caption(ticket.hits, ticket.same_window)?,
+        };
+        Some((tickets.swap_remove(at), caption, late))
+    });
+    let Some((ticket, caption, late)) = ended else {
+        return;
+    };
+    if late {
+        log!(
+            "fill: hit-test on hwnd={:#x} answered after {} ms; {}",
+            ticket.window.0 as isize,
+            ticket.asked.elapsed().as_millis(),
+            ticket.ask.missed()
+        );
+    } else {
+        match ticket.ask {
+            Ask::DoubleClick if caption => {
+                note(Gesture::TitleDoubleClick, ticket.window, ticket.asked);
+            }
+            Ask::DoubleClick => {}
+            Ask::Press => press_answered(ticket.id, caption),
+        }
+    }
+    // Only now: a main thread that saw it open sees its gesture too ([`hit_pending`]).
+    forget(ticket.id);
+}
+
+/// Each check: hit-tests unanswered for [`HIT_LIFE`] (hung or gone) are dropped, said once each.
+fn drop_unanswered() {
+    let old = TICKETS.with_borrow_mut(|tickets| {
+        let mut old = Vec::new();
+        tickets.retain_mut(|t| {
+            let keep = t.asked.elapsed() < HIT_LIFE;
+            if !keep {
+                old.push((t.id, t.window, t.asked, t.ask));
+            }
+            keep
+        });
+        old
+    });
+    for (id, window, asked, ask) in old {
+        forget(id);
+        log!(
+            "fill: hit-test on hwnd={:#x} unanswered after {} ms; {}",
+            window.0 as isize,
+            asked.elapsed().as_millis(),
+            ask.missed()
+        );
+    }
+}
+
+/// The main thread no longer waits for ticket `id`.
+fn forget(id: usize) {
+    ASKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(open, ..)| open != id);
 }
 
 /// A caption drag let go at its monitor's top edge: Windows maximizes it after this returns.
@@ -327,28 +637,116 @@ fn released(at: POINT) {
     if !at_top {
         return;
     }
+    // SAFETY: plain queries.
+    let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
+    if let Some(window) = move_loop(thread).flatten()
+        && !window.is_invalid()
+        && !ours(window)
+    {
+        note(Gesture::DragToTop, window, Instant::now());
+    }
+}
+
+/// The root window `thread`'s move or size loop is on: `Some(None)` no loop; `None` not known.
+fn move_loop(thread: u32) -> Option<Option<HWND>> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain queries; `gui` outlives them.
-    let moving = unsafe {
-        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
-    } && gui.flags.0 & GUI_INMOVESIZE.0 != 0;
-    if !moving {
-        return;
+    // SAFETY: plain query; `gui` outlives it.
+    if thread == 0 || unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_err() {
+        return None;
     }
+    let moving = gui.flags.0 & GUI_INMOVESIZE.0 != 0;
     // SAFETY: plain query.
-    let window = unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) };
-    if !window.is_invalid() && !ours(window) {
-        note(Gesture::DragToTop, window);
+    Some(moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
+}
+
+/// The armed press's hit-test answered; a later press has its own ticket, so this one is ignored.
+fn press_answered(ticket: usize, caption: bool) {
+    if let Some(press) = PRESSED_ARMED.get().filter(|p| p.ticket == ticket) {
+        PRESSED_ARMED.set(Some(Press {
+            caption: Some(caption),
+            ..press
+        }));
     }
 }
 
-fn note(gesture: Gesture, window: HWND) {
+/// The first move past the drag rectangle: a caption drag of an armed window gets its size back.
+fn moved(event: &MSLLHOOKSTRUCT) {
+    let Some(press) = PRESSED_ARMED.get() else {
+        return;
+    };
+    let (from, at) = ((press.at.x, press.at.y), (event.pt.x, event.pt.y));
+    if !past_drag_rect(from, at, press.drag.0, press.drag.1) {
+        return;
+    }
+    // Once per press, whatever comes of it.
+    PRESSED_ARMED.set(None);
+    // Late: Windows' wait is over (a held press, C21), or the button was let go unseen (UAC).
+    if press.caption != Some(true) || !drag_in_time(press.at_ms, event.time, press.wait) {
+        return;
+    }
+    let window = press.window;
+    // SAFETY: plain queries.
+    let (zoomed, enabled, thread) = unsafe {
+        (
+            IsZoomed(window).as_bool(),
+            IsWindowEnabled(window).as_bool(),
+            GetWindowThreadProcessId(window, None),
+        )
+    };
+    let looping = move_loop(thread).map(|on| on == Some(window));
+    // Not taken: still filled, it stays armed (a modal dialog's owner, a held press).
+    if !may_drag_away(press.caption, zoomed, enabled, looping) {
+        return;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+        return;
+    }
+    let rects = {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = armed.iter().position(|a| a.window == window.0 as isize) else {
+            return;
+        };
+        let rects = drag_away_rects(&armed[at], from_win(rect), from);
+        if rects.is_some() {
+            // Fires once: the main thread arms it again only if it is filled again.
+            armed.swap_remove(at);
+        }
+        rects
+    };
+    let Some((frame, to)) = rects else {
+        return;
+    };
+    // SAFETY: plain call, posted to the window's thread (never waits); lands before its move loop (V2c).
+    let placed = unsafe {
+        SetWindowPos(
+            window,
+            HWND::default(),
+            to.left,
+            to.top,
+            to.right - to.left,
+            to.bottom - to.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    }
+    .is_ok();
+    if placed {
+        let main = HWND(MAIN.load(Ordering::Relaxed) as *mut _);
+        // A 64-bit lParam (x64 only) holds the frame; the main thread forgets the Fill.
+        let frame = LPARAM(pack_frame(frame) as isize);
+        // SAFETY: posting to wingspan's window; a failure leaves the Fill to the flag's rules.
+        let _ = unsafe { PostMessageW(main, WM_FILL_DRAG, WPARAM(window.0 as usize), frame) };
+    }
+}
+
+/// `at`: when the gesture happened (a double-click's second press, not its hit-test's answer).
+fn note(gesture: Gesture, window: HWND, at: Instant) {
     let mut gestures = GESTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    note_gesture(&mut gestures, window.0 as isize, gesture, Instant::now());
+    note_gesture(&mut gestures, window.0 as isize, gesture, at);
 }
 
 fn ours(window: HWND) -> bool {
@@ -360,11 +758,13 @@ fn ours(window: HWND) -> bool {
     }
 }
 
-/// What [`apply`] asked for: `to` for the log, the frame to [`correct`] to, and how to come back.
+/// What [`apply`] asked for: `to` for the log, the frame to [`correct`] to, how to come back.
 pub struct Applied {
     pub to: Rect,
     pub settle: Option<Rect>,
     pub remember: Option<Back>,
+    /// Filled (not put back): the window's filled flag from now on (M7.1-R6).
+    pub filled: bool,
 }
 
 /// Asks, never waits: normal in its work area, or back as `remembered` says ([`fill_plan`]).
@@ -373,6 +773,7 @@ pub fn apply(
     before: Option<Rect>,
     remembered: Option<Back>,
     by_placement: bool,
+    filled: bool,
 ) -> Result<Applied, String> {
     // SAFETY: plain query.
     if !unsafe { IsZoomed(hwnd) }.as_bool() {
@@ -398,9 +799,8 @@ pub fn apply(
     // SAFETY: plain query; `placement` outlives it.
     unsafe { GetWindowPlacement(hwnd, &mut placement) }
         .map_err(|e| format!("GetWindowPlacement: {e}"))?;
-    let (dx, dy) = workspace_offset();
     let held = from_win(placement.rcNormalPosition);
-    let normal = shift(held, dx, dy);
+    let normal = to_screen(held);
     let border = border(hwnd);
     let fresh = back_to(
         before,
@@ -409,14 +809,9 @@ pub fn apply(
         work,
         by_placement,
     );
-    let framed = |frame| {
-        shift(
-            window_for(frame, before.map(|b| (normal, b)), border),
-            -dx,
-            -dy,
-        )
-    };
-    let (window, settle, remember) = match fill_plan(snapped, work, fresh, remembered) {
+    let framed = |frame| to_workspace(window_for(frame, before.map(|b| (normal, b)), border));
+    let plan = fill_plan(filled, snapped, work, fresh, remembered);
+    let (window, settle, remember) = match plan {
         // Its own place again, exactly: nothing to correct.
         Plan::Back(Back::Placement(place)) => (place, None, None),
         Plan::Back(Back::Frame(frame)) => (framed(frame), Some(frame), None),
@@ -431,21 +826,16 @@ pub fn apply(
     unsafe { SetWindowPlacement(hwnd, &placement) }
         .map_err(|e| format!("SetWindowPlacement: {e}"))?;
     Ok(Applied {
-        to: rect(settle.unwrap_or_else(|| shift(window, dx, dy))),
+        to: rect(settle.unwrap_or_else(|| to_screen(window))),
         settle: settle.map(rect),
         remember,
+        filled: matches!(plan, Plan::Fill(..)),
     })
 }
 
-/// The Fill seen done: borders guessed wrong leave the frame off; one posted move fixes it.
-pub fn correct(hwnd: HWND, target: Rect) {
-    let target = bounds(target);
-    let Some(frame) = anim::frame_bounds(hwnd).map(bounds) else {
-        return;
-    };
-    if frame == target {
-        return;
-    }
+/// The Fill seen done at `frame`: borders guessed wrong leave it off; one posted move fixes it.
+pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
+    let (target, frame) = (bounds(target), bounds(frame));
     let mut window = RECT::default();
     // SAFETY: plain queries; `window` outlives them. An app that maximized again keeps that.
     let movable = unsafe { !IsZoomed(hwnd).as_bool() && GetWindowRect(hwnd, &mut window).is_ok() };
@@ -467,18 +857,25 @@ pub fn correct(hwnd: HWND, target: Rect) {
     };
 }
 
-/// `WINDOWPLACEMENT` is in workspace coordinates: screen ones less the primary monitor's taskbar.
-fn workspace_offset() -> (i32, i32) {
-    // SAFETY: plain query.
-    monitor_info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }).map_or(
-        (0, 0),
-        |m| {
-            (
-                m.rcWork.left - m.rcMonitor.left,
-                m.rcWork.top - m.rcMonitor.top,
-            )
-        },
-    )
+/// `WINDOWPLACEMENT` is in workspace coordinates: Windows offsets a rect by its own screen's bars.
+fn workspace_offset(at: Bounds) -> (i32, i32) {
+    // SAFETY: plain query; the RECT outlives it.
+    monitor_info(unsafe { MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST) })
+        .map_or((0, 0), |m| {
+            crate::decide::workspace_offset(from_win(m.rcMonitor), from_win(m.rcWork))
+        })
+}
+
+/// A `WINDOWPLACEMENT` rect on screen.
+fn to_screen(workspace: Bounds) -> Bounds {
+    let (dx, dy) = workspace_offset(workspace);
+    shift(workspace, dx, dy)
+}
+
+/// A screen rect as `WINDOWPLACEMENT` wants it.
+fn to_workspace(screen: Bounds) -> Bounds {
+    let (dx, dy) = workspace_offset(screen);
+    shift(screen, -dx, -dy)
 }
 
 fn shift(b: Bounds, x: i32, y: i32) -> Bounds {
@@ -513,7 +910,7 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
         .then_some(info)
 }
 
-fn bounds(r: Rect) -> Bounds {
+pub(crate) fn bounds(r: Rect) -> Bounds {
     Bounds {
         left: r.left,
         top: r.top,

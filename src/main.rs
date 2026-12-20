@@ -364,6 +364,11 @@ mod window {
                 wingspan::watch::on_anim(wparam.0, lparam.0);
                 LRESULT(0)
             }
+            // The mouse hook gave a filled window its size back as its title was dragged.
+            wingspan::fill::WM_FILL_DRAG => {
+                wingspan::watch::on_dragged(wparam.0, lparam.0);
+                LRESULT(0)
+            }
             // Unlock and resume: the mouse hook is set again; then the default handling.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
                 wingspan::fill::on_session(msg, wparam.0);
