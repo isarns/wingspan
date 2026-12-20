@@ -1129,6 +1129,42 @@ mod driver {
             "titlebar_screen_above_uncovers",
             titlebar_screen_above_uncovers,
         ),
+        ("titlebar_reveals_at_top_edge", titlebar_reveals_at_top_edge),
+        (
+            "titlebar_quick_touch_does_not_reveal",
+            titlebar_quick_touch_does_not_reveal,
+        ),
+        (
+            "titlebar_hides_when_pointer_leaves",
+            titlebar_hides_when_pointer_leaves,
+        ),
+        (
+            "titlebar_stays_while_pointer_on_caption",
+            titlebar_stays_while_pointer_on_caption,
+        ),
+        ("titlebar_open_menu_keeps_it", titlebar_open_menu_keeps_it),
+        ("titlebar_menu_key_reveals", titlebar_menu_key_reveals),
+        (
+            "titlebar_each_screen_reveals_its_own",
+            titlebar_each_screen_reveals_its_own,
+        ),
+        (
+            "titlebar_reveal_instant_when_animation_off",
+            titlebar_reveal_instant_when_animation_off,
+        ),
+        (
+            "titlebar_own_title_bar_ignores_top_edge",
+            titlebar_own_title_bar_ignores_top_edge,
+        ),
+        (
+            "titlebar_pointer_already_at_top_reveals",
+            titlebar_pointer_already_at_top_reveals,
+        ),
+        ("titlebar_drag_lets_go", titlebar_drag_lets_go),
+        (
+            "titlebar_uncover_bottom_one_pixel",
+            titlebar_uncover_bottom_one_pixel,
+        ),
     ];
 
     /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
@@ -2269,6 +2305,14 @@ mod driver {
         })
     }
 
+    /// [`defaults`] with `animation = mac`: the title bar slides whatever `--animation` says.
+    pub fn mac_settings() -> String {
+        wingspan::settings::render(&Settings {
+            animation: Animation::Mac,
+            ..defaults()
+        })
+    }
+
     /// Given as `WINGSPAN_UPDATE_URL` to the wingspans the scenario starts ([`set_update_url`]).
     static UPDATE_URL: Mutex<Option<String>> = Mutex::new(None);
 
@@ -2351,6 +2395,11 @@ mod driver {
 
     /// Asks the running wingspan to hide (`on`) or give back the caption of `hwnd`; no wait.
     pub fn post_titlebar_test(hwnd: HWND, on: bool) {
+        post_titlebar(hwnd, isize::from(on));
+    }
+
+    /// The hand-over's `lParam`: 0 gives back, 1 hides, 2 and 3 uncover the bottom pixel and cover it again.
+    pub fn post_titlebar(hwnd: HWND, what: isize) {
         let app = app_window().unwrap_or_else(|| panic!("title-bar hand-over: no wingspan window"));
         // SAFETY: posting to wingspan's window; the handle is a number to it.
         unsafe {
@@ -2358,7 +2407,7 @@ mod driver {
                 app,
                 wingspan::titlebar::WM_TITLEBAR_TEST,
                 WPARAM(hwnd.0 as usize),
-                LPARAM(isize::from(on)),
+                LPARAM(what),
             )
         }
         .unwrap_or_else(|e| panic!("title-bar hand-over: post: {e}"));
