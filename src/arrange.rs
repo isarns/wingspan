@@ -421,6 +421,11 @@ pub struct WindowFacts {
     pub shell: bool,
 }
 
+/// Hidden by someone other than wingspan's spaces: another Windows desktop, the app's own cloak, the closed Start menu. A hidden space's windows are cloaked by `spaces` and still listed.
+pub fn cloaked_by_other(cloaked: bool, on_a_space: bool) -> bool {
+    cloaked && !on_a_space
+}
+
 /// The windows `Alt+Tab` lists (minimized ones too; the Mission view drops them).
 pub fn listed(f: WindowFacts) -> bool {
     f.visible
@@ -778,5 +783,15 @@ pub(crate) mod tests {
         ] {
             assert!(!listed(f), "{f:?}");
         }
+    }
+
+    #[test]
+    fn a_window_on_a_hidden_space_is_listed() {
+        // wingspan's spaces cloak a hidden space's windows: still Alt+Tab's, so still the overview's.
+        assert!(!cloaked_by_other(true, true));
+        // Another desktop's, an app's own cloak, the closed Start menu: nobody's to list.
+        assert!(cloaked_by_other(true, false));
+        assert!(!cloaked_by_other(false, false));
+        assert!(!cloaked_by_other(false, true));
     }
 }

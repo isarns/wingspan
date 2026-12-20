@@ -311,7 +311,7 @@ pub fn shown_windows() -> Vec<isize> {
     all.filter(shown).collect()
 }
 
-/// `Alt+Tab` lists it; from any thread.
+/// `Alt+Tab` lists it; off the main thread `spaces` knows no window, so any cloaked one is not listed.
 pub fn listed(hwnd: isize) -> bool {
     // SAFETY: plain query.
     let shell = unsafe { GetShellWindow() };
@@ -354,7 +354,10 @@ fn facts(hwnd: HWND, shell: &HWND) -> WindowFacts {
             app_window: ex & WS_EX_APPWINDOW.0 != 0,
             owned: GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
             no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
-            cloaked_by_other: anim::cloaked(hwnd),
+            cloaked_by_other: arrange::cloaked_by_other(
+                anim::cloaked(hwnd),
+                spaces::space_of(hwnd.0 as Hwnd).is_some(),
+            ),
             shell: hwnd == *shell || SHELL_CLASSES.contains(&class.as_str()),
         }
     }
