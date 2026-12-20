@@ -38,6 +38,10 @@ pub enum Verdict {
     Act(Chord),
     /// Nobody else sees it; the open overview gets it, with the modifiers `held` as it came; `repeat`: its key was down already.
     Route { held: Held, repeat: bool },
+    /// Alt+Tab while the overview routes: nobody sees this Tab; the hook sends `alt` and Tab down, marked, so Windows' switcher has them, and the overview closes (R102).
+    HandOver { alt: u16 },
+    /// Nobody sees it; the hook sends it again, marked, behind a hand-over's keys still on their way.
+    Resend,
 }
 
 pub const VK_TAB: u16 = 0x09;
@@ -220,6 +224,11 @@ impl Down {
         }
     }
 
+    /// The Alt down, left first: its up is the one Windows will get.
+    fn alt(self) -> u16 {
+        if self.0 & 0b1_0000 != 0 { 0xA4 } else { 0xA5 }
+    }
+
     /// Only what Windows says is still down, or the hook swallowed (Windows never saw it): a key let go unseen (the secure desktop) is dropped.
     pub fn still(self, down: impl Fn(u16) -> bool, swallowed: Keys) -> Down {
         let ours = |bit: usize| {
@@ -269,6 +278,10 @@ pub struct Seen {
     down: Keys,
     swallowed: Keys,
     routed: Keys,
+    /// Alt+Tab was handed to Windows: the keyboard is Windows' till Alt goes up.
+    handed: bool,
+    /// The hand-over's keys are on their way: a key that would go on goes behind them.
+    handing: bool,
 }
 
 impl Seen {
@@ -278,6 +291,8 @@ impl Seen {
             down: Keys::new(),
             swallowed: Keys::new(),
             routed: Keys::new(),
+            handed: false,
+            handing: false,
         }
     }
 
@@ -287,12 +302,26 @@ impl Seen {
         let was_down = self.down.has(vk);
         self.mods.note(vk, up);
         self.down.set(vk, !up);
+        self.handed &= self.mods.held().alt;
         if marked {
+            // The hand-over's Tab is the last of its keys; those resent come after it.
+            self.handing &= vk != VK_TAB || up;
             return Verdict::Pass;
+        }
+        // Once handed over, Windows has the keyboard as if the overview were closed.
+        let open = armed & ROUTED != 0 && !self.handed;
+        // Alt+Tab, Shift too, is Windows' switcher's: Alt is no longer the overview's, so its up goes on (R102).
+        if open && vk == VK_TAB && !up && !was_down && held.alt && !held.win && !held.ctrl {
+            for alt in [0x12, 0xA4, 0xA5] {
+                self.untake(alt);
+            }
+            (self.handed, self.handing) = (true, true);
+            return Verdict::HandOver {
+                alt: self.mods.alt(),
+            };
         }
         // A repeat of a press that went on goes on, its up too, whatever the modifiers now.
         // While the overview routes, a chord it does not allow is one more key for it (R96).
-        let open = armed & ROUTED != 0;
         let chord_armed = !was_down
             && chord(held, vk)
                 .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));
@@ -316,6 +345,7 @@ impl Seen {
                 self.swallowed.set(vk, false);
                 self.routed.set(vk, false);
             }
+            Verdict::Pass if self.handing => return Verdict::Resend,
             _ => {}
         }
         verdict
@@ -327,11 +357,18 @@ impl Seen {
         self.routed.set(vk, false);
     }
 
-    /// Each check, and the hook set again: keys let go unseen (the secure desktop, a dropped hook) are dropped, as `down` says; a press the hook swallowed stays, as Windows never saw it.
+    /// Windows refused a hand-over's keys: none is on its way, so no key waits behind them.
+    pub fn unsent(&mut self) {
+        self.handing = false;
+    }
+
+    /// Each check, and the hook set again: keys let go unseen (the secure desktop, a dropped hook) are dropped, as `down` says; a press the hook swallowed stays, as Windows never saw it. A hand-over's keys not back by now never come.
     pub fn still(&mut self, down: impl Fn(u16) -> bool) {
         let swallowed = self.swallowed;
         self.mods = self.mods.still(&down, swallowed);
         self.down = self.down.still(|vk| down(vk) || swallowed.has(vk));
+        self.handed &= self.mods.held().alt;
+        self.handing = false;
     }
 }
 
@@ -767,6 +804,168 @@ mod tests {
         let mut seen = Seen::new();
         assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
         assert_eq!(seen.event(0x41, true, false, OPEN), Verdict::Pass);
+    }
+
+    const RALT: u16 = 0xA5;
+
+    /// A hand-over's keys back through the hook, marked, as Windows sends them on.
+    fn handed_back(seen: &mut Seen, alt: u16) {
+        assert_eq!(seen.event(alt, false, true, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, false, true, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn alt_tab_in_the_open_overview_is_handed_to_windows() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        handed_back(&mut seen, LALT);
+        // Windows' switcher has Alt+Tab: Tab's up, its repeats, its next press and Alt's up are its own.
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+        // Nothing left behind: a lone Alt is the overview's again.
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+    }
+
+    #[test]
+    fn alt_shift_tab_in_the_open_overview_is_handed_over_too() {
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        // Shift is never routed: Windows has it down already.
+        assert_eq!(seen.event(LSHIFT, false, false, OPEN), Verdict::Pass);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        handed_back(&mut seen, LALT);
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LSHIFT, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn the_alt_held_is_the_one_handed_over() {
+        let mut seen = Seen::new();
+        seen.event(RALT, false, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: RALT }
+        );
+    }
+
+    #[test]
+    fn alt_tab_with_the_overview_closed_stays_windows() {
+        let mut seen = Seen::new();
+        for (vk, up) in [(LALT, false), (VK_TAB, false), (VK_TAB, true), (LALT, true)] {
+            assert_eq!(
+                seen.event(vk, up, false, ALL),
+                Verdict::Pass,
+                "{vk:#x} up={up}"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_with_a_letter_and_other_alt_tabs_stay_the_overviews() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        let alt = Held { alt: true, ..NONE };
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(alt, false));
+        // Ctrl+Alt+Tab (AltGr+Tab too) and Win+Alt+Tab are not Windows' Alt+Tab.
+        seen.event(0xA2, false, false, OPEN);
+        let ctrl_alt = Held { ctrl: true, ..alt };
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            routed_as(ctrl_alt, false)
+        );
+        seen.event(VK_TAB, true, false, OPEN);
+        seen.event(0xA2, true, false, OPEN);
+        seen.event(LWIN, false, false, OPEN);
+        let win_alt = Held { win: true, ..alt };
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            routed_as(win_alt, false)
+        );
+    }
+
+    #[test]
+    fn windows_keeps_the_keyboard_till_alt_goes_up() {
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        seen.event(VK_TAB, false, false, OPEN);
+        handed_back(&mut seen, LALT);
+        // The switcher's own keys, before the overview has closed.
+        assert_eq!(seen.event(VK_ESCAPE, false, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(VK_ESCAPE, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+        assert_eq!(
+            seen.event(VK_ESCAPE, false, false, OPEN),
+            routed_as(NONE, false)
+        );
+    }
+
+    #[test]
+    fn keys_that_beat_the_hand_over_go_behind_it() {
+        // One batch, as the e2e's chord: Tab's and Alt's ups come before the keys the hook sent.
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Resend);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Resend);
+        handed_back(&mut seen, LALT);
+        // The two sent again come behind them; keys after go straight on, and nothing is left held.
+        assert_eq!(seen.event(VK_TAB, true, true, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, true, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(0x41, false, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(0x41, true, false, ALL), Verdict::Pass);
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+    }
+
+    #[test]
+    fn hand_over_keys_refused_leave_nothing_waiting() {
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::HandOver { alt: LALT }
+        );
+        seen.unsent();
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_check_ends_the_wait_for_hand_over_keys_that_never_came() {
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        seen.event(VK_TAB, false, false, OPEN);
+        seen.still(|_| false);
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_handed_alt_let_go_unseen_is_not_kept() {
+        // R80: handed over, Alt is no longer swallowed, so an up the hook missed leaves no Alt held.
+        let mut seen = Seen::new();
+        seen.event(LALT, false, false, OPEN);
+        seen.event(VK_TAB, false, false, OPEN);
+        handed_back(&mut seen, LALT);
+        seen.event(VK_TAB, true, false, OPEN);
+        // Alt went up on the secure desktop.
+        seen.still(|_| false);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            routed_as(NONE, false)
+        );
     }
 
     /// Every chord of `spaces` armed, as over a full-screen window with spaces either side.

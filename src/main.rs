@@ -468,6 +468,11 @@ mod window {
                 wingspan::overview::on_key(key);
                 LRESULT(0)
             }
+            // Alt+Tab went to Windows' switcher: the overview closes, and the pick decides the foreground.
+            wingspan::keys::WM_HANDED => {
+                wingspan::overview::close_now("alt-tab");
+                LRESULT(0)
+            }
             // The overview thread's news: asks to apply, snapshots wanted.
             wingspan::overview::WM_OVERVIEW => {
                 wingspan::overview::on_news();

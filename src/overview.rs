@@ -358,9 +358,9 @@ pub fn on_key(key: Routed) {
     }
 }
 
-/// `why`: `toggle`, `quit`, `display` or `lock`; a quit waits a moment for the windows to go.
+/// `why`: `toggle`, `quit`, `display`, `lock` or `alt-tab`; a quit waits a moment for the windows to go.
 pub fn close_now(why: &str) {
-    // The key again closes it the Mac's way; a quit, a lock or a display change at once.
+    // The key again closes it the Mac's way; a quit, a lock, a display change or Windows' switcher at once.
     let instant = why != "toggle";
     let was_open = OPEN.swap(false, Ordering::SeqCst);
     if was_open {

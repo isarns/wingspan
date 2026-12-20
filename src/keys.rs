@@ -13,16 +13,16 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_RMENU,
 };
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_UP, MSG, PBT_APMRESUMEAUTOMATIC,
-    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    WTS_SESSION_UNLOCK,
+    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
+    PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -38,6 +38,9 @@ const WM_SET_AGAIN: u32 = WM_APP + 42;
 
 /// Posted to wingspan's window for a key routed to the open overview; `wParam` is a [`Routed`].
 pub const WM_ROUTED: u32 = WM_APP + 44;
+
+/// Posted to wingspan's window once the hook hands Alt+Tab to Windows ([`Verdict::HandOver`]): the open overview closes.
+pub const WM_HANDED: u32 = WM_APP + 45;
 
 /// Why the hook is set again, as `WM_SET_AGAIN`'s `wParam` gives it.
 const AGAIN: [&str; 3] = [
@@ -330,7 +333,7 @@ fn is_down(vk: u16) -> bool {
     state < 0
 }
 
-/// Reads atomics and its own thread's state; posts at most one message, sends at most one tap.
+/// Reads atomics and its own thread's state; posts at most one message, then sends at most a tap, a hand-over's keys or the key again.
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     SAW.set(true);
     if code == HC_ACTION as i32 {
@@ -368,7 +371,9 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
             };
             (WM_ROUTED, key.to_wparam(), held.win && !up)
         }
-        Verdict::Swallow | Verdict::Pass => (0, 0, false),
+        // The overview closes; Windows gets Alt+Tab below, told or not.
+        Verdict::HandOver { .. } => (WM_HANDED, 0, false),
+        Verdict::Resend | Verdict::Swallow | Verdict::Pass => (0, 0, false),
     };
     let told = message != 0 && {
         let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
@@ -383,7 +388,7 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
         }
         posted.is_ok()
     };
-    // Before the tap, which comes back through this hook.
+    // Before any key is sent, as each comes back through this hook.
     SEEN.set(seen);
     if told && masks {
         mask();
@@ -394,27 +399,66 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
         Verdict::Act(Chord::SpaceRight) if told => arm(&[Chord::SpaceLeft], true),
         _ => {}
     }
-    told || verdict == Verdict::Swallow
+    match verdict {
+        // Alt down, then this Tab; keys queued already reach the hook first and are resent behind them (`Seen`).
+        Verdict::HandOver { alt } => {
+            let side = if alt == VK_RMENU.0 {
+                KEYEVENTF_EXTENDEDKEY
+            } else {
+                KEYBD_EVENT_FLAGS(0)
+            };
+            if !send(&[marked(alt, 0, side), copy(event)]) {
+                let mut seen = SEEN.get();
+                seen.unsent();
+                SEEN.set(seen);
+            }
+            true
+        }
+        // Not sent again: it goes on now, out of turn rather than lost.
+        Verdict::Resend => send(&[copy(event)]),
+        _ => told || verdict == Verdict::Swallow,
+    }
 }
 
-/// One tap of [`MASK_VK`], marked so the hook lets it through: Windows sees a key while Win is down.
+/// One tap of [`MASK_VK`]: Windows sees a key while Win is down.
 fn mask() {
-    let key = |flags| INPUT {
+    let _ = send(&[
+        marked(MASK_VK, 0, KEYBD_EVENT_FLAGS(0)),
+        marked(MASK_VK, 0, KEYEVENTF_KEYUP),
+    ]);
+}
+
+/// `event` again, marked: the same key, scan code and side, down or up.
+fn copy(event: &KBDLLHOOKSTRUCT) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if event.flags.0 & LLKHF_EXTENDED.0 != 0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if event.flags.0 & LLKHF_UP.0 != 0 {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    marked(event.vkCode as u16, event.scanCode as u16, flags)
+}
+
+/// A key for `send`, marked so the hook lets it through.
+fn marked(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(MASK_VK),
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
                 dwFlags: flags,
                 dwExtraInfo: MARK,
                 ..Default::default()
             },
         },
-    };
-    // SAFETY: plain input call; the hook sees the tap again, marked, and passes it.
-    let _ = unsafe {
-        SendInput(
-            &[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)],
-            size_of::<INPUT>() as i32,
-        )
-    };
+    }
+}
+
+/// True if Windows took every key, in order, with nobody else's between them.
+fn send(keys: &[INPUT]) -> bool {
+    // SAFETY: plain input call; each key comes back through this hook, marked, and goes on.
+    let sent = unsafe { SendInput(keys, size_of::<INPUT>() as i32) };
+    sent as usize == keys.len()
 }

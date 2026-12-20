@@ -3485,8 +3485,8 @@ mod tests {
                 "{by}"
             );
         }
-        // Another app took it, App windows restored one, or wingspan stops: nothing.
-        for by in ["lost", "tile", "display", "quit", "lock", "card"] {
+        // Another app took it, Alt+Tab went to Windows (its pick decides, R102), App windows restored one, or wingspan stops: nothing.
+        for by in ["lost", "alt-tab", "tile", "display", "quit", "lock", "card"] {
             assert_eq!(
                 after_close(by, None, None, false),
                 AfterClose::Nothing,
