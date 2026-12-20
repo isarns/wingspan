@@ -1,8 +1,11 @@
 //! M9: a new window on a screen that shows a full-screen space: another app's goes to the normal space, the app's own gets its own.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_RIGHT};
 use wingspan::settings::Settings;
 
@@ -130,6 +133,68 @@ fn later_window(a: &TestWindow, title: &str) -> Result<TestWindow, String> {
     Ok(TestWindow::adopt(found.unwrap_or_default(), title, a.app()))
 }
 
+/// Every 10 ms, what changed: A's cloak flags, the foreground window, new log lines; printed when a check fails.
+struct Timeline {
+    stop: Arc<AtomicBool>,
+    seen: Option<JoinHandle<Vec<String>>>,
+}
+
+impl Timeline {
+    fn start(a: &TestWindow) -> Timeline {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let raw = a.hwnd().0 as isize;
+        let seen = thread::spawn(move || {
+            let (started, a) = (Instant::now(), HWND(raw as *mut _));
+            let (mut cloak, mut front, mut lines) = (u32::MAX, -1isize, log_lines().len());
+            let mut seen = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                let ms = started.elapsed().as_millis();
+                let now = cloak_flags(a);
+                if now != cloak {
+                    seen.push(format!("{ms:>5} ms A cloak={now}"));
+                    cloak = now;
+                }
+                let fg = foreground();
+                if fg.0 as isize != front {
+                    seen.push(format!("{ms:>5} ms foreground {}", describe(fg)));
+                    front = fg.0 as isize;
+                }
+                let all = log_lines();
+                for line in all.iter().skip(lines) {
+                    seen.push(format!("{ms:>5} ms log: {line}"));
+                }
+                lines = lines.max(all.len());
+                thread::sleep(Duration::from_millis(10));
+            }
+            seen
+        });
+        Timeline {
+            stop,
+            seen: Some(seen),
+        }
+    }
+
+    /// `done` as it is; failed, the timeline (titled `who`) is printed first.
+    fn finish<T>(mut self, who: &str, done: Result<T, String>) -> Result<T, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        let seen = self
+            .seen
+            .take()
+            .and_then(|seen| seen.join().ok())
+            .unwrap_or_default();
+        if done.is_err() {
+            note(format!("timeline ({who}):"));
+            seen.iter().for_each(note);
+        }
+        done
+    }
+}
+
+fn hex(w: &TestWindow) -> String {
+    format!("{:#x}", w.hwnd().0 as usize)
+}
+
 fn ms(d: Duration) -> String {
     d.as_millis().to_string()
 }
@@ -159,8 +224,9 @@ pub fn arrival_other_app_goes_to_normal(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let main = primary_screen();
     let mut a = full_screen_a("e2e arrival A", &[], None)?;
+    let timeline = Timeline::start(&a);
     let mut b = open_other("e2e arrival B", &[]);
-    wait_for(TIMEOUT, || {
+    let placed = wait_for(TIMEOUT, || {
         ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
         ensure!(
             foreground() == b.hwnd(),
@@ -175,7 +241,8 @@ pub fn arrival_other_app_goes_to_normal(ctx: &Ctx) -> Result<(), String> {
             main.rect
         );
         Ok(())
-    })?;
+    });
+    timeline.finish(&format!("A={} B={}", hex(&a), hex(&b)), placed)?;
     arrived(&b, &main, "normal")?;
     key_right(&main)?;
     wait_for(TIMEOUT, || {
@@ -273,8 +340,9 @@ pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
         &["--second-window-after-ms", &later],
         None,
     )?;
+    let timeline = Timeline::start(&a);
     let a2 = later_window(&a, "e2e arrival same A 2")?;
-    wait_for(TIMEOUT, || {
+    let placed = wait_for(TIMEOUT, || {
         let frame = a2.frame();
         ensure!(
             near(frame, main.rect),
@@ -284,7 +352,8 @@ pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
         ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
         ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
         Ok(())
-    })?;
+    });
+    timeline.finish(&format!("A={} A2={}", hex(&a), hex(&a2)), placed)?;
     arrived(&a2, &main, "fullscreen")?;
     let (own, next) = (entered_space(&log_id(&a))?, entered_space(&log_id(&a2))?);
     wait_for(TIMEOUT, || {
@@ -342,6 +411,7 @@ pub fn arrival_same_app_opened_maximized_gets_own_fullscreen(ctx: &Ctx) -> Resul
         &["--second-window-after-ms", &later, "--second-maximized"],
         None,
     )?;
+    let timeline = Timeline::start(&a);
     let a2 = later_window(&a, "e2e arrival same maximized A 2")?;
     let a2_id = log_id(&a2);
     let no_fill = || {
@@ -349,7 +419,7 @@ pub fn arrival_same_app_opened_maximized_gets_own_fullscreen(ctx: &Ctx) -> Resul
         ensure!(filled.is_empty(), "M7 filled A2: {filled:?}");
         Ok(())
     };
-    wait_for(TIMEOUT, || {
+    let placed = wait_for(TIMEOUT, || {
         no_fill()?;
         let frame = a2.frame();
         ensure!(
@@ -360,7 +430,8 @@ pub fn arrival_same_app_opened_maximized_gets_own_fullscreen(ctx: &Ctx) -> Resul
         ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
         ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
         Ok(())
-    })?;
+    });
+    timeline.finish(&format!("A={} A2={}", hex(&a), hex(&a2)), placed)?;
     arrived(&a2, &main, "fullscreen")?;
     leave_by_api(&a2);
     wait_for(TIMEOUT, || {
@@ -428,8 +499,9 @@ pub fn arrival_opened_maximized_fills_on_normal(ctx: &Ctx) -> Result<(), String>
     let s = Start::now();
     let main = primary_screen();
     let mut a = full_screen_a("e2e arrival maximized A", &[], None)?;
+    let timeline = Timeline::start(&a);
     let mut b = open_other("e2e arrival maximized B", &["--show-maximized"]);
-    wait_for(TIMEOUT, || {
+    let placed = wait_for(TIMEOUT, || {
         ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
         ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
         ensure!(!b.is_maximized(), "B is still maximized");
@@ -440,7 +512,8 @@ pub fn arrival_opened_maximized_fills_on_normal(ctx: &Ctx) -> Result<(), String>
             main.work
         );
         Ok(())
-    })?;
+    });
+    timeline.finish(&format!("A={} B={}", hex(&a), hex(&b)), placed)?;
     arrived(&b, &main, "normal")?;
     b.close();
     a.close();

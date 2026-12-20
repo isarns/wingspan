@@ -2629,8 +2629,8 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
         let a_old = a.rect();
         maximize_by_api(&a);
         full_screen(&a).map_err(|e| format!("A: {e}"))?;
-        // B opens on A's space.
-        let b = TestWindow::open("e2e quit during animation B");
+        // B opens on A's space (a dialog's frame: M9 leaves it there).
+        let b = TestWindow::open_dialog("e2e quit during animation B");
         let b_old = b.rect();
         let id = log_id(&b);
         let since = log_lines().len();

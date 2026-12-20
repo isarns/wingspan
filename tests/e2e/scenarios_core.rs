@@ -1579,8 +1579,8 @@ pub fn full_screen_space_is_right_of_shown(ctx: &Ctx) -> Result<(), String> {
         .and_then(|strip| strip.spaces.first().map(|&(n, _)| n))
         .ok_or_else(|| format!("no `spaces: {dev}` line: {:?}", log_lines()))?;
 
-    // B opens on A's space, then goes full screen right of it.
-    let b = TestWindow::open("e2e B");
+    // B opens on A's space (a dialog's frame: M9 leaves it there), then goes full screen right of it.
+    let b = TestWindow::open_dialog("e2e B");
     ensure!(
         !is_cloaked(b.hwnd()) && hidden_by_shell(h.hwnd()),
         "set-up: B did not open on A's space"
@@ -1794,10 +1794,10 @@ pub fn two_windows_either_order(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let a = TestWindow::open("e2e A");
 
-    // A, then B (opened on A's space) full screen; A ends while hidden; B's leave goes home.
+    // A, then B (opened on A's space; a dialog's frame, so M9 leaves it there) full screen; A ends while hidden; B's leave goes home.
     maximize_by_api(&a);
     full_screen(&a).map_err(|e| format!("A: {e}"))?;
-    let b = TestWindow::open("e2e B");
+    let b = TestWindow::open_dialog("e2e B");
     let b_old = b.frame();
     maximize_by_api(&b);
     full_screen(&b).map_err(|e| format!("B: {e}"))?;
@@ -1812,7 +1812,7 @@ pub fn two_windows_either_order(ctx: &Ctx) -> Result<(), String> {
     let a_old = a.frame();
     maximize_by_api(&a);
     full_screen(&a).map_err(|e| format!("A again: {e}"))?;
-    let c = TestWindow::open("e2e C");
+    let c = TestWindow::open_dialog("e2e C");
     let c_old = c.frame();
     maximize_by_api(&c);
     full_screen(&c).map_err(|e| format!("C: {e}"))?;
@@ -1846,7 +1846,14 @@ pub fn background_leave_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
         );
         maximize_by_api(&a);
         full_screen(&a).map_err(|e| format!("A: {e}"))?;
-        let b = TestWindow::open_in_process("e2e B");
+        // A dialog's frame: M9 leaves it on A's space.
+        let b = TestWindow::open_helper(
+            "e2e B",
+            &Helper {
+                flags: &["--kind", "dialog"],
+                ..Helper::default()
+            },
+        );
         maximize_by_api(&b);
         full_screen(&b).map_err(|e| format!("B: {e}"))?;
         if a.resized() {
@@ -1929,8 +1936,14 @@ pub fn late_click_is_never_overridden(ctx: &Ctx) -> Result<(), String> {
     maximize_by_api(&a);
     full_screen(&a)?;
 
-    // W opens on A's space, left of where A will end up.
-    let w = TestWindow::open_in_process("e2e W");
+    // W opens on A's space (a dialog's frame: M9 leaves it there), left of where A will end up.
+    let w = TestWindow::open_helper(
+        "e2e W",
+        &Helper {
+            flags: &["--kind", "dialog"],
+            ..Helper::default()
+        },
+    );
     let monitor = w.monitor();
     w.place(monitor.left, monitor.bottom - 400, 150, 300);
     let spot = w.client_middle();
@@ -2389,7 +2402,8 @@ pub fn other_window_on_full_screen_space_goes_home(ctx: &Ctx) -> Result<(), Stri
     let old = a.frame();
     maximize_by_api(&a);
     full_screen(&a)?;
-    let guest = TestWindow::open("e2e guest");
+    // A dialog's frame: M9 leaves it on A's space, as M8 joins it.
+    let guest = TestWindow::open_dialog("e2e guest");
     ensure!(
         !is_cloaked(guest.hwnd()) && hidden_by_shell(h.hwnd()),
         "set-up: the guest did not open on A's space"
@@ -2419,7 +2433,14 @@ pub fn new_window_joins_shown_space(ctx: &Ctx) -> Result<(), String> {
     maximize_by_api(&a);
     let space = full_screen(&a)?;
     let strip = strip_of(&dev);
-    let c = TestWindow::open_helper("e2e C", &Helper::default());
+    // A dialog's frame: M9 leaves it on the shown space, so M8's join is what this sees.
+    let c = TestWindow::open_helper(
+        "e2e C",
+        &Helper {
+            flags: &["--kind", "dialog"],
+            ..Helper::default()
+        },
+    );
     holds(OBSERVE, || {
         ensure!(!is_cloaked(c.hwnd()), "C is cloaked");
         ensure!(hidden_by_shell(h.hwnd()), "the home window is shown");

@@ -70,7 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
     WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -694,24 +694,31 @@ pub struct Helper<'a> {
 impl TestWindow {
     /// On a driver thread, brought to the foreground the way a user would: by clicking it.
     pub fn open(title: &str) -> TestWindow {
-        TestWindow::open_of(title, TEST_CLASS)
+        TestWindow::open_of(title, TEST_CLASS, WINDOW_EX_STYLE::default())
+    }
+
+    /// [`TestWindow::open`] with a dialog's frame (see [`Kind::Dialog`]): M9 leaves it on the shown space.
+    pub fn open_dialog(title: &str) -> TestWindow {
+        TestWindow::open_of(title, TEST_CLASS, WS_EX_DLGMODALFRAME)
     }
 
     /// The reset does not know [`CHROMIUM_CLASS`]: the scenario closes it (or drops it).
     pub fn open_chromium(title: &str) -> TestWindow {
-        TestWindow::open_of(title, CHROMIUM_CLASS)
+        TestWindow::open_of(title, CHROMIUM_CLASS, WINDOW_EX_STYLE::default())
     }
 
-    fn open_of(title: &str, class: PCWSTR) -> TestWindow {
+    fn open_of(title: &str, class: PCWSTR, ex: WINDOW_EX_STYLE) -> TestWindow {
         let (sent, received) = mpsc::channel();
         let owned = title.to_owned();
         // A PCWSTR is not Send; its static text is.
         let class = class.0 as usize;
         let pump = thread::spawn(move || {
-            let created = create_window_of(
+            let created = create_window_styled(
                 PCWSTR(class as *const u16),
                 &owned,
                 SW_SHOWNORMAL,
+                (WS_OVERLAPPEDWINDOW, ex),
+                None,
                 HWND::default(),
             );
             let ok = created.is_ok();
@@ -1701,7 +1708,7 @@ pub enum Dpi {
 /// `--kind`: windows that are not an app's main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `WS_POPUP | WS_CAPTION | WS_SYSMENU`, `WS_EX_DLGMODALFRAME`.
+    /// `WS_OVERLAPPEDWINDOW`, `WS_EX_DLGMODALFRAME`: a dialog by its frame, resizable, so M7 and M8 treat it as any window.
     Dialog,
     /// `WS_OVERLAPPEDWINDOW`, `WS_EX_TOOLWINDOW`.
     Tool,
@@ -2714,7 +2721,7 @@ fn create_helper_window(
 ) -> Result<HWND, String> {
     let plain = WINDOW_EX_STYLE::default();
     let style = match flags.kind {
-        Some(Kind::Dialog) => (WS_POPUP | WS_CAPTION | WS_SYSMENU, WS_EX_DLGMODALFRAME),
+        Some(Kind::Dialog) => (WS_OVERLAPPEDWINDOW, WS_EX_DLGMODALFRAME),
         Some(Kind::Tool) => (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
         Some(Kind::Popup) => (WS_POPUP, plain),
         None if flags.borderless => (WS_POPUP, plain),
