@@ -508,7 +508,7 @@ mod driver {
         ("follow_taskbar_click", follow_taskbar_click),
         ("follow_taskbar_group_click", follow_taskbar_group_click),
         ("follow_alt_tab", follow_alt_tab),
-        ("follow_task_view", follow_task_view),
+        ("follow_mission_control", follow_mission_control),
         ("follow_activation", follow_activation),
         (
             "second_full_screen_goes_right_of_shown",

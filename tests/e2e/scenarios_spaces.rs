@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB, VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     FindWindowExW, GW_OWNER, GetWindow, OBJID_WINDOW, SW_SHOWNORMAL,
@@ -28,6 +26,7 @@ use crate::scenarios_core::{
 };
 use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
 use crate::scenarios_life::restart_shell;
+use crate::scenarios_overview::{close_lines, closed, open_expanded};
 use crate::scenarios_rules::new_desktop;
 use crate::scenarios_tray::{command, logs};
 use crate::windows::*;
@@ -485,33 +484,32 @@ pub fn follow_alt_tab(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A click on the hidden window's Task View thumbnail (per G4c).
-pub fn follow_task_view(ctx: &Ctx) -> Result<(), String> {
+/// `Win+Tab` opens Mission Control now, not Task View (R104). As on a Mac, the hidden home window
+/// has no card there, only its picture in its space's preview, so that preview is the pick: home is
+/// shown, the home window focused, the full screen cloaked.
+pub fn follow_mission_control(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let h = TestWindow::open("e2e view home");
-    let mut a = TestWindow::open("e2e view A");
+    let h = TestWindow::open("e2e mission home");
+    let mut a = TestWindow::open("e2e mission A");
     let (device, home, _) = home_and_full(&h, &a)?;
-    let closed = ViewClosed;
-    chord(&[VK_LWIN, VK_TAB]);
-    let find = || {
-        shell_items()
-            .into_iter()
-            .find(|item| item.name.starts_with(h.title()))
-    };
-    ensure!(
-        wait_until(TIMEOUT, || find().is_some()),
-        "set-up: no Task View item named {:?} ({})",
-        h.title(),
-        shell_views_text()
-    );
-    // Task View's opening animation moves its items for a moment.
-    thread::sleep(Duration::from_secs(1));
-    let item = find().ok_or("set-up: the Task View item went away")?;
-    click_at(centre(item.rect));
-    let line = followed(&device, home, &h, &[&a])?;
-    drop(closed);
-    note(line);
+    open_expanded(&device, primary_screen().work)?;
+    let bar = wait_for(TIMEOUT, || {
+        let bar = overview_bar(&device)?;
+        ensure!(
+            bar.expanded && bar.shown != 0 && bar.holds(0, h.hwnd()),
+            "set-up: {device}'s bar does not hold {} on its first space, a hidden one: {bar:?}",
+            named(h.hwnd())
+        );
+        Ok(bar)
+    })?;
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[0]));
+    closed("preview", closes)?;
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })?;
     a.close();
     finish(&s)
 }

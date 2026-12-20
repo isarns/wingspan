@@ -322,7 +322,7 @@ fn hex(hwnd: HWND) -> String {
     format!("{:#x}", hwnd.0 as usize)
 }
 
-fn close_lines() -> Vec<String> {
+pub fn close_lines() -> Vec<String> {
     log_lines()
         .into_iter()
         .filter(|l| l.starts_with("overview: close by="))
@@ -448,7 +448,7 @@ fn open_landed() -> Result<(), String> {
 }
 
 /// Closed `by` within the watchdog: one new close line, none of the overview's windows left, and the foreground given back to `spaces`.
-fn closed(by: &str, closes_before: usize) -> Result<(), String> {
+pub fn closed(by: &str, closes_before: usize) -> Result<(), String> {
     let want = vec![format!("overview: close by={by}")];
     wait_for(WATCHDOG, || {
         let lines = close_lines();
@@ -1187,7 +1187,7 @@ fn buttons_are(want: &[String]) -> Result<(), String> {
 }
 
 /// The pointer parked low on `work`, the overview opened, then the pointer on `device`'s strip: expanded.
-fn open_expanded(device: &str, work: RECT) -> Result<Bar, String> {
+pub fn open_expanded(device: &str, work: RECT) -> Result<Bar, String> {
     move_to(POINT {
         x: (work.left + work.right) / 2,
         y: work.bottom - 12,
