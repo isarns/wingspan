@@ -1288,38 +1288,33 @@ pub fn titlebar_unseen_park_reveals(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A revealed bar whose space M8 switches away goes straight up; shown again, it stays hidden with the pointer away.
+/// Ruling Z1: A's bar down, M8's `Win+Ctrl+←` away and `Win+Ctrl+→` back: hidden, no reveal without the pointer at the top.
 pub fn titlebar_fullscreen_space_switch_conceals(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
+    let h = TestWindow::open("e2e titlebar switch home");
     let mut a = TestWindow::open("e2e titlebar switch A");
     let height = hide_caption(&a)?;
-    // B opens on A's space, in front.
-    let mut b = TestWindow::open("e2e titlebar switch B");
-    ensure!(
-        !is_cloaked(b.hwnd()) && !is_cloaked(a.hwnd()),
-        "set-up: B did not open on A's space"
-    );
     reveal(&a, height)?;
-    // The switch away, with A's bar down: B full screen on a space of its own beside A's.
-    maximize_by_api(&b);
-    full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    // Away with A's bar down: the pointer still at the top edge, so the keys switch A's screen.
+    win_ctrl(VK_LEFT);
     wait_for(TIMEOUT, || {
         ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
         hidden(&a, height)
     })
-    .map_err(|e| format!("A, its space switched away: {e}"))?;
+    .map_err(|e| format!("A, after Win+Ctrl+Left: {e}"))?;
     let reveals = caption_lines(&a, "reveal").len();
-    // The switch back, with the pointer away from the top edge: B leaves to A's space.
+    // Back with the pointer away from the top edge, on the same screen.
     move_to(NEUTRAL);
-    leave_by_api(&b);
+    win_ctrl(VK_RIGHT);
     wait_for(TIMEOUT, || {
-        left_by(&log_id(&b), "toggle")?;
         ensure!(!is_cloaked(a.hwnd()), "A is still cloaked");
+        ensure!(hidden_by_shell(h.hwnd()), "the home window is shown");
         Ok(())
     })
-    .map_err(|e| format!("B's leave: {e}"))?;
+    .map_err(|e| format!("Win+Ctrl+Right: {e}"))?;
     holds(Duration::from_secs(1), || {
         hidden(&a, height)?;
         let lines = caption_lines(&a, "reveal");
@@ -1330,7 +1325,6 @@ pub fn titlebar_fullscreen_space_switch_conceals(ctx: &Ctx) -> Result<(), String
         Ok(())
     })
     .map_err(|e| format!("A, its space shown again: {e}"))?;
-    b.close();
     a.close();
     finish(&s)
 }
