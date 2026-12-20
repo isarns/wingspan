@@ -669,8 +669,14 @@ impl Worker {
 
     /// Unmarks each line whose window still exists with that pid; a line whose unmark failed stays for the next replay.
     fn recover(&mut self) -> usize {
-        self.marked.clear();
-        let n = self.replay(|_| true, "recover").unwrap_or(0);
+        let ours = std::mem::take(&mut self.marked);
+        // Unreadable: what this worker marked is unmarked anyway, as in `unmark`.
+        let n = self.replay(|_| true, "recover").unwrap_or_else(|| {
+            ours.iter()
+                .filter(|m| live_pid(m.hwnd) == Some(m.pid))
+                .filter(|m| self.call(m.hwnd, false, "recover"))
+                .count()
+        });
         if n > 0 {
             log!("taskbar: recovered n={n}");
         }
