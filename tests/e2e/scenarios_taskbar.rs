@@ -509,6 +509,11 @@ pub fn taskbar_returns_when_fullscreen_window_closes(ctx: &Ctx) -> Result<(), St
     let mut a = full_screen_app("e2e taskbar closes A", None)?;
     hidden_first(&main.device)?;
     let line = marked_of(&a);
+    let listed = bar_journal();
+    ensure!(
+        listed.contains(&line),
+        "the taskbar journal has no line for A before the close: {listed:?}"
+    );
     a.close();
     wait_shown(&main.device, "after A closed")?;
     wait_for(TIMEOUT, || {
@@ -684,13 +689,33 @@ pub fn taskbar_reveal_keeps_for_start(ctx: &Ctx) -> Result<(), String> {
 }
 
 pub fn taskbar_back_after_quit(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start(&ctx.app);
     let s = Start::now();
+    quit_brings_back(ctx, "e2e taskbar quit A", true)
+        .map_err(|e| format!("quit mid-reveal: {e}"))?;
+    quit_brings_back(ctx, "e2e taskbar quit lowered A", false)
+        .map_err(|e| format!("quit lowered: {e}"))?;
+    finish(&s)
+}
+
+/// A quit with A full screen, mid-reveal or lowered: both taskbars back and topmost, and they stay; the journal gone.
+fn quit_brings_back(ctx: &Ctx, title: &str, mid_reveal: bool) -> Result<(), String> {
+    let app = App::start(&ctx.app);
     let (main, side) = two_screens()?;
-    let a = full_screen_app("e2e taskbar quit A", None)?;
+    let a = full_screen_app(title, None)?;
     hidden_first(&main.device)?;
-    // Quit mid-reveal: the window is unmarked then, its journal line still there.
-    reveal(&main, &a)?;
+    if mid_reveal {
+        // The window is unmarked then, its journal line still there.
+        reveal_taskbar(&main)?;
+    } else {
+        move_to(middle_of(main.rect));
+        let listed = bar_journal();
+        ensure!(
+            bar_lowered(&main.device) && listed.contains(&marked_of(&a)),
+            "set-up: before the quit, {}'s taskbar is not lowered or the journal lacks A ({}; {listed:?})",
+            main.device,
+            bars_text()
+        );
+    }
     app.quit();
     wait_for(TIMEOUT, || {
         for one in [&main, &side] {
@@ -707,8 +732,7 @@ pub fn taskbar_back_after_quit(ctx: &Ctx) -> Result<(), String> {
     move_to(middle_of(main.rect));
     a.activate();
     both_hold_shown(&main, &side).map_err(|e| format!("after the quit, A focused: {e}"))?;
-    nothing_left()?;
-    finish(&s)
+    nothing_left()
 }
 
 /// Needs M8 Task 5's keeper: until it lands nothing puts the dead wingspan's mark back.

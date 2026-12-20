@@ -2422,7 +2422,7 @@ pub fn other_window_on_full_screen_space_goes_home(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
-/// Another app's window opened while a full-screen space is shown joins that space.
+/// A dialog-framed window, which M9 leaves alone, opened while a full-screen space is shown joins that space.
 pub fn new_window_joins_shown_space(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
