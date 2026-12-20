@@ -127,9 +127,11 @@ pub fn at(message: u32, x: i32, y: i32) {
 
 /// The pointer as the hook last saw it, ahead of `GetCursorPos`, while that is [`FRESH`]; else `GetCursorPos`.
 pub fn pointer() -> Option<POINT> {
+    // The stamp first: one written after `now` would wrap to 49 days ago.
+    let stamp = AT_TICK.load(Ordering::Acquire);
     // SAFETY: plain query.
     let now = unsafe { GetTickCount() };
-    if SEEN.load(Ordering::Acquire) && ticks_ago(now, AT_TICK.load(Ordering::Acquire)) <= FRESH {
+    if SEEN.load(Ordering::Acquire) && ticks_ago(now, stamp) <= FRESH {
         let (x, y) = unpack_point(AT.load(Ordering::Relaxed));
         return Some(POINT { x, y });
     }

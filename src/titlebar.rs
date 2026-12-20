@@ -18,15 +18,16 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUEND,
-    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, GUI_INMENUMODE, GUI_INMOVESIZE,
-    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect,
-    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_MENU,
-    OBJID_SYSMENU, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED,
-    SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos,
-    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
+    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+    GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetGUIThreadInfo,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_MENU, OBJID_SYSMENU, OBJID_WINDOW,
+    SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos, USER_TIMER_MINIMUM,
+    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WPF_ASYNCWINDOWPLACEMENT,
+    WS_CAPTION,
 };
 
 use crate::anim;
@@ -130,6 +131,8 @@ struct State {
     ticking: bool,
     /// The published zones: per screen, the window whose bar it shows and the strip.
     zoned: Vec<(isize, Bounds)>,
+    /// A held window in Windows' move loop: where the loop began, and its hold once let go there.
+    moving: Option<(isize, Bounds, Option<Held>)>,
 }
 
 thread_local! {
@@ -249,19 +252,6 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
     Ok(caption)
 }
 
-/// The caption back at `plain`, and the window no longer held; it may hide again (Ruling C).
-pub fn release(key: Hwnd) {
-    STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
-    let watched = unwatch(key);
-    let held = take(key);
-    if let Some(held) = held {
-        uncover(key, held.plain, "release");
-    }
-    if watched || held.is_some() {
-        after_change();
-    }
-}
-
 /// Ruling M: the client's bottom a pixel short (`on`), so Explorer shows that screen's taskbar; false if not held.
 pub fn uncover_bottom(key: Hwnd, on: bool) -> bool {
     let Some(held) = find(key) else {
@@ -295,18 +285,22 @@ pub fn uncover_bottom(key: Hwnd, on: bool) -> bool {
     true
 }
 
-/// The window's rect is wingspan's to set while its caption is held.
+/// The window's rect is wingspan's to set while its caption is held, unless the user moved it off or drags it (Ruling AC).
 pub fn owns_geometry(hwnd: Hwnd) -> bool {
-    find(hwnd).is_some()
+    find(hwnd).is_some_and(|held| moved_by_user(HWND(hwnd as *mut _), &held).is_none())
 }
 
-/// M8's leave: no longer managed, left where it is for M8 to put back; it may hide again (Ruling C).
-/// A Ruling L watch stays: Windows may still give `set` back (an un-snap, a cancelled move) after M8 let go.
+/// M8's leave: the hold ends where the window is, for M8 to put back; a user's move is let go as `check` would (Ruling AC).
 pub fn forget(key: Hwnd) {
     STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
-    let Some(held) = take(key) else {
+    let Some(held) = find(key) else {
         return;
     };
+    // M8's hook saw the move first: let go and watched, the same in either order.
+    if let Some((reason, to)) = moved_by_user(HWND(key as *mut _), &held) {
+        return let_go(key, reason, to, true);
+    }
+    take(key);
     // SAFETY: plain query. Ruling B: M8 moves no hidden window (closed to it), so its caption comes back first.
     if exists(key) && !unsafe { IsWindowVisible(HWND(key as *mut _)) }.as_bool() {
         uncover(key, held.plain, "letgo");
@@ -336,6 +330,10 @@ pub fn release_all() {
 
 /// After a crash, also from another process: each journaled window left as wingspan left it goes back.
 pub fn recover() {
+    // Ruling AD: a live run's journal is its own, never recovered (M8 may replay again after the start).
+    if STATE.with_borrow(|s| !s.held.is_empty() || !s.watched.is_empty()) {
+        return;
+    }
     let path = journal_path();
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -753,7 +751,7 @@ unsafe extern "system" fn add_screen(
     TRUE
 }
 
-/// Destroy, hide (and show), location, menu and cloak changes of every window; ours are skipped.
+/// Destroy, hide (and show), location, menu, move-loop and cloak changes of every window; ours are skipped.
 fn hook() -> Result<(), String> {
     if STATE.with_borrow(|s| !s.hooks.is_empty()) {
         return Ok(());
@@ -763,6 +761,7 @@ fn hook() -> Result<(), String> {
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MENUPOPUPEND),
+        (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ] {
         // SAFETY: `on_event` is a WINEVENTPROC; out-of-context events come via our message loop.
@@ -812,11 +811,17 @@ unsafe extern "system" fn on_event(
         return;
     }
     let key = hwnd.0 as isize;
-    if event == EVENT_OBJECT_DESTROY {
-        STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
+    if event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE {
+        STATE.with_borrow_mut(|s| {
+            s.fought.retain(|&f| f != key);
+            s.moving.take_if(|m| m.0 == key);
+        });
         if unwatch(key) {
             after_change();
         }
+    }
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        return move_ended(key);
     }
     if event == EVENT_OBJECT_LOCATIONCHANGE
         && let Some(watched) = watching(key)
@@ -835,6 +840,10 @@ unsafe extern "system" fn on_event(
             unsafe { IsWindow(hwnd) }.as_bool().then_some(held.plain),
             false,
         ),
+        EVENT_SYSTEM_MOVESIZESTART => {
+            let start = window_rect(hwnd).map(|r| (key, r, None));
+            STATE.with_borrow_mut(|s| s.moving = start);
+        }
         EVENT_OBJECT_LOCATIONCHANGE => {
             update(key, |h| h.moved = true);
             check(key);
@@ -1155,8 +1164,8 @@ fn check(key: isize) {
         return;
     };
     let hwnd = HWND(key as *mut _);
-    if in_move_size(hwnd) {
-        return let_go(key, "drag", None, true);
+    if let Some((reason, to)) = moved_by_user(hwnd, &held) {
+        return let_go(key, reason, to, true);
     }
     // SAFETY: plain query.
     if unsafe { IsZoomed(hwnd) }.as_bool() {
@@ -1177,18 +1186,6 @@ fn check(key: isize) {
         }
         // Judged at its next move, not by the timer.
         return update(key, |h| h.moved = false);
-    }
-    let Some(window) = window_rect(hwnd) else {
-        return;
-    };
-    let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
-    if !covers_most(frame, held.monitor) {
-        return let_go(
-            key,
-            "moved",
-            back_on_screen(hwnd, &held, window, frame),
-            true,
-        );
     }
     // Its own steps land one by one: judged once the slide ends.
     if held.slide.is_some() {
@@ -1218,6 +1215,45 @@ fn check(key: isize) {
             }
         }
     }
+}
+
+/// The user drags it (R8), or moved it off most of its screen (a snap, another screen): the let-go's reason and rect.
+fn moved_by_user(hwnd: HWND, held: &Held) -> Option<(&'static str, Option<Bounds>)> {
+    if in_move_size(hwnd) {
+        return Some(("drag", None));
+    }
+    // SAFETY: plain queries. A minimized or maximized window is judged by `check`, not here.
+    if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let window = window_rect(hwnd)?;
+    let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
+    (!covers_most(frame, held.monitor))
+        .then(|| ("moved", back_on_screen(hwnd, held, window, frame)))
+}
+
+/// Minor 5: a move loop that ends where it began is no move; the hold it let go comes back as it was (a cancelled key move).
+fn move_ended(key: isize) {
+    let moving = STATE.with_borrow_mut(|s| s.moving.take_if(|m| m.0 == key));
+    let Some((_, start, Some(held))) = moving else {
+        return;
+    };
+    if window_rect(HWND(key as *mut _)) != Some(start) {
+        return;
+    }
+    unwatch(key);
+    STATE.with_borrow_mut(|s| {
+        s.held.push(Held {
+            own_menu: false,
+            moved: false,
+            ..held
+        })
+    });
+    log!("caption keep hwnd={key:#x} reason=unmoved");
+    after_change();
+    arm();
+    publish();
+    keep_ticking();
 }
 
 /// Ruling K: a caption Windows moved with the window stays above its screen; at `plain` on its own, lowered on another.
@@ -1292,9 +1328,15 @@ fn let_go(key: isize, reason: &str, to: Option<Bounds>, watch: bool) {
     if let Some(to) = to {
         uncover(key, to, "letgo");
     }
-    if watch {
-        STATE.with_borrow_mut(|s| s.watched.push(entry(&held)));
-    }
+    STATE.with_borrow_mut(|s| {
+        if watch {
+            s.watched.push(entry(&held));
+        }
+        // Kept till the loop ends: back where it began, it was no move.
+        if let Some(m) = s.moving.as_mut().filter(|m| m.0 == key && reason == "drag") {
+            m.2 = Some(held);
+        }
+    });
     log!("caption letgo hwnd={key:#x} reason={reason}");
     after_change();
 }
