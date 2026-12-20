@@ -331,6 +331,54 @@ pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// As Notepad or Explorer whose last window was maximized: M9's enter wins over M7's open-big fill (M9-R10).
+pub fn arrival_same_app_opened_maximized_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let later = ms(patient(LATER));
+    let mut a = full_screen_a(
+        "e2e arrival same maximized A",
+        &["--second-window-after-ms", &later, "--second-maximized"],
+        None,
+    )?;
+    let a2 = later_window(&a, "e2e arrival same maximized A 2")?;
+    let a2_id = log_id(&a2);
+    let no_fill = || {
+        let filled = logged("fill", &a2_id);
+        ensure!(filled.is_empty(), "M7 filled A2: {filled:?}");
+        Ok(())
+    };
+    wait_for(TIMEOUT, || {
+        no_fill()?;
+        let frame = a2.frame();
+        ensure!(
+            near(frame, main.rect),
+            "A2's frame {frame:?} is not its screen {:?}",
+            main.rect
+        );
+        ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
+        ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
+        Ok(())
+    })?;
+    arrived(&a2, &main, "fullscreen")?;
+    leave_by_api(&a2);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked after it left");
+        let strip = strip_of(&main.device);
+        ensure!(
+            strip
+                .as_ref()
+                .is_some_and(|x| x.spaces.contains(&(x.shown, false))),
+            "after A2 left, the space shown is not a normal one: {strip:?}"
+        );
+        left_by(&a2_id, "toggle").map(|_| ())
+    })?;
+    no_fill()?;
+    a.close();
+    finish(&s)
+}
+
 pub fn arrival_beside_a_normal_screen_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -420,7 +468,7 @@ pub fn arrival_background_waits_for_focus(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     let before = shown_lines(&main.device).len();
-    b.activate();
+    b.activate_hidden();
     switched(&main, before, "follow", "B.activate()")?;
     wait_for(TIMEOUT, || {
         ensure!(

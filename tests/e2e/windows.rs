@@ -1410,10 +1410,6 @@ impl TestWindow {
 
     /// A click on an uncovered part of its client area: the driver cannot set the foreground.
     pub fn activate(&self) {
-        if hidden_by_shell(self.hwnd) {
-            self.activate_hidden();
-            return;
-        }
         let mut client = RECT::default();
         // SAFETY: a window of this test; `client` outlives the call.
         unsafe { GetClientRect(self.hwnd, &mut client) }
@@ -1510,7 +1506,7 @@ impl TestWindow {
     }
 
     /// Hidden on a space not shown, it takes no click: set in front as the shell does for its taskbar button.
-    fn activate_hidden(&self) {
+    pub fn activate_hidden(&self) {
         let asked = wait_until(TIMEOUT, || {
             if foreground() != self.hwnd {
                 send_empty_input();
@@ -1689,6 +1685,8 @@ pub struct HelperFlags {
     pub owned_after: Option<Duration>,
     /// `--second-window-after-ms <n>`: `n` ms after it shows, `<title> 2` (unowned, 40 px down and right) takes the foreground.
     pub second_after: Option<Duration>,
+    /// `--second-maximized`: that second window opens maximized.
+    pub second_maximized: bool,
     /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
     pub dpi: Option<Dpi>,
 }
@@ -1858,6 +1856,8 @@ const OWNED_TIMER: usize = 9;
 const SECOND_TIMER: usize = 10;
 /// `--no-activate`, in this helper process: it never asks for the foreground.
 static NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
+/// `--second-maximized`, in this helper process.
+static SECOND_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// The helper's title and its window's rect as it opened, for the windows it opens later.
 static OPENED: OnceLock<(String, RECT)> = OnceLock::new();
 /// How long a `--self-activate` helper's window stays open.
@@ -2313,6 +2313,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
         MAXIMIZE_AGAIN_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
     }
     NO_ACTIVATE.store(flags.no_activate, Ordering::Relaxed);
+    SECOND_MAXIMIZED.store(flags.second_maximized, Ordering::Relaxed);
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
     } else if flags.no_activate {
@@ -2567,6 +2568,11 @@ fn open_later(first: HWND, timer: usize) {
             bottom: rect.bottom + 40,
         };
         let second = format!("{title} 2");
+        let show = if SECOND_MAXIMIZED.load(Ordering::Relaxed) {
+            SW_SHOWMAXIMIZED
+        } else {
+            show
+        };
         let made = create_window_styled(
             TEST_CLASS,
             &second,
