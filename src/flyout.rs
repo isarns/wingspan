@@ -843,7 +843,7 @@ fn rows(pen: &Pen, g: &Graphics, s: &Scene) {
     for spot in &s.spots {
         let (label, caption, end) = match spot.target {
             Target::Enabled => {
-                let caption = "The maximize button gives a window its own desktop";
+                let caption = "Maximize button: its own desktop";
                 ("On", Some(caption), End::Switch(Some(s.panel.enabled)))
             }
             Target::Excluded => ("Excluded apps", Some(excluded.as_str()), End::Chevron),
