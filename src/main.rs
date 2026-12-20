@@ -172,9 +172,25 @@ fn run() -> u32 {
 /// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
 #[cfg(windows)]
 fn register_hooks() {
+    use wingspan::layout::SpacesEvent;
+    use wingspan::{spaces, titlebar};
+
     // The taskbar and new windows follow `spaces`, by hooks only: worker and timers start with wingspan's window, which the keeper never makes; its `after_replay` unmarks a dead wingspan's marks.
     wingspan::taskbar::wire();
     wingspan::arrival::wire();
+    // M11: the title bar is hidden once a full screen settles, let go on its leave, back first in show-all.
+    spaces::subscribe(|event| {
+        if let SpacesEvent::FullScreenSettled { hwnd, back, .. } = event {
+            // A refusal is logged (`caption skip … reason=…`); the window stays at M8's rect.
+            let _ = titlebar::conceal(*hwnd, *back);
+        }
+    });
+    spaces::before_leave(titlebar::forget);
+    spaces::before_show_all(|_| titlebar::release_all());
+    // At the start `titlebar::start` recovered already; this is for the keeper.
+    spaces::after_replay(|_| titlebar::recover());
+    // Its reveal, hide, slide and bottom-pixel moves are never the user's.
+    spaces::set_geometry_owner(titlebar::owns_geometry);
 }
 
 /// A test build says so first (see `update`), then the version.
@@ -444,11 +460,6 @@ mod window {
             // The mouse hook saw the pointer cross a zone (`zones::at`).
             wingspan::zones::WM_ZONE => {
                 wingspan::titlebar::on_zone(wparam, lparam);
-                LRESULT(0)
-            }
-            // The title-bar test hand-over (`WINGSPAN_TEST_TITLEBAR=1` only).
-            wingspan::titlebar::WM_TITLEBAR_TEST => {
-                wingspan::titlebar::on_test(wparam, lparam);
                 LRESULT(0)
             }
             wingspan::update::WM_UPDATE => {

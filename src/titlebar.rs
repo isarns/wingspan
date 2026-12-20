@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     OBJID_SYSMENU, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED,
     SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos,
-    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
@@ -44,9 +44,6 @@ use crate::motion::Rect;
 use crate::settings;
 use crate::watch;
 use crate::zones;
-
-/// Test hand-over (`WINGSPAN_TEST_TITLEBAR=1` only): `wParam` a window, `lParam` 1 hides, 0 releases, 2/3 the bottom pixel.
-pub const WM_TITLEBAR_TEST: u32 = WM_APP + 21;
 
 /// Reads the pointer and moves the slides, while a show or hide is pending.
 pub const TITLEBAR_TIMER: usize = 20;
@@ -122,8 +119,6 @@ struct Slide {
 struct State {
     /// wingspan's window: the settle timer's.
     window: HWND,
-    /// `WINGSPAN_TEST_TITLEBAR=1`: [`on_test`] obeys.
-    test: bool,
     held: Vec<Held>,
     /// Windows that fought back, left alone for the rest of that full screen (R7).
     fought: Vec<isize>,
@@ -141,18 +136,11 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// Puts back what a crashed run left above its screen, then reads the test flag; nothing else is set up.
+/// Puts back what a crashed run left above its screen, before M8 maximizes its full screens back; nothing else is set up.
 pub fn start(window: HWND) {
     recover();
     zones::set_target(window);
-    let test = std::env::var_os("WINGSPAN_TEST_TITLEBAR").is_some_and(|v| v == "1");
-    STATE.with_borrow_mut(|s| {
-        s.window = window;
-        s.test = test;
-    });
-    if test {
-        log!("caption: test hand-over on: WINGSPAN_TEST_TITLEBAR is set");
-    }
+    STATE.with_borrow_mut(|s| s.window = window);
 }
 
 /// No more events, zones or timers; moves nothing.
@@ -171,7 +159,7 @@ pub fn stop() {
     }
 }
 
-/// Places the window so its client is its screen: a system caption goes above it. Journaled first.
+/// Places the window so its client is its screen (a system caption goes above it), journaled first; `back` as M8's, in workspace coordinates.
 pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
     let hwnd = HWND(key as *mut _);
     if let Some(held) = find(key) {
@@ -208,7 +196,7 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
         caption,
         set: fullscreen_window(m.monitor, m.window, m.client),
         plain: m.window,
-        back,
+        back: from_workspace(back),
         placing: Placing::Placed,
         tries: 0,
         moved: false,
@@ -312,15 +300,19 @@ pub fn owns_geometry(hwnd: Hwnd) -> bool {
     find(hwnd).is_some()
 }
 
-/// M8's leave: no longer managed, left where it is; it may hide again (Ruling C).
+/// M8's leave: no longer managed, left where it is for M8 to put back; it may hide again (Ruling C).
 pub fn forget(key: Hwnd) {
     STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
     let watched = unwatch(key);
-    let held = take(key).is_some();
-    if held {
+    let held = take(key);
+    if let Some(held) = &held {
+        // SAFETY: plain query. Ruling B: M8 moves no hidden window (closed to it), so its caption comes back first.
+        if exists(key) && !unsafe { IsWindowVisible(HWND(key as *mut _)) }.as_bool() {
+            uncover(key, held.plain, "letgo");
+        }
         log!("caption letgo hwnd={key:#x} reason=forget");
     }
-    if watched || held {
+    if watched || held.is_some() {
         after_change();
     }
 }
@@ -411,27 +403,6 @@ pub fn on_display_change() {
         after_change();
     }
     arm();
-}
-
-/// `WM_TITLEBAR_TEST`, obeyed only when wingspan started with `WINGSPAN_TEST_TITLEBAR=1`.
-pub fn on_test(wparam: WPARAM, lparam: LPARAM) {
-    if !STATE.with_borrow(|s| s.test) {
-        return;
-    }
-    let key = wparam.0 as isize;
-    match lparam.0 {
-        0 => release(key),
-        1 => {
-            let _ = match window_rect(HWND(key as *mut _)) {
-                Some(back) => conceal(key, back),
-                None => skip(key, "measure"),
-            };
-        }
-        2 | 3 => {
-            uncover_bottom(key, lparam.0 == 2);
-        }
-        _ => {}
-    }
 }
 
 /// A zone crossing, or the last button let go: the tick reads the pointer itself.
@@ -1424,14 +1395,18 @@ fn restore_rect_of(hwnd: HWND) -> Option<Bounds> {
     };
     // SAFETY: plain query; `placement` outlives it.
     unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    Some(from_workspace(from_win(placement.rcNormalPosition)))
+}
+
+/// A workspace rect (as `rcNormalPosition`) in screen coordinates.
+fn from_workspace(b: Bounds) -> Bounds {
     let (dx, dy) = workspace_offset();
-    let r = placement.rcNormalPosition;
-    Some(Bounds {
-        left: r.left + dx,
-        top: r.top + dy,
-        right: r.right + dx,
-        bottom: r.bottom + dy,
-    })
+    Bounds {
+        left: b.left + dx,
+        top: b.top + dy,
+        right: b.right + dx,
+        bottom: b.bottom + dy,
+    }
 }
 
 /// `WINDOWPLACEMENT` is in workspace coordinates: screen ones less the primary monitor's taskbar.

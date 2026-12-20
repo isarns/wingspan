@@ -1072,12 +1072,24 @@ mod driver {
         ),
         ("titlebar_own_title_bar_stays", titlebar_own_title_bar_stays),
         (
-            "titlebar_conceals_on_left_screen",
-            titlebar_conceals_on_left_screen,
+            "titlebar_fullscreen_hides_caption",
+            titlebar_fullscreen_hides_caption,
         ),
         (
-            "titlebar_release_is_back_exactly",
-            titlebar_release_is_back_exactly,
+            "titlebar_fullscreen_chrome_keeps_strip",
+            titlebar_fullscreen_chrome_keeps_strip,
+        ),
+        (
+            "titlebar_fullscreen_left_screen",
+            titlebar_fullscreen_left_screen,
+        ),
+        (
+            "titlebar_leave_while_hidden_is_back_exactly",
+            titlebar_leave_while_hidden_is_back_exactly,
+        ),
+        (
+            "titlebar_fullscreen_leave_is_back_exactly",
+            titlebar_fullscreen_leave_is_back_exactly,
         ),
         (
             "titlebar_fight_leaves_caption_visible",
@@ -1160,11 +1172,11 @@ mod driver {
             "titlebar_pointer_already_at_top_reveals",
             titlebar_pointer_already_at_top_reveals,
         ),
-        ("titlebar_drag_lets_go", titlebar_drag_lets_go),
         (
-            "titlebar_uncover_bottom_one_pixel",
-            titlebar_uncover_bottom_one_pixel,
+            "titlebar_fullscreen_space_switch_conceals",
+            titlebar_fullscreen_space_switch_conceals,
         ),
+        ("titlebar_drag_lets_go", titlebar_drag_lets_go),
         (
             "titlebar_minimize_from_revealed_bar",
             titlebar_minimize_from_revealed_bar,
@@ -1910,7 +1922,6 @@ mod driver {
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
         set_no_keeper(false);
-        set_titlebar_test(false);
         set_no_keys_hook(false);
         set_keys_hook_lost(false);
         set_no_task_view(false);
@@ -2313,10 +2324,10 @@ mod driver {
         })
     }
 
-    /// [`defaults`] with `animation = mac`: the title bar slides whatever `--animation` says.
-    pub fn mac_settings() -> String {
+    /// [`defaults`] with `animation = slide`: the title bar slides, and M8's enter draws no overlay.
+    pub fn slide_settings() -> String {
         wingspan::settings::render(&Settings {
-            animation: Animation::Mac,
+            animation: Animation::Slide,
             ..defaults()
         })
     }
@@ -2393,34 +2404,6 @@ mod driver {
         KEYS_HOOK_LOST.store(on, Ordering::Relaxed);
     }
 
-    /// Gives `WINGSPAN_TEST_TITLEBAR=1` to the wingspans the scenario starts ([`set_titlebar_test`]).
-    static TITLEBAR_TEST: AtomicBool = AtomicBool::new(false);
-
-    /// Until the scenario ends: wingspan obeys the title-bar hand-over ([`post_titlebar_test`]).
-    pub fn set_titlebar_test(on: bool) {
-        TITLEBAR_TEST.store(on, Ordering::Relaxed);
-    }
-
-    /// Asks the running wingspan to hide (`on`) or give back the caption of `hwnd`; no wait.
-    pub fn post_titlebar_test(hwnd: HWND, on: bool) {
-        post_titlebar(hwnd, isize::from(on));
-    }
-
-    /// The hand-over's `lParam`: 0 gives back, 1 hides, 2 and 3 uncover the bottom pixel and cover it again.
-    pub fn post_titlebar(hwnd: HWND, what: isize) {
-        let app = app_window().unwrap_or_else(|| panic!("title-bar hand-over: no wingspan window"));
-        // SAFETY: posting to wingspan's window; the handle is a number to it.
-        unsafe {
-            PostMessageW(
-                app,
-                wingspan::titlebar::WM_TITLEBAR_TEST,
-                WPARAM(hwnd.0 as usize),
-                LPARAM(what),
-            )
-        }
-        .unwrap_or_else(|e| panic!("title-bar hand-over: post: {e}"));
-    }
-
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -2487,11 +2470,6 @@ mod driver {
             command.env("WINGSPAN_TEST_NO_TASK_VIEW", "1");
         } else {
             command.env_remove("WINGSPAN_TEST_NO_TASK_VIEW");
-        }
-        if TITLEBAR_TEST.load(Ordering::Relaxed) {
-            command.env("WINGSPAN_TEST_TITLEBAR", "1");
-        } else {
-            command.env_remove("WINGSPAN_TEST_TITLEBAR");
         }
         command
             .stdin(Stdio::null())

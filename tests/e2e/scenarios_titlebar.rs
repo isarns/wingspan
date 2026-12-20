@@ -1,4 +1,4 @@
-//! M11: a full-screen window's system title bar hidden above its screen, through the test hand-over.
+//! M11: a full-screen window's system title bar hidden above its screen, by M8's full screen.
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -13,13 +13,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE, SW_SHOWNOACTIVATE,
 };
 use windows::core::{PCWSTR, w};
-use wingspan::decide::{FIGHT_TRIES, HIDE_DELAY, REVEAL_DWELL, SLIDE};
+use wingspan::decide::{FIGHT_TRIES, HIDE_DELAY, PLACE_SETTLE, REVEAL_DWELL, SLIDE};
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_apps::{CHROME, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
-use crate::scenarios_life::QUIT_WITHIN;
+use crate::scenarios_life::{QUIT_WITHIN, maximized_back};
 use crate::windows::*;
 
 /// The screen left of the primary one, found by its position (its device name changes).
@@ -30,12 +31,21 @@ const LEFT_SCREEN: RECT = RECT {
     bottom: 768,
 };
 
-/// Asks wingspan to hide the caption; once the window is seen hidden, the caption's height.
+/// Full screen by its maximize button (M8), then hidden; the caption's height, measured before.
 fn hide_caption(w: &TestWindow) -> Result<i32, String> {
     let height = w.client_on_screen().top - w.frame().top;
-    post_titlebar_test(w.hwnd(), true);
+    w.click_maximize_button();
+    full_screen(w).map_err(|e| format!("full screen: {e}"))?;
     wait_for(TIMEOUT, || hidden(w, height))?;
     Ok(height)
+}
+
+/// Full screen by a program: Windows finds no maximize button on an own title bar.
+fn full_screen_by_api(w: &TestWindow) -> Result<(), String> {
+    maximize_by_api(w);
+    full_screen(w)
+        .map(|_| ())
+        .map_err(|e| format!("full screen: {e}"))
 }
 
 /// The client is the screen exactly, the caption's `height` rows above it, the window normal.
@@ -80,6 +90,22 @@ fn caption_line(w: &TestWindow, what: &str, word: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Let go at M8's leave: by its hook, or seen maximized by the title bar first (the same event, either order).
+fn let_go_at_leave(w: &TestWindow) -> Result<(), String> {
+    let forget = caption_lines(w, "letgo")
+        .iter()
+        .any(|l| has(l, "reason=forget"));
+    let maximized = caption_lines(w, "uncover")
+        .iter()
+        .any(|l| has(l, "reason=maximized"));
+    ensure!(
+        forget || maximized,
+        "neither `caption letgo … reason=forget` nor `caption uncover … reason=maximized`: {:?}",
+        logged("caption", &log_id(w))
+    );
+    Ok(())
+}
+
 /// The frame's top is at or below its screen's top: the caption is on screen.
 fn caption_on_screen(w: &TestWindow) -> Result<(), String> {
     let (frame, monitor) = (w.frame(), w.monitor());
@@ -105,10 +131,9 @@ fn helper(title: &str, flag: &str) -> TestWindow {
 
 /// The client becomes the screen exactly, though that makes the window taller than the screen.
 pub fn titlebar_conceals_system_caption(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar conceal");
+    let mut w = TestWindow::open("e2e titlebar conceal");
     ensure!(
         foreground() == w.hwnd(),
         "set-up: the window is not in front (foreground: {})",
@@ -134,15 +159,57 @@ pub fn titlebar_conceals_system_caption(ctx: &Ctx) -> Result<(), String> {
         foreground_text()
     );
     holds(OBSERVE, || hidden(&w, height))?;
+    w.close();
+    finish(&s)
+}
+
+/// M8's full screen hides the caption once it has placed the window, which stays on a space of its own.
+pub fn titlebar_fullscreen_hides_caption(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let dev = primary_screen().device;
+    let home = TestWindow::open("e2e titlebar home");
+    let mut w = TestWindow::open("e2e titlebar full screen");
+    let id = log_id(&w);
+    let height = hide_caption(&w)?;
+    let space = entered_space(&id)?;
+    holds(OBSERVE, || {
+        hidden(&w, height)?;
+        ensure!(
+            hidden_by_shell(home.hwnd()),
+            "the home window is shown beside it"
+        );
+        let strip = strip_of(&dev);
+        ensure!(
+            strip
+                .as_ref()
+                .is_some_and(|x| x.shown == space && x.spaces.contains(&(space, true))),
+            "the last `spaces: {dev}` line says {strip:?}, want its full-screen space {space} shown"
+        );
+        let leaves = leave_lines(&id);
+        ensure!(leaves.is_empty(), "wingspan left full screen: {leaves:?}");
+        Ok(())
+    })?;
+    // R4: measured once M8's placement had landed: after the enter, and once.
+    let conceals = caption_lines(&w, "conceal");
+    ensure!(
+        conceals.len() == 1,
+        "want one `caption conceal` line: {conceals:?}"
+    );
+    let (entered, concealed) = (logged_at("enter", &id), logged_at("caption", &id));
+    ensure!(
+        entered.zip(concealed).is_some_and(|(e, c)| e <= c),
+        "the caption was hidden before the enter (enter at {entered:?} ms, first caption line at {concealed:?} ms)"
+    );
+    w.close();
     finish(&s)
 }
 
 /// A classic menu bar lies inside the caption's height and goes above the screen with it.
 pub fn titlebar_conceals_menu_bar_too(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = helper("e2e titlebar menu", "--menu");
+    let mut w = helper("e2e titlebar menu", "--menu");
     let height = hide_caption(&w)?;
     // SAFETY: plain queries.
     let (caption, menu) = unsafe { (GetSystemMetrics(SM_CYCAPTION), GetSystemMetrics(SM_CYMENU)) };
@@ -164,16 +231,16 @@ pub fn titlebar_conceals_menu_bar_too(ctx: &Ctx) -> Result<(), String> {
         "the menu bar is at {:?}, want it above the screen's top {top}",
         bar.rcBar
     );
+    w.close();
     finish(&s)
 }
 
 /// An app that draws its own title bar keeps it on screen; only its borders go past the edges.
 pub fn titlebar_own_title_bar_stays(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = helper("e2e titlebar own", "--own-caption");
-    post_titlebar_test(w.hwnd(), true);
+    let mut w = helper("e2e titlebar own", "--own-caption");
+    full_screen_by_api(&w)?;
     wait_for(TIMEOUT, || {
         caption_line(&w, "conceal", "own")?;
         let (client, monitor) = (w.client_on_screen(), w.monitor());
@@ -190,19 +257,59 @@ pub fn titlebar_own_title_bar_stays(ctx: &Ctx) -> Result<(), String> {
         frame.top,
         monitor.top
     );
+    w.close();
     finish(&s)
 }
 
-pub fn titlebar_conceals_on_left_screen(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
+/// Chrome keeps its tabs and toolbar on screen in full screen, and the top edge leaves it alone (R3).
+pub fn titlebar_fullscreen_chrome_keeps_strip(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let _park = Park;
+    let s = Start::now();
+    let (w, closes) = open(&CHROME)?;
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    click_maximize_spot(&w);
+    full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+    wait_for(TIMEOUT, || {
+        caption_line(&w, "conceal", "own")?;
+        let (client, monitor) = (w.client_on_screen(), w.monitor());
+        ensure!(
+            client == monitor,
+            "the client is at {client:?}, want its screen {monitor:?}"
+        );
+        Ok(())
+    })?;
+    let (frame, monitor) = (w.frame(), w.monitor());
+    ensure!(
+        frame.top >= monitor.top - 1,
+        "the frame's top is at {}, want at most a pixel above the screen's top {}",
+        frame.top,
+        monitor.top
+    );
+    let before = w.rect();
+    move_to(top_of(&w));
+    holds(Duration::from_secs(1), || {
+        let at = w.rect();
+        ensure!(at == before, "the window moved to {at:?} from {before:?}");
+        none_of(&w, &["reveal"])
+    })?;
+    drop(closes);
+    finish(&s)
+}
+
+/// On the left screen, through its full screen there: the client is that screen; the primary screen's window stays.
+pub fn titlebar_fullscreen_left_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar left screen");
+    let primary = TestWindow::open("e2e titlebar left screen primary");
+    let mut w = TestWindow::open("e2e titlebar left screen");
     w.place(-900, 100, 700, 500);
     let monitor = w.monitor();
     ensure!(
-        monitor == LEFT_SCREEN,
-        "set-up: the window's screen is {monitor:?}, want the left screen at {LEFT_SCREEN:?}"
+        monitor == LEFT_SCREEN && primary.monitor() == PRIMARY_SCREEN,
+        "set-up: the windows are on {monitor:?} and {:?}, want {LEFT_SCREEN:?} and {PRIMARY_SCREEN:?}",
+        primary.monitor()
     );
     hide_caption(&w)?;
     let client = w.client_on_screen();
@@ -210,51 +317,88 @@ pub fn titlebar_conceals_on_left_screen(ctx: &Ctx) -> Result<(), String> {
         client == LEFT_SCREEN,
         "the client is at {client:?}, want {LEFT_SCREEN:?}"
     );
+    ensure!(
+        !is_cloaked(primary.hwnd()),
+        "the primary screen's window is cloaked"
+    );
+    w.close();
     finish(&s)
 }
 
-pub fn titlebar_release_is_back_exactly(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start(&ctx.app);
+/// M8's leave while the caption is hidden: back exactly where it was, the caption's journal gone.
+pub fn titlebar_leave_while_hidden_is_back_exactly(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar release");
+    let journal = journal_of(&app);
+    let w = TestWindow::open("e2e titlebar leave hidden");
     let before = w.rect();
     hide_caption(&w)?;
-    post_titlebar_test(w.hwnd(), false);
-    wait_for(TIMEOUT, || {
-        let at = w.rect();
-        ensure!(at == before, "the window is at {at:?}, want {before:?}");
-        caption_line(&w, "uncover", "reason=release")
+    leave_by_api(&w);
+    left_full_screen(&w, before).map_err(|e| format!("after the leave: {e}"))?;
+    settles(|| {
+        at(&w, before)?;
+        caption_on_screen(&w)
     })?;
+    let_go_at_leave(&w)?;
+    no_journal(&journal)?;
+    finish(&s)
+}
+
+/// M8's leave by the maximize button of the revealed caption: back exactly where it was (M7), no journal.
+pub fn titlebar_fullscreen_leave_is_back_exactly(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let _park = Park;
+    let s = Start::now();
+    let journal = journal_of(&app);
+    let w = TestWindow::open("e2e titlebar leave revealed");
+    let before = w.rect();
+    let height = hide_caption(&w)?;
+    reveal(&w, height)?;
+    click_at(w.maximize_button());
+    left_full_screen(&w, before).map_err(|e| format!("after the maximize button: {e}"))?;
+    settles(|| at(&w, before))?;
+    let_go_at_leave(&w)?;
+    no_journal(&journal)?;
     finish(&s)
 }
 
 /// R7: an app that puts itself back 3 times keeps its caption for the rest of that full screen.
 pub fn titlebar_fight_leaves_caption_visible(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = helper("e2e titlebar fight", "--keep-on-screen");
-    post_titlebar_test(w.hwnd(), true);
-    wait_for(TIMEOUT, || caption_line(&w, "uncover", "reason=fights"))?;
+    let mut w = helper("e2e titlebar fight", "--keep-on-screen");
+    let id = log_id(&w);
+    w.click_maximize_button();
+    full_screen(&w).map_err(|e| format!("full screen: {e}"))?;
+    let fights = TIMEOUT + PLACE_SETTLE * (FIGHT_TRIES + 1);
+    wait_for(fights, || caption_line(&w, "uncover", "reason=fights"))?;
     let again = caption_lines(&w, "again");
     ensure!(
         again.len() <= FIGHT_TRIES as usize,
         "want at most {FIGHT_TRIES} `caption again` lines: {again:?}"
     );
-    holds(OBSERVE, || caption_on_screen(&w))?;
-    post_titlebar_test(w.hwnd(), true);
-    wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=fought"))
-        .map_err(|e| format!("after the second hide: {e}"))?;
+    // M8 settles a full screen once: nothing hides it again, and it stays full screen.
+    holds(OBSERVE, || {
+        caption_on_screen(&w)?;
+        let conceals = caption_lines(&w, "conceal");
+        ensure!(
+            conceals.len() == 1,
+            "want one `caption conceal` line: {conceals:?}"
+        );
+        let leaves = leave_lines(&id);
+        ensure!(leaves.is_empty(), "wingspan left full screen: {leaves:?}");
+        Ok(())
+    })?;
+    w.close();
     finish(&s)
 }
 
-/// Review Focus 1: Windows' own re-arrange is the user's, never an app fighting back.
+/// Review Focus 1: Windows' own re-arrange is the user's, never an app fighting back; M8 then ends full screen.
 pub fn titlebar_snap_lets_go(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar snap");
+    let id = log_id(&w);
     hide_caption(&w)?;
     ensure!(
         foreground() == w.hwnd(),
@@ -276,59 +420,59 @@ pub fn titlebar_snap_lets_go(ctx: &Ctx) -> Result<(), String> {
                 && frame.right - frame.left >= (monitor.right - monitor.left) / 4,
             "the frame is at {frame:?}, want the left half of {monitor:?}"
         );
-        Ok(())
+        left_by(&id, "moved").map(|_| ())
     })?;
     let again = caption_lines(&w, "again");
     ensure!(again.is_empty(), "wingspan placed it again: {again:?}");
     finish(&s)
 }
 
-/// Ruling B: a window hidden (to the tray) gets its caption back first, for when it shows again.
+/// Ruling B: a full-screen window hidden (to the tray) gets its caption back first, for when it shows again.
 pub fn titlebar_hidden_window_comes_back_with_caption(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar hidden");
-    let before = w.rect();
     hide_caption(&w)?;
     w.hide();
     wait_for(TIMEOUT, || {
-        let at = w.rect();
-        ensure!(at == before, "the window is at {at:?}, want {before:?}");
         caption_line(&w, "uncover", "reason=letgo")?;
-        caption_line(&w, "letgo", "reason=gone")
+        any_line(&w, "letgo")
     })?;
     w.show(SW_SHOWNOACTIVATE);
-    holds(OBSERVE, || {
-        let at = w.rect();
+    // Where M8's full screen had it: the frame on its screen, the caption on it.
+    settles(|| {
         ensure!(w.is_visible(), "the window did not show again");
-        ensure!(at == before, "shown again at {at:?}, want {before:?}");
-        Ok(())
+        let (frame, monitor) = (w.frame(), w.monitor());
+        ensure!(
+            near(frame, monitor),
+            "shown again with its frame at {frame:?}, want its screen {monitor:?}"
+        );
+        caption_on_screen(&w)
     })?;
     finish(&s)
 }
 
-/// R10: without the mouse hook no caption is hidden.
+/// R10: without the mouse hook no caption is hidden; the window stays at M8's rect.
 pub fn titlebar_no_hook_refuses(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     set_no_fill_hook(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar no hook");
-    let before = w.rect();
-    post_titlebar_test(w.hwnd(), true);
+    let mut w = TestWindow::open("e2e titlebar no hook");
+    w.click_maximize_button();
+    full_screen(&w).map_err(|e| format!("full screen: {e}"))?;
     wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=no-hook"))?;
+    let before = w.rect();
     holds(OBSERVE, || {
         let at = w.rect();
         ensure!(at == before, "the window moved to {at:?} from {before:?}");
-        Ok(())
+        caption_on_screen(&w)
     })?;
+    w.close();
     finish(&s)
 }
 
 /// Finding 1: a minimized window an app then hides (to the tray) stays hidden.
 pub fn titlebar_minimized_then_hidden_stays_hidden(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar minimized hidden");
@@ -354,7 +498,6 @@ pub fn titlebar_minimized_then_hidden_stays_hidden(ctx: &Ctx) -> Result<(), Stri
 
 /// Finding 2, Ruling K: Win+Shift+Left is the user's; the window stays on the other screen, its caption on it.
 pub fn titlebar_move_to_other_screen_lets_go(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar other screen");
@@ -381,7 +524,6 @@ pub fn titlebar_move_to_other_screen_lets_go(ctx: &Ctx) -> Result<(), String> {
 
 /// Finding 3: Win+Right gives back the rect from before the snap, the caption on screen.
 pub fn titlebar_snap_then_unsnap_shows_caption(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar unsnap");
@@ -415,10 +557,9 @@ pub fn titlebar_snap_then_unsnap_shows_caption(ctx: &Ctx) -> Result<(), String> 
 
 /// Finding 3: keyboard Move (Alt+Space, M, an arrow) cancelled with Esc puts the window back where it was.
 pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar key move");
+    let mut w = TestWindow::open("e2e titlebar key move");
     hide_caption(&w)?;
     ensure!(
         foreground() == w.hwnd(),
@@ -427,7 +568,7 @@ pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
     );
     // Each key waits for the menu or the move loop it opens.
     let pause = Duration::from_millis(300);
-    let _menus = CloseMenus(window_pid(w.hwnd()));
+    let menus = CloseMenus(window_pid(w.hwnd()));
     chord(&[VK_MENU, VK_SPACE]);
     thread::sleep(pause);
     // The system menu shows the bar (R11); the move starts once its slide has ended.
@@ -439,6 +580,8 @@ pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
     chord(&[VK_ESCAPE]);
     let_go?;
     settles(|| caption_on_screen(&w))?;
+    drop(menus);
+    w.close();
     finish(&s)
 }
 
@@ -474,27 +617,27 @@ fn no_journal(journal: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Quit puts every caption back on screen and removes the journal; a closed window was let go already.
+/// Quit puts every caption back on screen first, then M8 maximizes it back; a closed window was let go already.
 pub fn titlebar_quit_uncovers_captions(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let app = App::start(&ctx.app);
     let s = Start::now();
     let journal = journal_of(&app);
     let w = TestWindow::open("e2e titlebar quit open");
     let before = w.rect();
     hide_caption(&w)?;
+    // On w's space, then full screen beside it.
     let mut closed = TestWindow::open("e2e titlebar quit closed");
-    hide_caption(&closed)?;
+    hide_caption(&closed).map_err(|e| format!("the second window: {e}"))?;
     ensure!(
         journal.is_file(),
         "set-up: no journal at {} with two captions hidden",
         journal.display()
     );
     closed.close();
-    wait_for(TIMEOUT, || caption_line(&closed, "letgo", "reason=gone"))?;
+    wait_for(TIMEOUT, || any_line(&closed, "letgo"))?;
     app.quit();
     settles(|| {
-        at(&w, before)?;
+        maximized_back("the window", &w, before)?;
         caption_on_screen(&w)
     })
     .map_err(|e| format!("after the quit: {e}"))?;
@@ -511,9 +654,8 @@ pub fn titlebar_quit_uncovers_captions(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// After a crash the next start puts the window back to its rect from before and removes the journal.
+/// After a crash the next start puts the window back to its rect from before, removes the journal; M8 maximizes it back.
 pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let app = App::start(&ctx.app);
     let s = Start::now();
     let journal = journal_of(&app);
@@ -530,7 +672,7 @@ pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
     );
     let _app = App::start_again(&ctx.app);
     settles(|| {
-        at(&w, before)?;
+        maximized_back("the window", &w, before)?;
         caption_on_screen(&w)
     })
     .map_err(|e| format!("after the restart: {e}"))?;
@@ -545,7 +687,6 @@ pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
 
 /// Review Focus 5: minimized while hidden, then killed; a restore after the next start shows the caption.
 pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let app = App::start(&ctx.app);
     let s = Start::now();
     let journal = journal_of(&app);
@@ -560,19 +701,16 @@ pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), St
     .map_err(|e| format!("set-up: {e}"))?;
     app.kill();
     let _app = App::start_again(&ctx.app);
-    // Through its placement: it stays minimized until the user restores it.
+    // Through its placement, before M8's replay maximizes the full screen back (P14).
     ensure!(
         wait_until(TIMEOUT, || !caption_lines(&w, "recover").is_empty()),
         "no `caption recover` line after the restart: {:?}",
         logged("caption", &log_id(&w))
     );
-    ensure!(
-        w.is_minimized(),
-        "the minimized window was restored at the start"
-    );
     w.restore();
     settles(|| {
         ensure!(!w.is_minimized(), "the window did not restore");
+        ensure!(!w.is_maximized(), "the window is still maximized");
         at(&w, before)?;
         caption_on_screen(&w)
     })
@@ -583,7 +721,6 @@ pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), St
 
 /// Review Focus 3: a hung app holds up no quit; its caption comes back once it wakes.
 pub fn titlebar_busy_app_quit_does_not_wait(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e titlebar busy quit");
@@ -609,7 +746,7 @@ pub fn titlebar_busy_app_quit_does_not_wait(ctx: &Ctx) -> Result<(), String> {
         lines.last()
     );
     wait_for(BUSY_FOR + TIMEOUT, || {
-        at(&w, before)?;
+        maximized_back("the window", &w, before)?;
         caption_on_screen(&w)
     })
     .map_err(|e| format!("once the app woke: {e}"))?;
@@ -617,33 +754,47 @@ pub fn titlebar_busy_app_quit_does_not_wait(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Maximized while hidden: its restore rect is the caption-visible one, so the restore shows the caption.
+/// An app maximizing right after the enter stays full screen, maximized (M8); restored, its caption is on screen.
 pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar maximized");
-    hide_caption(&w)?;
+    let mut w = TestWindow::open("e2e titlebar maximized");
+    let id = log_id(&w);
+    w.click_maximize_button();
+    // At once and with no press: within FILL_SETTLE of the enter, M8 takes it for the app and stays.
+    wait_for(TIMEOUT, || any_line(&w, "conceal"))?;
     maximize_by_api(&w);
-    full_screen(&w).map_err(|e| format!("after the maximize: {e}"))?;
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_maximized(), "the window is not maximized");
+        caption_line(&w, "uncover", "reason=maximized")
+    })?;
+    let leaves = leave_lines(&id);
+    ensure!(
+        leaves.is_empty(),
+        "M8 took the maximize for a leave (later than FILL_SETTLE after the enter?): {leaves:?}"
+    );
     restore_by_api(&w);
-    left_full_screen_anywhere(&w).map_err(|e| format!("after the restore: {e}"))?;
-    settles(|| caption_on_screen(&w)).map_err(|e| format!("after the restore: {e}"))?;
-    caption_line(&w, "uncover", "reason=maximized")?;
+    settles(|| {
+        ensure!(!w.is_maximized(), "the window did not restore");
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        caption_on_screen(&w)
+    })
+    .map_err(|e| format!("after the restore: {e}"))?;
+    w.close();
     finish(&s)
 }
 
-/// A screen now above: the caption would show there, so it comes back, and a new hide is refused.
+/// A screen now above: the caption would show there, so it comes back, and a new full screen keeps it.
 pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar screen above");
+    let mut w = TestWindow::open("e2e titlebar screen above");
     let monitor = w.monitor();
     ensure!(
         monitor == PRIMARY_SCREEN,
         "set-up: the window's screen is {monitor:?}, want the primary one at {PRIMARY_SCREEN:?}"
     );
+    let before = w.rect();
     hide_caption(&w)?;
     let above = ScreenAbove::arrange()?;
     wait_for(TIMEOUT, || {
@@ -653,15 +804,19 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("with a screen above: {e}"))?;
-    post_titlebar_test(w.hwnd(), true);
+    leave_by_api(&w);
+    left_full_screen(&w, before).map_err(|e| format!("leaving, with a screen above: {e}"))?;
+    w.click_maximize_button();
+    full_screen(&w).map_err(|e| format!("full screen again, with a screen above: {e}"))?;
     wait_for(TIMEOUT, || caption_line(&w, "skip", "reason=screen-near"))
-        .map_err(|e| format!("a second hide with a screen above: {e}"))?;
+        .map_err(|e| format!("full screen again, with a screen above: {e}"))?;
     drop(above);
     let left = screens();
     ensure!(
         left.iter().any(|s| s.rect == LEFT_SCREEN),
         "the other screen is not back at {LEFT_SCREEN:?}: {left:?}"
     );
+    w.close();
     finish(&s)
 }
 
@@ -799,11 +954,10 @@ const QUICK: Duration = Duration::from_millis(250);
 
 /// Rest at the top edge for the dwell and the bar slides down, in steps.
 pub fn titlebar_reveals_at_top_edge(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar reveal");
+    let mut w = TestWindow::open("e2e titlebar reveal");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let lines = caption_lines(&w, "reveal");
@@ -821,16 +975,16 @@ pub fn titlebar_reveals_at_top_edge(ctx: &Ctx) -> Result<(), String> {
         steps.is_some_and(|n| n >= 3),
         "want at least 3 steps: {lines:?}"
     );
+    w.close();
     finish(&s)
 }
 
 /// A touch of the top edge shorter than the dwell shows nothing; resting there does.
 pub fn titlebar_quick_touch_does_not_reveal(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar quick touch");
+    let mut w = TestWindow::open("e2e titlebar quick touch");
     let height = hide_caption(&w)?;
     for tried in 1..=2 {
         let before = caption_lines(&w, "reveal").len();
@@ -864,15 +1018,15 @@ pub fn titlebar_quick_touch_does_not_reveal(ctx: &Ctx) -> Result<(), String> {
     }
     // The edge works in this run: the quick touch showing nothing means something.
     reveal(&w, height)?;
+    w.close();
     finish(&s)
 }
 
 pub fn titlebar_hides_when_pointer_leaves(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar leave");
+    let mut w = TestWindow::open("e2e titlebar leave");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     move_to(middle_of(&w));
@@ -880,15 +1034,15 @@ pub fn titlebar_hides_when_pointer_leaves(ctx: &Ctx) -> Result<(), String> {
         hidden(&w, height)?;
         any_line(&w, "hide")
     })?;
+    w.close();
     finish(&s)
 }
 
 pub fn titlebar_stays_while_pointer_on_caption(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar stay");
+    let mut w = TestWindow::open("e2e titlebar stay");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     move_to(POINT {
@@ -899,21 +1053,21 @@ pub fn titlebar_stays_while_pointer_on_caption(ctx: &Ctx) -> Result<(), String> 
         shown(&w, height)?;
         none_of(&w, &["hide"])
     })?;
+    w.close();
     finish(&s)
 }
 
 /// An open menu keeps the bar, though the pointer left it; closed, the bar goes.
 pub fn titlebar_open_menu_keeps_it(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = helper("e2e titlebar open menu", "--menu");
+    let mut w = helper("e2e titlebar open menu", "--menu");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     // SAFETY: plain query.
     let menu_bar = unsafe { GetSystemMetrics(SM_CYMENU) };
-    let _menus = CloseMenus(window_pid(w.hwnd()));
+    let menus = CloseMenus(window_pid(w.hwnd()));
     click_at(POINT {
         x: w.frame().left + 20,
         y: w.client_on_screen().top - menu_bar / 2,
@@ -930,16 +1084,17 @@ pub fn titlebar_open_menu_keeps_it(ctx: &Ctx) -> Result<(), String> {
     thread::sleep(Duration::from_millis(100));
     chord(&[VK_ESCAPE]);
     wait_for(HIDE_WITHIN, || hidden(&w, height)).map_err(|e| format!("after two Escapes: {e}"))?;
+    drop(menus);
+    w.close();
     finish(&s)
 }
 
 /// Review Focus 2: Alt+F shows the bar, and the menu opens on the screen, not above it.
 pub fn titlebar_menu_key_reveals(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = helper("e2e titlebar menu key", "--menu");
+    let mut w = helper("e2e titlebar menu key", "--menu");
     let height = hide_caption(&w)?;
     move_to(middle_of(&w));
     ensure!(
@@ -948,7 +1103,7 @@ pub fn titlebar_menu_key_reveals(ctx: &Ctx) -> Result<(), String> {
         foreground_text()
     );
     let pid = window_pid(w.hwnd());
-    let _menus = CloseMenus(pid);
+    let menus = CloseMenus(pid);
     chord(&[VK_MENU, VK_F]);
     let top = w.monitor().top;
     wait_for(REVEAL_WITHIN, || {
@@ -965,17 +1120,18 @@ pub fn titlebar_menu_key_reveals(ctx: &Ctx) -> Result<(), String> {
     thread::sleep(Duration::from_millis(100));
     chord(&[VK_ESCAPE]);
     wait_for(HIDE_WITHIN, || hidden(&w, height)).map_err(|e| format!("after two Escapes: {e}"))?;
+    drop(menus);
+    w.close();
     finish(&s)
 }
 
-/// Each screen's top edge shows only the window on that screen.
+/// Each screen's top edge shows only the full-screen window on that screen.
 pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let primary = TestWindow::open("e2e titlebar screen primary");
-    let left = TestWindow::open("e2e titlebar screen left");
+    let mut primary = TestWindow::open("e2e titlebar screen primary");
+    let mut left = TestWindow::open("e2e titlebar screen left");
     left.place(-900, 100, 700, 500);
     ensure!(
         left.monitor() == LEFT_SCREEN && primary.monitor() == PRIMARY_SCREEN,
@@ -992,16 +1148,17 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
         none_of(&primary, &["reveal"])
     })
     .map_err(|e| format!("the primary screen's window: {e}"))?;
+    left.close();
+    primary.close();
     finish(&s)
 }
 
 /// R9: with animation off the bar shows at once, in one move.
 pub fn titlebar_reveal_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
     let _app = App::start_with(&ctx.app, Some(&instant_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar instant");
+    let mut w = TestWindow::open("e2e titlebar instant");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let lines = caption_lines(&w, "reveal");
@@ -1009,19 +1166,19 @@ pub fn titlebar_reveal_instant_when_animation_off(ctx: &Ctx) -> Result<(), Strin
         lines.len() == 1 && has(&lines[0], "slide_ms=0") && has(&lines[0], "steps=1"),
         "want one `caption reveal … slide_ms=0 steps=1` line: {lines:?}"
     );
+    w.close();
     finish(&s)
 }
 
 /// R3: an own title bar stays, and the top edge does nothing to it.
 pub fn titlebar_own_title_bar_ignores_top_edge(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
     // A system caption on the left screen shows the top edge works in this run.
-    let system = TestWindow::open("e2e titlebar own control");
+    let mut system = TestWindow::open("e2e titlebar own control");
     system.place(-900, 100, 700, 500);
-    let w = helper("e2e titlebar own edge", "--own-caption");
+    let mut w = helper("e2e titlebar own edge", "--own-caption");
     ensure!(
         system.monitor() == LEFT_SCREEN && w.monitor() == PRIMARY_SCREEN,
         "set-up: the windows are on {:?} and {:?}, want {LEFT_SCREEN:?} and {PRIMARY_SCREEN:?}",
@@ -1029,7 +1186,9 @@ pub fn titlebar_own_title_bar_ignores_top_edge(ctx: &Ctx) -> Result<(), String> 
         w.monitor()
     );
     let system_height = hide_caption(&system)?;
-    post_titlebar_test(w.hwnd(), true);
+    // M8 enters only a window in front.
+    w.activate();
+    full_screen_by_api(&w)?;
     wait_for(TIMEOUT, || caption_line(&w, "conceal", "own"))?;
     let before = wait_for(TIMEOUT, || {
         let (client, monitor) = (w.client_on_screen(), w.monitor());
@@ -1046,19 +1205,21 @@ pub fn titlebar_own_title_bar_ignores_top_edge(ctx: &Ctx) -> Result<(), String> 
         none_of(&w, &["reveal"])
     })?;
     reveal(&system, system_height).map_err(|e| format!("the left screen's system caption: {e}"))?;
+    w.close();
+    system.close();
     finish(&s)
 }
 
-/// Review Focus 4: the pointer parked at the top edge before the hide, and no move after it.
+/// Review Focus 4: the pointer parked at the top edge before the full screen, and no move after it.
 pub fn titlebar_pointer_already_at_top_reveals(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar parked");
+    let mut w = TestWindow::open("e2e titlebar parked");
     let height = w.client_on_screen().top - w.frame().top;
     move_to(top_of(&w));
-    post_titlebar_test(w.hwnd(), true);
+    // A program's maximize: the pointer stays where it is.
+    full_screen_by_api(&w)?;
     wait_for(TIMEOUT, || {
         caption_line(&w, "conceal", &format!("height={height}"))
     })?;
@@ -1066,16 +1227,63 @@ pub fn titlebar_pointer_already_at_top_reveals(ctx: &Ctx) -> Result<(), String> 
         shown(&w, height)?;
         any_line(&w, "reveal")
     })?;
+    w.close();
+    finish(&s)
+}
+
+/// A revealed bar whose space M8 switches away goes straight up; shown again, it stays hidden with the pointer away.
+pub fn titlebar_fullscreen_space_switch_conceals(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
+    let _park = Park;
+    let s = Start::now();
+    let mut a = TestWindow::open("e2e titlebar switch A");
+    let height = hide_caption(&a)?;
+    // B opens on A's space, in front.
+    let mut b = TestWindow::open("e2e titlebar switch B");
+    ensure!(
+        !is_cloaked(b.hwnd()) && !is_cloaked(a.hwnd()),
+        "set-up: B did not open on A's space"
+    );
+    reveal(&a, height)?;
+    // The switch away, with A's bar down: B full screen on a space of its own beside A's.
+    maximize_by_api(&b);
+    full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
+        hidden(&a, height)
+    })
+    .map_err(|e| format!("A, its space switched away: {e}"))?;
+    let reveals = caption_lines(&a, "reveal").len();
+    // The switch back, with the pointer away from the top edge: B leaves to A's space.
+    move_to(NEUTRAL);
+    leave_by_api(&b);
+    wait_for(TIMEOUT, || {
+        left_by(&log_id(&b), "toggle")?;
+        ensure!(!is_cloaked(a.hwnd()), "A is still cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("B's leave: {e}"))?;
+    holds(Duration::from_secs(1), || {
+        hidden(&a, height)?;
+        let lines = caption_lines(&a, "reveal");
+        ensure!(
+            lines.len() == reveals,
+            "A's bar showed again with the pointer away from the top: {lines:?}"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("A, its space shown again: {e}"))?;
+    b.close();
+    a.close();
     finish(&s)
 }
 
 /// R8: dragging the revealed caption lets go; the window stays where it was dropped.
 pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar drag");
+    let mut w = TestWindow::open("e2e titlebar drag");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let before = w.frame();
@@ -1103,53 +1311,16 @@ pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
         dropped(&w)?;
         none_of(&w, &["again", "hide"])
     })?;
-    finish(&s)
-}
-
-/// Ruling M: the client a pixel short at the bottom while the caption stays hidden; then whole again.
-pub fn titlebar_uncover_bottom_one_pixel(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let w = TestWindow::open("e2e titlebar bottom");
-    let height = hide_caption(&w)?;
-    post_titlebar(w.hwnd(), 2);
-    let short = || {
-        let (client, monitor, frame) = (w.client_on_screen(), w.monitor(), w.frame());
-        let want = RECT {
-            bottom: monitor.bottom - 1,
-            ..monitor
-        };
-        ensure!(client == want, "the client is at {client:?}, want {want:?}");
-        ensure!(
-            frame.top == monitor.top - height,
-            "the frame's top is at {}, want {}",
-            frame.top,
-            monitor.top - height
-        );
-        none_of(&w, &["letgo", "again"])
-    };
-    wait_for(TIMEOUT, short).map_err(|e| format!("uncovered: {e}"))?;
-    holds(OBSERVE, short).map_err(|e| format!("uncovered: {e}"))?;
-    caption_line(&w, "bottom", "on=1")?;
-    post_titlebar(w.hwnd(), 3);
-    let whole = || {
-        hidden(&w, height)?;
-        none_of(&w, &["letgo", "again"])
-    };
-    wait_for(TIMEOUT, whole).map_err(|e| format!("covered again: {e}"))?;
-    holds(OBSERVE, whole).map_err(|e| format!("covered again: {e}"))?;
-    caption_line(&w, "bottom", "on=0")?;
+    w.close();
     finish(&s)
 }
 
 /// I2: minimized from the revealed bar: no zone while minimized, and the restore comes back hidden.
 pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar minimize");
+    let mut w = TestWindow::open("e2e titlebar minimize");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let screen = w.monitor();
@@ -1184,16 +1355,16 @@ pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
         none_of(&w, &["letgo", "again", "hide"])
     })
     .map_err(|e| format!("after the restore: {e}"))?;
+    w.close();
     finish(&s)
 }
 
 /// Ruling R: a context menu leaves a hidden bar hidden, as on the Mac; the menu bar's own menu shows it.
 pub fn titlebar_context_menu_stays_hidden(ctx: &Ctx) -> Result<(), String> {
-    set_titlebar_test(true);
-    let _app = App::start_with(&ctx.app, Some(&mac_settings()));
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let w = helper("e2e titlebar context menu", "--menu");
+    let mut w = helper("e2e titlebar context menu", "--menu");
     let height = hide_caption(&w)?;
     let pid = window_pid(w.hwnd());
     let menus = CloseMenus(pid);
@@ -1219,8 +1390,10 @@ pub fn titlebar_context_menu_stays_hidden(ctx: &Ctx) -> Result<(), String> {
         foreground_text()
     );
     // Menus reveal in this run: the context menu showing nothing means something.
-    let _menus = CloseMenus(pid);
+    let menus = CloseMenus(pid);
     chord(&[VK_MENU, VK_F]);
     wait_for(REVEAL_WITHIN, || shown(&w, height)).map_err(|e| format!("after Alt+F: {e}"))?;
+    drop(menus);
+    w.close();
     finish(&s)
 }
