@@ -3,7 +3,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB, VK_UP,
 };
@@ -361,6 +361,10 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         wait_until(Duration::from_secs(30), || Shell::connect().is_ok()),
         "set-up: the shell's cloak does not answer after the Explorer restart ({restarted})"
     );
+    ensure!(
+        wait_until(Duration::from_secs(30), || !taskbar_buttons().is_empty()),
+        "set-up: the taskbar lists no buttons 30 s after the Explorer restart ({restarted})"
+    );
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let grouped = renamed_driver("e2e-group.exe");
@@ -377,7 +381,7 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
     group.iter().for_each(aside);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&group[1], &a)?;
-    let button = wait_for_button(&group[0])?;
+    let button = settled_button(&group[0])?;
     let mut thumbnail = None;
     for click in 1..=2 {
         click_at(centre(button));
@@ -397,18 +401,33 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         let _closed = ViewClosed;
         thread::sleep(Duration::from_secs(1));
     }
-    let Some(thumbnail) = thumbnail else {
+    let Some(mut thumbnail) = thumbnail else {
         return Err(format!(
-            "no thumbnail named \"e2e follow G…\" after 2 clicks on the group button ({})",
+            "no thumbnail named \"e2e follow G…\" after 2 clicks on the group button at {button:?} ({})",
             shell_views_text()
         ));
     };
+    let first = thumbnail.rect;
+    // The flyout slides up as it opens: click where its thumbnail stops.
+    for _ in 0..15 {
+        thread::sleep(Duration::from_millis(200));
+        let now = shell_items()
+            .into_iter()
+            .find(|item| item.name == thumbnail.name);
+        match now {
+            Some(now) if now.rect != thumbnail.rect => thumbnail = now,
+            _ => break,
+        }
+    }
+    note(format!(
+        "group button at {button:?}; thumbnail {:?} first at {first:?}, then {:?}",
+        thumbnail.name, thumbnail.rect
+    ));
     let target = if thumbnail.name.starts_with(group[1].title()) {
         &group[1]
     } else {
         &group[0]
     };
-    thread::sleep(Duration::from_millis(300));
     click_at(centre(thumbnail.rect));
     let line = followed(&device, home, target, &[&a])
         .map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
@@ -418,6 +437,23 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
     ));
     a.close();
     finish(&s)
+}
+
+/// Its taskbar button once two reads 500 ms apart agree: the centred taskbar slides its buttons as one comes.
+fn settled_button(w: &TestWindow) -> Result<RECT, String> {
+    let mut last = wait_for_button(w)?;
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(500));
+        let now = wait_for_button(w)?;
+        if now == last {
+            return Ok(now);
+        }
+        last = now;
+    }
+    Err(format!(
+        "set-up: the taskbar button of {:?} still moves after 5 s",
+        w.title()
+    ))
 }
 
 /// `Alt+Tab` to the home window hidden behind a full screen (per G4b).
