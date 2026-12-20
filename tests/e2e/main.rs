@@ -388,6 +388,10 @@ mod driver {
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
         ("card_drag_to_desktop_real", card_drag_to_desktop_real),
         (
+            "alt_tab_inside_overview_goes_to_hidden_space",
+            alt_tab_inside_overview_goes_to_hidden_space,
+        ),
+        (
             "card_drag_to_other_screen_real",
             card_drag_to_other_screen_real,
         ),

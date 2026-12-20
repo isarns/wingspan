@@ -14,8 +14,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F24, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F24, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
@@ -2606,6 +2606,67 @@ pub fn card_drag_to_desktop_real(ctx: &Ctx) -> Result<(), String> {
     let now = a.rect();
     ensure!(now == a_rect, "A moved to {now:?} from {a_rect:?}");
     asked_ok(&format!("overview: ask show screen={d1} space=1"))?;
+    b.close();
+    finish(&s)
+}
+
+/// Windows says Tab is up; one left held down is let go.
+fn tab_not_held() -> Result<(), String> {
+    // SAFETY: plain query; the high bit means "down now".
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_TAB.0)) } < 0;
+    if down {
+        send(&[key(VK_TAB, true)], "Tab up");
+    }
+    ensure!(!down, "left held down: Tab");
+    Ok(())
+}
+
+/// Alt+Tab in the open overview is Windows' switcher's (R102): closed by=alt-tab, the hold let go, and its pick A, on a hidden Desktop 2, has the foreground with that space shown; no key stays held. The space switch waits on M8's follow.
+pub fn alt_tab_inside_overview_goes_to_hidden_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, mut b) = a_and_b(work1, "real alt tab")?;
+    // A, in front, goes to a new Desktop 2; after Esc B has the foreground and A is second in Alt+Tab's order.
+    drag_to_new_desktop(&d1, work1, &a)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            hidden_by_shell(a.hwnd()),
+            "set-up: A on Desktop 2 is not cloaked"
+        );
+        ensure!(!is_cloaked(b.hwnd()), "set-up: B on Desktop 1 is cloaked");
+        Ok(())
+    })?;
+    focus_left(&a, &b).map_err(|e| format!("set-up: {e}"))?;
+    park(work1);
+    open_overview()?;
+    let closes = close_lines().len();
+    // One batch: Tab's and Alt's ups reach the hook before the keys it hands over.
+    chord(&[VK_MENU, VK_TAB]);
+    closed("alt-tab", closes)?;
+    let picked = wait_for(TIMEOUT, || {
+        ensure!(
+            foreground() == a.hwnd(),
+            "Alt+Tab's pick A {} does not have the foreground: {}",
+            hex(a.hwnd()),
+            foreground_text()
+        );
+        ensure!(!is_cloaked(a.hwnd()), "A is still cloaked");
+        Ok(())
+    });
+    // A key left held explains a missing pick, so it is told first.
+    nothing_held()
+        .and_then(|()| tab_not_held())
+        .map_err(|e| format!("after Alt+Tab: {e}"))?;
+    picked?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            hidden_by_shell(b.hwnd()),
+            "B on Desktop 1 is not cloaked: {d1} does not show A's Desktop 2 (waits on M8's follow)"
+        );
+        Ok(())
+    })?;
     b.close();
     finish(&s)
 }
