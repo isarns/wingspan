@@ -171,6 +171,8 @@ impl Routed {
 
 /// The key Windows asks about for each bit of [`Down`]: Win per side, the rest by their neutral code.
 const ASK: [u16; 8] = [0x5B, 0x5C, 0x11, 0x11, 0x12, 0x12, 0x10, 0x10];
+/// The key the hook sees for each bit of [`Down`]; an injected neutral code counts as the left one.
+const SIDE: [u16; 8] = [0x5B, 0x5C, 0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1];
 
 /// Modifier keys down as the hook saw them, left and right apart: left/right Win, Ctrl, Alt, Shift.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -210,9 +212,12 @@ impl Down {
         }
     }
 
-    /// Only what Windows says is still down: a key let go unseen (the secure desktop) is dropped.
-    pub fn still(self, down: impl Fn(u16) -> bool) -> Down {
-        let kept = (0..8).filter(|&bit| self.0 & (1 << bit) != 0 && down(ASK[bit]));
+    /// Only what Windows says is still down, or the hook swallowed (Windows never saw it): a key let go unseen (the secure desktop) is dropped.
+    pub fn still(self, down: impl Fn(u16) -> bool, swallowed: Keys) -> Down {
+        let ours = |bit: usize| {
+            swallowed.has(SIDE[bit]) || (bit.is_multiple_of(2) && swallowed.has(ASK[bit]))
+        };
+        let kept = (0..8).filter(|&bit| self.0 & (1 << bit) != 0 && (down(ASK[bit]) || ours(bit)));
         Down(kept.fold(0, |all, bit| all | (1 << bit)))
     }
 }
@@ -311,17 +316,11 @@ impl Seen {
         self.routed.set(vk, false);
     }
 
-    /// Each check: keys let go unseen (the secure desktop) are dropped, as `down` says.
+    /// Each check, and the hook set again: keys let go unseen (the secure desktop, a dropped hook) are dropped, as `down` says; a press the hook swallowed stays, as Windows never saw it.
     pub fn still(&mut self, down: impl Fn(u16) -> bool) {
-        self.mods = self.mods.still(&down);
-        self.down = self.down.still(&down);
-    }
-
-    /// The hook set again: what it missed meanwhile is unknown, so only what `down` says is still down stays, a swallowed press too.
-    pub fn again(&mut self, down: impl Fn(u16) -> bool) {
-        self.mods = self.mods.still(&down);
-        self.down = self.down.still(&down);
-        self.swallowed = self.swallowed.still(&down);
+        let swallowed = self.swallowed;
+        self.mods = self.mods.still(&down, swallowed);
+        self.down = self.down.still(|vk| down(vk) || swallowed.has(vk));
     }
 }
 
@@ -597,12 +596,9 @@ mod tests {
     fn a_hook_set_again_forgets_what_it_may_have_missed() {
         let mut seen = Seen::new();
         seen.event(LWIN, false, false, ALL);
-        assert_eq!(
-            seen.event(VK_TAB, false, false, ALL),
-            Verdict::Act(Chord::Mission)
-        );
-        // Tab's up came while the hook was gone; Win is still down.
-        seen.again(|vk| vk == LWIN);
+        seen.event(LSHIFT, false, false, ALL);
+        // Shift's up came while the hook was gone; Win is still down.
+        seen.still(|vk| vk == LWIN);
         assert_eq!(
             seen.event(VK_TAB, false, false, ALL),
             Verdict::Act(Chord::Mission)
@@ -620,14 +616,30 @@ mod tests {
             seen.event(VK_TAB, false, false, ALL),
             Verdict::Act(Chord::Mission)
         );
-        // Set again with Win+Tab still held: Tab's repeat and its up stay swallowed, so it toggles once.
-        seen.again(|vk| vk == LWIN || vk == VK_TAB);
+        // Set again with Win+Tab still held: Windows never saw Tab, yet its repeat and its up stay swallowed, so it toggles once.
+        seen.still(|vk| vk == LWIN);
         assert_eq!(seen.event(VK_TAB, false, false, ALL), Verdict::Swallow);
         assert_eq!(seen.event(VK_TAB, true, false, ALL), Verdict::Swallow);
         assert_eq!(
             seen.event(VK_TAB, false, false, ALL),
             Verdict::Act(Chord::Mission)
         );
+    }
+
+    #[test]
+    fn a_held_routed_key_stays_held_across_a_check() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        // Windows never saw Alt go down: it says Alt is up.
+        seen.still(|_| false);
+        let alt = Held { alt: true, ..NONE };
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(alt, true));
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(alt, false));
+        seen.still(|_| false);
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(alt, true));
+        assert_eq!(seen.event(0x41, true, false, OPEN), routed_as(alt, true));
+        assert_eq!(seen.event(LALT, true, false, OPEN), routed_as(alt, true));
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(NONE, false));
     }
 
     const OPEN: u32 = ALL | ROUTED;
@@ -789,9 +801,16 @@ mod tests {
         down.note(0x5B, false);
         down.note(0xA4, false); // left Alt
         // Windows says only Alt is down (Win went up on the secure desktop).
-        let down = down.still(|vk| vk == 0x12);
+        let down = down.still(|vk| vk == 0x12, Keys::new());
         assert_eq!(down.held(), Held { alt: true, ..NONE });
-        assert_eq!(down.still(|_| false).held(), NONE);
+        assert_eq!(down.still(|_| false, Keys::new()).held(), NONE);
+        // The hook swallowed left Alt: Windows never saw it, and it stays.
+        let mut swallowed = Keys::new();
+        swallowed.set(0xA4, true);
+        assert_eq!(
+            down.still(|_| false, swallowed).held(),
+            Held { alt: true, ..NONE }
+        );
     }
 
     const TV: ShellWindow = ShellWindow {

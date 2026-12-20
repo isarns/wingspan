@@ -252,7 +252,7 @@ fn set_hook() -> Result<HHOOK, String> {
 /// A new hook first, so none is missing meanwhile; then the old one goes. What it missed is dropped.
 fn set_again(old: HHOOK, why: &str) -> HHOOK {
     let mut seen = SEEN.get();
-    seen.again(is_down);
+    seen.still(is_down);
     SEEN.set(seen);
     match set_hook() {
         Ok(new) => {
