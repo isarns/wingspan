@@ -249,12 +249,13 @@ impl Keys {
     }
 }
 
-/// What the hook has seen of the keyboard: modifiers down, keys down, presses it swallowed.
+/// What the hook has seen of the keyboard: modifiers down, keys down, presses it swallowed, and of those the ones it routed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Seen {
     mods: Down,
     down: Keys,
     swallowed: Keys,
+    routed: Keys,
 }
 
 impl Seen {
@@ -263,6 +264,7 @@ impl Seen {
             mods: Down::new(),
             down: Keys::new(),
             swallowed: Keys::new(),
+            routed: Keys::new(),
         }
     }
 
@@ -279,8 +281,9 @@ impl Seen {
         let chord_armed = !was_down && chord(held, vk).is_some_and(|c| armed & c.bit() != 0);
         let swallowed = self.swallowed.has(vk);
         let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
-        // A chord keeps its way; a press that went on before the open keeps going on, its up too, and so does an up whose press the hook never saw.
-        let route = armed & ROUTED != 0 && routed(vk) && (swallowed || (!was_down && !up));
+        // A chord keeps its way, its repeats too; a press that went on before the open keeps going on, its up too, and so does an up whose press the hook never saw.
+        let route =
+            armed & ROUTED != 0 && routed(vk) && (self.routed.has(vk) || (!was_down && !up));
         if route && !matches!(verdict, Verdict::Act(_)) {
             verdict = Verdict::Route {
                 held,
@@ -289,8 +292,14 @@ impl Seen {
         }
         match verdict {
             Verdict::Act(_) => self.swallowed.set(vk, true),
-            Verdict::Route { .. } => self.swallowed.set(vk, !up),
-            Verdict::Swallow if up => self.swallowed.set(vk, false),
+            Verdict::Route { .. } => {
+                self.swallowed.set(vk, !up);
+                self.routed.set(vk, !up);
+            }
+            Verdict::Swallow if up => {
+                self.swallowed.set(vk, false);
+                self.routed.set(vk, false);
+            }
             _ => {}
         }
         verdict
@@ -299,6 +308,7 @@ impl Seen {
     /// The chord could not be told: its press goes on after all, and so do its repeats.
     pub fn untake(&mut self, vk: u16) {
         self.swallowed.set(vk, false);
+        self.routed.set(vk, false);
     }
 
     /// Each check: keys let go unseen (the secure desktop) are dropped, as `down` says.
@@ -675,6 +685,33 @@ mod tests {
         );
         assert_eq!(seen.event(0xA2, true, false, OPEN), Verdict::Pass);
         assert_eq!(seen.event(LWIN, true, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_held_chord_repeats_into_nothing_while_open() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, OPEN);
+        seen.event(0xA2, false, false, OPEN);
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, OPEN),
+            Verdict::Act(Chord::AppWindows)
+        );
+        // Held: its repeats move no selection, and its up is swallowed too.
+        assert_eq!(seen.event(VK_DOWN, false, false, OPEN), Verdict::Swallow);
+        assert_eq!(seen.event(VK_DOWN, true, false, OPEN), Verdict::Swallow);
+        seen.event(0xA2, true, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::Act(Chord::Mission)
+        );
+        assert_eq!(seen.event(VK_TAB, false, false, OPEN), Verdict::Swallow);
+        assert_eq!(seen.event(VK_TAB, true, false, OPEN), Verdict::Swallow);
+        // Its next press, Win let go, is the overview's.
+        seen.event(LWIN, true, false, OPEN);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            routed_as(NONE, false)
+        );
     }
 
     #[test]
