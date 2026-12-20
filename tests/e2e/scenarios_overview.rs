@@ -1772,7 +1772,7 @@ pub fn card_drag_to_desktop(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let pink = 0xFF00FF;
-    let mut a = coloured("e2e drag desktop", pink, centre(work1), (560, 360))?;
+    let a = coloured("e2e drag desktop", pink, centre(work1), (560, 360))?;
     open_expanded(&d1, work1)?;
     let bar = add_desktop(&d1)?;
     let preview = bar.previews[1];
@@ -1804,18 +1804,24 @@ pub fn card_drag_to_desktop(ctx: &Ctx) -> Result<(), String> {
     shows(centre(bar.previews[1]), pink, "A in Desktop 2's preview")?;
     shoot("moved");
     close_with_esc()?;
-    gone_to_a_hidden_space(&mut a)?;
+    shown_on_desktop_2(&d1, work1, &a)?;
     finish(&s)
 }
 
-/// A, moved to a space not shown, is hidden there; closed, so no test window stays cloaked.
-fn gone_to_a_hidden_space(a: &mut TestWindow) -> Result<(), String> {
+/// A, moved to Desktop 2, is hidden there until Desktop 2 is shown (its preview clicked); then no test window stays cloaked.
+fn shown_on_desktop_2(d1: &str, work1: RECT, a: &TestWindow) -> Result<(), String> {
     wait_for(TIMEOUT, || {
         ensure!(hidden_by_shell(a.hwnd()), "A on Desktop 2 is not cloaked");
         Ok(())
     })?;
-    a.close();
-    Ok(())
+    let bar = open_expanded(d1, work1)?;
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[1]));
+    closed("preview", closes)?;
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(a.hwnd()), "A is still cloaked, Desktop 2 shown");
+        Ok(())
+    })
 }
 
 /// A's card dropped in the other screen's windows area: A goes there, keeping B where it was.
@@ -1878,7 +1884,7 @@ pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let pink = 0xFF00FF;
-    let mut a = coloured("e2e drag plus", pink, centre(work1), (560, 360))?;
+    let a = coloured("e2e drag plus", pink, centre(work1), (560, 360))?;
     let first = open_expanded(&d1, work1)?;
     let plus = first
         .plus
@@ -1904,7 +1910,7 @@ pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
     let mini = mini_middle(&a, bar.previews[1]);
     shows(mini, pink, "A's mini in Desktop 2's preview")?;
     close_with_esc()?;
-    gone_to_a_hidden_space(&mut a)?;
+    shown_on_desktop_2(&d1, work1, &a)?;
     finish(&s)
 }
 
