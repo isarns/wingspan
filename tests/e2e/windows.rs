@@ -64,12 +64,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetCursorPos,
     SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP,
+    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE,
-    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -937,6 +937,12 @@ impl TestWindow {
         unsafe { GetPropW(self.hwnd, CLICKS_PROP) }.0 as usize
     }
 
+    /// Key presses and characters it has had (any process's test window).
+    pub fn keys(&self) -> usize {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, KEYS_PROP) }.0 as usize
+    }
+
     /// Its exe's file stem (the driver's exes have no version resource).
     pub fn app(&self) -> &str {
         &self.app
@@ -1724,6 +1730,8 @@ const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
 const AWAKE_PROP: PCWSTR = w!("e2e-awake");
 /// How many left-button presses a test window's client area had.
 const CLICKS_PROP: PCWSTR = w!("e2e-clicks");
+/// How many key presses and characters a test window had.
+const KEYS_PROP: PCWSTR = w!("e2e-keys");
 /// Long enough for wingspan to pass over a hidden window's creation.
 const HIDDEN_FOR: Duration = Duration::from_millis(300);
 
@@ -2625,6 +2633,7 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, MAXIMIZED_AGAIN_PROP);
             let _ = RemovePropW(hwnd, BUSY_PROP);
             let _ = RemovePropW(hwnd, UNDONE_PROP);
+            let _ = RemovePropW(hwnd, KEYS_PROP);
             let _ = RemovePropW(hwnd, COLOUR_PROP);
             PostQuitMessage(0);
         }
@@ -2683,6 +2692,13 @@ extern "system" fn test_window_proc(
         info.ptMaxSize = POINT { x: max, y: max };
         info.ptMaxTrackSize = info.ptMaxSize;
         return LRESULT(0);
+    }
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR) {
+        // SAFETY: a property of this thread's own window; the value is a count, not a handle.
+        unsafe {
+            let keys = GetPropW(hwnd, KEYS_PROP).0 as usize;
+            let _ = SetPropW(hwnd, KEYS_PROP, HANDLE((keys + 1) as *mut _));
+        }
     }
     if msg == WM_KEYDOWN
         && wparam.0 == usize::from(VK_F11.0)

@@ -304,6 +304,10 @@ mod driver {
             overview_opens_on_every_screen,
         ),
         ("overview_closes_every_way", overview_closes_every_way),
+        (
+            "overview_keys_do_not_reach_the_app_behind",
+            overview_keys_do_not_reach_the_app_behind,
+        ),
         ("overview_skips_minimized", overview_skips_minimized),
         (
             "overview_hung_app_still_closes",

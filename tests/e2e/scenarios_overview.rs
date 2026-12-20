@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F24, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F24, VK_LEFT, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
@@ -701,6 +701,58 @@ pub fn overview_closes_every_way(ctx: &Ctx) -> Result<(), String> {
             .map_err(|e| format!("{what}: {e}; {} has the foreground", foreground_text()))?;
         unchanged(&all, &before).map_err(|e| format!("after {what}: {e}"))?;
     }
+    finish(&s)
+}
+
+/// Keys typed over the open overview reach no app: letters, Alt+F4 and Esc leave the window in front with no key, and open.
+pub fn overview_keys_do_not_reach_the_app_behind(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e overview keys");
+    ensure!(
+        wait_until(TIMEOUT, || foreground() == w.hwnd()),
+        "set-up: {} has the foreground, not the driver's window",
+        foreground_text()
+    );
+    open_overview()?;
+    ensure!(
+        !said_keys_by_focus(),
+        "set-up: the overview took the keys by focus, so the hook's way goes untested"
+    );
+    // Win+Tab's own Win and mask tap went to it already.
+    let (keys, closes) = (w.keys(), close_lines().len());
+    for letter in *b"ASDF" {
+        chord(&[VIRTUAL_KEY(u16::from(letter))]);
+    }
+    chord(&[VK_MENU, VK_F4]);
+    // A key that leaked would have come by now.
+    thread::sleep(Duration::from_millis(500));
+    ensure!(
+        w.exists(),
+        "Alt+F4 over the overview closed the window behind it"
+    );
+    ensure!(
+        w.keys() == keys,
+        "the window behind the overview got {} key messages",
+        w.keys().saturating_sub(keys)
+    );
+    ensure!(
+        close_lines().len() == closes && !overview_windows(CARDS_CLASS).is_empty(),
+        "the letters or Alt+F4 closed the overview: {:?}",
+        close_lines()
+    );
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
+    ensure!(
+        w.keys() == keys,
+        "Esc reached the window behind the overview ({} key messages)",
+        w.keys().saturating_sub(keys)
+    );
+    ensure!(
+        foreground() == w.hwnd(),
+        "after the close {} has the foreground, not the window it was opened over",
+        foreground_text()
+    );
     finish(&s)
 }
 
