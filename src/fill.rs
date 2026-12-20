@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -799,9 +799,8 @@ pub fn apply(
     // SAFETY: plain query; `placement` outlives it.
     unsafe { GetWindowPlacement(hwnd, &mut placement) }
         .map_err(|e| format!("GetWindowPlacement: {e}"))?;
-    let (dx, dy) = workspace_offset();
     let held = from_win(placement.rcNormalPosition);
-    let normal = shift(held, dx, dy);
+    let normal = to_screen(held);
     let border = border(hwnd);
     let fresh = back_to(
         before,
@@ -810,13 +809,7 @@ pub fn apply(
         work,
         by_placement,
     );
-    let framed = |frame| {
-        shift(
-            window_for(frame, before.map(|b| (normal, b)), border),
-            -dx,
-            -dy,
-        )
-    };
+    let framed = |frame| to_workspace(window_for(frame, before.map(|b| (normal, b)), border));
     let plan = fill_plan(filled, snapped, work, fresh, remembered);
     let (window, settle, remember) = match plan {
         // Its own place again, exactly: nothing to correct.
@@ -833,7 +826,7 @@ pub fn apply(
     unsafe { SetWindowPlacement(hwnd, &placement) }
         .map_err(|e| format!("SetWindowPlacement: {e}"))?;
     Ok(Applied {
-        to: rect(settle.unwrap_or_else(|| shift(window, dx, dy))),
+        to: rect(settle.unwrap_or_else(|| to_screen(window))),
         settle: settle.map(rect),
         remember,
         filled: matches!(plan, Plan::Fill(..)),
@@ -864,18 +857,25 @@ pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
     };
 }
 
-/// `WINDOWPLACEMENT` is in workspace coordinates: screen ones less the primary monitor's taskbar.
-fn workspace_offset() -> (i32, i32) {
-    // SAFETY: plain query.
-    monitor_info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }).map_or(
-        (0, 0),
-        |m| {
-            (
-                m.rcWork.left - m.rcMonitor.left,
-                m.rcWork.top - m.rcMonitor.top,
-            )
-        },
-    )
+/// `WINDOWPLACEMENT` is in workspace coordinates: Windows offsets a rect by its own screen's bars.
+fn workspace_offset(at: Bounds) -> (i32, i32) {
+    // SAFETY: plain query; the RECT outlives it.
+    monitor_info(unsafe { MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST) })
+        .map_or((0, 0), |m| {
+            crate::decide::workspace_offset(from_win(m.rcMonitor), from_win(m.rcWork))
+        })
+}
+
+/// A `WINDOWPLACEMENT` rect on screen.
+fn to_screen(workspace: Bounds) -> Bounds {
+    let (dx, dy) = workspace_offset(workspace);
+    shift(workspace, dx, dy)
+}
+
+/// A screen rect as `WINDOWPLACEMENT` wants it.
+fn to_workspace(screen: Bounds) -> Bounds {
+    let (dx, dy) = workspace_offset(screen);
+    shift(screen, -dx, -dy)
 }
 
 fn shift(b: Bounds, x: i32, y: i32) -> Bounds {

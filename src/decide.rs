@@ -127,6 +127,11 @@ pub struct Bounds {
     pub bottom: i32,
 }
 
+/// What Windows adds to a `WINDOWPLACEMENT` rect on this screen: its own bars at top and left.
+pub fn workspace_offset(monitor: Bounds, work: Bounds) -> (i32, i32) {
+    (work.left - monitor.left, work.top - monitor.top)
+}
+
 /// Full monitor rect, no `WS_CAPTION`: a window merely filling a taskbar-less monitor keeps one.
 pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool {
     window == monitor && !has_caption
@@ -2239,6 +2244,24 @@ mod tests {
         right: 1024,
         bottom: 768,
     };
+
+    #[test]
+    fn workspace_offset_is_the_screens_own_bars() {
+        let primary = rect(0, 0, 1024, 720);
+        // A bar at the primary's top, then at its left.
+        assert_eq!(workspace_offset(primary, rect(0, 100, 1024, 720)), (0, 100));
+        assert_eq!(workspace_offset(primary, rect(100, 0, 1024, 720)), (100, 0));
+        // A taskbar at the bottom moves nothing.
+        assert_eq!(workspace_offset(primary, rect(0, 0, 1024, 672)), (0, 0));
+        // A secondary without a bar adds nothing, whatever the primary has.
+        let right = rect(1024, 0, 2944, 1080);
+        assert_eq!(workspace_offset(right, right), (0, 0));
+        // A secondary left of the primary, at negative x: without a bar, then with one at its top.
+        let left = rect(-1024, 0, 0, 720);
+        assert_eq!(workspace_offset(left, left), (0, 0));
+        assert_eq!(workspace_offset(left, rect(-1024, 40, 0, 720)), (0, 40));
+        assert_eq!(workspace_offset(left, rect(-974, 0, 0, 720)), (50, 0));
+    }
 
     #[test]
     fn exactly_the_monitor_without_a_title_bar_is_fullscreen() {
