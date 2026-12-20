@@ -272,11 +272,13 @@ pub struct FilledFacts {
     pub target: Option<Bounds>,
     /// The frame DWM reported once its Fill settled.
     pub settled: Option<Bounds>,
+    /// Full screen on its own space: its cover may be its Fill's frame (no taskbar), still not filled.
+    pub full_screen: bool,
 }
 
-/// The flag after a turn: kept while the Fill settles unless minimized or gone; else [`filled_still`].
+/// The flag after a turn: kept while the Fill settles unless minimized, gone or full screen; else [`filled_still`].
 pub fn filled_after(f: FilledFacts) -> bool {
-    let Some(target) = f.target else {
+    let Some(target) = f.target.filter(|_| !f.full_screen) else {
         return false;
     };
     // Settling, it is maximized still or off target before its one correction: neither counts.
@@ -2167,6 +2169,7 @@ mod tests {
             frame: Some(guessed),
             target: Some(work),
             settled: Some(guessed),
+            full_screen: false,
         };
         let settled_at = |frame| FilledFacts {
             settling: false,
@@ -2236,6 +2239,15 @@ mod tests {
         assert!(!filled_after(FilledFacts {
             target: None,
             ..settled_at(work)
+        }));
+        // Full screen at its Fill's frame (a screen with no taskbar), settled or not: not filled.
+        assert!(!filled_after(FilledFacts {
+            full_screen: true,
+            ..settled_at(work)
+        }));
+        assert!(!filled_after(FilledFacts {
+            full_screen: true,
+            ..settling
         }));
     }
 

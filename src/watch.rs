@@ -382,7 +382,7 @@ fn arm_filled() {
         let filled: Vec<(isize, WindowState)> = s
             .windows
             .iter()
-            .filter(|(_, w)| w.filled_now)
+            .filter(|&(&key, w)| w.filled_now && !spaces::is_full(key))
             .map(|(&key, w)| (key, w.clone()))
             .collect();
         (s.settings.enabled, filled)
@@ -1317,12 +1317,12 @@ fn handle(hwnd: HWND, seen: Seen) {
     }
 
     let mut now = read_known(hwnd, destroyed, &known);
-    settle_fill(hwnd, &mut known, &now, seen.first);
+    let tracked = spaces::is_full(key);
+    settle_fill(hwnd, &mut known, &now, seen.first, tracked);
     if now.maximized && !known.was_maximized {
         seen_recently(known.exe.as_deref(), known.above);
     }
     let mut above_logged = known.above_logged;
-    let tracked = spaces::is_full(key);
     let opening_since = known
         .first_seen
         .filter(|_| !tracked)
@@ -1600,8 +1600,8 @@ fn fill_existing() {
     }
 }
 
-/// One correction when seen normal, then where it settled; over by [`FILL_SETTLE`], [`SETTLE_CAP`].
-fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant) {
+/// One correction when seen normal, then where it settled; over by [`FILL_SETTLE`], [`SETTLE_CAP`] or full screen.
+fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant, full: bool) {
     let (Some(target), Some(filled_at)) = (known.fill_target, known.filled_at) else {
         known.settle = Settle::Done;
         return;
@@ -1611,7 +1611,7 @@ fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant
     }
     let age = filled_at.elapsed();
     let over = happened.saturating_duration_since(filled_at) >= FILL_SETTLE || age >= SETTLE_CAP;
-    if over || now.gone || now.minimized || now.fullscreen {
+    if over || full || now.gone || now.minimized || now.fullscreen {
         known.settle = Settle::Done;
         return;
     }
@@ -1681,7 +1681,7 @@ fn record(pending: Pending) {
     let tracked = spaces::is_full(key);
     let frame = frame_now(hwnd, &now);
     let frames = frames_after(known.frames, &now, frame);
-    let filled_now = still_filled(&known, &now, frame);
+    let filled_now = still_filled(&known, &now, frame, tracked);
     arm_if_filled(hwnd, &known, filled_now, &now, frame);
     if !now.maximized && !now.minimized && !now.gone {
         spaces::not_maximized(hwnd);
@@ -1721,7 +1721,7 @@ fn record(pending: Pending) {
 }
 
 /// The filled flag after a turn ([`filled_after`]), from what the turn saw.
-fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
+fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>, full_screen: bool) -> bool {
     filled_after(FilledFacts {
         flag: known.filled_now,
         settling: known.settle != Settle::Done,
@@ -1732,6 +1732,7 @@ fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
         frame: frame.map(fill::bounds),
         target: known.fill_target.map(fill::bounds),
         settled: known.fill_settled.map(fill::bounds),
+        full_screen,
     })
 }
 
