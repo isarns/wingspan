@@ -161,8 +161,8 @@ mod driver {
             fill_busy_explorer_by_title_double_click,
         ),
         (
-            "fill_explorer_drag_away_gives_back_its_size",
-            fill_explorer_drag_away_gives_back_its_size,
+            "fill_explorer_drag_moves_as_before",
+            fill_explorer_drag_moves_as_before,
         ),
         (
             "fill_chrome_by_title_double_click",
@@ -200,8 +200,8 @@ mod driver {
         ),
         ("fill_drag_away_slow_start", fill_drag_away_slow_start),
         (
-            "fill_click_with_small_move_keeps_it_filled",
-            fill_click_with_small_move_keeps_it_filled,
+            "fill_click_with_tiny_move_keeps_it_filled",
+            fill_click_with_tiny_move_keeps_it_filled,
         ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),

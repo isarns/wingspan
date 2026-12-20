@@ -21,7 +21,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::*;
-use crate::scenarios_drag::dragged_away;
+use crate::scenarios_drag::drags_and_rests;
 use crate::windows::*;
 
 /// How to start a real app and know its top-level window.
@@ -164,9 +164,6 @@ fn answers(hwnd: HWND, wait_ms: u32) -> bool {
     }
     .0 != 0
 }
-
-/// Kept from the screen's right edge while dragging: there Snap would take the window.
-const EDGE_ROOM: i32 = 40;
 
 /// wingspan's hit-test time: a busy app's double-click is full screen by design.
 const QUICK_MS: u32 = 50;
@@ -348,28 +345,32 @@ pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// File Explorer filled, dragged away by its title row (a child that says HTCAPTION): its size back.
-pub fn fill_explorer_drag_away_gives_back_its_size(ctx: &Ctx) -> Result<(), String> {
+/// File Explorer filled, dragged by its title row (a window of its own): at full size, as in M7 (C39).
+pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (w, _closes) = open(&EXPLORER)?;
     let id = log_id(&w);
-    let before = w.frame();
     let at = spot_noted(&EXPLORER, &w, "normal")?;
     let fills = logged("fill", &id).len();
     double_click_at(at);
     filled_again(&s, &w, fills).map_err(|e| format!("after the double-click: {e}"))?;
     let at = spot_noted(&EXPLORER, &w, "filled")?;
-    // Down and right; its spot is near the buttons, so the right is cut to stay off the edge.
-    let by = (150.min(w.monitor().right - EDGE_ROOM - at.x), 150);
-    let want = (before.right - before.left, before.bottom - before.top);
+    let (filled, monitor) = (w.frame(), w.monitor());
+    // To the middle, 250 px down: with the follow moves the pointer stays 150 px or more from every edge.
+    let to = POINT {
+        x: (monitor.left + monitor.right) / 2,
+        y: monitor.top + 250,
+    };
+    let by = (to.x - at.x, to.y - at.y);
+    let full = (filled.right - filled.left, filled.bottom - filled.top);
     note(format!(
-        "File Explorer: before the Fill {}, dragged from ({}, {}) by {by:?}",
-        rect_text(before),
+        "File Explorer: filled {}, dragged from ({}, {}) by {by:?}",
+        rect_text(filled),
         at.x,
         at.y
     ));
-    dragged_away(&s, &w, at, by, want).map_err(|e| format!("dragged away: {e}"))?;
+    drags_and_rests(&s, &w, at, by, full, 0).map_err(|e| format!("dragged: {e}"))?;
     finish(&s)
 }
 

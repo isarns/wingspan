@@ -260,7 +260,7 @@ pub fn near(a: RECT, b: RECT) -> bool {
     within_a_pixel(bounds(a), bounds(b))
 }
 
-fn bounds(r: RECT) -> Bounds {
+pub fn bounds(r: RECT) -> Bounds {
     Bounds {
         left: r.left,
         top: r.top,
