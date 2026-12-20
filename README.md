@@ -169,7 +169,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **Hide the taskbar:** Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**.
 - **Keys:** wingspan switches spaces with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
 - **Animation:** pick **Mac-style** in the tray, and keep **Animation effects** on under Settings → Accessibility → Visual effects.
-- **Swipe down:** on a precision touchpad, Windows' swipe down is its **Show desktop**. If you swipe down to leave Mission Control, as on a Mac, set **Swipe down** to **Nothing** under Settings → Bluetooth & devices → Touchpad → **Advanced gestures** (three- or four-finger). That is your choice: wingspan never changes it. Don't set the **Swipes** preset to **Nothing**: a swipe up then stops opening Mission Control.
+- **Swipe down:** on a precision touchpad, Windows' swipe down is its **Show desktop**. If you swipe down to leave Mission Control, as on a Mac, set the swipe down alone to **Nothing** in the touchpad's gesture settings. That is your choice: wingspan never changes it. Leave the swipe up as it is: it opens Mission Control.
 
 ## Updates and privacy
 
@@ -214,7 +214,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - Mission Control and App Exposé never take the keyboard focus: wingspan reads their keys before any app does. A screen reader therefore has nothing to read while they are open. (With a program running as administrator, or a wingspan window that takes the keyboard, in front, they take the focus as Windows needs.)
 - Mission Control's keys don't work while a wingspan window that takes the keyboard is in front: Windows does not let a program see its own keys then.
 - A window running as administrator in front blinds wingspan's keys, so `Win+Tab` is Windows' then. Task View is still replaced, and Mission Control takes the keyboard focus.
-- Pressing `Win` alone opens Start and closes Mission Control.
+- Mission Control closes when you bring another window to the front.
 
 ## Troubleshooting
 
