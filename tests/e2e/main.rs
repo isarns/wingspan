@@ -306,10 +306,6 @@ mod driver {
         ),
         ("maximized_at_start_is_filled", maximized_at_start_is_filled),
         (
-            "start_fills_windows_on_other_desktops",
-            start_fills_windows_on_other_desktops,
-        ),
-        (
             "opens_maximized_excluded_stays",
             opens_maximized_excluded_stays,
         ),

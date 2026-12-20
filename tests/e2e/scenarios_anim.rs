@@ -2082,22 +2082,22 @@ pub fn opens_maximized_while_held_up(ctx: &Ctx) -> Result<(), String> {
     overlay(&app)?;
     let pid = app.pid();
     let a = TestWindow::open("e2e A holds the turn");
-    let held = set_up_tries(&s, || held_up_turn(pid, &s, &a))?;
-    restore_by_api(&a);
-    back_home(&a, s.home, &s.desktops, None).map_err(|e| format!("A restored: {e}"))?;
+    let held = set_up_tries(&s, || held_up_turn(pid, &a))?;
+    leave_by_api(&a);
+    left_full_screen_anywhere(&a).map_err(|e| format!("A left: {e}"))?;
     filled(&s, &held.b, held.b.work_area()).map_err(|e| format!("B: {e}"))?;
-    left_maximized(&held.b2, s.home).map_err(|e| format!("B2 at the end: {e}"))?;
+    left_maximized(&held.b2).map_err(|e| format!("B2 at the end: {e}"))?;
     note(&held.story);
-    let c = set_up_tries(&s, || hand_maximize_after_pause(pid, &s, &a))?;
-    restore_by_api(&c);
-    back_home(&c, s.home, &s.desktops, None).map_err(|e| format!("C restored: {e}"))?;
+    let c = set_up_tries(&s, || hand_maximize_after_pause(pid, &a))?;
+    leave_by_api(&c);
+    left_full_screen_anywhere(&c).map_err(|e| format!("C left: {e}"))?;
     drop((held, c, a));
     // A clean quit: a wingspan still paused would not answer it.
     app.quit();
     finish(&s)
 }
 
-/// What a held-up turn left: B filled (checked once home is back), B2 maximized, and the story.
+/// What a held-up turn left: B filled (checked once A has left), B2 maximized, and the story.
 struct HeldUp {
     b: TestWindow,
     b2: TestWindow,
@@ -2105,7 +2105,7 @@ struct HeldUp {
 }
 
 /// Paused: A maximized, B opens maximized and moves on, B2 maximized by hand; A's enter then holds.
-fn held_up_turn(pid: u32, s: &Start, a: &TestWindow) -> Result<Result<HeldUp, String>, String> {
+fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, String> {
     if foreground() != a.hwnd() {
         a.activate();
     }
@@ -2183,7 +2183,7 @@ fn held_up_turn(pid: u32, s: &Start, a: &TestWindow) -> Result<Result<HeldUp, St
         );
         return Ok(Err(give_up(why, a, [b, b2])));
     }
-    let own = entered(a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
+    full_screen_joined(a).map_err(|e| format!("A: {e}"))?;
     let opened = |id: &str| {
         let prefix = format!("opened maximized {id} ");
         lines_since().into_iter().find(|l| l.starts_with(&prefix))
@@ -2199,10 +2199,10 @@ fn held_up_turn(pid: u32, s: &Start, a: &TestWindow) -> Result<Result<HeldUp, St
     let b_id = log_id(&b);
     wait_until(OBSERVE, || opened(&b_id).is_some());
     let Some(b_line) = opened(&b_id) else {
-        let place = match desktop_of(b.hwnd()) {
-            Some(d) if d == s.home => "on home",
-            Some(d) if d == own => "on A's own desktop",
-            _ => "elsewhere",
+        let place = if is_cloaked(b.hwnd()) {
+            "hidden"
+        } else {
+            "shown"
         };
         return Err(format!(
             "{timing}, all while wingspan was paused ({paused_ms} ms); held up by A's enter, wingspan did not judge B as opening (no `opened maximized` line for B within {:?}): it took B's maximize for a later one by hand; B is {} {place}, fill lines {:?}; B's lines: {:?}",
@@ -2224,7 +2224,7 @@ fn held_up_turn(pid: u32, s: &Start, a: &TestWindow) -> Result<Result<HeldUp, St
     }
     // B2: shown, then maximized by hand past its grace; held up too, it is no opening window.
     let b2_id = log_id(&b2);
-    let b2_alone = holds(OBSERVE, || left_maximized(&b2, s.home));
+    let b2_alone = holds(OBSERVE, || left_maximized(&b2));
     if let Some(line) = opened(&b2_id) {
         if span(&line) < grace {
             let why = format!(
@@ -2246,11 +2246,28 @@ fn held_up_turn(pid: u32, s: &Start, a: &TestWindow) -> Result<Result<HeldUp, St
     Ok(Ok(HeldUp { b, b2, story }))
 }
 
-/// Maximized on `home`, never filled or entered: a background maximize by hand, left alone.
-fn left_maximized(w: &TestWindow, home: GUID) -> Result<(), String> {
+/// Full screen, the windows that joined its space after it shown there (plan rule 4).
+fn full_screen_joined(w: &TestWindow) -> Result<(), String> {
+    let id = log_id(w);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !w.is_maximized(),
+            "the window is maximized, not full screen"
+        );
+        let (frame, screen) = (w.frame(), w.monitor());
+        ensure!(
+            covers(frame, screen),
+            "the window's frame {frame:?} does not cover its screen {screen:?}"
+        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        entered_space(&id).map(|_| ())
+    })
+}
+
+/// Maximized, never filled or entered: a background maximize by hand, left alone.
+fn left_maximized(w: &TestWindow) -> Result<(), String> {
     let id = log_id(w);
     ensure!(w.is_maximized(), "the window is not maximized");
-    ensure!(desktop_of(w.hwnd()) == Some(home), "the window left home");
     let fills = logged("fill", &id);
     ensure!(fills.is_empty(), "wingspan filled it: {fills:?}");
     let enters = logged("enter", &id);
@@ -2258,19 +2275,16 @@ fn left_maximized(w: &TestWindow, home: GUID) -> Result<(), String> {
     Ok(())
 }
 
-/// A missed try: its windows closed, A restored (if wingspan entered it, it takes it home).
+/// A missed try: its windows closed, A out of maximized or full screen ([`undo`]).
 fn give_up(why: String, a: &TestWindow, windows: [TestWindow; 2]) -> String {
     drop(windows);
-    if a.is_maximized() {
-        restore_by_api(a);
-    }
+    undo(a);
     why
 }
 
 /// Paused from before C shows till before C is maximized by hand: that maximize is entered.
 fn hand_maximize_after_pause(
     pid: u32,
-    s: &Start,
     a: &TestWindow,
 ) -> Result<Result<TestWindow, String>, String> {
     // C's maximize takes the foreground only while the driver has it.
@@ -2297,7 +2311,7 @@ fn hand_maximize_after_pause(
         )));
     }
     let after = after.unwrap_or_default().as_millis();
-    if let Err(e) = entered(&c, s.home, &s.desktops) {
+    if let Err(e) = full_screen(&c) {
         // Its show handled only after its maximize (a stall past the pause): judged as opening.
         let prefix = format!("opened maximized {} ", log_id(&c));
         if let Some(line) = log_lines().into_iter().find(|l| l.starts_with(&prefix)) {

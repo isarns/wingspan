@@ -12,7 +12,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::{
-    bounds, fill_story, filled, near, open_custom_frame, open_on_left_screen, unfilled,
+    bounds, fill_story, filled, open_custom_frame, open_on_left_screen, unfilled,
 };
 use crate::scenarios_life::lines_starting;
 use crate::windows::*;
@@ -269,7 +269,7 @@ pub fn drags_and_rests(
     rests(s, &d, dragged)
 }
 
-/// Let go: normal at the size it wants, on home, never entered; `dragged` drag-away lines.
+/// Let go: normal at the size it wants, shown, never entered; `dragged` drag-away lines.
 fn rests(s: &Start, d: &Drag, dragged: usize) -> Result<(), String> {
     let id = log_id(d.w);
     settles(|| {
@@ -285,10 +285,7 @@ fn rests(s: &Start, d: &Drag, dragged: usize) -> Result<(), String> {
             d.want.0,
             d.want.1
         );
-        ensure!(
-            desktop_of(d.w.hwnd()) == Some(s.home),
-            "the window left home"
-        );
+        ensure!(!is_cloaked(d.w.hwnd()), "the window is cloaked");
         at_start(s)?;
         let enters = logged("enter", &id);
         ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
@@ -303,7 +300,7 @@ fn rests(s: &Start, d: &Drag, dragged: usize) -> Result<(), String> {
     d.no_snap_back()
 }
 
-/// Filled to `work` (normal, on home, never entered), with `fills` fill lines.
+/// Filled to `work` (normal, shown, never entered), with `fills` fill lines.
 fn filled_times(s: &Start, w: &TestWindow, work: RECT, fills: usize) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
@@ -315,7 +312,7 @@ fn filled_times(s: &Start, w: &TestWindow, work: RECT, fills: usize) -> Result<(
             rect_text(frame),
             rect_text(work)
         );
-        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         at_start(s)?;
         let enters = logged("enter", &id);
         ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
@@ -326,7 +323,7 @@ fn filled_times(s: &Start, w: &TestWindow, work: RECT, fills: usize) -> Result<(
     .map_err(|e| format!("{e}{}", fill_story(w, work)))
 }
 
-/// Normal at `want` (±1), wherever it is, on home.
+/// Normal at `want` (±1), wherever it is, shown.
 fn sized(s: &Start, w: &TestWindow, want: (i32, i32)) -> Result<(), String> {
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");
@@ -340,7 +337,7 @@ fn sized(s: &Start, w: &TestWindow, want: (i32, i32)) -> Result<(), String> {
             want.0,
             want.1
         );
-        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         at_start(s)
     })
     .map_err(|e| format!("{e}{}", fill_story(w, w.work_area())))

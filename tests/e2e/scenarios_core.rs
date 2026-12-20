@@ -738,7 +738,7 @@ pub fn fill_hung_hit_test_does_not_hold_the_hook(ctx: &Ctx) -> Result<(), String
         "the hung window was filled, though its answer came after {} ms: {fills:?}",
         HIT_LIFE.as_millis()
     );
-    // Full screen as without wingspan's Fill: its own desktop if in front, else left alone.
+    // Full screen as without wingspan's Fill: its own space if in front, else left alone.
     let entered_h = !logged("enter", &h_id).is_empty();
     note(format!(
         "the hung window, maximized: {}",
@@ -748,11 +748,11 @@ pub fn fill_hung_hit_test_does_not_hold_the_hook(ctx: &Ctx) -> Result<(), String
             "left alone (the other window was in front)"
         }
     ));
-    restore_by_api(&h);
     if entered_h {
-        back_home(&h, s.home, &s.desktops, None)
-            .map_err(|e| format!("the hung window, restored: {e}"))?;
+        leave_by_api(&h);
+        left_full_screen_anywhere(&h).map_err(|e| format!("the hung window, left: {e}"))?;
     } else {
+        restore_by_api(&h);
         ensure!(
             wait_until(TIMEOUT, || !h.is_maximized()),
             "set-up: the hung window did not restore"
