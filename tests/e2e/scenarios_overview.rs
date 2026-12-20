@@ -2927,8 +2927,8 @@ fn taskview_outcomes() -> Vec<String> {
 
 /// How a try at Explorer's desktop bug went.
 enum Staged {
-    /// Only closed, as wanted: wingspan's line.
-    Dismissed(String),
+    /// Only closed, as wanted: wingspan's line, and the open and `taskview:` line counts from before Win+Tab.
+    Dismissed(String, usize, usize),
     /// Task View came this many ms after the desktop, past the bug window: rightly replaced.
     TooSlow(u128),
 }
@@ -2949,10 +2949,18 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e desktop click");
+    let work = w.work_area();
+    // The top-left quarter, clear of the wallpaper spot at the bottom right.
+    w.place(
+        work.left + 40,
+        work.top + 40,
+        (work.right - work.left) / 2 - 80,
+        (work.bottom - work.top) / 2 - 80,
+    );
     let mut slow = Vec::new();
-    let dismissed = loop {
+    let (dismissed, opens, outcomes) = loop {
         match desktop_bug_try(&w)? {
-            Staged::Dismissed(line) => break line,
+            Staged::Dismissed(line, opens, outcomes) => break (line, opens, outcomes),
             Staged::TooSlow(ms) => slow.push(ms),
         }
         ensure!(
@@ -2965,8 +2973,6 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
         note(format!("too slow first, ms after the desktop: {slow:?}"));
     }
     note(dismissed);
-    let opens = open_count();
-    let outcomes = taskview_outcomes().len();
     holds(OBSERVE, || {
         ensure!(
             open_count() == opens,
@@ -2974,7 +2980,11 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
             log_tail(8)
         );
         let lines = taskview_outcomes();
-        ensure!(lines.len() == outcomes, "more taskview lines: {lines:?}");
+        let new = lines.get(outcomes..).unwrap_or_default();
+        ensure!(
+            new.len() == 1,
+            "taskview lines since Win+Tab {new:?}, want one"
+        );
         ensure!(!task_view_open(), "Task View opened again");
         Ok(())
     })?;
@@ -3037,16 +3047,30 @@ fn desktop_bug_try(w: &TestWindow) -> Result<Staged, String> {
         ensure!(new.len() == 1, "taskview lines {new:?}, want one");
         Ok(Outcome::Dismissed(line.clone()))
     });
-    let seen = seen.map_or("never seen open".to_owned(), |ms| format!("at {ms} ms"));
-    let timing = format!("after the click: Win+Tab at {pressed} ms, Task View {seen}");
+    let shown = seen.map_or("never seen open".to_owned(), |ms| format!("at {ms} ms"));
+    let timing = format!("after the click: Win+Tab at {pressed} ms, Task View {shown}");
     let outcome = outcome.map_err(|e| match close_stock() {
         Err(open) => format!("{e}; {timing}; {open}"),
         Ok(()) => format!("{e}; {timing}"),
     })?;
     let bug = triggers::DESKTOP_BUG.as_millis();
     match outcome {
-        Outcome::Dismissed(line) => Ok(Staged::Dismissed(format!("{line}; {timing}"))),
+        Outcome::Dismissed(line) => {
+            let ms: Option<u128> = line
+                .strip_prefix("taskview: dismissed after desktop ms=")
+                .and_then(|v| v.parse().ok());
+            ensure!(
+                ms.is_some_and(|ms| ms < bug),
+                "dismissed, but not within the {bug} ms bug window: {line}; {timing}"
+            );
+            let line = format!("{line}; {timing}");
+            Ok(Staged::Dismissed(line, opens, before))
+        }
         Outcome::Replaced(line, Some(ms)) if ms >= bug => {
+            ensure!(
+                seen.is_none_or(|seen| ms <= seen + 100),
+                "desktop_ms {ms} is past Task View seen in front {timing}: a stale desktop stamp ({line})"
+            );
             let ours = wait_for(TIMEOUT, || {
                 ensure!(
                     open_count() > opens,
