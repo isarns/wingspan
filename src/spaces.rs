@@ -15,12 +15,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
-    GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
+use windows::core::{PCWSTR, w};
 
 pub use crate::layout::{
     Arrival, Entry, How, Hwnd, Kind, Screen, ScreenId, Space, SpaceId, SpacesError, SpacesEvent,
@@ -60,12 +62,18 @@ const DISPLAY_TIMER: usize = 30;
 const RETRY_TIMER: usize = 31;
 /// Uncloaks wingspan made, forgotten when their event never came.
 const EXPECTED_TIMER: usize = 32;
+/// The show-all after Explorer restarted, tried again till the new shell answers.
+const SHELL_TIMER: usize = 33;
 
 const DISPLAY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Measured on the VM: a new window's view comes up to ~350 ms late (m8-gates G1).
 const RETRY_EVERY: Duration = Duration::from_millis(250);
 const RETRY_FOR: Duration = Duration::from_secs(1);
 const EXPECTED_FOR: Duration = Duration::from_secs(1);
+/// m8-gates G6: a fresh Explorer's cloak answers 2 to 3 s after it is back; tried each second for 30 s, then every 30 s.
+pub(crate) const SHELL_RETRY_EVERY: Duration = Duration::from_secs(1);
+pub(crate) const SHELL_RETRY_FOR: Duration = Duration::from_secs(30);
+const SHELL_RETRY_LATER: Duration = Duration::from_secs(30);
 /// A maximize wingspan made ([`maximized_by_wingspan`]) is no maximize by hand for this long.
 const MAXIMIZED_FOR: Duration = Duration::from_secs(2);
 /// How long show-all and the replay wait for the maximizes they posted.
@@ -112,6 +120,12 @@ struct State {
     /// `WINGSPAN_TEST_DIE_AFTER_CLOAK`: abort right after this many hides (the crash tests).
     die_after: Option<u32>,
     timers: Vec<usize>,
+    /// The taskbar (`Shell_TrayWnd`) and its process when last looked at: a new one is a new Explorer.
+    taskbar: Option<(Hwnd, u32)>,
+    /// Since when the show-all after a shell restart is tried again.
+    restart: Option<Instant>,
+    /// Its 30 s are over: tried every 30 s, and maximizes enter again.
+    gave_up: bool,
 }
 
 /// The chords spaces arms (P17).
@@ -174,6 +188,9 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         journaled: (0, 0),
         die_after,
         timers: Vec::new(),
+        taskbar: taskbar(),
+        restart: None,
+        gave_up: false,
     }));
     Ok(())
 }
@@ -562,24 +579,8 @@ impl State {
         Ok(())
     }
 
-    /// Connects again once if the shell went away (Explorer restarted).
     fn set_cloak(&mut self, h: Hwnd, hidden: bool) -> Result<(), Failed> {
-        let refused = |text: String| Failed { code: 0, text };
-        let shell = match self.shell.take() {
-            Some(shell) => shell,
-            None => Shell::connect().map_err(refused)?,
-        };
-        let mut done = shell.set_cloak(handle(h), hidden);
-        let shell = match &done {
-            Err(e) if shell_gone(e.code) => {
-                let again = Shell::connect().map_err(refused)?;
-                done = again.set_cloak(handle(h), hidden);
-                again
-            }
-            _ => shell,
-        };
-        self.shell = Some(shell);
-        done
+        set_cloak(&mut self.shell, handle(h), hidden)
     }
 
     fn screen(&self, id: &ScreenId) -> Option<&Screen> {
@@ -602,6 +603,26 @@ impl State {
             let _ = unsafe { KillTimer(self.window, timer) };
         }
     }
+}
+
+/// Connects on need, and again once if the shell went away (Explorer restarted).
+fn set_cloak(shell: &mut Option<Shell>, hwnd: HWND, hidden: bool) -> Result<(), Failed> {
+    let refused = |text: String| Failed { code: 0, text };
+    let current = match shell.take() {
+        Some(current) => current,
+        None => Shell::connect().map_err(refused)?,
+    };
+    let mut done = current.set_cloak(hwnd, hidden);
+    let current = match &done {
+        Err(e) if shell_gone(e.code) => {
+            let again = Shell::connect().map_err(refused)?;
+            done = again.set_cloak(hwnd, hidden);
+            again
+        }
+        _ => current,
+    };
+    *shell = Some(current);
+    done
 }
 
 /// True if shown; a window gone meanwhile is forgotten.
@@ -1232,45 +1253,172 @@ unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
     TRUE
 }
 
-/// A crashed wingspan's journal: windows still their pid's shown, full screens maximized back (P14, P16); then emptied.
-pub(crate) fn replay_journal() {
-    let entries = fs::read_to_string(journal_path())
-        .map(|text| parse_journal(&text))
-        .unwrap_or_default();
-    let mut shown = 0;
-    let mut maximized = Vec::new();
-    let now = Instant::now();
-    for e in &entries {
+/// What a replay did.
+pub(crate) struct Replayed {
+    /// Windows uncloaked or unminimized.
+    pub(crate) shown: usize,
+    pub(crate) maximized: Vec<Hwnd>,
+    /// Entries the shell would not uncloak yet (their maximize done, if any).
+    pub(crate) rest: Vec<Entry>,
+}
+
+/// Windows still their pid's shown, full screens maximized back (P14, P16); wingspan's state untouched (the keeper's too).
+pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
+    let mut done = Replayed {
+        shown: 0,
+        maximized: Vec::new(),
+        rest: Vec::new(),
+    };
+    for e in entries {
         let hwnd = handle(e.hwnd);
         if pid_of(hwnd) != e.pid {
             continue;
         }
-        let showed = match e.hidden {
+        let (showed, refused) = match e.hidden {
             Some(Hidden::Cloak) if is_shell_cloaked(hwnd) => {
-                with(|s| s.set_cloak(e.hwnd, false)).is_some_and(|done| done.is_ok())
+                let ok = set_cloak(shell, hwnd, false).is_ok();
+                (ok, !ok)
             }
             // SAFETY: plain call, posted to the window's thread.
             Some(Hidden::Minimize) => {
                 let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
-                true
+                (true, false)
             }
-            _ => false,
+            _ => (false, false),
         };
-        shown += usize::from(showed);
+        done.shown += usize::from(showed);
+        let mut full = e.full;
         if let Some(back) = e.full
             && fill::maximize_back(hwnd, back).is_ok()
         {
-            with(|s| s.maximized.push((e.hwnd, now)));
-            maximized.push(e.hwnd);
+            done.maximized.push(e.hwnd);
+            full = None;
+        }
+        if refused {
+            done.rest.push(Entry { full, ..*e });
         }
     }
+    done
+}
+
+/// The journal's text now (empty if there is none) and its entries.
+pub(crate) fn journal_now() -> (String, Vec<Entry>) {
+    let text = fs::read_to_string(journal_path()).unwrap_or_default();
+    let entries = parse_journal(&text);
+    (text, entries)
+}
+
+/// The keeper's write: only while the journal still reads `was` (a wingspan started since owns it).
+pub(crate) fn rewrite_journal(was: &str, entries: &[Entry]) {
+    if journal_now().0 == was {
+        write_journal(entries).unwrap_or_else(|e| log!("keeper: journal: {e}"));
+    }
+}
+
+/// A crashed wingspan's journal, as the keeper would have shown it; then emptied.
+pub(crate) fn replay_journal() {
+    let (_, entries) = journal_now();
+    let mut shell = with(|s| s.shell.take()).flatten();
+    let done = replay(&entries, &mut shell);
+    let now = Instant::now();
+    with(|s| {
+        s.shell = shell;
+        s.maximized.extend(done.maximized.iter().map(|&h| (h, now)));
+    });
     // Landed before the window events are hooked: rule 7 then sees them maximized (P14).
-    wait_maximized(&maximized);
+    wait_maximized(&done.maximized);
     if !entries.is_empty() {
-        log!("start: journal: {shown} shown");
+        log!("start: journal: {} shown", done.shown);
     }
     write_journal(&[]).unwrap_or_else(|e| log!("spaces: journal: {e}"));
     run_after_replay(&entries);
+}
+
+fn taskbar() -> Option<(Hwnd, u32)> {
+    // SAFETY: plain query with a static class name.
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+    Some((raw(tray), pid_of(tray)))
+}
+
+/// `TaskbarCreated`: a new taskbar is a new Explorer, whose cloaks know nothing of wingspan's.
+pub(crate) fn on_taskbar_created() {
+    let now = taskbar();
+    let restarted = with(|s| {
+        let was = std::mem::replace(&mut s.taskbar, now);
+        was.is_some() && now.is_some() && was != now
+    });
+    if restarted == Some(true) {
+        log!("shell: restarted; showing every window");
+        after_shell_restart();
+    }
+}
+
+/// One space per screen at once; what the new shell will not uncloak yet is tried again each second.
+fn after_shell_restart() {
+    let shell = Shell::connect().ok();
+    with(|s| {
+        s.shell = shell;
+        s.restart = Some(Instant::now());
+        s.gave_up = false;
+        s.set_timer(SHELL_TIMER, SHELL_RETRY_EVERY);
+    });
+    show_all("shell restart");
+    retry_shell(false);
+}
+
+/// Still cloaked by wingspan on a shown space.
+fn still_hidden(s: &State) -> usize {
+    let hidden = s.layout.hidden();
+    s.cloaked.iter().filter(|h| !hidden.contains(h)).count()
+}
+
+/// Quiet till the shell answers; then `apply` shows what wingspan still holds hidden on a shown space.
+fn retry_shell(again: bool) {
+    let Some(Some((since, connected))) = with(|s| s.restart.map(|r| (r, s.shell.is_some()))) else {
+        return;
+    };
+    let fresh = (again && !connected)
+        .then(Shell::connect)
+        .and_then(Result::ok);
+    let answers = connected || fresh.is_some();
+    if fresh.is_some() {
+        with(|s| s.shell = fresh);
+    }
+    if again
+        && answers
+        && let Some(before) = with(|s| s.layout.clone())
+        && let Err(e) = apply(before, Change::default(), FocusRule::Keep, How::Instant)
+    {
+        log!("shell: show again: {e:?}");
+    }
+    let Some((left, gave_up)) = with(|s| (still_hidden(s), s.gave_up)) else {
+        return;
+    };
+    if left == 0 {
+        with(|s| {
+            s.restart = None;
+            s.kill_timer(SHELL_TIMER);
+        });
+        log!(
+            "shell: cloak answers again after {:.1} s",
+            since.elapsed().as_secs_f32()
+        );
+    } else if !gave_up && since.elapsed() >= SHELL_RETRY_FOR {
+        with(|s| {
+            s.gave_up = true;
+            s.set_timer(SHELL_TIMER, SHELL_RETRY_LATER);
+        });
+        log!(
+            "shell: gave up on {left} after {} s; tried again every {} s",
+            SHELL_RETRY_FOR.as_secs(),
+            SHELL_RETRY_LATER.as_secs()
+        );
+    }
+}
+
+/// Explorer away, or its cloaks still being shown again: a maximize stays a maximize (rule 1 paused).
+pub(crate) fn shell_down() -> bool {
+    with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(false) || taskbar().is_none()
 }
 
 /// `WM_DISPLAYCHANGE`: the screens are read again 500 ms after the last one.
@@ -1283,6 +1431,7 @@ pub(crate) fn on_timer(timer: usize) -> bool {
     match timer {
         DISPLAY_TIMER => screens_changed(),
         RETRY_TIMER => retry_hides(),
+        SHELL_TIMER => retry_shell(true),
         EXPECTED_TIMER => {
             with(|s| {
                 s.expected.retain(|(_, at)| at.elapsed() < EXPECTED_FOR);

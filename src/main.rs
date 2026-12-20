@@ -17,9 +17,18 @@ fn run() -> u32 {
         GetThreadDpiAwarenessContext,
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
+    use wingspan::keeper::{self, KEEPER_ARG};
     use wingspan::{fill, keys, log, tray, update, watch};
 
+    // First: the keeper's replay runs the hooks too (P8).
+    register_hooks();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == KEEPER_ARG) {
+        return match args.get(1).and_then(|pid| pid.to_str()?.parse().ok()) {
+            Some(parent) => keeper::run(parent) as u32,
+            None => 2,
+        };
+    }
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
     let handed_over = args.iter().any(|arg| arg == HANDOVER_ARG);
     let updated = update::updated_from(&args).filter(|_| handed_over);
@@ -62,6 +71,13 @@ fn run() -> u32 {
     if login {
         log!("at sign-in: the windows open now may still be opening");
     }
+    // Shut down first at a sign-out: wingspan's show-all runs before the apps' windows go.
+    // SAFETY: plain call.
+    if let Err(e) =
+        unsafe { windows::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0) }
+    {
+        log!("session: shutdown order not set: {e}");
+    }
     // Before anything looks at where wingspan runs from.
     update::tidy_at_start(failed.is_some());
     // SAFETY: plain queries. Rule 5 needs real pixels: the manifest asks for per-monitor DPI.
@@ -94,6 +110,8 @@ fn run() -> u32 {
         fill::start(window);
         keys::start(window);
         watch::start(window, login);
+        // Before any cloak: the first comes with a window event, after this returns.
+        keeper::start(window);
         tray::install(window);
         update::start(window);
         update::started(updated.as_deref(), failed);
@@ -124,6 +142,10 @@ fn run() -> u32 {
     log!("quit");
     code
 }
+
+/// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
+#[cfg(windows)]
+fn register_hooks() {}
 
 /// A test build says so first (see `update`), then the version.
 #[cfg(windows)]
@@ -312,6 +334,8 @@ mod window {
                     return LRESULT(0);
                 }
                 if wingspan::watch::shutdown() {
+                    // Every window shown and the journal empty: the keeper is not needed.
+                    wingspan::keeper::stop();
                     // For an update the mutex goes first: Explorer may be slow to drop the icon.
                     if wingspan::update::hands_over_at_quit() {
                         wingspan::log!(
@@ -324,8 +348,11 @@ mod window {
                 }
                 LRESULT(0)
             }
-            // Shutdown or sign-out may go ahead.
-            WM_QUERYENDSESSION => LRESULT(1),
+            // Shutdown or sign-out may go ahead, every window shown first (wingspan may still run on).
+            WM_QUERYENDSESSION => {
+                wingspan::watch::show_all("session end");
+                LRESULT(1)
+            }
             // Session end (rule 8): exit without clean-up; the next start cleans up (rule 7).
             WM_ENDSESSION if wparam.0 != 0 => {
                 wingspan::log!("session ends: exit without cleaning up");
@@ -356,6 +383,15 @@ mod window {
             wingspan::update::WM_UPDATE => {
                 wingspan::update::on_news();
                 wingspan::tray::refresh_picture();
+                LRESULT(0)
+            }
+            // The keeper died: started again, at most once a minute.
+            wingspan::keeper::WM_KEEPER_ENDED => {
+                wingspan::keeper::on_ended();
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == wingspan::keeper::RESPAWN_TIMER => {
+                wingspan::keeper::on_timer();
                 LRESULT(0)
             }
             WM_TIMER => {

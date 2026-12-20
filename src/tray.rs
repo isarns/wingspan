@@ -48,8 +48,8 @@ pub const ICON_ID: u32 = 1;
 
 pub use crate::look::{
     CMD_ANIM_MAC, CMD_ANIM_OFF, CMD_ANIM_SLIDE, CMD_CHECK_NOW, CMD_CHECK_UPDATES_AUTO,
-    CMD_EDIT_EXCLUDED, CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_LOG, CMD_QUIT, CMD_START_AT_LOGIN,
-    CMD_UPDATE,
+    CMD_EDIT_EXCLUDED, CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_LOG, CMD_QUIT, CMD_SHOW_ALL,
+    CMD_START_AT_LOGIN, CMD_UPDATE,
 };
 
 /// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings 2, the updater 6.
@@ -312,12 +312,14 @@ pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         if TRAY.with_borrow(|t| t.installed) && still_there() {
             // A picture change that failed meanwhile is tried again.
             refresh_picture();
-            return true;
+        } else {
+            match add() {
+                Ok(()) => stop_retry(),
+                Err(e) => not_added(&e),
+            }
         }
-        match add() {
-            Ok(()) => stop_retry(),
-            Err(e) => not_added(&e),
-        }
+        // A new Explorer's cloaks know nothing of wingspan's: `spaces` shows every window.
+        watch::taskbar_created();
         return true;
     }
     false
@@ -752,6 +754,7 @@ fn build_menu(
         }
         separator(menu)?;
         item(menu, CMD_OPEN_LOG, "Open log", false)?;
+        item(menu, CMD_SHOW_ALL, "Show all windows", false)?;
         item(menu, CMD_QUIT, "Quit wingspan", false)
     })
 }
@@ -844,6 +847,10 @@ pub(crate) fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bo
         }
         CMD_EDIT_EXCLUDED => open(settings::ensure_file()),
         CMD_OPEN_LOG => open(log::path()),
+        CMD_SHOW_ALL => {
+            log!("menu: show all windows");
+            watch::show_all("menu");
+        }
         CMD_QUIT => {
             // SAFETY: posting to our own window; its WM_CLOSE runs rule 8.
             if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {

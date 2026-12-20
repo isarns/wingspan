@@ -363,6 +363,32 @@ mod driver {
         ),
         ("journal_written_before_cloak", journal_written_before_cloak),
         (
+            "keeper_shows_windows_after_kill",
+            keeper_shows_windows_after_kill,
+        ),
+        ("keeper_is_started_again", keeper_is_started_again),
+        (
+            "keeper_ends_with_a_clean_quit",
+            keeper_ends_with_a_clean_quit,
+        ),
+        (
+            "explorer_restart_shows_every_window",
+            explorer_restart_shows_every_window,
+        ),
+        (
+            "taskbar_created_alone_keeps_spaces",
+            taskbar_created_alone_keeps_spaces,
+        ),
+        (
+            "explorer_down_leave_finishes_later",
+            explorer_down_leave_finishes_later,
+        ),
+        (
+            "session_end_shows_every_window",
+            session_end_shows_every_window,
+        ),
+        ("menu_show_all_windows", menu_show_all_windows),
+        (
             "elevated_window_is_left_alone",
             elevated_window_is_left_alone,
         ),
@@ -1177,6 +1203,7 @@ mod driver {
         set_fill_hook_lost(false);
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
+        set_no_keeper(false);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1349,6 +1376,7 @@ mod driver {
 
     /// From `tasklist`, minus ended processes (one stays listed while a handle to it is open).
     pub fn running_wingspans() -> Result<Vec<u32>, String> {
+        let keepers = keeper_pids();
         let listed = Command::new("tasklist")
             .args(["/fi", "imagename eq wingspan.exe", "/fo", "csv", "/nh"])
             .stdin(Stdio::null())
@@ -1370,8 +1398,34 @@ mod driver {
                 let pid = fields.next()?.parse().ok()?;
                 name.eq_ignore_ascii_case("wingspan.exe").then_some(pid)
             })
-            .filter(|&pid| process_alive(pid))
+            .filter(|&pid| process_alive(pid) && !keepers.contains(&pid))
             .collect())
+    }
+
+    /// Keepers the scenario's wingspans logged (`keeper: started (pid N)`), gathered before a log goes.
+    static KEEPERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    /// Every keeper logged so far this scenario, the current log's included.
+    pub fn keeper_pids() -> Vec<u32> {
+        let mut known = KEEPERS.lock().unwrap_or_else(PoisonError::into_inner);
+        for pid in log_lines()
+            .iter()
+            .filter_map(|l| l.strip_prefix("keeper: started (pid "))
+            .filter_map(|rest| rest.strip_suffix(')')?.parse().ok())
+        {
+            if !known.contains(&pid) {
+                known.push(pid);
+            }
+        }
+        known.clone()
+    }
+
+    /// After `reset` ended them: the next scenario's pids are its own.
+    pub fn forget_keepers() {
+        KEEPERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Waits for a process to end, killing it if it has not after `timeout`.
@@ -1566,6 +1620,14 @@ mod driver {
         DIE_AFTER_CLOAK.store(n.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_NO_KEEPER=1` to the wingspans the scenario starts ([`set_no_keeper`]).
+    static NO_KEEPER: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan starts no keeper (the journal's own scenarios).
+    pub fn set_no_keeper(on: bool) {
+        NO_KEEPER.store(on, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1613,6 +1675,11 @@ mod driver {
             0 => command.env_remove("WINGSPAN_TEST_DIE_AFTER_CLOAK"),
             n => command.env("WINGSPAN_TEST_DIE_AFTER_CLOAK", n.to_string()),
         };
+        if NO_KEEPER.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_KEEPER", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_KEEPER");
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1713,6 +1780,8 @@ mod driver {
                 .map(|f| f.appdata.clone())
                 .unwrap_or_else(|| panic!("start: no folders made for wingspan"));
             if let Some(log) = app_log() {
+                // Its keepers stay known after the log goes: `reset` ends any still running.
+                keeper_pids();
                 if log_shows_overlay(&log) {
                     OVERLAY_IN_REPLACED_LOG.store(true, Ordering::Relaxed);
                 }

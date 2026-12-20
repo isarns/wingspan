@@ -686,7 +686,7 @@ fn want_menu(offered: Option<&str>) -> Vec<String> {
     if let Some(version) = offered {
         want.push(format!("Update to v{version}…"));
     }
-    want.extend(["", "Open log", "Quit wingspan"].map(str::to_owned));
+    want.extend(["", "Open log", "Show all windows", "Quit wingspan"].map(str::to_owned));
     want
 }
 

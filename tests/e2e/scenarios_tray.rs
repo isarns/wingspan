@@ -72,7 +72,7 @@ const EDITOR_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_CHANGE: Duration = Duration::from_secs(30);
 
 /// How long the icon may take to come back once Explorer has settled after a restart.
-const ICON_BACK: Duration = Duration::from_secs(30);
+pub const ICON_BACK: Duration = Duration::from_secs(30);
 
 /// Posts the menu's command `id` to wingspan's window, as the menu hands on what the user picked.
 pub fn command(app: &App, id: u16) -> Result<(), String> {
@@ -375,6 +375,7 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
                 "Updates",
                 "",
                 "Open log",
+                "Show all windows",
                 "Quit wingspan",
             ],
         "menu items {texts:?}"
@@ -991,6 +992,62 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `Show all windows`, picked by keyboard: everything shown, A maximized back, one space per screen; wingspan runs on.
+pub fn menu_show_all_windows(ctx: &Ctx) -> Result<(), String> {
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e show all B");
+    let c = TestWindow::open("e2e show all C");
+    let a = TestWindow::open("e2e show all A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    let menu = open_menu(&app)?;
+    let (handle, shown) = shown_menu(menu)?;
+    let texts: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
+    ensure!(
+        texts.ends_with(&["Show all windows", "Quit wingspan"]),
+        "the menu does not end with Show all windows, Quit wingspan: {texts:?}"
+    );
+    let at = (shown.len() - 2) as u32;
+    // The first Up picks the last item (Quit), the second the one above it.
+    chord(&[VK_UP]);
+    chord(&[VK_UP]);
+    wait_for(TIMEOUT, || {
+        // SAFETY: plain query; a gone menu answers u32::MAX, MF_HILITE included: never "selected".
+        let state = unsafe { GetMenuState(handle, at, MF_BYPOSITION) };
+        ensure!(
+            state != u32::MAX && state & MF_HILITE.0 != 0,
+            "Up twice does not select Show all windows"
+        );
+        Ok(())
+    })?;
+    chord(&[VK_RETURN]);
+    settles(|| {
+        shown_maximized(&s, &[("A", &a, old)])?;
+        for (name, w) in [("B", &b), ("C", &c)] {
+            ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+        }
+        for screen in screens() {
+            let strip = strip_of(&screen.device);
+            // No line: that screen never had a second space.
+            ensure!(
+                strip.as_ref().is_none_or(|x| x.spaces.len() == 1),
+                "the last `spaces: {}` line says {strip:?}, want one space",
+                screen.device
+            );
+        }
+        ensure!(app.is_running(), "wingspan ended");
+        Ok(())
+    })
+    .map_err(|e| format!("after Show all windows: {e}"))?;
+    let line = show_all_line("menu")?;
+    still_enters(&s, &a).map_err(|e| format!("after Show all windows: {e}"))?;
+    note(line);
+    app.quit();
+    finish(&s)
+}
+
 /// Process `pid`'s flyout windows, shown or not, and whether each is visible.
 fn flyouts(pid: u32) -> Vec<(HWND, bool)> {
     let class = HSTRING::from(wingspan::flyout::CLASS);
@@ -1582,7 +1639,7 @@ pub fn right_click_still_opens_menu(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// A second `tray: installed` line, and Explorer knows where the icon is.
-fn icon_back(window: HWND) -> Result<(), String> {
+pub fn icon_back(window: HWND) -> Result<(), String> {
     ensure!(
         count("tray: installed") == 2,
         "{} `tray: installed` lines, want 2",

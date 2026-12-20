@@ -175,6 +175,15 @@ struct State {
     watchdog_set: bool,
     /// Windows the hook dragged away ([`on_dragged`]): their next turn forgets their Fill first.
     dragged: Vec<isize>,
+    /// Show-alls and taskbar news that came while busy, done in order once the turn is free.
+    errands: VecDeque<Errand>,
+}
+
+/// Work for `spaces` from outside the window events ([`show_all`], [`taskbar_created`]).
+#[derive(Debug, Clone, Copy)]
+enum Errand {
+    ShowAll(&'static str),
+    Taskbar,
 }
 
 /// A turn's events: when the first happened (later ones are often ours), and if one said destroyed.
@@ -909,23 +918,24 @@ fn carry_on() {
         if flying() {
             return;
         }
-        let (next, chord) = STATE.with_borrow_mut(|s| {
+        let (next, chord, errand) = STATE.with_borrow_mut(|s| {
             if s.phase == Phase::Stopped {
                 s.queue.clear();
                 s.chords.clear();
+                s.errands.clear();
             }
             let next = s.queue.pop_front();
-            let chord = if next.is_none() {
-                s.chords.pop_front()
-            } else {
-                None
-            };
-            (next, chord)
+            let chord = next.is_none().then(|| s.chords.pop_front()).flatten();
+            let errand = (next.is_none() && chord.is_none())
+                .then(|| s.errands.pop_front())
+                .flatten();
+            (next, chord, errand)
         });
-        match (next, chord) {
-            (Some((key, seen)), _) => working(|| handle(HWND(key as *mut _), seen)),
-            (None, Some(chord)) => working(|| spaces::on_chord(chord)),
-            (None, None) => break,
+        match (next, chord, errand) {
+            (Some((key, seen)), ..) => working(|| handle(HWND(key as *mut _), seen)),
+            (None, Some(chord), _) => working(|| spaces::on_chord(chord)),
+            (None, None, Some(errand)) => working(|| run_errand(errand)),
+            (None, None, None) => break,
         }
     }
     if STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_asked)) {
@@ -952,6 +962,37 @@ pub fn on_anim(what: usize, seq: isize) {
         && working(|| drive(flight, event))
     {
         carry_on();
+    }
+}
+
+/// Every window shown, one space per screen, wingspan still running (menu, session end): a flight under way ends first.
+pub fn show_all(why: &'static str) {
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        return;
+    }
+    abort_flight(&format!("show all: {why}"));
+    errand(Errand::ShowAll(why));
+}
+
+/// `TaskbarCreated`: in its turn, `spaces` looks whether Explorer restarted.
+pub fn taskbar_created() {
+    if STATE.with_borrow(|s| s.phase == Phase::Ready) {
+        errand(Errand::Taskbar);
+    }
+}
+
+/// Free: done now; held by a flight just aborted: done here; mid-work or flying: when the turn ends.
+fn errand(what: Errand) {
+    STATE.with_borrow_mut(|s| s.errands.push_back(what));
+    if !exclusive(|| {}) && STATE.with_borrow(|s| !s.working && s.flight.is_none()) {
+        carry_on();
+    }
+}
+
+fn run_errand(what: Errand) {
+    match what {
+        Errand::ShowAll(why) => spaces::show_all(why),
+        Errand::Taskbar => spaces::on_taskbar_created(),
     }
 }
 
@@ -1420,6 +1461,12 @@ fn handle(hwnd: HWND, seen: Seen) {
         tracked,
     };
     match action {
+        Action::Enter if !tracked && counts(hwnd) && spaces::shell_down() => {
+            log!(
+                "skip hwnd={key:#x} app={} reason=shell-down",
+                desktops::app_name(hwnd)
+            );
+        }
         Action::Enter if !tracked && counts(hwnd) => {
             if let Some(flight) = start_enter(hwnd, &pending.known, seen.first) {
                 fly(flight, hwnd, pending);

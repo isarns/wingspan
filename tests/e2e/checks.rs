@@ -338,6 +338,14 @@ pub fn reset() -> Leftovers {
         let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         end_process(pid, patient(TIMEOUT));
     }
+    // A killed wingspan's keeper may still be showing windows; none outlives its scenario.
+    for pid in keeper_pids() {
+        // Its exe is the wingspan's own, which the VM's batches name `wingspan-<tag>.exe`.
+        if process_alive(pid) && exe_name(pid).to_ascii_lowercase().starts_with("wingspan") {
+            end_process(pid, Duration::from_millis(500));
+        }
+    }
+    forget_keepers();
     let run_value = wingspan::autostart::registered();
     if run_value.is_some() {
         wingspan::autostart::remove_run_value().unwrap_or_else(|e| panic!("reset: {e}"));

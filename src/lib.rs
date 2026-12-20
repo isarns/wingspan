@@ -14,6 +14,8 @@ pub mod hooks;
 #[cfg(windows)]
 pub mod http;
 #[cfg(windows)]
+pub mod keeper;
+#[cfg(windows)]
 pub mod keys;
 pub mod layout;
 pub mod log;
