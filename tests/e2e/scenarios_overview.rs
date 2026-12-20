@@ -342,17 +342,26 @@ fn said_no_foreground() -> bool {
     since.iter().any(|l| l == "overview: no foreground")
 }
 
-/// Win+Tab, then settled (see [`overview_opened`]).
-fn open_overview() -> Result<bool, String> {
-    overview_opened(|| {
-        chord(&[VK_LWIN, VK_TAB]);
-        Ok(())
-    })
+/// Whether wingspan said `overview: keys by focus:` since its last `open` line: its own window reads the keys, not the hook.
+fn said_keys_by_focus() -> bool {
+    !since_open("overview: keys by focus: ").is_empty()
 }
 
-/// `open`, then settled: a new `open` line, a shown cards window over each work area, the foreground decided (true: a cards window has it).
-fn overview_opened(open: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+/// Win+Tab, then settled (see [`overview_opened`]).
+fn open_overview() -> Result<bool, String> {
+    overview_opened(
+        || {
+            chord(&[VK_LWIN, VK_TAB]);
+            Ok(())
+        },
+        true,
+    )
+}
+
+/// `open`, then settled: a new `open` line, a shown cards window over each work area, the keyboard decided (true: the keys reach the overview). Routed by the hook, no cards window takes the foreground, and with `stays` the window in front at open keeps it; by focus, a cards window has it or wingspan said it got none.
+fn overview_opened(open: impl FnOnce() -> Result<(), String>, stays: bool) -> Result<bool, String> {
     let opens = open_count();
+    let before = foreground();
     open()?;
     wait_for(TIMEOUT, || {
         ensure!(
@@ -381,6 +390,20 @@ fn overview_opened(open: impl FnOnce() -> Result<(), String>) -> Result<bool, St
         }
         let front = foreground();
         let ours = windows.iter().any(|w| w.0 == front);
+        if !said_keys_by_focus() {
+            ensure!(
+                !ours,
+                "a cards window took the foreground ({}), though the hook routes the keys",
+                foreground_text()
+            );
+            ensure!(
+                !stays || front == before,
+                "the window in front changed at open: {} has it, not {}",
+                foreground_text(),
+                hex(before)
+            );
+            return Ok(true);
+        }
         ensure!(
             ours || said_no_foreground(),
             "the foreground has not settled: {} has it, and no `overview: no foreground` line",
@@ -635,24 +658,40 @@ pub fn overview_closes_every_way(ctx: &Ctx) -> Result<(), String> {
             click_at(wallpaper)
         }),
         ("Win+Tab again", "toggle", &|| chord(&[VK_LWIN, VK_TAB])),
+        // With input up to the switch, as a user's switch comes: an app that comes in front with none since the overview's last look, or input only after, leaves it open.
         ("another app taking the foreground", "lost", &|| {
-            other.take_foreground_itself()
+            let nudges = || {
+                for i in 0..10 {
+                    move_to(POINT {
+                        x: wallpaper.x + 8 * (i % 2),
+                        y: wallpaper.y,
+                    });
+                    thread::sleep(Duration::from_millis(40));
+                }
+            };
+            nudges();
+            other.take_foreground_itself();
+            nudges();
         }),
     ];
     for (what, by, how) in rounds {
         // Settled first: `focus` can no longer take the foreground back from the round's grab.
         let ours = open_overview().map_err(|e| format!("before {what}: {e}"))?;
-        note(format!(
-            "before {what}: {}",
-            if ours {
-                "a cards window has the foreground"
-            } else {
-                "wingspan got no foreground"
-            }
-        ));
+        let keys = if !said_keys_by_focus() {
+            format!(
+                "the hook routes the keys; {} stays in front",
+                foreground_text()
+            )
+        } else if ours {
+            "a cards window has the foreground".to_owned()
+        } else {
+            "wingspan got no foreground".to_owned()
+        };
+        note(format!("before {what}: {keys}"));
         let closes = close_lines().len();
         how();
-        closed(by, closes).map_err(|e| format!("{what}: {e}"))?;
+        closed(by, closes)
+            .map_err(|e| format!("{what}: {e}; {} has the foreground", foreground_text()))?;
         unchanged(&all, &before).map_err(|e| format!("after {what}: {e}"))?;
     }
     finish(&s)
@@ -1493,13 +1532,17 @@ fn press_space() -> Result<(), String> {
     press_for_overview(VK_SPACE, "Space")
 }
 
-/// `vk` for the overview, sent only while a cards window has the keyboard: never typed into another app.
+/// `vk` for the overview, sent only while the keys reach it (routed by the hook, or a cards window in front): never typed into another app.
 fn press_for_overview(vk: VIRTUAL_KEY, name: &str) -> Result<(), String> {
     let cards = overview_windows(CARDS_CLASS);
     let front = foreground();
     ensure!(
-        cards.iter().any(|c| c.0 == front),
-        "no cards window has the keyboard ({} has it), so {name} was not sent",
+        !cards.is_empty(),
+        "no overview is open, so {name} was not sent"
+    );
+    ensure!(
+        !said_keys_by_focus() || cards.iter().any(|c| c.0 == front),
+        "the keys do not reach the overview ({} has the foreground), so {name} was not sent",
         foreground_text()
     );
     chord(&[vk]);
@@ -1865,7 +1908,7 @@ pub fn card_space_enlarges(ctx: &Ctx) -> Result<(), String> {
     let ours = open_overview()?;
     ensure!(
         ours,
-        "no cards window took the foreground ({}), so Space cannot reach the overview",
+        "the keys do not reach the overview ({} has the foreground), so Space cannot",
         foreground_text()
     );
     let card = card_now(&d1, &a)?;
@@ -2352,10 +2395,13 @@ fn only_cards(want: &[&TestWindow]) -> Result<Vec<(HWND, RECT)>, String> {
 
 /// Win+Ctrl+Down, settled as [`overview_opened`] has it: App windows of `app`.
 fn open_app_windows(app: &str) -> Result<bool, String> {
-    let ours = overview_opened(|| {
-        chord(&[VK_LWIN, VK_CONTROL, VK_DOWN]);
-        Ok(())
-    })?;
+    let ours = overview_opened(
+        || {
+            chord(&[VK_LWIN, VK_CONTROL, VK_DOWN]);
+            Ok(())
+        },
+        true,
+    )?;
     let (opened, want) = (last_open_line(), app_windows_line(app, "keys"));
     ensure!(opened == want, "opened with `{opened}`, want `{want}`");
     Ok(ours)
@@ -2473,7 +2519,7 @@ pub fn app_windows_keys(ctx: &Ctx) -> Result<(), String> {
     let ours = open_app_windows(&own_app()?)?;
     ensure!(
         ours,
-        "no cards window took the foreground ({}), so the keys cannot reach the overview",
+        "the keys do not reach the overview ({} has the foreground)",
         foreground_text()
     );
     let cards = wait_for(TIMEOUT, || only_cards(&[&left, &right]))?;
@@ -2519,7 +2565,7 @@ pub fn app_windows_tab_next_app(ctx: &Ctx) -> Result<(), String> {
     let ours = open_app_windows(&own_app()?)?;
     ensure!(
         ours,
-        "no cards window took the foreground ({}), so Tab cannot reach the overview",
+        "the keys do not reach the overview ({} has the foreground), so Tab cannot",
         foreground_text()
     );
     wait_for(TIMEOUT, || only_cards(&[&a]))?;
@@ -2699,7 +2745,7 @@ pub fn app_windows_right_after_a_close(ctx: &Ctx) -> Result<(), String> {
     let ours = open_overview()?;
     ensure!(
         ours,
-        "set-up: no cards window took the foreground ({})",
+        "set-up: the keys do not reach the overview ({} has the foreground)",
         foreground_text()
     );
     let closes = close_lines().len();
@@ -2709,8 +2755,10 @@ pub fn app_windows_right_after_a_close(ctx: &Ctx) -> Result<(), String> {
         ensure!(lines.len() > closes, "no new close line: {lines:?}");
         Ok(())
     })?;
+    // Still flying out: a cards window in front where it took the foreground, else still shown.
     let front = foreground();
-    let flying = overview_windows(CARDS_CLASS).iter().any(|c| c.0 == front);
+    let cards = overview_windows(CARDS_CLASS);
+    let flying = cards.iter().any(|c| c.0 == front) || !said_keys_by_focus() && !cards.is_empty();
     ensure!(
         flying,
         "set-up: the close ended before Win+Ctrl+Down ({} has the foreground)",
@@ -2769,7 +2817,7 @@ const NO_FOREGROUND: &str =
 
 /// `show` brings up Task View past wingspan's keyboard hook: wingspan closes it, then opens Mission Control on every screen.
 fn replaces(show: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
-    let outcome = overview_opened(show).and_then(|ours| {
+    let outcome = overview_opened(show, false).and_then(|ours| {
         let line = wait_for(TIMEOUT, || {
             ensure!(!task_view_open(), "Task View is open");
             replaced_lines()
@@ -2804,6 +2852,10 @@ pub fn win_tab_without_hook_is_replaced(ctx: &Ctx) -> Result<(), String> {
         chord(&[VK_LWIN, VK_TAB]);
         Ok(())
     })?;
+    ensure!(
+        said_keys_by_focus(),
+        "no `overview: keys by focus:` line, though the hook is off"
+    );
     ensure!(ours, "{NO_FOREGROUND}");
     close_with_esc()?;
     nothing_held()?;
@@ -3109,7 +3161,7 @@ fn desktop_bug_try(w: &TestWindow) -> Result<Staged, String> {
                 );
                 let cards = overview_windows(CARDS_CLASS);
                 ensure!(
-                    cards.iter().any(|c| c.0 == foreground()),
+                    !said_keys_by_focus() || cards.iter().any(|c| c.0 == foreground()),
                     "the overview has no foreground: Esc cannot reach it without the hook ({})",
                     foreground_text()
                 );
