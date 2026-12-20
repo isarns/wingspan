@@ -1375,6 +1375,18 @@ pub fn ask_text(ask: &Ask, of: &Snapshot) -> String {
     format!("ask {}", ask_words(ask, of))
 }
 
+/// The screen whose shown space a clicked preview changes; none for the space already shown.
+pub fn shown_changed(asks: &[Ask], snapshot: &Snapshot) -> Option<String> {
+    asks.iter().find_map(|a| match *a {
+        Ask::Show { screen, space } => snapshot
+            .screens
+            .get(screen)
+            .filter(|s| s.shown != space)
+            .map(|s| s.device.clone()),
+        _ => None,
+    })
+}
+
 /// What the overview's tick reads of a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
@@ -3431,5 +3443,19 @@ mod tests {
             ..same(h)
         };
         assert!(windows_changed(&snap, restored));
+    }
+
+    #[test]
+    fn only_a_preview_that_changes_the_shown_space_moves_the_foreground_there() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        let show = |screen, space| [Ask::Show { screen, space }, Ask::Close];
+        assert_eq!(
+            shown_changed(&show(0, 1), &snap).as_deref(),
+            Some(r"\\.\DISPLAY1")
+        );
+        // The space already shown: the foreground (the desktop, say) stays.
+        assert_eq!(shown_changed(&show(0, 0), &snap), None);
+        assert_eq!(shown_changed(&show(1, 0), &snap), None);
+        assert_eq!(shown_changed(&[Ask::Close], &snap), None);
     }
 }

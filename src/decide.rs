@@ -882,11 +882,11 @@ pub enum AfterClose {
     Activate(isize),
     /// The top window of the space this screen shows (a preview was clicked).
     FocusShown(String),
-    /// The top window of the shown space on the foreground's screen, if the foreground went hidden meanwhile.
+    /// The top window of the shown space on the foreground's screen, if the foreground went hidden meanwhile (the space already shown picked: the desktop, say, keeps it).
     FocusFront,
 }
 
-/// `by`: the close word; `card`: the window a card close picked; `preview`: the screen of a preview close; `open_again`: an overview opened since.
+/// `by`: the close word; `card`: the window a card close picked; `preview`: the screen whose shown space a preview close changed; `open_again`: an overview opened since.
 pub fn after_close(
     by: &str,
     card: Option<isize>,
@@ -899,7 +899,7 @@ pub fn after_close(
     match (by, card, preview) {
         ("card", Some(hwnd), _) => AfterClose::Activate(hwnd),
         ("preview", _, Some(screen)) => AfterClose::FocusShown(screen.to_owned()),
-        ("esc" | "wallpaper" | "toggle", _, _) => AfterClose::FocusFront,
+        ("esc" | "wallpaper" | "toggle" | "preview", _, _) => AfterClose::FocusFront,
         _ => AfterClose::Nothing,
     }
 }
@@ -3477,8 +3477,8 @@ mod tests {
             after_close("preview", None, Some(d1), false),
             AfterClose::FocusShown(d1.to_owned())
         );
-        // Left without a pick: only a foreground hidden meanwhile moves.
-        for by in ["esc", "wallpaper", "toggle"] {
+        // Left without a pick, or the space already shown picked: only a foreground hidden meanwhile moves.
+        for by in ["esc", "wallpaper", "toggle", "preview"] {
             assert_eq!(
                 after_close(by, None, None, false),
                 AfterClose::FocusFront,
@@ -3486,7 +3486,7 @@ mod tests {
             );
         }
         // Another app took it, App windows restored one, or wingspan stops: nothing.
-        for by in ["lost", "tile", "display", "quit", "lock", "card", "preview"] {
+        for by in ["lost", "tile", "display", "quit", "lock", "card"] {
             assert_eq!(
                 after_close(by, None, None, false),
                 AfterClose::Nothing,

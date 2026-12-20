@@ -42,7 +42,7 @@ use crate::motion::Rect;
 use crate::overview_spaces;
 use crate::overview_windows::{self as screens, Event, ScreenWindows};
 pub use crate::overview_windows::{BACKDROP_CLASS, CARDS_CLASS};
-use crate::spaces::{self, SpacesEvent};
+use crate::spaces::{self, How, SpacesEvent};
 use crate::triggers::{self, Chord, Routed};
 
 /// Posted to wingspan's window: news from the overview thread is waiting ([`on_news`]).
@@ -172,7 +172,13 @@ pub fn start(engine: HWND) {
     let engine = engine.0 as isize;
     let spawned = thread::Builder::new()
         .name("overview".to_owned())
-        .spawn(move || run(engine, received, tell, ready));
+        .spawn(move || {
+            run(engine, received, tell, ready);
+            // Its news channel went with it: `on_news` reads the end (panics abort the process).
+            // SAFETY: posting to wingspan's own window; one that is gone just fails.
+            let _ =
+                unsafe { PostMessageW(HWND(engine as *mut _), WM_OVERVIEW, WPARAM(0), LPARAM(0)) };
+        });
     let error = match spawned {
         Ok(handle) => match told.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(id)) => {
@@ -408,6 +414,13 @@ fn settle(after: &AfterClose) {
     match after {
         AfterClose::Nothing => {}
         AfterClose::Activate(hwnd) => {
+            // Its space still hidden (its ask came stale and was dropped): shown first.
+            if let Some((screen, space)) = overview_spaces::space_of(*hwnd)
+                && spaces::shown(&screen) != Some(space)
+                && let Err(e) = spaces::show(&screen, space, How::Instant)
+            {
+                log!("overview: {hwnd:#x}'s space not shown: {e:?}");
+            }
             let h = HWND(*hwnd as *mut _);
             // The overview gave it the foreground; a space shown since may have needed it again.
             if front() != h && !focus(h) {
@@ -462,7 +475,15 @@ pub fn on_news() {
                 }
             }
             Some(Err(TryRecvError::Disconnected)) => {
+                // The thread ended unasked (`WM_QUIT`, a failed `GetMessage`): the chords go back to Windows and `spaces` moves the foreground again.
                 MAIN.with_borrow_mut(|m| m.news = None);
+                RUNNING.store(false, Ordering::SeqCst);
+                rearm();
+                if OPEN.swap(false, Ordering::SeqCst) {
+                    log!("overview: close by=ended");
+                    keys::route(false);
+                }
+                spaces::hold_focus(false);
                 break;
             }
             Some(Err(TryRecvError::Empty)) | None => break,
@@ -1034,11 +1055,9 @@ impl Ui {
         let asks = open.overview.step(input);
         let snapshot = open.overview.snapshot();
         let generation = snapshot.generation;
-        // The screen whose preview was clicked.
-        let shows = asks.iter().find_map(|a| match *a {
-            Ask::Show { screen, .. } => snapshot.screens.get(screen).map(|s| s.device.clone()),
-            _ => None,
-        });
+        // The screen whose shown space a clicked preview changes.
+        let shows = expose::shown_changed(&asks, snapshot);
+        let preview = asks.iter().any(|a| matches!(a, Ask::Show { .. }));
         self.place();
         let close = asks.contains(&Ask::Close);
         let rest: Vec<Ask> = asks.into_iter().filter(|a| *a != Ask::Close).collect();
@@ -1046,7 +1065,6 @@ impl Ui {
             Ask::Activate { hwnd, .. } => Some(hwnd),
             _ => None,
         });
-        let preview = shows.is_some();
         let tile = rest.iter().any(|a| matches!(a, Ask::Restore { .. }));
         if !rest.is_empty() {
             self.tell(News::Asks {
