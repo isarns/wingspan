@@ -220,7 +220,7 @@ fn on_bottom_row(s: &Screen) -> Result<(), String> {
     Ok(())
 }
 
-/// When, after `since`, a look that began then first saw `cond`; looks till `limit` (a timing: no patience).
+/// When, after `since`, a look that began then first saw `cond`, if not past `limit` (a timing: no patience).
 fn first_within(
     since: Instant,
     limit: Duration,
@@ -229,7 +229,7 @@ fn first_within(
     loop {
         let at = since.elapsed();
         if cond() {
-            return Some(at);
+            return (at <= limit).then_some(at);
         }
         if at >= limit {
             return None;
@@ -640,12 +640,13 @@ pub fn taskbar_reveal_keeps_for_start(ctx: &Ctx) -> Result<(), String> {
         foreground_text()
     );
     // Esc leaves the focus on the taskbar, which Explorer keeps up: the user clicks back into A.
-    let clicked = Instant::now();
     a.activate();
+    // The clock starts once A is in front: activate's click can take a retry after Start.
+    let front = Instant::now();
     let limit = HIDE_AFTER + Duration::from_secs(1);
-    let down = first_within(clicked, limit, || bar_lowered(&main.device)).ok_or_else(|| {
+    let down = first_within(front, limit, || bar_lowered(&main.device)).ok_or_else(|| {
         format!(
-            "{}'s taskbar not lowered {} ms after A was clicked (foreground {}, {})",
+            "{}'s taskbar not lowered {} ms after A came in front (foreground {}, {})",
             main.device,
             limit.as_millis(),
             foreground_text(),
@@ -662,7 +663,7 @@ pub fn taskbar_reveal_keeps_for_start(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     note(format!(
-        "lowered {} ms after A was clicked",
+        "lowered {} ms after A came in front",
         down.as_millis()
     ));
     a.close();
