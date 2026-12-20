@@ -44,8 +44,8 @@ pub fn set_target(window: HWND) {
     TARGET.store(window.0 as isize, Ordering::Relaxed);
 }
 
-/// Replaces `owner`'s zones; whether the pointer is inside each, now.
-pub fn set(owner: u8, rects: &[Bounds]) -> Vec<bool> {
+/// Replaces `owner`'s zones, each marked inside if the pointer is there now.
+pub fn set(owner: u8, rects: &[Bounds]) {
     let mut at = POINT::default();
     // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
     let known = unsafe { GetCursorPos(&mut at) }.is_ok();
@@ -68,7 +68,6 @@ pub fn set(owner: u8, rects: &[Bounds]) -> Vec<bool> {
             }),
     );
     ARMED.store(!zones.is_empty(), Ordering::Relaxed);
-    inside
 }
 
 /// From the mouse hook, every event: never sends, never logs, never waits for the lock.

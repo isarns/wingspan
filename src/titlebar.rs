@@ -969,9 +969,9 @@ fn publish() {
     }
     let rects: Vec<Bounds> = zoned.iter().map(|&(_, zone)| zone).collect();
     STATE.with_borrow_mut(|s| s.zoned = zoned);
-    if zones::set(zones::TITLEBAR, &rects).contains(&true) {
-        start_tick();
-    }
+    zones::set(zones::TITLEBAR, &rects);
+    // A move the hook saw before the zones were set, and the cursor not yet there: one tick reads it afresh.
+    start_tick();
 }
 
 /// Neither cloaked (another space), minimized nor hidden.
