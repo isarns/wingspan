@@ -608,6 +608,56 @@ pub fn aim(rule: FocusRule, held: bool, hidden: bool, on_target: bool) -> Option
     }
 }
 
+/// What told a follow (m8-gates G4): the shell uncloaked the window, or it came in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    Uncloak,
+    Foreground,
+}
+
+impl By {
+    pub fn word(self) -> &'static str {
+        match self {
+            By::Uncloak => "uncloak",
+            By::Foreground => "foreground",
+        }
+    }
+}
+
+/// Every cause a window's turn was told of: it follows if any still holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Causes {
+    pub uncloak: bool,
+    pub foreground: bool,
+}
+
+impl Causes {
+    pub fn of(by: By) -> Causes {
+        Causes {
+            uncloak: by == By::Uncloak,
+            foreground: by == By::Foreground,
+        }
+    }
+
+    pub fn and(self, other: Causes) -> Causes {
+        Causes {
+            uncloak: self.uncloak || other.uncloak,
+            foreground: self.foreground || other.foreground,
+        }
+    }
+
+    /// The first cause told that `holds` now, the uncloak first.
+    pub fn first(self, holds: impl Fn(By) -> bool) -> Option<By> {
+        [
+            (self.uncloak, By::Uncloak),
+            (self.foreground, By::Foreground),
+        ]
+        .into_iter()
+        .find(|&(told, by)| told && holds(by))
+        .map(|(_, by)| by)
+    }
+}
+
 /// What a spaces chord does as it arrives; the hook took it, armed (P17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyDo {
@@ -1086,6 +1136,43 @@ mod tests {
             key_do(Mission, false, both, true),
             KeyDo::Pass,
             "not a spaces chord"
+        );
+    }
+
+    #[test]
+    fn a_queued_follow_keeps_every_cause_and_takes_one_that_holds() {
+        let up = Causes::of(By::Uncloak);
+        let front = Causes::of(By::Foreground);
+        assert_eq!(
+            up,
+            Causes {
+                uncloak: true,
+                foreground: false
+            }
+        );
+        assert_eq!(
+            front,
+            Causes {
+                uncloak: false,
+                foreground: true
+            }
+        );
+        let both = up.and(front);
+        assert_eq!(both, front.and(up));
+        assert_eq!(both.and(both), both);
+        assert_eq!(up.and(Causes::default()), up);
+        assert_eq!(both.first(|_| true), Some(By::Uncloak));
+        assert_eq!(both.first(|by| by == By::Foreground), Some(By::Foreground));
+        assert_eq!(both.first(|_| false), None);
+        assert_eq!(
+            front.first(|by| by == By::Uncloak),
+            None,
+            "only what was told"
+        );
+        assert_eq!(Causes::default().first(|_| true), None);
+        assert_eq!(
+            (By::Uncloak.word(), By::Foreground.word()),
+            ("uncloak", "foreground")
         );
     }
 

@@ -36,8 +36,8 @@ use crate::fill;
 use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
-    Aim, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim, armed,
-    can_step, classify, journal_text, key_do, parse_journal, place,
+    Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim,
+    armed, can_step, classify, journal_text, key_do, parse_journal, place,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -1051,51 +1051,12 @@ pub(crate) fn uncloaked(hwnd: HWND) {
     with(|s| s.expected.retain(|&(x, _)| x != raw(hwnd)));
 }
 
-/// What told a follow (m8-gates G4): the shell uncloaked the window, or it came in front.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum By {
-    Uncloak,
-    Foreground,
-}
-
-/// Every cause a window's turn was told of: it follows if any still holds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Causes {
-    pub uncloak: bool,
-    pub foreground: bool,
-}
-
-impl Causes {
-    pub fn of(by: By) -> Causes {
-        Causes {
-            uncloak: by == By::Uncloak,
-            foreground: by == By::Foreground,
-        }
-    }
-
-    pub fn and(self, other: Causes) -> Causes {
-        Causes {
-            uncloak: self.uncloak || other.uncloak,
-            foreground: self.foreground || other.foreground,
-        }
-    }
-}
-
-impl By {
-    fn word(self) -> &'static str {
-        match self {
-            By::Uncloak => "uncloak",
-            By::Foreground => "foreground",
-        }
-    }
-
-    /// Still so: shown by someone else, or in front.
-    fn holds(self, hwnd: HWND) -> bool {
-        match self {
-            By::Uncloak => !is_shell_cloaked(hwnd),
-            // SAFETY: plain query.
-            By::Foreground => hwnd == unsafe { GetForegroundWindow() },
-        }
+/// Still so: shown by someone else, or in front.
+fn holds(by: By, hwnd: HWND) -> bool {
+    match by {
+        By::Uncloak => !is_shell_cloaked(hwnd),
+        // SAFETY: plain query.
+        By::Foreground => hwnd == unsafe { GetForegroundWindow() },
     }
 }
 
@@ -1118,21 +1079,13 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
         let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
         !ours && s.hid(hwnd).is_some()
     });
-    hid == Some(true) && by.holds(hwnd)
+    hid == Some(true) && holds(by, hwnd)
 }
 
 /// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
 pub(crate) fn follow(hwnd: HWND, told: Causes) {
     // Looked at again: wingspan may have shown or hidden it meanwhile (no loop).
-    let causes = [
-        (told.uncloak, By::Uncloak),
-        (told.foreground, By::Foreground),
-    ];
-    let Some(by) = causes
-        .into_iter()
-        .find(|&(said, by)| said && by.holds(hwnd))
-        .map(|(_, by)| by)
-    else {
+    let Some(by) = told.first(|by| holds(by, hwnd)) else {
         return;
     };
     if is_away() {

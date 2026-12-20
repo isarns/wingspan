@@ -33,10 +33,11 @@ use crate::decide::{
 };
 use crate::desktops;
 use crate::fill;
+use crate::layout::{By, Causes};
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
-use crate::spaces::{self, By, Causes, How, Why};
+use crate::spaces::{self, How, Why};
 use crate::tray::{self, TrayState};
 use crate::triggers::Chord;
 
