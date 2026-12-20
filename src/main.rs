@@ -71,6 +71,18 @@ fn run() -> u32 {
     if login {
         log!("at sign-in: the windows open now may still be opening");
     }
+    // The MTA first: the tray menu would make this thread an STA, whose shell calls run messages that re-enter `spaces`.
+    // SAFETY: plain call; the thread stays in the MTA for the life of the process.
+    if let Err(e) = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        )
+    }
+    .ok()
+    {
+        log!("com: not in the MTA: {e}");
+    }
     // Shut down first at a sign-out: wingspan's show-all runs before the apps' windows go.
     // SAFETY: plain call.
     if let Err(e) =
