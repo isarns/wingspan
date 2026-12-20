@@ -1880,6 +1880,27 @@ mod tests {
                 space: 0
             }]
         );
+        // Drop on the other screen's bar: its desktop preview, or its "+".
+        let other = with_spaces(snap.clone(), 1, &[normal(20)]);
+        let preview = Target::Preview {
+            screen: 1,
+            space: 1,
+        };
+        assert_eq!(
+            drag(other.clone(), 2, preview),
+            [Ask::MoveWindow {
+                hwnd: 2,
+                screen: 1,
+                space: 1
+            }]
+        );
+        assert_eq!(
+            drag(other, 2, Target::Plus { screen: 1 }),
+            [Ask::NewSpace {
+                screen: 1,
+                with: Some(2)
+            }]
+        );
         assert_eq!(
             drag(snap.clone(), 2, Target::Plus { screen: 0 }),
             [Ask::NewSpace {
@@ -2506,7 +2527,7 @@ mod tests {
             with: Some(10),
         };
         assert_eq!(drag(snap.clone(), 10, Target::Plus { screen: 1 }), [with]);
-        // Its own space is shown, so a drop on it is no move.
+        // Its own space: a full-screen preview takes no drop (R18), so no move.
         let home = Target::Preview {
             screen: 1,
             space: 1,
