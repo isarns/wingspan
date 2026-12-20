@@ -1152,6 +1152,7 @@ pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e titlebar minimize");
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
+    let screen = w.monitor();
     click_at(w.minimize_button());
     wait_for(TIMEOUT, || {
         ensure!(w.is_minimized(), "the window did not minimize");
@@ -1160,8 +1161,8 @@ pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
     let reveals = caption_lines(&w, "reveal").len();
     let minimized = w.rect();
     move_to(POINT {
-        x: NEUTRAL.x,
-        y: PRIMARY_SCREEN.top,
+        x: (screen.left + screen.right) / 2,
+        y: screen.top,
     });
     holds(Duration::from_secs(1), || {
         ensure!(w.is_minimized(), "the window is no longer minimized");
@@ -1180,7 +1181,7 @@ pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
     settles(|| {
         ensure!(!w.is_minimized(), "the window did not restore");
         hidden(&w, height)?;
-        none_of(&w, &["letgo", "again"])
+        none_of(&w, &["letgo", "again", "hide"])
     })
     .map_err(|e| format!("after the restore: {e}"))?;
     finish(&s)
