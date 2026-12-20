@@ -2551,6 +2551,25 @@ fn front_kept(front: HWND, closes: usize) -> Result<(), String> {
     })
 }
 
+/// After a close, `moved` gone hidden: the foreground goes to `front`, the shown space's front window, within `TIMEOUT`.
+fn focus_left(moved: &TestWindow, front: &TestWindow) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let now = foreground();
+        ensure!(
+            now != moved.hwnd(),
+            "the hidden {} still has the foreground",
+            hex(moved.hwnd())
+        );
+        ensure!(
+            now == front.hwnd(),
+            "{} has the foreground, not {}, the shown space's front window",
+            foreground_text(),
+            hex(front.hwnd())
+        );
+        Ok(())
+    })
+}
+
 /// "+", A dragged onto Desktop 2, `Esc`: A is cloaked and B shown; Desktop 2 clicked later shows A where it was and hides B.
 pub fn card_drag_to_desktop_real(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
@@ -2568,6 +2587,7 @@ pub fn card_drag_to_desktop_real(ctx: &Ctx) -> Result<(), String> {
         ensure!(!is_cloaked(b.hwnd()), "B on Desktop 1 is cloaked");
         Ok(())
     })?;
+    focus_left(&a, &b)?;
     let bar = open_expanded(&d1, work1)?;
     ensure!(
         bar.labels == ["Desktop 1", "Desktop 2"] && bar.shown == 0 && bar.previews.len() == 2,
@@ -2722,6 +2742,7 @@ pub fn card_drag_to_plus_real(ctx: &Ctx) -> Result<(), String> {
         ensure!(!is_cloaked(b.hwnd()), "B on Desktop 1 is cloaked");
         Ok(())
     })?;
+    focus_left(&a, &b)?;
     shows(b.client_middle(), TEAL, "B, on Desktop 1")?;
     a.close();
     finish(&s)
@@ -2752,8 +2773,8 @@ pub fn app_windows_other_space_real(ctx: &Ctx) -> Result<(), String> {
         foreground_text()
     );
     let cards = wait_for(TIMEOUT, || only_cards(&[&a1, &a2]))?;
-    let (c1, c2) = (card_of(&cards, &a1), card_of(&cards, &a2));
-    let (c1, c2) = (c1.unwrap_or_default(), c2.unwrap_or_default());
+    let c1 = card_of(&cards, &a1).ok_or("A1 has no card")?;
+    let c2 = card_of(&cards, &a2).ok_or("A2 has no card")?;
     ensure!(
         c1.right <= c2.left,
         "set-up: A1's card {c1:?} is not left of A2's {c2:?}"
