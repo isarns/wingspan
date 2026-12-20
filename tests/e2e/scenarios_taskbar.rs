@@ -439,7 +439,7 @@ pub fn taskbar_both_screens_fullscreen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Needs M8 Task 4's per-screen keys: until they land it fails at the first chord.
+/// M8's per-screen keys show the normal space and A's again.
 pub fn taskbar_returns_on_normal_space(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -455,7 +455,7 @@ pub fn taskbar_returns_on_normal_space(ctx: &Ctx) -> Result<(), String> {
             lines
                 .get(before..)
                 .is_some_and(|new| new.iter().any(|l| field(l, "kind") == Some("normal"))),
-            "needs M8 Task 4: keys: no `space shown screen={} … kind=normal` line after Win+Ctrl+Left",
+            "keys: no `space shown screen={} … kind=normal` line after Win+Ctrl+Left",
             main.device
         );
         Ok(())

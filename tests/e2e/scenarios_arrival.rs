@@ -201,19 +201,19 @@ fn ms(d: Duration) -> String {
     d.as_millis().to_string()
 }
 
-/// M8 Task 4's step, after every M9 check: a `space shown` line for the screen comes, or it fails fast.
+/// M8's keys or follow, after every M9 check: a `space shown` line for the screen comes.
 fn switched(on: &Screen, before: usize, what: &str, after: &str) -> Result<(), String> {
     wait_for(TIMEOUT, || {
         ensure!(
             shown_lines(&on.device).len() > before,
-            "needs M8 Task 4: {what}: no `space shown screen={}` line after {after}",
+            "{what}: no `space shown screen={}` line after {after}",
             on.device
         );
         Ok(())
     })
 }
 
-/// Pointer on the screen, `Win+Ctrl+→`: needs M8 Task 4's keys.
+/// Pointer on the screen, `Win+Ctrl+→`: M8's keys.
 fn key_right(on: &Screen) -> Result<(), String> {
     move_to(middle_of(on.rect));
     let before = shown_lines(&on.device).len();
