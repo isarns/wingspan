@@ -517,7 +517,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     }
     // A third press starts a new pair, as in Windows.
     PRESSED.set(None);
-    // SAFETY: plain query; zoomed, a double-click restores (no Fill), and full-screen has no caption (M7.1-R3).
+    // SAFETY: plain query; zoomed, a double-click restores (no Fill), and an app's own full screen has no caption (M7.1-R3).
     if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
