@@ -18,7 +18,7 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{fill, keys, log, overview, taskbar, taskview, tray, update, watch};
+    use wingspan::{arrival, fill, keys, log, overview, taskbar, taskview, tray, update, watch};
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -116,14 +116,16 @@ fn run() -> u32 {
         }
         log!("hand-over: not done; this copy carries on");
     }
-    // The taskbar follows `spaces` through its hooks, registered before anything raises one.
+    // The taskbar follows `spaces` through its hooks, registered before anything raises one; new windows too.
     taskbar::wire();
+    arrival::wire();
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
         // A crash's leftover marks go before anything can hide a taskbar.
         taskbar::start(window);
         taskbar::recover();
         autostart::set_window(window);
+        arrival::set_window(window);
         fill::start(window);
         keys::start(window);
         overview::start(window);
@@ -350,6 +352,10 @@ mod window {
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // The taskbar's reveal and re-mark timers; it sees `TaskbarCreated` and passes it on.
         if wingspan::taskbar::handle(hwnd, msg, wparam) {
+            return LRESULT(0);
+        }
+        // A new window on a full-screen space: its normal space shown, or its own entered.
+        if wingspan::arrival::handle(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
         // The tray's clicks, commands, new taskbar, retry timer; the first-run question's answer.

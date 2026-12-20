@@ -1992,6 +1992,16 @@ fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>, full_screen
     })
 }
 
+/// Rule 1's two settings for a new window (M9's arrival): enabled, and excluded (listed or running above).
+pub(crate) fn enabled_and_excluded(hwnd: HWND) -> (bool, bool) {
+    let exe = desktops::exe_file_name(hwnd);
+    let above = desktops::runs_above(hwnd).is_some();
+    STATE.with_borrow(|s| {
+        let listed = exe.is_some_and(|exe| s.settings.is_excluded(&exe));
+        (s.settings.enabled, listed || above)
+    })
+}
+
 fn listed(known: &WindowState) -> bool {
     STATE.with_borrow(|s| {
         known
