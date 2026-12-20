@@ -1321,9 +1321,12 @@ fn again(hwnd: HWND, held: &Held) {
     };
     // The insets are the same uncovered or lowered: `set` stays the covered, hidden rect.
     let set = fullscreen_window(held.monitor, m.window, m.client);
+    // A scale change gives the caption another height: the bar and its zone follow.
+    let caption = caption_of(m.frame, m.client, m.has_caption, m.min);
     let tries = held.tries + 1;
     update(held.hwnd, |h| {
         h.set = set;
+        h.caption = caption;
         h.tries = tries;
         h.moved = false;
     });
@@ -1337,6 +1340,9 @@ fn again(hwnd: HWND, held: &Held) {
     }
     update(held.hwnd, |h| h.placing = Placing::Asked(Instant::now()));
     log!("caption again hwnd={:#x} n={tries}", held.hwnd);
+    if caption != held.caption {
+        publish();
+    }
 }
 
 /// No longer held; a caption above its screen first comes back, the window to `to`. `watch`: Ruling L.
