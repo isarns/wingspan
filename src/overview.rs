@@ -29,8 +29,8 @@ use crate::anim;
 use crate::arrange::Snapshot;
 pub use crate::chrome::CHROME_CLASS;
 use crate::decide::{
-    AfterClose, OverviewKeys, after_close, input_counts, lost_foreground, may_ask_foreground,
-    overview_keys, ticks_after,
+    AfterClose, OverviewKeys, after_close, lost_foreground, may_ask_foreground, overview_keys,
+    shortcut_counts, ticks_after,
 };
 use crate::desktops;
 use crate::expose::{self, Ask, BarLine, Dropped, Input, Key, Look, Mode, Overview, Sent};
@@ -622,7 +622,7 @@ struct Open {
     foreground: bool,
     /// The foreground at open, for an overview that has not had it; a later one that came with no input replaces it.
     before: HWND,
-    /// Input counts only after this (`GetTickCount`): the last look at the foreground, and never within [`INPUT_GRACE_MS`] of the open.
+    /// Input counts only after this (`GetTickCount`): the last look at the foreground, and never within [`INPUT_GRACE_MS`] of the open; a Windows shortcut the hook let through counts from 1.5 s before it ([`SHORTCUT_GRACE_MS`](crate::decide::SHORTCUT_GRACE_MS)).
     checked: u32,
     /// The last look saw input that moved nothing: it still counts at the next.
     pending: bool,
@@ -1176,7 +1176,7 @@ impl Ui {
         }
     }
 
-    /// Another window has the foreground: one the overview had, or (never had) one that came with input this look or the last.
+    /// Another window has the foreground: one the overview had, or (never had) one that came with input this look or the last; input is any since the previous look, or a Windows shortcut the hook let through within 1.5 s before it.
     fn lost(&mut self) -> bool {
         let Some(open) = &mut self.open else {
             return false;
@@ -1194,7 +1194,9 @@ impl Ui {
         };
         // SAFETY: plain query into a struct whose size says so.
         let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
-        let input_since = known && input_counts(last.dwTime, open.checked);
+        // A Windows shortcut the hook let through counts a while longer: its window (Win+R's Run) can take a second.
+        let input_since = (known && ticks_after(last.dwTime, open.checked))
+            || keys::shortcut_at().is_some_and(|at| shortcut_counts(at, open.checked));
         if ticks_after(looked, open.checked) {
             open.checked = looked;
         }

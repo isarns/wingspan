@@ -145,6 +145,11 @@ pub fn routed(vk: u16) -> bool {
     !matches!(vk, 0x5B | 0x5C | 0x10 | 0x11 | 0xA0..=0xA3 | 0x2C | 0xA6..=0xB7)
 }
 
+/// A key the hook let through while it routes is a Windows shortcut's: a press, not wingspan's own, and no modifier (Shift, Ctrl, Alt, Win).
+pub fn passed_shortcut(vk: u16, up: bool, marked: bool) -> bool {
+    !up && !marked && !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
 /// A key the hook routed to the overview, as `keys::WM_ROUTED` carries it in `wParam`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Routed {
@@ -1184,6 +1189,22 @@ mod tests {
                 routed_as(WIN, false),
                 "{vk:#x}"
             );
+        }
+    }
+
+    #[test]
+    fn a_passed_key_down_is_a_shortcut_but_not_a_modifier_an_up_or_a_marked_key() {
+        // Win+R's R, Ctrl+Shift+Esc's Esc, Print Screen.
+        for vk in [0x52, VK_ESCAPE, 0x2C] {
+            assert!(passed_shortcut(vk, false, false), "{vk:#x}");
+            assert!(!passed_shortcut(vk, true, false), "{vk:#x} up");
+            assert!(!passed_shortcut(vk, false, true), "{vk:#x} marked");
+        }
+        // Shift, Ctrl, Win and Alt, neutral, left and right.
+        for vk in [
+            0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x5B, 0x5C, 0x12, 0xA4, 0xA5,
+        ] {
+            assert!(!passed_shortcut(vk, false, false), "{vk:#x}");
         }
     }
 

@@ -911,7 +911,7 @@ pub fn after_close(
     }
 }
 
-/// The open overview lost the foreground to `front`: it had it, or (never had it) it left `before` with input this look or the last; a move without input becomes `before`.
+/// The open overview lost the foreground to `front`: it had it, or (never had it) it left `before` with input this look or the last (`input_since`: input since the previous look, or a Windows shortcut let through within [`SHORTCUT_GRACE_MS`] before it); a move without input becomes `before`.
 pub fn lost_foreground(
     ours: bool,
     had: bool,
@@ -939,12 +939,12 @@ pub fn lost_foreground(
     false
 }
 
-/// How long before a look the last input still counts for a window that comes to the front: a shortcut's window (`Win+R`'s Run) can take a second on a busy PC.
-pub const INPUT_GRACE_MS: u32 = 1500;
+/// How long before a look a Windows shortcut the hook let through still counts for a window that comes to the front: its window (`Win+R`'s Run) can take a second on a busy PC.
+pub const SHORTCUT_GRACE_MS: u32 = 1500;
 
-/// The last input, at `last`, came after the look at `checked` or less than [`INPUT_GRACE_MS`] before it; both on the `GetTickCount` clock.
-pub fn input_counts(last: u32, checked: u32) -> bool {
-    ticks_after(last.wrapping_add(INPUT_GRACE_MS), checked)
+/// The shortcut, at `at`, came after the look at `checked` or less than [`SHORTCUT_GRACE_MS`] before it; both on the `GetTickCount` clock.
+pub fn shortcut_counts(at: u32, checked: u32) -> bool {
+    ticks_after(at.wrapping_add(SHORTCUT_GRACE_MS), checked)
 }
 
 /// `last` comes after `since`, both on the `GetTickCount` clock, across its wrap.
@@ -1074,13 +1074,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_a_second_before_a_look_still_counts() {
+    fn a_shortcut_a_second_before_a_look_still_counts() {
         // Win+R at 1000, Run in front a second later: the look at 2000 checked since 1750.
-        assert!(input_counts(1000, 1750));
-        assert!(input_counts(1800, 1750));
-        assert!(!input_counts(100, 1750));
+        assert!(shortcut_counts(1000, 1750));
+        assert!(shortcut_counts(1800, 1750));
+        assert!(!shortcut_counts(100, 1750));
+        assert!(!shortcut_counts(1750 - SHORTCUT_GRACE_MS, 1750));
         // Across the clock's wrap.
-        assert!(input_counts(u32::MAX - 100, 500));
+        assert!(shortcut_counts(u32::MAX - 100, 500));
     }
 
     const MON: Bounds = Bounds {

@@ -29,7 +29,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::decide::{forget_eaten, hook_lost, missed_key_lost, raw_key_missed, rearm};
 use crate::log;
-use crate::triggers::{Chord, MARK, MASK_VK, ROUTED, Routed, Seen, Verdict};
+use crate::triggers::{Chord, MARK, MASK_VK, ROUTED, Routed, Seen, Verdict, passed_shortcut};
 
 /// Posted to wingspan's window for a taken chord; `wParam` is the [`Chord`].
 pub const WM_KEYS: u32 = WM_APP + 40;
@@ -73,6 +73,9 @@ static ARMED: AtomicU32 = AtomicU32::new(0);
 
 /// Chords posted to wingspan's window that it has not read yet.
 static POSTED: AtomicU32 = AtomicU32::new(0);
+
+/// When the hook last let a Windows shortcut through while it routed (`GetTickCount`); 0 for none since routing last changed.
+static SHORTCUT_AT: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     /// On the hook thread: modifiers, keys down and presses swallowed, as the hook saw them.
@@ -156,6 +159,13 @@ pub fn route(on: bool) {
     } else {
         ARMED.fetch_and(!ROUTED, Ordering::Relaxed);
     }
+    // A shortcut from an earlier open never counts.
+    SHORTCUT_AT.store(0, Ordering::Relaxed);
+}
+
+/// When the hook last let a Windows shortcut through while it routed (`GetTickCount`): its window may come late.
+pub fn shortcut_at() -> Option<u32> {
+    Some(SHORTCUT_AT.load(Ordering::Relaxed)).filter(|&at| at != 0)
 }
 
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile, and keys it took are forgotten, as their ups may have come unseen.
@@ -376,7 +386,7 @@ fn is_down(vk: u16) -> bool {
     state < 0
 }
 
-/// Reads atomics and its own thread's state; posts at most one message, then sends at most a tap, a hand-over's keys or the key again.
+/// Reads atomics and its own thread's state, and may stamp [`SHORTCUT_AT`]; posts at most one message, then sends at most a tap, a hand-over's keys or the key again.
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     SAW.set(true);
     if code == HC_ACTION as i32 {
@@ -386,9 +396,21 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
             return LRESULT(1);
         }
         PASSED.set(PASSED.get().wrapping_add(1));
+        note_shortcut(event);
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
+}
+
+/// A Windows shortcut let through while the hook routes: stamped with its time, as `KBDLLHOOKSTRUCT` gives it on the `GetTickCount` clock.
+fn note_shortcut(event: &KBDLLHOOKSTRUCT) {
+    let up = event.flags.0 & LLKHF_UP.0 != 0;
+    let marked = event.dwExtraInfo == MARK;
+    if ARMED.load(Ordering::Relaxed) & ROUTED != 0
+        && passed_shortcut(event.vkCode as u16, up, marked)
+    {
+        SHORTCUT_AT.store(event.time, Ordering::Relaxed);
+    }
 }
 
 /// True if nobody else may see the event ([`Seen::event`]); wingspan's own keys always go on.
