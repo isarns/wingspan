@@ -836,10 +836,11 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     match apply(before, change, Focus::Window(hwnd), how) {
         Ok(applied) => {
             log!(
-                "enter {} screen={screen} space={} app={}{}",
+                "enter {} screen={screen} space={} app={} back={}{}",
                 id(h),
                 space.0,
                 desktops::app_name(hwnd),
+                covered.back_from,
                 note(&applied.focused)
             );
             Ok(space)
@@ -1167,6 +1168,21 @@ fn retry_hides() {
             Ok(()) => s.retry.clone(),
             Err(e) => {
                 log!("spaces: journal: {e}; hides put off");
+                // Put off past their second, they are given up as if tried, so the timer stops.
+                let late: Vec<Hwnd> = s
+                    .retry
+                    .iter()
+                    .filter(|(_, since)| since.elapsed() >= RETRY_FOR)
+                    .map(|&(h, _)| h)
+                    .collect();
+                for &h in &late {
+                    log!("cloak failed {}: no journal after 1 s; left shown", id(h));
+                }
+                s.retry.retain(|(h, _)| !late.contains(h));
+                s.given_up.extend(late);
+                if s.retry.is_empty() {
+                    s.kill_timer(RETRY_TIMER);
+                }
                 Vec::new()
             }
         }

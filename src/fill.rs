@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -28,10 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsIconic, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYDOUBLECLK, SM_CYDRAG, SW_MAXIMIZE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageCallbackW, SetTimer, SetWindowPlacement, SetWindowPos,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
+    SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW,
+    SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
     WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
@@ -49,14 +50,17 @@ use crate::motion::Rect;
 /// Fill gestures, the latest per root window, with when the hook saw each ([`note_gesture`]).
 static GESTURES: Mutex<Vec<(isize, Gesture, Instant)>> = Mutex::new(Vec::new());
 
-/// The last left-button press: on which root window, when the hook saw it.
-static PRESS: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+/// The last left-button press: on which root window, when the hook saw it, where.
+static PRESS: Mutex<Option<(isize, Instant, POINT)>> = Mutex::new(None);
 
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
 /// Open hit-tests ([`Ticket`]) for the main thread ([`hit_pending`]): ticket, root window, asked.
 static ASKED: Mutex<Vec<(usize, isize, Instant)>> = Mutex::new(Vec::new());
+
+/// How long [`maximize_button`] waits for a window to say where its buttons are.
+const BUTTON_MS: u32 = 50;
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
@@ -203,8 +207,42 @@ pub fn last_press(window: isize) -> Option<Instant> {
     PRESS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .filter(|&(on, _)| on == window)
-        .map(|(_, at)| at)
+        .filter(|&(on, _, _)| on == window)
+        .map(|(_, at, _)| at)
+}
+
+/// A press on `window` since `since` within `button` (any press if the window did not say where it is).
+pub fn pressed_on(window: isize, since: Instant, button: Option<RECT>) -> bool {
+    let press = *PRESS.lock().unwrap_or_else(PoisonError::into_inner);
+    press.is_some_and(|(on, at, p)| {
+        on == window
+            && at >= since
+            && button.is_none_or(|b| {
+                p.x >= b.left - 2 && p.x < b.right + 2 && p.y >= b.top - 2 && p.y < b.bottom + 2
+            })
+    })
+}
+
+/// Its maximize (or restore) button in screen coordinates, as it reports it; none if it does not.
+pub fn maximize_button(hwnd: HWND) -> Option<RECT> {
+    let mut info = TITLEBARINFOEX {
+        cbSize: size_of::<TITLEBARINFOEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain call; `info` outlives it, and Windows copies it across processes for this message.
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTITLEBARINFOEX,
+            WPARAM(0),
+            LPARAM(&mut info as *mut TITLEBARINFOEX as isize),
+            SMTO_ABORTIFHUNG,
+            BUTTON_MS,
+            None,
+        )
+    };
+    let b = info.rgrect[3];
+    (answered.0 != 0 && b.right > b.left && b.bottom > b.top).then_some(b)
 }
 
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
@@ -426,7 +464,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
         return;
     }
     *PRESS.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((window.0 as isize, Instant::now()));
+        Some((window.0 as isize, Instant::now(), at));
     let click = Click {
         at_ms: event.time,
         x: at.x,
@@ -866,6 +904,8 @@ pub struct Covered {
     pub monitor: Bounds,
     /// Maximized when covered: an enter that fails maximizes it again, else puts it back (P4).
     pub maximized: bool,
+    /// Where `back` came from: `normal` (its restore rect) or `measured` (its rect then), for the log.
+    pub back_from: &'static str,
 }
 
 /// Normal, its frame on its monitor's `rcMonitor`; old place = its restore rect if maximized, else its rect.
@@ -884,11 +924,11 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
     };
     let work = from_win(monitor.rcWork);
     // Holding the work area is a maximize or restore under way: its normal place is the one to keep.
-    let back = match measured {
+    let (back, back_from) = match measured {
         Some((window, frame)) if !covers(window, work) && !covers(frame, work) => {
-            to_workspace(window)
+            (to_workspace(window), "measured")
         }
-        _ => from_win(placement.rcNormalPosition),
+        _ => (from_win(placement.rcNormalPosition), "normal"),
     };
     let window = to_workspace(window_for(target, measured, border(hwnd)));
     placement.rcNormalPosition = to_win(window);
@@ -902,6 +942,7 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
         back,
         monitor: target,
         maximized,
+        back_from,
     })
 }
 
@@ -963,19 +1004,6 @@ pub fn in_move_size(hwnd: HWND) -> bool {
     gui.is_some_and(|g| {
         g.flags.0 & GUI_INMOVESIZE.0 != 0 && unsafe { GetAncestor(g.hwndMoveSize, GA_ROOT) } == hwnd
     })
-}
-
-/// Waits up to `limit` while it holds the mouse capture (a press on its buttons decides on release); whether it did.
-pub fn wait_released(hwnd: HWND, limit: Duration) -> bool {
-    let started = Instant::now();
-    // SAFETY: plain query.
-    let held =
-        || gui_of(hwnd).is_some_and(|g| unsafe { GetAncestor(g.hwndCapture, GA_ROOT) } == hwnd);
-    let was = held();
-    while held() && started.elapsed() < limit {
-        thread::sleep(Duration::from_millis(10));
-    }
-    was
 }
 
 fn gui_of(hwnd: HWND) -> Option<GUITHREADINFO> {

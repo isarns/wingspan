@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
-    arm_with, correct_wanted, covers, decide, earliest, filled_after, is_fullscreen, just_filled,
-    maximized_late, near_miss, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
+    arm_with, correct_wanted, correctable, covers, decide, earliest, filled_after, is_fullscreen,
+    just_filled, maximized_late, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
     ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
@@ -980,13 +980,15 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
     None
 }
 
-/// Entered unless the window no longer stands (minimized, restored or gone meanwhile: logged).
+/// Entered unless it no longer stands (logged); false too if its maximize button was clicked as it entered.
 fn enter_standing(hwnd: HWND, at: &str, asked: Instant) -> bool {
-    // A press on it held or made since (its maximize button restores on release): that click lands first.
-    let held = fill::wait_released(hwnd, CLICK_SETTLE);
-    if held || fill::last_press(hwnd.0 as isize).is_some_and(|pressed| pressed >= asked) {
-        thread::sleep(CLICK_LANDS);
-    }
+    let key = hwnd.0 as isize;
+    // Read while maximized: a press there toggles the window on release.
+    let button = fill::maximize_button(hwnd);
+    let toggled = |since| fill::pressed_on(key, since, button);
+    // Pressed since the maximize: its restore lands first; if it has not yet, it comes after the cover.
+    let mut pending = toggled(asked) && !until(CLICK_SETTLE, || !read(hwnd, false).maximized);
+    let checked = Instant::now();
     let now = read(hwnd, false);
     if !motion::stands(Stage::EnterMoved, now.gone, now.maximized, now.minimized) {
         let why = if now.gone {
@@ -1002,7 +1004,48 @@ fn enter_standing(hwnd: HWND, at: &str, asked: Instant) -> bool {
         );
         return false;
     }
-    spaces::enter(hwnd, How::Instant, asked).is_ok()
+    if spaces::enter(hwnd, How::Instant, asked).is_err() {
+        return false;
+    }
+    pending |= toggled(checked);
+    // On the cover it maximizes the window (a leave by its event) or, pressed while maximized, does nothing.
+    if pending && !until(CLICK_SETTLE, || read(hwnd, false).maximized) {
+        log!("enter hwnd={key:#x}: its maximize button was clicked as it entered; left");
+        let _ = spaces::end_full_screen(hwnd, Why::Toggle);
+        return false;
+    }
+    true
+}
+
+/// Its maximize button clicked since `since` with no maximize (Windows may call it caption then): left.
+fn left_if_clicked(hwnd: HWND, since: Instant) -> bool {
+    let key = hwnd.0 as isize;
+    if !fill::pressed_on(key, since, fill::maximize_button(hwnd)) {
+        return false;
+    }
+    let waited = fill::last_press(key).map_or(Duration::ZERO, |at| at.elapsed());
+    let left = CLICK_SETTLE.saturating_sub(waited);
+    if until(left, || {
+        read(hwnd, false).maximized || !spaces::is_full(key)
+    }) {
+        return false;
+    }
+    log!("enter hwnd={key:#x}: its maximize button was clicked as it entered; left");
+    spaces::end_full_screen(hwnd, Why::Toggle).is_ok()
+}
+
+/// Polls every 10 ms until `done` or `limit`; whether it came.
+fn until(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Overlay down first if nothing was done or on the watchdog; else after, so nothing shows missing.
@@ -1035,9 +1078,16 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
         flight.seq,
         flight.asked.elapsed().as_millis()
     );
+    let key = flight.hwnd.0 as isize;
+    // Its press made a title double-click with the one before: that gesture is spent too.
+    if flight.job == Job::Enter
+        && spaces::is_full(key)
+        && left_if_clicked(flight.hwnd, flight.asked)
+    {
+        flight.pending.known.gesture_spent = Some(Instant::now());
+    }
     // Its events went to the flight: read again (`tracked` stays as it began, for `record`).
     flight.pending.now = read(flight.hwnd, false);
-    let key = flight.hwnd.0 as isize;
     record(flight.pending);
     // A change the flight swallowed (a click right after the cover) gets its look next.
     STATE.with_borrow_mut(|s| {
@@ -1134,11 +1184,8 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 /// File Explorer hides a moment while it restores (R22): a hidden window that still exists gets this long.
 const HIDE_SETTLE: Duration = Duration::from_millis(500);
 
-/// The longest an enter waits for a press on its window to be let go.
+/// The longest an enter waits for a click on its maximize button to land.
 const CLICK_SETTLE: Duration = Duration::from_millis(500);
-
-/// After the release, the time its click's command takes to land.
-const CLICK_LANDS: Duration = Duration::from_millis(100);
 
 /// A hidden window that still exists is looked at until it shows again or [`HIDE_SETTLE`] is over.
 fn shown_again(hwnd: HWND, now: Now, destroyed: bool) -> Now {
@@ -1346,10 +1393,11 @@ fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
     let frame = anim::frame_bounds(hwnd).map(bounds);
     let covering = frame.is_some_and(|f| covers(f, full.monitor));
     let fresh = happened.saturating_duration_since(full.entered) < FILL_SETTLE;
-    let near = frame.is_some_and(|f| near_miss(f, full.monitor));
-    let can_correct =
-        !full.corrected && fresh && near && spaces::screen_of(hwnd).as_ref() == Some(&full.screen);
-    // A cover placed with guessed borders is a pixel off: corrected once to the exact monitor.
+    let can_correct = !full.corrected
+        && fresh
+        && frame.is_some_and(|f| correctable(f, full.monitor))
+        && spaces::screen_of(hwnd).as_ref() == Some(&full.screen);
+    // A cover placed with guessed borders is off (a pixel, or oversize): corrected once to the exact monitor.
     if spaces::geometry_owned(hwnd.0 as isize)
         || frame == Some(full.monitor)
         || (covering && !can_correct)
@@ -1565,8 +1613,8 @@ fn record(pending: Pending) {
             s.windows.remove(&key);
             return;
         }
-        // Entered since the turn began: the cover undid that maximize. Left: a re-maximize stays ignored (P18).
-        let was_maximized = (was_tracked || !tracked)
+        // Entered or left since the turn or flight began: the maximize seen is the one its placement undid.
+        let was_maximized = was_tracked == tracked
             && was_maximized_after(
                 known.was_maximized,
                 now.maximized,

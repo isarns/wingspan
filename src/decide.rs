@@ -33,7 +33,7 @@ pub struct Facts {
     pub just_filled: bool,
 }
 
-/// What a maximize asks for: its own desktop (the button, `Win+Up`, an app) or a Fill gesture.
+/// What a maximize asks for: full screen on its own space (the button, `Win+Up`, an app) or a Fill gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     FullScreen,
@@ -42,7 +42,7 @@ pub enum Trigger {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Rule 1 (Maximize): give the window its own desktop, go there, start tracking.
+    /// Rule 1 (Maximize): full screen on a space of its own, shown, tracked.
     Enter,
     /// Fill: make it a normal window covering its monitor's work area; it stays on its desktop.
     Fill,
@@ -158,6 +158,11 @@ pub fn near_miss(frame: Bounds, monitor: Bounds) -> bool {
         && (frame.top - monitor.top).abs() <= PX
         && (frame.right - monitor.right).abs() <= PX
         && (frame.bottom - monitor.bottom).abs() <= PX
+}
+
+/// Corrected once after the cover: oversize (guessed borders too wide) or a near miss; a drag or resize is not.
+pub fn correctable(frame: Bounds, monitor: Bounds) -> bool {
+    covers(frame, monitor) || near_miss(frame, monitor)
 }
 
 /// `old`'s size at `now`'s top-left, moved into `work` where it sticks out.
@@ -1223,6 +1228,18 @@ mod tests {
     }
 
     #[test]
+    fn an_oversize_cover_or_a_near_miss_is_corrected_not_a_drag() {
+        let m = rect(0, 0, 1024, 768);
+        assert!(
+            correctable(rect(-8, -8, 1032, 776), m),
+            "a frameless window, borders guessed"
+        );
+        assert!(correctable(rect(1, 0, 1024, 767), m), "a pixel short");
+        assert!(!correctable(rect(100, 0, 1124, 768), m), "dragged");
+        assert!(!correctable(rect(0, 0, 900, 768), m), "resized");
+    }
+
+    #[test]
     fn tracked_window_decisions() {
         assert_eq!(decide(TRACKED), Action::Nothing); // covering its monitor
         assert_eq!(
@@ -1511,7 +1528,7 @@ mod tests {
 
     #[test]
     fn refill_is_not_entered() {
-        // The app maximized it again right after the Fill: left alone, never its own desktop.
+        // The app maximized it again right after the Fill: left alone, never full screen.
         assert_eq!(
             decide(Facts {
                 just_filled: true,
