@@ -872,7 +872,11 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why) -> Result<(), SpacesError> {
     run_before_leave(h);
     let mut refused = None;
     match why {
-        Why::Toggle | Why::WinDown => refused = fill::put_back(hwnd, full.back).err(),
+        Why::Toggle | Why::WinDown => {
+            refused = fill::put_back(hwnd, full.back).err();
+            // Landed before a queued look reads it: still maximized, it would enter again.
+            wait_restored(hwnd);
+        }
         Why::Moved(Some(frame)) => fill::move_frame(hwnd, frame),
         Why::Screen => {
             let old = fill::frame_of(hwnd, full.back);
@@ -1156,7 +1160,7 @@ fn screens_changed() {
 
 /// Hides refused for a late view, tried every 250 ms for a second, then left shown.
 fn retry_hides() {
-    let Some(due) = with(|s| {
+    let Some(Some(due)) = with(|s| {
         let hidden = s.layout.hidden();
         s.retry
             .retain(|(h, _)| hidden.contains(h) && !s.cloaked.contains(h));
@@ -1165,7 +1169,7 @@ fn retry_hides() {
         }
         // Journal first, as in `apply`: no hide it does not list.
         match s.write_journal() {
-            Ok(()) => s.retry.clone(),
+            Ok(()) => Some(s.retry.clone()),
             Err(e) => {
                 log!("spaces: journal: {e}; hides put off");
                 // Put off past their second, they are given up as if tried, so the timer stops.
@@ -1183,7 +1187,7 @@ fn retry_hides() {
                 if s.retry.is_empty() {
                     s.kill_timer(RETRY_TIMER);
                 }
-                Vec::new()
+                None
             }
         }
     }) else {
@@ -1336,6 +1340,17 @@ fn put_foreground_back(foreground: HWND, maximized: &[(Hwnd, Bounds)]) {
     let (now, there) = unsafe { (GetForegroundWindow(), IsWindow(foreground).as_bool()) };
     if now != foreground && there {
         let _ = focus(foreground, Instant::now());
+    }
+}
+
+/// Till its posted put-back has landed (or it is gone), at most [`MAXIMIZE_LANDS`].
+fn wait_restored(hwnd: HWND) {
+    let started = Instant::now();
+    // SAFETY: plain queries.
+    while unsafe { IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool() }
+        && started.elapsed() < MAXIMIZE_LANDS
+    {
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

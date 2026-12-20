@@ -44,11 +44,11 @@ pub enum Trigger {
 pub enum Action {
     /// Rule 1 (Maximize): full screen on a space of its own, shown, tracked.
     Enter,
-    /// Fill: make it a normal window covering its monitor's work area; it stays on its desktop.
+    /// Fill: make it a normal window covering its monitor's work area; it stays on its space.
     Fill,
-    /// Rules 2 and 3: go home (after a close, only if on its desktop), remove its desktop, untrack.
+    /// Rules 2 and 3: back to the space it came from, its own space removed, untracked.
     Leave,
-    /// Rule 6 (Reality disagrees): its desktop is gone or it was moved off it; just stop tracking.
+    /// Rule 6 (Reality disagrees): its space is gone or it was moved off it; just stop tracking.
     Forget,
     Nothing,
 }

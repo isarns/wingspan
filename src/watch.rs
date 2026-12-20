@@ -217,6 +217,8 @@ struct Flight {
     /// When it was asked for: the watchdog counts from here.
     asked: Instant,
     job: Job,
+    /// Its maximize button, read before the cover: for when it does not answer after.
+    button: Option<RECT>,
     /// What [`record`] notes about the window once it is over.
     pending: Pending,
 }
@@ -967,7 +969,9 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
             }
             return None;
         }
-        (Effect::Switch, Job::Enter) => enter_standing(hwnd, "switch", flight.asked),
+        (Effect::Switch, Job::Enter) => {
+            enter_standing(hwnd, "switch", flight.asked, &mut flight.button)
+        }
         (Effect::GoHome, Job::Leave) => spaces::end_full_screen(hwnd, Why::Toggle).is_ok(),
         _ => return None,
     };
@@ -981,10 +985,11 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
 }
 
 /// Entered unless it no longer stands (logged); false too if its maximize button was clicked as it entered.
-fn enter_standing(hwnd: HWND, at: &str, asked: Instant) -> bool {
+fn enter_standing(hwnd: HWND, at: &str, asked: Instant, button: &mut Option<RECT>) -> bool {
     let key = hwnd.0 as isize;
     // Read while maximized: a press there toggles the window on release.
-    let button = fill::maximize_button(hwnd);
+    *button = fill::maximize_button(hwnd);
+    let button = *button;
     let toggled = |since| fill::pressed_on(key, since, button);
     // Pressed since the maximize: its restore lands first; if it has not yet, it comes after the cover.
     let mut pending = toggled(asked) && !until(CLICK_SETTLE, || !read(hwnd, false).maximized);
@@ -1009,28 +1014,40 @@ fn enter_standing(hwnd: HWND, at: &str, asked: Instant) -> bool {
     }
     pending |= toggled(checked);
     // On the cover it maximizes the window (a leave by its event) or, pressed while maximized, does nothing.
-    if pending && !until(CLICK_SETTLE, || read(hwnd, false).maximized) {
-        log!("enter hwnd={key:#x}: its maximize button was clicked as it entered; left");
-        let _ = spaces::end_full_screen(hwnd, Why::Toggle);
-        return false;
-    }
-    true
+    !(pending
+        && !until(CLICK_SETTLE, || read(hwnd, false).maximized)
+        && leave_for_click(hwnd, asked, button))
 }
 
 /// Its maximize button clicked since `since` with no maximize (Windows may call it caption then): left.
-fn left_if_clicked(hwnd: HWND, since: Instant) -> bool {
+fn left_if_clicked(hwnd: HWND, since: Instant, button: Option<RECT>) {
     let key = hwnd.0 as isize;
-    if !fill::pressed_on(key, since, fill::maximize_button(hwnd)) {
-        return false;
+    if !fill::pressed_on(key, since, button) {
+        return;
     }
     let waited = fill::last_press(key).map_or(Duration::ZERO, |at| at.elapsed());
     let left = CLICK_SETTLE.saturating_sub(waited);
-    if until(left, || {
+    if !until(left, || {
         read(hwnd, false).maximized || !spaces::is_full(key)
     }) {
+        leave_for_click(hwnd, since, button);
+    }
+}
+
+/// Left for a click on its button that brought no maximize: let go there, the window still up, not moving.
+fn leave_for_click(hwnd: HWND, since: Instant, button: Option<RECT>) -> bool {
+    let key = hwnd.0 as isize;
+    let now = read(hwnd, false);
+    if now.gone
+        || now.minimized
+        || fill::in_move_size(hwnd)
+        || !fill::clicked_on(key, since, button)
+    {
         return false;
     }
-    log!("enter hwnd={key:#x}: its maximize button was clicked as it entered; left");
+    log!("click hwnd={key:#x} during the enter: leave");
+    // With the press before it made a title double-click: no Fill for the next maximize.
+    fill::spend_gesture(key);
     spaces::end_full_screen(hwnd, Why::Toggle).is_ok()
 }
 
@@ -1079,12 +1096,13 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
         flight.asked.elapsed().as_millis()
     );
     let key = flight.hwnd.0 as isize;
-    // Its press made a title double-click with the one before: that gesture is spent too.
+    // A press since it was asked first: the button is read only then (the old rect if it does not answer).
     if flight.job == Job::Enter
         && spaces::is_full(key)
-        && left_if_clicked(flight.hwnd, flight.asked)
+        && fill::last_press(key).is_some_and(|at| at >= flight.asked)
     {
-        flight.pending.known.gesture_spent = Some(Instant::now());
+        let button = fill::maximize_button(flight.hwnd).or(flight.button);
+        left_if_clicked(flight.hwnd, flight.asked, button);
     }
     // Its events went to the flight: read again (`tracked` stays as it began, for `record`).
     flight.pending.now = read(flight.hwnd, false);
@@ -1103,10 +1121,10 @@ fn rest(flight: &mut Flight, from: Stage) {
     match (from, flight.job) {
         (Stage::EnterAsked, Job::Enter) if read(hwnd, false).gone => {}
         (Stage::EnterAsked, Job::Enter) => {
-            enter_standing(hwnd, "the start", flight.asked);
+            enter_standing(hwnd, "the start", flight.asked, &mut flight.button);
         }
         (Stage::EnterMoved, Job::Enter) => {
-            enter_standing(hwnd, "switch", flight.asked);
+            enter_standing(hwnd, "switch", flight.asked, &mut flight.button);
         }
         (Stage::LeaveAsked, Job::Leave) => {
             let why = if read(hwnd, false).gone {
@@ -1348,7 +1366,7 @@ fn handle(hwnd: HWND, seen: Seen) {
                 fly(flight, hwnd, pending);
                 return;
             }
-            let _ = enter_standing(hwnd, "instant", seen.first);
+            let _ = enter_standing(hwnd, "instant", seen.first, &mut None);
         }
         Action::Fill => {
             let opened = found.opening && !found.just_filled;
@@ -1585,6 +1603,7 @@ fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
             hwnd,
             asked: begun.asked,
             job: begun.job,
+            button: None,
             pending,
         });
     });

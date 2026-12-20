@@ -53,6 +53,9 @@ static GESTURES: Mutex<Vec<(isize, Gesture, Instant)>> = Mutex::new(Vec::new());
 /// The last left-button press: on which root window, when the hook saw it, where.
 static PRESS: Mutex<Option<(isize, Instant, POINT)>> = Mutex::new(None);
 
+/// The last left-button release: when the hook saw it, where.
+static RELEASE: Mutex<Option<(Instant, POINT)>> = Mutex::new(None);
+
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
@@ -211,16 +214,37 @@ pub fn last_press(window: isize) -> Option<Instant> {
         .map(|(_, at, _)| at)
 }
 
-/// A press on `window` since `since` within `button` (any press if the window did not say where it is).
+/// A press on `window` since `since` within `button`; none counts without a button.
 pub fn pressed_on(window: isize, since: Instant, button: Option<RECT>) -> bool {
     let press = *PRESS.lock().unwrap_or_else(PoisonError::into_inner);
-    press.is_some_and(|(on, at, p)| {
-        on == window
-            && at >= since
-            && button.is_none_or(|b| {
-                p.x >= b.left - 2 && p.x < b.right + 2 && p.y >= b.top - 2 && p.y < b.bottom + 2
-            })
+    press.is_some_and(|(on, at, p)| on == window && at >= since && within(p, button))
+}
+
+/// That press let go within `button` too: a click there, not a drag off it.
+pub fn clicked_on(window: isize, since: Instant, button: Option<RECT>) -> bool {
+    let pressed = PRESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|(_, at, _)| at);
+    let release = *RELEASE.lock().unwrap_or_else(PoisonError::into_inner);
+    pressed_on(window, since, button)
+        && release
+            .is_some_and(|(at, p)| pressed.is_some_and(|down| at >= down) && within(p, button))
+}
+
+/// Within `button`, give or take 2 px; nowhere without one.
+fn within(p: POINT, button: Option<RECT>) -> bool {
+    button.is_some_and(|b| {
+        p.x >= b.left - 2 && p.x < b.right + 2 && p.y >= b.top - 2 && p.y < b.bottom + 2
     })
+}
+
+/// Drops its Fill gestures: a click wingspan acted on is no title double-click.
+pub fn spend_gesture(window: isize) {
+    GESTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(on, _, _)| on != window);
 }
 
 /// Its maximize (or restore) button in screen coordinates, as it reports it; none if it does not.
@@ -440,6 +464,8 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             WM_LBUTTONDOWN => pressed(event),
             WM_MOUSEMOVE => moved(event),
             WM_LBUTTONUP => {
+                *RELEASE.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((Instant::now(), event.pt));
                 // Let go before a drag: only a click, which changes nothing (M7.1-R1).
                 PRESSED_ARMED.set(None);
                 released(event.pt);
