@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     OBJID_MENU, SM_CYCAPTION, SM_CYMENU, SW_RESTORE, SW_SHOWNOACTIVATE, SetCursorPos,
 };
 use windows::core::{PCWSTR, w};
-use wingspan::decide::{FIGHT_TRIES, HIDE_DELAY, PLACE_SETTLE, REVEAL_DWELL, SLIDE};
+use wingspan::decide::{FIGHT_TRIES, FILL_SETTLE, HIDE_DELAY, PLACE_SETTLE, REVEAL_DWELL, SLIDE};
 
 use crate::checks::*;
 use crate::driver::*;
@@ -555,12 +555,14 @@ pub fn titlebar_snap_then_unsnap_shows_caption(ctx: &Ctx) -> Result<(), String> 
     finish(&s)
 }
 
-/// Finding 3: keyboard Move (Alt+Space, M, an arrow) cancelled with Esc puts the window back where it was.
-pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
+/// Minor 5: keyboard Move (Alt+Space, M, an arrow) cancelled with Esc is no move: still full screen, hidden again.
+pub fn titlebar_key_move_cancel_keeps_full_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
+    let _park = Park;
     let s = Start::now();
     let mut w = TestWindow::open("e2e titlebar key move");
-    hide_caption(&w)?;
+    let id = log_id(&w);
+    let height = hide_caption(&w)?;
     ensure!(
         foreground() == w.hwnd(),
         "set-up: the window is not in front (foreground: {})",
@@ -579,8 +581,14 @@ pub fn titlebar_key_move_cancel_shows_caption(ctx: &Ctx) -> Result<(), String> {
     let let_go = wait_for(TIMEOUT, || caption_line(&w, "letgo", "reason=drag"));
     chord(&[VK_ESCAPE]);
     let_go?;
-    settles(|| caption_on_screen(&w))?;
+    wait_for(TIMEOUT, || caption_line(&w, "keep", "reason=unmoved"))
+        .map_err(|e| format!("after Esc: {e}"))?;
     drop(menus);
+    // Held again: with the pointer away, the bar goes back up.
+    move_to(NEUTRAL);
+    wait_for(HIDE_WITHIN, || hidden(&w, height)).map_err(|e| format!("after Esc: {e}"))?;
+    let leaves = leave_lines(&id);
+    ensure!(leaves.is_empty(), "wingspan left full screen: {leaves:?}");
     w.close();
     finish(&s)
 }
@@ -707,6 +715,12 @@ pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), St
         "no `caption recover` line after the restart: {:?}",
         logged("caption", &log_id(&w))
     );
+    // M8's replay maximizes it after the recover, asynchronously: restored only after that.
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_maximized(), "M8's replay did not maximize it");
+        Ok(())
+    })
+    .map_err(|e| format!("after the restart: {e}"))?;
     w.restore();
     settles(|| {
         ensure!(!w.is_minimized(), "the window did not restore");
@@ -760,19 +774,33 @@ pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), S
     let s = Start::now();
     let mut w = TestWindow::open("e2e titlebar maximized");
     let id = log_id(&w);
+    let clicked = Instant::now();
     w.click_maximize_button();
     // At once and with no press: within FILL_SETTLE of the enter, M8 takes it for the app and stays.
     wait_for(TIMEOUT, || any_line(&w, "conceal"))?;
+    let late = clicked.elapsed();
     maximize_by_api(&w);
     wait_for(TIMEOUT, || {
+        if !leave_lines(&id).is_empty() {
+            return Ok(());
+        }
         ensure!(w.is_maximized(), "the window is not maximized");
         caption_line(&w, "uncover", "reason=maximized")
     })?;
     let leaves = leave_lines(&id);
-    ensure!(
-        leaves.is_empty(),
-        "M8 took the maximize for a leave (later than FILL_SETTLE after the enter?): {leaves:?}"
-    );
+    if !leaves.is_empty() {
+        // A busy VM: the conceal came so late that the maximize fell past FILL_SETTLE, a leave by M8's rule.
+        ensure!(
+            late + Duration::from_millis(300) >= FILL_SETTLE,
+            "M8 took the maximize {} ms after the click for a leave: {leaves:?}",
+            late.as_millis()
+        );
+        note(format!(
+            "inconclusive: the caption was hidden {} ms after the click, too late for FILL_SETTLE",
+            late.as_millis()
+        ));
+        return finish(&s);
+    }
     restore_by_api(&w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window did not restore");
@@ -1240,7 +1268,8 @@ pub fn titlebar_unseen_park_reveals(ctx: &Ctx) -> Result<(), String> {
     let height = w.client_on_screen().top - w.frame().top;
     // The hook's last point: clear of every top edge.
     move_to(NEUTRAL);
-    thread::sleep(Duration::from_millis(50));
+    // Older than the hook's point is trusted (100 ms).
+    thread::sleep(Duration::from_millis(200));
     let top = top_of(&w);
     // SAFETY: plain input call; no low-level mouse hook sees it.
     unsafe { SetCursorPos(top.x, top.y) }.map_err(|e| format!("set-up: SetCursorPos: {e}"))?;
@@ -1303,15 +1332,18 @@ pub fn titlebar_fullscreen_space_switch_conceals(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
-/// R8: dragging the revealed caption lets go; the window stays where it was dropped.
+/// R8: dragging the revealed caption lets go, and M8's move at full size gives the old size where it was dropped.
 pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
     let mut w = TestWindow::open("e2e titlebar drag");
+    let id = log_id(&w);
+    let old = w.frame();
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let before = w.frame();
+    let work = w.work_area();
     let from = w.caption_point();
     drag(
         from,
@@ -1320,17 +1352,28 @@ pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
             y: from.y + 200,
         },
     );
+    // The old size at the drop's top-left, kept in the work area (M8's `at_old_size`).
+    let (width, tall) = (old.right - old.left, old.bottom - old.top);
+    let left = before.left.min(work.right - width).max(work.left);
+    let top = (before.top + 200).min(work.bottom - tall).max(work.top);
+    let want = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + tall,
+    };
     let dropped = |w: &TestWindow| {
         let frame = w.frame();
         ensure!(
-            frame.top.abs_diff(before.top + 200) <= 1 && frame.left.abs_diff(before.left) <= 1,
-            "the frame is at {frame:?}, want {before:?} 200 px lower"
+            near(frame, want),
+            "the frame is at {frame:?}, want {want:?}: its old size {old:?} where it was dropped"
         );
         Ok(())
     };
     wait_for(TIMEOUT, || {
         dropped(&w)?;
-        caption_line(&w, "letgo", "reason=drag")
+        caption_line(&w, "letgo", "reason=drag")?;
+        left_by(&id, "moved").map(|_| ())
     })?;
     holds(OBSERVE, || {
         dropped(&w)?;

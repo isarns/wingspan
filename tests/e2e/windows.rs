@@ -77,7 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
-use wingspan::decide::OPEN_GRACE;
+use wingspan::decide::{OPEN_GRACE, REVEAL_DWELL, SLIDE};
 
 use crate::checks::*;
 use crate::driver::note;
@@ -1157,8 +1157,30 @@ impl TestWindow {
             .is_null()
     }
 
+    /// Ruling AA: a caption above its screen (a full screen's, hidden) shown first, as on a Mac: the pointer rests at the top edge.
+    fn caption_shown(&self) {
+        let monitor = self.monitor();
+        // An own title bar's borders may go a pixel past the edge.
+        if self.frame().top >= monitor.top - 1 {
+            return;
+        }
+        move_to(POINT {
+            x: (monitor.left + monitor.right) / 2,
+            y: monitor.top,
+        });
+        let at_top = || self.frame().top.abs_diff(monitor.top) <= 1;
+        if !wait_until(TIMEOUT + REVEAL_DWELL + SLIDE, at_top) {
+            panic!(
+                "{:?}: its caption above the screen did not show at the top edge (frame {:?})",
+                self.title,
+                self.frame()
+            );
+        }
+    }
+
     /// A point on the caption clear of the icon, the title's start and the buttons.
     pub fn caption_point(&self) -> POINT {
+        self.caption_shown();
         if self.custom_frame() {
             let rect = self.rect();
             let point = POINT {
@@ -1180,6 +1202,7 @@ impl TestWindow {
 
     /// A point on the caption `fraction` of the way across the title bar, checked to be caption.
     pub fn caption_point_at(&self, fraction: f64) -> POINT {
+        self.caption_shown();
         let (bar, y) = if self.custom_frame() {
             let rect = self.rect();
             (rect, rect.top + CUSTOM_CAPTION / 2)
@@ -1223,6 +1246,7 @@ impl TestWindow {
 
     /// The middle of the minimize button.
     pub fn minimize_button(&self) -> POINT {
+        self.caption_shown();
         let button = self.title_bar().rgrect[2];
         let point = POINT {
             x: (button.left + button.right) / 2,
@@ -1235,6 +1259,7 @@ impl TestWindow {
 
     /// The middle of the maximize button.
     pub fn maximize_button(&self) -> POINT {
+        self.caption_shown();
         let button = self.title_bar().rgrect[3];
         let point = POINT {
             x: (button.left + button.right) / 2,
