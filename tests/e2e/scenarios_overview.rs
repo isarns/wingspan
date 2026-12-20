@@ -2917,14 +2917,74 @@ fn is_desktop(window: HWND) -> bool {
     ["Progman", "WorkerW"].contains(&class_name(window).as_str())
 }
 
+/// `taskview:` lines but the one more Esc's.
+fn taskview_outcomes() -> Vec<String> {
+    taskview_lines()
+        .into_iter()
+        .filter(|l| !l.ends_with("; Esc again"))
+        .collect()
+}
+
+/// How a try at Explorer's desktop bug went.
+enum Staged {
+    /// Only closed, as wanted: wingspan's line.
+    Dismissed(String),
+    /// Task View came this many ms after the desktop, past the bug window: rightly replaced.
+    TooSlow(u128),
+}
+
+/// What wingspan did with one Task View, from its `taskview:` lines since `before`.
+enum Outcome {
+    Dismissed(String),
+    Replaced(String, Option<u128>),
+}
+
+/// Tries at the desktop bug before the machine counts as too slow to stage it.
+const DESKTOP_TRIES: usize = 3;
+
 /// Task View right after a click on the wallpaper (Explorer's bug opens it so): only closed, no Mission Control.
 pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), String> {
     // Win+Tab past the hook: Task View with no new explorer.exe inside the 1 s.
     set_no_keys_hook(true);
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    // In front first, so the click gives the desktop the foreground.
     let w = TestWindow::open("e2e desktop click");
+    let mut slow = Vec::new();
+    let dismissed = loop {
+        match desktop_bug_try(&w)? {
+            Staged::Dismissed(line) => break line,
+            Staged::TooSlow(ms) => slow.push(ms),
+        }
+        ensure!(
+            slow.len() < DESKTOP_TRIES,
+            "set-up: Task View came {slow:?} ms after the desktop, past the {} ms bug window",
+            triggers::DESKTOP_BUG.as_millis()
+        );
+    };
+    if !slow.is_empty() {
+        note(format!("too slow first, ms after the desktop: {slow:?}"));
+    }
+    note(dismissed);
+    let opens = open_count();
+    let outcomes = taskview_outcomes().len();
+    holds(OBSERVE, || {
+        ensure!(
+            open_count() == opens,
+            "the overview opened: {:?}",
+            log_tail(8)
+        );
+        let lines = taskview_outcomes();
+        ensure!(lines.len() == outcomes, "more taskview lines: {lines:?}");
+        ensure!(!task_view_open(), "Task View opened again");
+        Ok(())
+    })?;
+    nothing_held()?;
+    finish(&s)
+}
+
+/// The window in front, a click on the wallpaper, then Win+Tab; a replace past the bug window is closed again.
+fn desktop_bug_try(w: &TestWindow) -> Result<Staged, String> {
+    // In front first, so the click gives the desktop the foreground.
     w.activate();
     ensure!(
         wait_until(TIMEOUT, || foreground() == w.hwnd()),
@@ -2950,6 +3010,8 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
         "set-up: the click did not give the desktop the foreground (foreground: {})",
         foreground_text()
     );
+    let before = taskview_outcomes().len();
+    let opens = open_count();
     chord(&[VK_LWIN, VK_TAB]);
     let pressed = clicked.elapsed().as_millis();
     let mut seen = None;
@@ -2957,33 +3019,55 @@ pub fn task_view_after_desktop_click_only_dismissed(ctx: &Ctx) -> Result<(), Str
         if seen.is_none() && task_view_open() {
             seen = Some(clicked.elapsed().as_millis());
         }
-        let lines = taskview_lines();
-        let line = lines
+        let lines = taskview_outcomes();
+        let new = lines.get(before..).unwrap_or_default();
+        let replaced = new.iter().find(|l| l.starts_with("taskview: replaced ms="));
+        if let Some(line) = replaced {
+            let ms = line
+                .split(" desktop_ms=")
+                .nth(1)
+                .and_then(|v| v.parse().ok());
+            return Ok(Outcome::Replaced(line.clone(), ms));
+        }
+        let line = new
             .iter()
             .find(|l| l.starts_with("taskview: dismissed after desktop ms="))
-            .ok_or_else(|| format!("no `taskview: dismissed after desktop` line: {lines:?}"))?;
+            .ok_or_else(|| format!("no `taskview: dismissed after desktop` line: {new:?}"))?;
         ensure!(!task_view_open(), "Task View is open");
-        Ok(line.clone())
+        ensure!(new.len() == 1, "taskview lines {new:?}, want one");
+        Ok(Outcome::Dismissed(line.clone()))
     });
     let seen = seen.map_or("never seen open".to_owned(), |ms| format!("at {ms} ms"));
     let timing = format!("after the click: Win+Tab at {pressed} ms, Task View {seen}");
-    let dismissed = outcome.map_err(|e| match close_stock() {
+    let outcome = outcome.map_err(|e| match close_stock() {
         Err(open) => format!("{e}; {timing}; {open}"),
         Ok(()) => format!("{e}; {timing}"),
     })?;
-    note(format!("{dismissed}; {timing}"));
-    holds(OBSERVE, || {
-        ensure!(open_count() == 0, "the overview opened: {:?}", log_tail(8));
-        let lines: Vec<String> = taskview_lines()
-            .into_iter()
-            .filter(|l| !l.ends_with("; Esc again"))
-            .collect();
-        ensure!(lines.len() == 1, "taskview lines {lines:?}, want one");
-        ensure!(!task_view_open(), "Task View opened again");
-        Ok(())
-    })?;
-    nothing_held()?;
-    finish(&s)
+    let bug = triggers::DESKTOP_BUG.as_millis();
+    match outcome {
+        Outcome::Dismissed(line) => Ok(Staged::Dismissed(format!("{line}; {timing}"))),
+        Outcome::Replaced(line, Some(ms)) if ms >= bug => {
+            let ours = wait_for(TIMEOUT, || {
+                ensure!(
+                    open_count() > opens,
+                    "no `overview: open` line after {line}"
+                );
+                let cards = overview_windows(CARDS_CLASS);
+                ensure!(
+                    cards.iter().any(|c| c.0 == foreground()),
+                    "the overview has no foreground: Esc cannot reach it without the hook ({})",
+                    foreground_text()
+                );
+                Ok(())
+            });
+            ours.map_err(|e| format!("set-up, too slow a try: {e}"))?;
+            close_with_esc().map_err(|e| format!("set-up, too slow a try: {e}"))?;
+            Ok(Staged::TooSlow(ms))
+        }
+        Outcome::Replaced(line, _) => Err(format!(
+            "replaced, not only closed (bug window {bug} ms): {line}; {timing}"
+        )),
+    }
 }
 
 /// What the facts diagnostic saw of one window at one event.
