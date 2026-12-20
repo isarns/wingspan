@@ -579,10 +579,6 @@ impl State {
         Ok(())
     }
 
-    fn set_cloak(&mut self, h: Hwnd, hidden: bool) -> Result<(), Failed> {
-        set_cloak(&mut self.shell, handle(h), hidden)
-    }
-
     fn screen(&self, id: &ScreenId) -> Option<&Screen> {
         self.screens.iter().find(|x| &x.id == id)
     }
@@ -625,24 +621,34 @@ fn set_cloak(shell: &mut Option<Shell>, hwnd: HWND, hidden: bool) -> Result<(), 
     done
 }
 
+/// The shell's cloak call with no borrow held (P9): the state's connection lent out, then put back.
+fn shell_call(h: Hwnd, hidden: bool) -> Option<Result<(), Failed>> {
+    let mut shell = with(|s| s.shell.take())?;
+    let done = set_cloak(&mut shell, handle(h), hidden);
+    with(|s| {
+        if s.shell.is_none() {
+            s.shell = shell;
+        }
+    });
+    Some(done)
+}
+
 /// True if shown; a window gone meanwhile is forgotten.
 fn uncloak(h: Hwnd) -> bool {
-    let done = with(|s| {
-        // SAFETY: plain query.
-        if !unsafe { IsWindow(handle(h)) }.as_bool() {
-            s.cloaked.retain(|&x| x != h);
-            return None;
+    // SAFETY: plain query.
+    if !unsafe { IsWindow(handle(h)) }.as_bool() {
+        with(|s| s.cloaked.retain(|&x| x != h));
+        return false;
+    }
+    match shell_call(h, false) {
+        Some(Ok(())) => {
+            with(|s| {
+                s.cloaked.retain(|&x| x != h);
+                s.expected.push((h, Instant::now()));
+                s.set_timer(EXPECTED_TIMER, EXPECTED_FOR);
+            });
+            true
         }
-        let done = s.set_cloak(h, false);
-        if done.is_ok() {
-            s.cloaked.retain(|&x| x != h);
-            s.expected.push((h, Instant::now()));
-            s.set_timer(EXPECTED_TIMER, EXPECTED_FOR);
-        }
-        Some(done)
-    });
-    match done.flatten() {
-        Some(Ok(())) => true,
         Some(Err(e)) => {
             log!("uncloak failed {}: {}", id(h), e.text);
             false
@@ -657,29 +663,33 @@ fn cloak(h: Hwnd) {
     if !unsafe { IsWindow(handle(h)) }.as_bool() {
         return;
     }
-    let done = with(|s| {
-        let done = s.set_cloak(h, true);
-        match &done {
-            Ok(()) => {
-                s.cloaked.push(h);
-                s.retry.retain(|&(x, _)| x != h);
-                s.hides += 1;
-                if s.die_after == Some(s.hides) {
-                    // The crash tests: the journal must already list what this hid.
-                    std::process::abort();
-                }
-            }
-            Err(e) if view_late(e.code) => {
-                if !s.retry.iter().any(|&(x, _)| x == h) {
-                    s.retry.push((h, Instant::now()));
-                }
-                s.set_timer(RETRY_TIMER, RETRY_EVERY);
-            }
-            Err(_) => s.given_up.push(h),
+    let Some(done) = shell_call(h, true) else {
+        return;
+    };
+    let die = with(|s| match &done {
+        Ok(()) => {
+            s.cloaked.push(h);
+            s.retry.retain(|&(x, _)| x != h);
+            s.hides += 1;
+            s.die_after == Some(s.hides)
         }
-        done
+        Err(e) if view_late(e.code) => {
+            if !s.retry.iter().any(|&(x, _)| x == h) {
+                s.retry.push((h, Instant::now()));
+            }
+            s.set_timer(RETRY_TIMER, RETRY_EVERY);
+            false
+        }
+        Err(_) => {
+            s.given_up.push(h);
+            false
+        }
     });
-    if let Some(Err(e)) = done
+    if die == Some(true) {
+        // The crash tests: the journal must already list what this hid.
+        std::process::abort();
+    }
+    if let Err(e) = done
         && !view_late(e.code)
     {
         log!("cloak failed {}: {}; left shown", id(h), e.text);
