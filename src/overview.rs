@@ -53,6 +53,9 @@ const WAKE: u32 = WM_APP + 43;
 /// How often the overview looks at its cards' windows and the foreground.
 const FOLLOW_MS: u32 = 250;
 
+/// An instant close whose windows take this long to go is logged.
+const SLOW_CLOSE_MS: u128 = 500;
+
 /// How long a quit waits for the overview's windows to go; they die with the process anyway.
 const CLOSE_WITHIN: Duration = Duration::from_millis(250);
 
@@ -1087,6 +1090,7 @@ impl Ui {
 
     /// `by`: the overview closed itself and logs it here; `None`: the main thread closed it. The cards fly home from where they show, `raise`'s on top; `instant` (a quit, a lock, a display change, a new open): in one frame, and a close under way ends too.
     fn close(&mut self, by: Option<&str>, raise: Option<isize>, instant: bool) {
+        let started = Instant::now();
         if instant {
             self.finish_closing();
         }
@@ -1124,6 +1128,11 @@ impl Ui {
         } else {
             drop(open);
             self.gone();
+            // Its windows should go within a frame or two; a slow one is worth a line.
+            let ms = started.elapsed().as_millis();
+            if ms >= SLOW_CLOSE_MS {
+                log!("overview: close took {ms} ms");
+            }
         }
     }
 
