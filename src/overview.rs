@@ -166,6 +166,7 @@ thread_local! {
 /// Starts the overview thread; without it every chord stays stock Windows.
 pub fn start(engine: HWND) {
     spaces::subscribe(on_spaces);
+    spaces::before_show_all(on_show_all);
     let (commands, received) = mpsc::channel();
     let (tell, news) = mpsc::channel();
     let (ready, told) = mpsc::channel();
@@ -358,9 +359,9 @@ pub fn on_key(key: Routed) {
     }
 }
 
-/// `why`: `toggle`, `quit`, `display`, `lock` or `alt-tab`; a quit waits a moment for the windows to go.
+/// `why`: `toggle`, `quit`, `display`, `lock`, `alt-tab` or `show-all`; a quit waits a moment for the windows to go.
 pub fn close_now(why: &str) {
-    // The key again closes it the Mac's way; a quit, a lock, a display change or Windows' switcher at once.
+    // The key again closes it the Mac's way; a quit, a lock, a display change, Windows' switcher or a show-all at once.
     let instant = why != "toggle";
     let was_open = OPEN.swap(false, Ordering::SeqCst);
     if was_open {
@@ -399,6 +400,11 @@ pub fn spaces_changed() {
         // SAFETY: posting to wingspan's own window; one that is gone just fails.
         let _ = unsafe { PostMessageW(HWND(engine as *mut _), WM_OVERVIEW, WPARAM(0), LPARAM(0)) };
     }
+}
+
+/// First thing in every `show_all` (menu, session end, shell restart, quit): the overview goes before any window is shown.
+fn on_show_all(_why: &str) {
+    close_now("show-all");
 }
 
 /// `spaces`' news, in its subscription.
