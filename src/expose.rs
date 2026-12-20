@@ -1,5 +1,7 @@
 //! Mission Control's state machine (spec M10): input and snapshots in, asks out; pure.
 
+use std::collections::VecDeque;
+
 use crate::arrange::{
     self, Bar, GAP_DIP, STRIP_DIP, ScreenView, Snapshot, SpaceView, WindowView, mini, spread,
     windows_area,
@@ -170,6 +172,8 @@ pub struct BarLine {
     /// The collapsed bar's are its labels.
     pub previews: Vec<Rect>,
     pub plus: Option<Rect>,
+    /// Per space, the windows it holds.
+    pub windows: Vec<Vec<isize>>,
 }
 
 /// What a screen's chrome draws, in virtual-screen pixels.
@@ -519,6 +523,11 @@ impl Overview {
             ids: view.spaces.iter().map(|s| s.id).collect(),
             previews: bar.previews.clone(),
             plus: bar.plus,
+            windows: view
+                .spaces
+                .iter()
+                .map(|s| s.windows.iter().map(|w| w.hwnd).collect())
+                .collect(),
         })
     }
 
@@ -1337,24 +1346,115 @@ pub fn enlarge_text(hwnd: isize, at: Rect) -> String {
     format!("enlarge hwnd={hwnd:#x} at={}", rect_text(at))
 }
 
-/// What a bar logs: `bar screen=<device> expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none>`.
+/// What a bar logs: `bar screen=<device> expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none> windows=<0x…,0x…|…>`.
 pub fn bar_text(device: &str, bar: &BarLine) -> String {
     let previews: Vec<String> = bar.previews.iter().map(|&r| rect_text(r)).collect();
     let ids: Vec<String> = bar.ids.iter().map(|id| id.0.to_string()).collect();
     let plus = bar.plus.map_or_else(|| "none".to_owned(), rect_text);
+    let windows: Vec<String> = bar
+        .windows
+        .iter()
+        .map(|space| {
+            let hwnds: Vec<String> = space.iter().map(|h| format!("{h:#x}")).collect();
+            hwnds.join(",")
+        })
+        .collect();
     format!(
-        "bar screen={device} expanded={} shown={} labels={} ids={} previews={} plus={plus}",
+        "bar screen={device} expanded={} shown={} labels={} ids={} previews={} plus={plus} windows={}",
         bar.expanded,
         bar.shown,
         bar.labels.join("|"),
         ids.join("|"),
         previews.join(";"),
+        windows.join("|"),
     )
 }
 
 /// What an ask logs: `ask <word> <field>=<value> …`; screens by device, spaces by index.
 pub fn ask_text(ask: &Ask, of: &Snapshot) -> String {
     format!("ask {}", ask_words(ask, of))
+}
+
+/// What the overview's tick reads of a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    pub exists: bool,
+    pub visible: bool,
+    pub minimized: bool,
+}
+
+/// A window of the snapshot, on any space, closed, hid, or was minimized or restored since: a fresh snapshot is wanted.
+pub fn windows_changed(snapshot: &Snapshot, look: impl Fn(isize) -> Look) -> bool {
+    let spaces = snapshot.screens.iter().flat_map(|s| &s.spaces);
+    spaces.flat_map(|s| &s.windows).any(|w| {
+        let now = look(w.hwnd);
+        !now.exists || !now.visible || now.minimized != w.minimized
+    })
+}
+
+/// What a stale ask logs: `ask dropped: stale <word> <field>=<value> … generation=<n> newest=<m>`; its snapshot, if still kept, names its screen.
+pub fn dropped_text(ask: &Ask, of: Option<&Snapshot>, generation: u64, newest: u64) -> String {
+    let none = Snapshot {
+        generation,
+        screens: Vec::new(),
+    };
+    let words = ask_words(ask, of.unwrap_or(&none));
+    format!("ask dropped: stale {words} generation={generation} newest={newest}")
+}
+
+/// Snapshots kept for the asks still on their way back.
+const KEPT: usize = 8;
+
+/// The snapshots sent to the overview, by generation: an ask's indices mean that snapshot's spaces and nothing later.
+#[derive(Debug, Default)]
+pub struct Sent {
+    kept: VecDeque<Snapshot>,
+}
+
+/// Why an ask is not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// A newer snapshot went out after the one it was made on: what it pointed at may have moved.
+    Stale { newest: u64 },
+    /// Its generation was never sent.
+    Unknown,
+}
+
+impl Sent {
+    pub const fn new() -> Self {
+        Self {
+            kept: VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, snapshot: Snapshot) {
+        self.kept.push_back(snapshot);
+        while self.kept.len() > KEPT {
+            self.kept.pop_front();
+        }
+    }
+
+    /// The generation of the last snapshot sent; 0 before any.
+    pub fn newest(&self) -> u64 {
+        self.kept.back().map_or(0, |s| s.generation)
+    }
+
+    /// The snapshot of `generation`, while kept.
+    pub fn get(&self, generation: u64) -> Option<&Snapshot> {
+        self.kept.iter().find(|s| s.generation == generation)
+    }
+
+    /// What an ask made on `generation` resolves through: that snapshot, only while it is the newest.
+    pub fn resolve(&self, generation: u64) -> Result<&Snapshot, Dropped> {
+        let newest = self.newest();
+        if generation > newest || self.kept.is_empty() {
+            return Err(Dropped::Unknown);
+        }
+        if generation < newest {
+            return Err(Dropped::Stale { newest });
+        }
+        self.get(generation).ok_or(Dropped::Unknown)
+    }
 }
 
 /// What a refused ask logs: `ask failed: <word> <field>=<value> …: <error>`.
@@ -2440,6 +2540,8 @@ mod tests {
         assert_eq!(line.labels, ["Desktop", "Notepad"]);
         assert_eq!(line.ids, [SpaceId(0), SpaceId(8)]);
         assert_eq!(line.previews, bar.labels);
+        // Which windows each space holds, a hidden space's too.
+        assert_eq!(line.windows, [vec![3], vec![9]]);
         let scene = o.scene(1);
         let names = [("Desktop", false), ("Notepad", true)];
         let want: Vec<(Rect, String, bool)> = bar
@@ -2719,22 +2821,24 @@ mod tests {
             ids: vec![SpaceId(3), SpaceId(8)],
             previews: vec![r(-900, 12, -785, 98), r(-761, 12, -646, 98)],
             plus: Some(r(-64, 35, -24, 75)),
+            windows: vec![vec![0x1a, 0x2b], vec![0x3c]],
         };
         assert_eq!(
             bar_text(r"\\.\DISPLAY2", &expanded),
-            r"bar screen=\\.\DISPLAY2 expanded=true shown=1 labels=Desktop|Notepad ids=3|8 previews=-900,12,-785,98;-761,12,-646,98 plus=-64,35,-24,75"
+            r"bar screen=\\.\DISPLAY2 expanded=true shown=1 labels=Desktop|Notepad ids=3|8 previews=-900,12,-785,98;-761,12,-646,98 plus=-64,35,-24,75 windows=0x1a,0x2b|0x3c"
         );
         let collapsed = BarLine {
             expanded: false,
             shown: 0,
             labels: vec!["Desktop".into()],
             ids: vec![SpaceId(0)],
-            previews: vec![r(464, 5, 560, 27)],
+            previews: vec![r(464, 5, 560, 27), r(570, 5, 666, 27)],
             plus: None,
+            windows: vec![vec![], vec![0x4d]],
         };
         assert_eq!(
             bar_text(r"\\.\DISPLAY1", &collapsed),
-            r"bar screen=\\.\DISPLAY1 expanded=false shown=0 labels=Desktop ids=0 previews=464,5,560,27 plus=none"
+            r"bar screen=\\.\DISPLAY1 expanded=false shown=0 labels=Desktop ids=0 previews=464,5,560,27;570,5,666,27 plus=none windows=|0x4d"
         );
     }
 
@@ -3250,5 +3354,82 @@ mod tests {
             assert_eq!(key_of(alt, true, true, false), Some(Key::Alt(false)));
         }
         assert_eq!(key_of(0x41, false, false, false), None);
+    }
+
+    fn generation(generation: u64) -> Snapshot {
+        Snapshot {
+            generation,
+            ..two_screens()
+        }
+    }
+
+    #[test]
+    fn an_ask_resolves_through_the_newest_snapshot_only() {
+        let mut sent = Sent::new();
+        assert_eq!(sent.resolve(1).err(), Some(Dropped::Unknown));
+        sent.push(generation(1));
+        sent.push(generation(2));
+        assert_eq!(sent.newest(), 2);
+        assert_eq!(sent.resolve(2).map(|s| s.generation), Ok(2));
+        // A snapshot went out after the one the ask was made on: what it meant may have moved.
+        assert_eq!(sent.resolve(1).err(), Some(Dropped::Stale { newest: 2 }));
+        for g in 3..=20 {
+            sent.push(generation(g));
+        }
+        assert_eq!(sent.resolve(1).err(), Some(Dropped::Stale { newest: 20 }));
+        // Kept a while, for the line that says what was dropped.
+        assert_eq!(sent.get(19).map(|s| s.generation), Some(19));
+        assert!(sent.get(1).is_none());
+        // Never sent.
+        assert_eq!(sent.resolve(21).err(), Some(Dropped::Unknown));
+    }
+
+    #[test]
+    fn a_stale_ask_says_what_it_was() {
+        let snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        let ask = Ask::Show {
+            screen: 0,
+            space: 1,
+        };
+        assert_eq!(
+            dropped_text(&ask, Some(&snap), 3, 5),
+            r"ask dropped: stale show screen=\\.\DISPLAY1 space=1 generation=3 newest=5"
+        );
+        assert_eq!(
+            dropped_text(&ask, None, 3, 12),
+            "ask dropped: stale show screen=?0 space=1 generation=3 newest=12"
+        );
+    }
+
+    #[test]
+    fn a_hidden_spaces_window_that_changed_wants_a_fresh_snapshot() {
+        let mut snap = with_spaces(two_screens(), 0, &[normal(7)]);
+        let mut hidden = window(8, r(0, 0, 100, 100));
+        hidden.minimized = true;
+        snap.screens[0].spaces[1].windows = vec![window(5, r(0, 0, 100, 100)), hidden];
+        let same = |h: isize| Look {
+            exists: true,
+            visible: true,
+            minimized: h == 8,
+        };
+        assert!(!windows_changed(&snap, same));
+        // Closed on a space not shown.
+        let gone = |h: isize| Look {
+            exists: h != 5,
+            ..same(h)
+        };
+        assert!(windows_changed(&snap, gone));
+        // Hidden by its app.
+        let hid = |h: isize| Look {
+            visible: h != 5,
+            ..same(h)
+        };
+        assert!(windows_changed(&snap, hid));
+        // A minimized one restored.
+        let restored = |h: isize| Look {
+            minimized: false,
+            ..same(h)
+        };
+        assert!(windows_changed(&snap, restored));
     }
 }

@@ -1,6 +1,7 @@
 //! Mission Control's layout (spec M10): where windows, space previews and the bar go; pure.
 
-use crate::layout::{Kind, SpaceId};
+use crate::decide::Bounds;
+use crate::layout::{Hwnd, Kind, Screen, Space, SpaceId};
 use crate::motion::Rect;
 
 pub const MAX_SPACES: usize = 16;
@@ -53,6 +54,40 @@ pub struct ScreenView {
 pub struct Snapshot {
     pub generation: u64,
     pub screens: Vec<ScreenView>,
+}
+
+/// A screen of `spaces` as the overview shows it: M8's spaces in order under their own ids, the shown one by its id (else the first), each space's windows front to back by `place` and only those `view` keeps (Alt+Tab's, App windows' app).
+pub fn screen_view(
+    screen: &Screen,
+    spaces: &[Space],
+    shown: Option<SpaceId>,
+    scale: f32,
+    place: impl Fn(Hwnd) -> usize,
+    mut view: impl FnMut(Hwnd) -> Option<WindowView>,
+) -> ScreenView {
+    let rect = |b: Bounds| Rect {
+        left: b.left,
+        top: b.top,
+        right: b.right,
+        bottom: b.bottom,
+    };
+    let views = spaces.iter().map(|space| {
+        let mut hwnds = space.windows.clone();
+        hwnds.sort_by_key(|&h| place(h));
+        SpaceView {
+            id: space.id,
+            kind: space.kind,
+            windows: hwnds.into_iter().filter_map(&mut view).collect(),
+        }
+    });
+    ScreenView {
+        device: screen.id.0.clone(),
+        monitor: rect(screen.monitor),
+        work: rect(screen.work),
+        scale,
+        spaces: views.collect(),
+        shown: spaces.iter().position(|s| Some(s.id) == shown).unwrap_or(0),
+    }
 }
 
 fn width(a: Rect) -> i32 {
@@ -453,6 +488,7 @@ pub fn listed(f: WindowFacts) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::layout::ScreenId;
 
     const AREA: Rect = Rect {
         left: 48,
@@ -822,5 +858,83 @@ pub(crate) mod tests {
         for class in ["ApplicationFrameWindow", "Notepad", "CabinetWClass", ""] {
             assert!(!shell_class(class), "{class}");
         }
+    }
+
+    fn seen(hwnd: isize) -> WindowView {
+        WindowView {
+            hwnd,
+            frame: r(0, 0, 100, 100),
+            title: format!("w{hwnd}"),
+            app: "App".into(),
+            exe: "c:\\app.exe".into(),
+            minimized: false,
+        }
+    }
+
+    fn screen() -> Screen {
+        let b = |left, top, right, bottom| Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        Screen {
+            id: ScreenId("\\\\.\\DISPLAY1".into()),
+            monitor: b(0, 0, 1920, 1080),
+            work: b(0, 0, 1920, 1040),
+        }
+    }
+
+    fn space(id: u64, kind: Kind, windows: &[isize]) -> Space {
+        Space {
+            id: SpaceId(id),
+            kind,
+            windows: windows.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_screen_maps_to_its_view_space_by_space() {
+        let spaces = [
+            space(1, Kind::Normal, &[11, 12]),
+            space(7, Kind::FullScreen(70), &[70]),
+            space(3, Kind::Normal, &[]),
+        ];
+        let all = |h| Some(seen(h));
+        let view = screen_view(&screen(), &spaces, Some(SpaceId(7)), 1.5, |_| 0, all);
+        assert_eq!(view.device, "\\\\.\\DISPLAY1");
+        assert_eq!(view.monitor, r(0, 0, 1920, 1080));
+        assert_eq!(view.work, r(0, 0, 1920, 1040));
+        assert_eq!(view.scale, 1.5);
+        // M8's ids are the views' ids, in M8's order; the shown one found by its id.
+        let ids: Vec<SpaceId> = view.spaces.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [SpaceId(1), SpaceId(7), SpaceId(3)]);
+        let kinds: Vec<Kind> = view.spaces.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [Kind::Normal, Kind::FullScreen(70), Kind::Normal]);
+        assert_eq!(view.shown, 1);
+        // None shown, or one gone meanwhile: the first.
+        let none = screen_view(&screen(), &spaces, None, 1.0, |_| 0, all);
+        assert_eq!(none.shown, 0);
+        let gone = screen_view(&screen(), &spaces, Some(SpaceId(9)), 1.0, |_| 0, all);
+        assert_eq!(gone.shown, 0);
+    }
+
+    #[test]
+    fn a_spaces_windows_go_front_to_back_and_only_those_kept() {
+        let spaces = [
+            space(1, Kind::Normal, &[11, 12, 13, 14]),
+            // A guest that went full screen there, and an owned dialog.
+            space(2, Kind::FullScreen(20), &[20, 21, 22]),
+        ];
+        let z = [14, 22, 12, 20, 11, 21];
+        let place = |h: isize| z.iter().position(|&x| x == h).unwrap_or(usize::MAX);
+        // 13 and 22 are not Alt+Tab's (owned dialogs, say).
+        let keep = |h: isize| (h != 13 && h != 22).then(|| seen(h));
+        let view = screen_view(&screen(), &spaces, Some(SpaceId(1)), 1.0, place, keep);
+        let hwnds =
+            |i: usize| -> Vec<isize> { view.spaces[i].windows.iter().map(|w| w.hwnd).collect() };
+        assert_eq!(hwnds(0), [14, 12, 11]);
+        // A full-screen space keeps every window it holds: they are cards when it is shown.
+        assert_eq!(hwnds(1), [20, 21]);
     }
 }

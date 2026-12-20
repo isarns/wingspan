@@ -1,7 +1,6 @@
 //! Mission Control's overview (spec M10): its own UI thread, a backdrop and a cards window per screen.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -30,10 +29,11 @@ use crate::anim;
 use crate::arrange::Snapshot;
 pub use crate::chrome::CHROME_CLASS;
 use crate::decide::{
-    OverviewKeys, lost_foreground, may_ask_foreground, overview_keys, ticks_after,
+    AfterClose, OverviewKeys, after_close, lost_foreground, may_ask_foreground, overview_keys,
+    ticks_after,
 };
 use crate::desktops;
-use crate::expose::{self, Ask, BarLine, Input, Key, Mode, Overview};
+use crate::expose::{self, Ask, BarLine, Dropped, Input, Key, Look, Mode, Overview, Sent};
 use crate::keys;
 use crate::layout::Hwnd;
 use crate::layout::SpaceId;
@@ -42,6 +42,7 @@ use crate::motion::Rect;
 use crate::overview_spaces;
 use crate::overview_windows::{self as screens, Event, ScreenWindows};
 pub use crate::overview_windows::{BACKDROP_CLASS, CARDS_CLASS};
+use crate::spaces::{self, SpacesEvent};
 use crate::triggers::{self, Chord, Routed};
 
 /// Posted to wingspan's window: news from the overview thread is waiting ([`on_news`]).
@@ -67,9 +68,6 @@ const INPUT_GRACE_MS: u32 = 100;
 
 /// The pause between two foreground requests, as `watch` makes them.
 const FOCUS_GAP: Duration = Duration::from_millis(20);
-
-/// Snapshots kept for asks still on their way back.
-const KEEP: usize = 8;
 
 /// A frame's wait when the compositor cannot say (about 60 Hz).
 const FRAME_GUESS: Duration = Duration::from_millis(16);
@@ -116,18 +114,29 @@ enum Command {
 enum News {
     /// For `overview_spaces::apply`, by the snapshot of `generation`.
     Asks { generation: u64, asks: Vec<Ask> },
-    /// A card's window went, hid or minimized: a fresh snapshot is wanted.
+    /// A window it shows went, hid, minimized or moved: a fresh snapshot is wanted.
     Refresh,
+    /// It closed itself `by` (`none`: it never opened); `card`: the window picked; `preview`: the screen whose preview was clicked.
+    Closed {
+        by: String,
+        card: Option<isize>,
+        preview: Option<String>,
+    },
     /// It cannot open any more.
     Unavailable,
 }
 
 struct Main {
+    /// wingspan's window, where `WM_OVERVIEW` goes.
+    engine: isize,
     commands: Option<Sender<Command>>,
     news: Option<Receiver<News>>,
     thread: Option<(u32, JoinHandle<()>)>,
     generation: u64,
-    sent: VecDeque<Snapshot>,
+    /// The snapshots sent, by generation, for the asks that come back.
+    sent: Sent,
+    /// The spaces changed since the last snapshot sent: one goes out once the news at hand is read.
+    due: bool,
     usable: bool,
     /// The open overview's app filter (App Exposé).
     app: Option<String>,
@@ -139,11 +148,13 @@ struct Main {
 thread_local! {
     static MAIN: RefCell<Main> = const {
         RefCell::new(Main {
+            engine: 0,
             commands: None,
             news: None,
             thread: None,
             generation: 0,
-            sent: VecDeque::new(),
+            sent: Sent::new(),
+            due: false,
             usable: false,
             app: None,
             mode: Mode::Mission,
@@ -154,7 +165,7 @@ thread_local! {
 
 /// Starts the overview thread; without it every chord stays stock Windows.
 pub fn start(engine: HWND) {
-    log!("overview: spaces stub");
+    spaces::subscribe(on_spaces);
     let (commands, received) = mpsc::channel();
     let (tell, news) = mpsc::channel();
     let (ready, told) = mpsc::channel();
@@ -166,6 +177,7 @@ pub fn start(engine: HWND) {
         Ok(handle) => match told.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(id)) => {
                 MAIN.with_borrow_mut(|m| {
+                    m.engine = engine;
                     m.commands = Some(commands);
                     m.news = Some(news);
                     m.thread = Some((id, handle));
@@ -266,6 +278,8 @@ pub fn toggle(chord: Chord, by: &str) {
         return;
     };
     OPEN.store(true, Ordering::SeqCst);
+    // Till it closes no change of the spaces moves the foreground: the keys reach the hook, the overview stays.
+    spaces::hold_focus(true);
     MAIN.with_borrow_mut(|m| m.front = front);
     send(Command::Open {
         mode,
@@ -342,9 +356,15 @@ pub fn on_key(key: Routed) {
 pub fn close_now(why: &str) {
     // The key again closes it the Mac's way; a quit, a lock or a display change at once.
     let instant = why != "toggle";
-    if OPEN.swap(false, Ordering::SeqCst) {
+    let was_open = OPEN.swap(false, Ordering::SeqCst);
+    if was_open {
         log!("overview: close by={why}");
+    }
+    // After the close line, before the foreground moves; also one that closed itself and is not yet heard of.
+    spaces::hold_focus(false);
+    if was_open {
         keys::route(false);
+        settle(&after_close(why, None, None, false));
     } else if !(instant && SHOWN.load(Ordering::SeqCst)) {
         return;
     }
@@ -362,52 +382,107 @@ pub fn is_open() -> bool {
     OPEN.load(Ordering::SeqCst)
 }
 
-/// The spaces changed: the open overview gets a fresh snapshot.
+/// The spaces changed: the open overview gets a fresh snapshot, one for all the changes up to the next `WM_OVERVIEW`.
 pub fn spaces_changed() {
-    if OPEN.load(Ordering::SeqCst) {
-        let snapshot = fresh();
-        send(Command::Snapshot(snapshot));
+    if !OPEN.load(Ordering::SeqCst) {
+        return;
+    }
+    let (post, engine) = MAIN.with_borrow_mut(|m| (!std::mem::replace(&mut m.due, true), m.engine));
+    // Only the main thread knows wingspan's window; `spaces` tells it there.
+    if post && engine != 0 {
+        // SAFETY: posting to wingspan's own window; one that is gone just fails.
+        let _ = unsafe { PostMessageW(HWND(engine as *mut _), WM_OVERVIEW, WPARAM(0), LPARAM(0)) };
     }
 }
 
-/// `WM_OVERVIEW`: asks applied (then a fresh snapshot, whatever came of them), refreshes, a thread given up.
+/// `spaces`' news, in its subscription.
+fn on_spaces(event: &SpacesEvent) {
+    match event {
+        SpacesEvent::SpaceShown { .. } | SpacesEvent::SpacesChanged { .. } => spaces_changed(),
+        SpacesEvent::FullScreenSettled { .. } => {}
+    }
+}
+
+/// The overview has closed and `spaces` moves the foreground again: where it goes.
+fn settle(after: &AfterClose) {
+    match after {
+        AfterClose::Nothing => {}
+        AfterClose::Activate(hwnd) => {
+            let h = HWND(*hwnd as *mut _);
+            // The overview gave it the foreground; a space shown since may have needed it again.
+            if front() != h && !focus(h) {
+                log!("overview: {hwnd:#x} not given the foreground");
+            }
+        }
+        AfterClose::FocusShown(device) => spaces::focus_shown(&spaces::ScreenId(device.clone())),
+        AfterClose::FocusFront => {
+            if let Some((screen, _)) = overview_spaces::space_of(front().0 as Hwnd) {
+                spaces::focus_shown(&screen);
+            }
+        }
+    }
+}
+
+/// `WM_OVERVIEW`: asks applied (then a fresh snapshot, whatever came of them), refreshes, closes, a thread given up; then one fresh snapshot for every change meanwhile.
 pub fn on_news() {
     loop {
         let next = MAIN.with_borrow(|m| m.news.as_ref().map(Receiver::try_recv));
         match next {
             Some(Ok(News::Asks { generation, asks })) => {
-                let of = MAIN.with_borrow(|m| {
-                    let mut sent = m.sent.iter();
-                    sent.find(|s| s.generation == generation).cloned()
-                });
+                let of = MAIN.with_borrow(|m| m.sent.resolve(generation).cloned());
                 match of {
-                    Some(of) => {
+                    Ok(of) => apply(&asks, &of),
+                    Err(Dropped::Stale { newest }) => {
+                        let kept = MAIN.with_borrow(|m| m.sent.get(generation).cloned());
                         for ask in &asks {
-                            if let Err(e) = overview_spaces::apply(ask, &of) {
-                                log!("overview: {}", expose::failed_text(ask, &of, &e));
-                            }
-                            if let Ask::NextApp { back } = *ask {
-                                next_app(back);
-                            }
+                            let line = expose::dropped_text(ask, kept.as_ref(), generation, newest);
+                            log!("overview: {line}");
                         }
                     }
-                    None => log!(
-                        "overview: {} asks dropped: snapshot {generation} is gone",
+                    Err(Dropped::Unknown) => log!(
+                        "overview: {} asks dropped: snapshot {generation} is unknown",
                         asks.len()
                     ),
                 }
                 spaces_changed();
             }
             Some(Ok(News::Refresh)) => spaces_changed(),
+            Some(Ok(News::Closed { by, card, preview })) => {
+                let open_again = OPEN.load(Ordering::SeqCst);
+                if !open_again {
+                    spaces::hold_focus(false);
+                }
+                settle(&after_close(&by, card, preview.as_deref(), open_again));
+            }
             Some(Ok(News::Unavailable)) => {
                 RUNNING.store(false, Ordering::SeqCst);
                 rearm();
+                if !OPEN.load(Ordering::SeqCst) {
+                    spaces::hold_focus(false);
+                }
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 MAIN.with_borrow_mut(|m| m.news = None);
-                return;
+                break;
             }
-            Some(Err(TryRecvError::Empty)) | None => return,
+            Some(Err(TryRecvError::Empty)) | None => break,
+        }
+    }
+    let due = MAIN.with_borrow_mut(|m| std::mem::take(&mut m.due));
+    if due && OPEN.load(Ordering::SeqCst) {
+        let snapshot = fresh();
+        send(Command::Snapshot(snapshot));
+    }
+}
+
+/// Each ask through the snapshot it was made on; a refused one is logged and the rest go on.
+fn apply(asks: &[Ask], of: &Snapshot) {
+    for ask in asks {
+        if let Err(e) = overview_spaces::apply(ask, of) {
+            log!("overview: {}", expose::failed_text(ask, of, &e));
+        }
+        if let Ask::NextApp { back } = *ask {
+            next_app(back);
         }
     }
 }
@@ -420,10 +495,9 @@ fn fresh() -> Snapshot {
     });
     let snapshot = overview_spaces::snapshot(app.as_deref(), generation);
     MAIN.with_borrow_mut(|m| {
-        m.sent.push_back(snapshot.clone());
-        while m.sent.len() > KEEP {
-            m.sent.pop_front();
-        }
+        m.sent.push(snapshot.clone());
+        // This one has everything changed so far.
+        m.due = false;
     });
     snapshot
 }
@@ -470,7 +544,7 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
-                    ui.close(None, None, true);
+                    ui.close(None, None, None, true);
                     return;
                 }
                 Ok(command) => ui.command(command),
@@ -484,7 +558,7 @@ fn run(
             // SAFETY: `msg` outlives each call.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
-                    ui.close(None, None, true);
+                    ui.close(None, None, None, true);
                     return;
                 }
                 ui.message(&msg);
@@ -493,7 +567,7 @@ fn run(
         }
         // SAFETY: `msg` outlives the call; 0 is WM_QUIT, -1 an error.
         if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
-            ui.close(None, None, true);
+            ui.close(None, None, None, true);
             return;
         }
         ui.message(&msg);
@@ -624,13 +698,13 @@ impl Ui {
                 };
                 open.refreshing = false;
                 if made_for(&snapshot) != open.made_for {
-                    self.close(Some("display"), None, true);
+                    self.close(Some("display"), None, None, true);
                     return;
                 }
                 self.input(Input::Snapshot(snapshot));
             }
             Command::Key(key) => self.input(Input::Key(key)),
-            Command::Close { instant } => self.close(None, None, instant),
+            Command::Close { instant } => self.close(None, None, None, instant),
             Command::Stop => {}
         }
     }
@@ -686,9 +760,15 @@ impl Ui {
     }
 
     fn open(&mut self, mode: Mode, by: &str, app: Option<&str>, snapshot: Snapshot) {
-        self.close(None, None, true);
+        self.close(None, None, None, true);
         if snapshot.screens.is_empty() {
-            OPEN.store(false, Ordering::SeqCst);
+            if OPEN.swap(false, Ordering::SeqCst) {
+                self.tell(News::Closed {
+                    by: "none".to_owned(),
+                    card: None,
+                    preview: None,
+                });
+            }
             log!("overview: nothing to open: no screen");
             return;
         }
@@ -788,7 +868,7 @@ impl Ui {
         open.seen = spaces.flat_map(|s| &s.windows).map(|w| w.hwnd).collect();
         if !OPEN.load(Ordering::SeqCst) {
             // Closed, or quit, while opening: no foreground taken.
-            self.close(None, None, true);
+            self.close(None, None, None, true);
             return;
         }
         let Some(open) = &mut self.open else {
@@ -829,7 +909,7 @@ impl Ui {
             return;
         };
         if made_for(&snapshot) != open.made_for {
-            self.close(Some("display"), None, true);
+            self.close(Some("display"), None, None, true);
             return;
         }
         log!(
@@ -952,7 +1032,13 @@ impl Ui {
             _ => "wallpaper",
         };
         let asks = open.overview.step(input);
-        let generation = open.overview.snapshot().generation;
+        let snapshot = open.overview.snapshot();
+        let generation = snapshot.generation;
+        // The screen whose preview was clicked.
+        let shows = asks.iter().find_map(|a| match *a {
+            Ask::Show { screen, .. } => snapshot.screens.get(screen).map(|s| s.device.clone()),
+            _ => None,
+        });
         self.place();
         let close = asks.contains(&Ask::Close);
         let rest: Vec<Ask> = asks.into_iter().filter(|a| *a != Ask::Close).collect();
@@ -960,7 +1046,7 @@ impl Ui {
             Ask::Activate { hwnd, .. } => Some(hwnd),
             _ => None,
         });
-        let preview = rest.iter().any(|a| matches!(a, Ask::Show { .. }));
+        let preview = shows.is_some();
         let tile = rest.iter().any(|a| matches!(a, Ask::Restore { .. }));
         if !rest.is_empty() {
             self.tell(News::Asks {
@@ -981,7 +1067,7 @@ impl Ui {
             (None, false, true) => "tile",
             _ => by,
         };
-        self.close(Some(by), card, false);
+        self.close(Some(by), card, shows, false);
     }
 
     fn events(&mut self) {
@@ -1030,6 +1116,19 @@ impl Ui {
                 unsafe { !IsWindow(h).as_bool() || !IsIconic(h).as_bool() }
             })
         });
+        // One on a space not shown, which no card shows and `spaces` says nothing of: closed, hidden, minimized or restored.
+        let changed = changed
+            || expose::windows_changed(overview.snapshot(), |hwnd| {
+                let h = HWND(hwnd as *mut _);
+                // SAFETY: plain queries; a stale handle answers false.
+                unsafe {
+                    Look {
+                        exists: IsWindow(h).as_bool(),
+                        visible: IsWindowVisible(h).as_bool(),
+                        minimized: IsIconic(h).as_bool(),
+                    }
+                }
+            });
         // A window shown since the last look, which Alt+Tab lists, wants a card too.
         let shown = overview_spaces::shown_windows();
         open.seen.retain(|h| shown.contains(h));
@@ -1088,8 +1187,14 @@ impl Ui {
         lost
     }
 
-    /// `by`: the overview closed itself and logs it here; `None`: the main thread closed it. The cards fly home from where they show, `raise`'s on top; `instant` (a quit, a lock, a display change, a new open): in one frame, and a close under way ends too.
-    fn close(&mut self, by: Option<&str>, raise: Option<isize>, instant: bool) {
+    /// `by`: the overview closed itself, logs it here and tells the main thread, with `preview`, the screen whose preview was clicked; `None`: the main thread closed it. The cards fly home from where they show, `raise`'s on top; `instant` (a quit, a lock, a display change, a new open): in one frame, and a close under way ends too.
+    fn close(
+        &mut self,
+        by: Option<&str>,
+        raise: Option<isize>,
+        preview: Option<String>,
+        instant: bool,
+    ) {
         let started = Instant::now();
         if instant {
             self.finish_closing();
@@ -1102,6 +1207,12 @@ impl Ui {
             && OPEN.swap(false, Ordering::SeqCst)
         {
             log!("overview: close by={by}");
+            // There `spaces` lets go of the foreground, and gives it where the close says.
+            self.tell(News::Closed {
+                by: by.to_owned(),
+                card: raise,
+                preview,
+            });
         }
         // The keyboard is Windows' again as the close starts, not once its animation ends.
         keys::route(false);

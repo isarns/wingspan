@@ -874,6 +874,36 @@ pub fn overview_keys(hook: bool, own: bool, front: Option<Above>) -> OverviewKey
     }
 }
 
+/// Where the foreground goes once the overview has closed and `spaces` moves it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterClose {
+    Nothing,
+    /// The window the user picked.
+    Activate(isize),
+    /// The top window of the space this screen shows (a preview was clicked).
+    FocusShown(String),
+    /// The top window of the shown space on the foreground's screen, if the foreground went hidden meanwhile.
+    FocusFront,
+}
+
+/// `by`: the close word; `card`: the window a card close picked; `preview`: the screen of a preview close; `open_again`: an overview opened since.
+pub fn after_close(
+    by: &str,
+    card: Option<isize>,
+    preview: Option<&str>,
+    open_again: bool,
+) -> AfterClose {
+    if open_again {
+        return AfterClose::Nothing;
+    }
+    match (by, card, preview) {
+        ("card", Some(hwnd), _) => AfterClose::Activate(hwnd),
+        ("preview", _, Some(screen)) => AfterClose::FocusShown(screen.to_owned()),
+        ("esc" | "wallpaper" | "toggle", _, _) => AfterClose::FocusFront,
+        _ => AfterClose::Nothing,
+    }
+}
+
 /// The open overview lost the foreground to `front`: it had it, or (never had it) it left `before` with input this look or the last; a move without input becomes `before`.
 pub fn lost_foreground(
     ours: bool,
@@ -3433,5 +3463,41 @@ mod tests {
                 Action::Nothing => {}
             }
         }
+    }
+
+    #[test]
+    fn the_foreground_after_the_overview_closed() {
+        let d1 = r"\\.\DISPLAY1";
+        // The picked window; the preview's screen's shown space.
+        assert_eq!(
+            after_close("card", Some(5), None, false),
+            AfterClose::Activate(5)
+        );
+        assert_eq!(
+            after_close("preview", None, Some(d1), false),
+            AfterClose::FocusShown(d1.to_owned())
+        );
+        // Left without a pick: only a foreground hidden meanwhile moves.
+        for by in ["esc", "wallpaper", "toggle"] {
+            assert_eq!(
+                after_close(by, None, None, false),
+                AfterClose::FocusFront,
+                "{by}"
+            );
+        }
+        // Another app took it, App windows restored one, or wingspan stops: nothing.
+        for by in ["lost", "tile", "display", "quit", "lock", "card", "preview"] {
+            assert_eq!(
+                after_close(by, None, None, false),
+                AfterClose::Nothing,
+                "{by}"
+            );
+        }
+        // Open again by the time the close is read: the new overview holds the foreground.
+        assert_eq!(
+            after_close("card", Some(5), None, true),
+            AfterClose::Nothing
+        );
+        assert_eq!(after_close("esc", None, None, true), AfterClose::Nothing);
     }
 }
