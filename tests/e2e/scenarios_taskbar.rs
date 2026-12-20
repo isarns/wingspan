@@ -23,7 +23,7 @@ use crate::taskbar::{shown, taskbar_on, topmost};
 use crate::windows::*;
 
 /// The full-screen app: a renamed copy of the driver, so its window is another app's, in its own process.
-const FS_EXE: &str = "e2e-fs.exe";
+pub(crate) const FS_EXE: &str = "e2e-fs.exe";
 
 /// Before the dwell is up the taskbar must not show (the reveal's timings are wingspan's: no patience).
 const EARLY: Duration = Duration::from_millis(300);
@@ -120,7 +120,7 @@ fn open_app(title: &str, on: Option<&Screen>) -> Result<TestWindow, String> {
 }
 
 /// Full screen by its maximize button, as a user does.
-fn make_full(w: &TestWindow) -> Result<(), String> {
+pub(crate) fn make_full(w: &TestWindow) -> Result<(), String> {
     w.click_maximize_button();
     full_screen(w)
         .map(|_| ())
@@ -189,7 +189,7 @@ fn nothing_left() -> Result<(), String> {
     })
 }
 
-fn middle_of(r: RECT) -> POINT {
+pub(crate) fn middle_of(r: RECT) -> POINT {
     POINT {
         x: (r.left + r.right) / 2,
         y: (r.top + r.bottom) / 2,

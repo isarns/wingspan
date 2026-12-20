@@ -50,26 +50,27 @@ use windows::Win32::UI::Shell::{
     ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
-    FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER,
-    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
-    GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW,
-    PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetCursorPos,
-    SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE,
-    WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_OBJECT_LOCATIONCHANGE, FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE,
+    GUITHREADINFO, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND,
+    InSendMessageEx, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+    SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
+    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -686,6 +687,8 @@ pub struct Helper<'a> {
     pub takes_foreground: bool,
     /// Never clicked (with `--no-activate`: it may open hidden on a space not shown).
     pub no_activate: bool,
+    /// Opens in front, as an app started from the shell: the driver lets its process take the foreground.
+    pub in_front: bool,
 }
 
 impl TestWindow {
@@ -885,6 +888,12 @@ impl TestWindow {
             .spawn()
             .unwrap_or_else(|e| panic!("open {title:?} in a process ({}): {e}", exe.display()));
         let pid = child.id();
+        if helper.in_front {
+            // As the shell does for an app it starts; the empty event makes the driver the last input's sender.
+            send_empty_input();
+            // SAFETY: plain call; a refusal leaves the window opening behind.
+            let _ = unsafe { AllowSetForegroundWindow(pid) };
+        }
         let mut hwnd = None;
         if !wait_until(READY_TIMEOUT, || {
             hwnd = test_windows().into_iter().find(|&w| window_pid(w) == pid);
@@ -1401,6 +1410,10 @@ impl TestWindow {
 
     /// A click on an uncovered part of its client area: the driver cannot set the foreground.
     pub fn activate(&self) {
+        if hidden_by_shell(self.hwnd) {
+            self.activate_hidden();
+            return;
+        }
         let mut client = RECT::default();
         // SAFETY: a window of this test; `client` outlives the call.
         unsafe { GetClientRect(self.hwnd, &mut client) }
@@ -1493,6 +1506,26 @@ impl TestWindow {
             )
             .unwrap_or_else(|e| panic!("paint {:?}: {e}", self.title));
             let _ = InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
+    /// Hidden on a space not shown, it takes no click: set in front as the shell does for its taskbar button.
+    fn activate_hidden(&self) {
+        let asked = wait_until(TIMEOUT, || {
+            if foreground() != self.hwnd {
+                send_empty_input();
+                // SAFETY: plain call; a refusal leaves the foreground as it was.
+                let _ = unsafe { SetForegroundWindow(self.hwnd) };
+            }
+            foreground() == self.hwnd
+        });
+        if !asked {
+            panic!(
+                "bring {:?} ({:#x}) in front while hidden: not the foreground window (foreground: {})",
+                self.title,
+                self.hwnd.0 as usize,
+                foreground_text()
+            );
         }
     }
 
@@ -1634,7 +1667,7 @@ pub struct HelperFlags {
     pub empty: bool,
     /// `--popup`: with `WS_POPUP`, as most dialogs have.
     pub popup: bool,
-    /// `--no-activate`: shown without taking the foreground.
+    /// `--no-activate`: shown without taking the foreground, which it never asks for.
     pub no_activate: bool,
     /// `--busy-in <point>`: busy for [`BUSY_FOR`], once, there.
     pub busy_in: Option<BusyIn>,
@@ -1650,6 +1683,12 @@ pub struct HelperFlags {
     pub frame: Option<RECT>,
     /// `--borderless`: `WS_POPUP`, no caption and no frame; with `--frame`, its window rect.
     pub borderless: bool,
+    /// `--kind dialog|tool|popup`: not a main window (see [`Kind`]).
+    pub kind: Option<Kind>,
+    /// `--owned-after-ms <n>`: `n` ms after it shows, a plain window `<title> owned`, owned by it.
+    pub owned_after: Option<Duration>,
+    /// `--second-window-after-ms <n>`: `n` ms after it shows, `<title> 2` (unowned, 40 px down and right) takes the foreground.
+    pub second_after: Option<Duration>,
     /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
     pub dpi: Option<Dpi>,
 }
@@ -1659,6 +1698,28 @@ pub struct HelperFlags {
 pub enum Dpi {
     Unaware,
     System,
+}
+
+/// `--kind`: windows that are not an app's main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `WS_POPUP | WS_CAPTION | WS_SYSMENU`, `WS_EX_DLGMODALFRAME`.
+    Dialog,
+    /// `WS_OVERLAPPEDWINDOW`, `WS_EX_TOOLWINDOW`.
+    Tool,
+    /// `WS_POPUP` only, 300x200.
+    Popup,
+}
+
+impl Kind {
+    pub fn parse(word: &str) -> Result<Kind, String> {
+        match word {
+            "dialog" => Ok(Kind::Dialog),
+            "tool" => Ok(Kind::Tool),
+            "popup" => Ok(Kind::Popup),
+            _ => Err(format!("--kind needs dialog, tool or popup, not {word:?}")),
+        }
+    }
 }
 
 /// `--frame`'s `<x>,<y>,<w>,<h>`, as a rectangle.
@@ -1793,6 +1854,12 @@ const BORDERLESS_TIMER: usize = 5;
 const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
 const RESIZE_TIMER: usize = 6;
 const MAXIMIZE_AGAIN_TIMER: usize = 7;
+const OWNED_TIMER: usize = 9;
+const SECOND_TIMER: usize = 10;
+/// `--no-activate`, in this helper process: it never asks for the foreground.
+static NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
+/// The helper's title and its window's rect as it opened, for the windows it opens later.
+static OPENED: OnceLock<(String, RECT)> = OnceLock::new();
 /// How long a `--self-activate` helper's window stays open.
 pub const SELF_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// How often a `--self-activate` helper asks for the foreground until it has it.
@@ -2245,6 +2312,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     if let Some(after) = flags.maximize_again_after {
         MAXIMIZE_AGAIN_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
     }
+    NO_ACTIVATE.store(flags.no_activate, Ordering::Relaxed);
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
     } else if flags.no_activate {
@@ -2291,6 +2359,19 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                 }
                 // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                 unsafe { SetTimer(hwnd, HANG_TIMER, after.as_millis().max(1) as u32, None) };
+            }
+            let mut rect = RECT::default();
+            // SAFETY: plain query on this thread's own window; `rect` outlives it.
+            let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+            let _ = OPENED.set((title.to_owned(), rect));
+            for (after, timer) in [
+                (flags.owned_after, OWNED_TIMER),
+                (flags.second_after, SECOND_TIMER),
+            ] {
+                if let Some(after) = after {
+                    // SAFETY: a window of this thread; WM_TIMER comes through its pump.
+                    unsafe { SetTimer(hwnd, timer, after.as_millis().max(1) as u32, None) };
+                }
             }
             if let Some(after) = flags.maximize_after {
                 if let Some(showing) = SHOWING.get() {
@@ -2436,17 +2517,72 @@ fn in_steps(hwnd: HWND, lparam: LPARAM, step: i32) {
 
 /// As wingspan: an empty mouse event first, since only the last input's sender gets the foreground.
 fn take_foreground(hwnd: HWND) -> bool {
-    // SAFETY: plain calls on this thread's own window; a refusal changes nothing.
-    unsafe {
-        if GetForegroundWindow() == hwnd {
-            return true;
-        }
-        let empty = INPUT {
-            r#type: INPUT_MOUSE,
-            ..Default::default()
+    if NO_ACTIVATE.load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: plain query.
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return true;
+    }
+    send_empty_input();
+    // SAFETY: plain call on this thread's own window; a refusal changes nothing.
+    unsafe { SetForegroundWindow(hwnd) }.as_bool()
+}
+
+/// Windows lets the last input's sender set the foreground: an empty mouse event makes this process it.
+fn send_empty_input() {
+    let empty = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    // SAFETY: plain call; the input outlives it.
+    unsafe { SendInput(&[empty], size_of::<INPUT>() as i32) };
+}
+
+/// `--owned-after-ms` and `--second-window-after-ms`: another window of the helper, on its thread.
+fn open_later(first: HWND, timer: usize) {
+    let Some((title, rect)) = OPENED.get() else {
+        return;
+    };
+    let show = if NO_ACTIVATE.load(Ordering::Relaxed) {
+        SW_SHOWNOACTIVATE
+    } else {
+        SW_SHOWNORMAL
+    };
+    let made = if timer == OWNED_TIMER {
+        let owned = format!("{title} owned");
+        create_window_styled(
+            TEST_CLASS,
+            &owned,
+            show,
+            (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE::default()),
+            None,
+            first,
+        )
+    } else {
+        let place = RECT {
+            left: rect.left + 40,
+            top: rect.top + 40,
+            right: rect.right + 40,
+            bottom: rect.bottom + 40,
         };
-        SendInput(&[empty], size_of::<INPUT>() as i32);
-        SetForegroundWindow(hwnd).as_bool()
+        let second = format!("{title} 2");
+        let made = create_window_styled(
+            TEST_CLASS,
+            &second,
+            show,
+            (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE::default()),
+            Some(place),
+            HWND::default(),
+        );
+        // As an app's Ctrl+N: the new window comes in front.
+        if let Ok(hwnd) = made {
+            take_foreground(hwnd);
+        }
+        made
+    };
+    if let Err(e) = made {
+        println!("e2e --window: a later window: {e}");
     }
 }
 
@@ -2560,22 +2696,34 @@ fn create_window_of(
     show: SHOW_WINDOW_CMD,
     owner: HWND,
 ) -> Result<HWND, String> {
-    create_window_styled(class, title, show, WS_OVERLAPPEDWINDOW, None, owner)
+    let style = (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE::default());
+    create_window_styled(class, title, show, style, None, owner)
 }
 
-/// A `--window` helper's window: `--borderless` and `--frame` say its style and place.
+/// A `--window` helper's window: `--kind`, `--borderless` and `--frame` say its style and place.
 fn create_helper_window(
     title: &str,
     show: SHOW_WINDOW_CMD,
     flags: &HelperFlags,
 ) -> Result<HWND, String> {
-    let style = if flags.borderless {
-        WS_POPUP
-    } else {
-        WS_OVERLAPPEDWINDOW
+    let plain = WINDOW_EX_STYLE::default();
+    let style = match flags.kind {
+        Some(Kind::Dialog) => (WS_POPUP | WS_CAPTION | WS_SYSMENU, WS_EX_DLGMODALFRAME),
+        Some(Kind::Tool) => (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
+        Some(Kind::Popup) => (WS_POPUP, plain),
+        None if flags.borderless => (WS_POPUP, plain),
+        None => (WS_OVERLAPPEDWINDOW, plain),
     };
+    let popup = RECT {
+        right: FIRST_PLACE.left + 300,
+        bottom: FIRST_PLACE.top + 200,
+        ..FIRST_PLACE
+    };
+    let place = flags
+        .frame
+        .or((flags.kind == Some(Kind::Popup)).then_some(popup));
     let owner = HWND(flags.owned_by.unwrap_or(0) as *mut _);
-    let hwnd = create_window_styled(TEST_CLASS, title, show, style, flags.frame, owner)?;
+    let hwnd = create_window_styled(TEST_CLASS, title, show, style, place, owner)?;
     if let Some(want) = flags.frame.filter(|_| !flags.borderless) {
         fit_frame(hwnd, want);
     }
@@ -2614,12 +2762,12 @@ fn fit_frame(hwnd: HWND, want: RECT) {
     }
 }
 
-/// [`create_window_of`] with `style`, at `place` (window rect) or the next stepped place.
+/// [`create_window_of`] with `style` (and extended style), at `place` (window rect) or the next stepped place.
 fn create_window_styled(
     class: PCWSTR,
     title: &str,
     show: SHOW_WINDOW_CMD,
-    style: WINDOW_STYLE,
+    (style, ex): (WINDOW_STYLE, WINDOW_EX_STYLE),
     place: Option<RECT>,
     owner: HWND,
 ) -> Result<HWND, String> {
@@ -2646,7 +2794,7 @@ fn create_window_styled(
             bottom: FIRST_PLACE.bottom + 30 * step,
         });
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            ex,
             class,
             &HSTRING::from(title),
             if empty {
@@ -2960,6 +3108,10 @@ extern "system" fn test_window_proc(
                 HANG_TIMER => {
                     let _ = KillTimer(hwnd, HANG_TIMER);
                     thread::sleep(HANG_FOR);
+                }
+                OWNED_TIMER | SECOND_TIMER => {
+                    let _ = KillTimer(hwnd, wparam.0);
+                    open_later(hwnd, wparam.0);
                 }
                 _ => {}
             }

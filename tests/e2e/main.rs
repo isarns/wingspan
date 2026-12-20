@@ -42,6 +42,8 @@ mod scenarios_anim;
 #[cfg(windows)]
 mod scenarios_apps;
 #[cfg(windows)]
+mod scenarios_arrival;
+#[cfg(windows)]
 mod scenarios_autostart;
 #[cfg(windows)]
 mod scenarios_core;
@@ -96,6 +98,7 @@ mod driver {
     use crate::input::*;
     use crate::scenarios_anim::*;
     use crate::scenarios_apps::*;
+    use crate::scenarios_arrival::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_drag::*;
@@ -110,7 +113,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms>] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -983,6 +986,36 @@ mod driver {
             "taskbar_hidden_again_after_explorer_restart",
             taskbar_hidden_again_after_explorer_restart,
         ),
+        (
+            "arrival_other_app_goes_to_normal",
+            arrival_other_app_goes_to_normal,
+        ),
+        (
+            "arrival_other_app_on_left_screen",
+            arrival_other_app_on_left_screen,
+        ),
+        (
+            "arrival_dialogs_tools_popups_stay",
+            arrival_dialogs_tools_popups_stay,
+        ),
+        ("arrival_owned_window_stays", arrival_owned_window_stays),
+        (
+            "arrival_same_app_gets_own_fullscreen",
+            arrival_same_app_gets_own_fullscreen,
+        ),
+        (
+            "arrival_beside_a_normal_screen_stays",
+            arrival_beside_a_normal_screen_stays,
+        ),
+        ("arrival_excluded_stays", arrival_excluded_stays),
+        (
+            "arrival_opened_maximized_fills_on_normal",
+            arrival_opened_maximized_fills_on_normal,
+        ),
+        (
+            "arrival_background_waits_for_focus",
+            arrival_background_waits_for_focus,
+        ),
         ("gate_elevated_cloaks", gate_elevated_cloaks),
         ("gate_store_cloaks", gate_store_cloaks),
         ("gate_winui_cloaks", gate_winui_cloaks),
@@ -1203,16 +1236,20 @@ mod driver {
                     }
                 }
                 "--captionless" => options.helper.captionless = true,
-                flag @ ("--resize-after-ms" | "--maximize-again-after-ms") => {
+                flag @ ("--resize-after-ms"
+                | "--maximize-again-after-ms"
+                | "--owned-after-ms"
+                | "--second-window-after-ms") => {
                     let ms = value(&mut args, flag, "milliseconds")?;
-                    let ms = Duration::from_millis(
-                        ms.parse()
-                            .map_err(|_| format!("{flag} needs milliseconds, not {ms:?}"))?,
-                    );
-                    if flag == "--resize-after-ms" {
-                        options.helper.resize_after = Some(ms);
-                    } else {
-                        options.helper.maximize_again_after = Some(ms);
+                    let ms =
+                        Some(Duration::from_millis(ms.parse().map_err(|_| {
+                            format!("{flag} needs milliseconds, not {ms:?}")
+                        })?));
+                    match flag {
+                        "--resize-after-ms" => options.helper.resize_after = ms,
+                        "--maximize-again-after-ms" => options.helper.maximize_again_after = ms,
+                        "--owned-after-ms" => options.helper.owned_after = ms,
+                        _ => options.helper.second_after = ms,
                     }
                 }
                 "--busy-in" => {
@@ -1235,6 +1272,10 @@ mod driver {
                         .parse()
                         .map_err(|_| format!("--max-size needs pixels, not {px:?}"))?;
                     options.helper.max_size = Some(px);
+                }
+                "--kind" => {
+                    let word = value(&mut args, "--kind", "dialog, tool or popup")?;
+                    options.helper.kind = Some(Kind::parse(&word)?);
                 }
                 "--dpi" => {
                     let dpi = value(&mut args, "--dpi", "unaware or system")?;
