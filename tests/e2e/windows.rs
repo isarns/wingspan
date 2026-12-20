@@ -20,6 +20,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY, RegGetValueW, RegSetKeyValueW,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     QueryFullProcessImageNameW,
@@ -2263,6 +2266,46 @@ fn taskbar_marker() -> PathBuf {
 /// An [`AutoHide`] is on: the reset leaves the marker alone.
 static AUTOHIDE_ON: AtomicBool = AtomicBool::new(false);
 
+/// Where Explorer keeps the taskbar across restarts: byte 8 of `Settings` is its `ABS_*` state.
+const STUCK_RECTS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
+
+/// `state` where a new Explorer reads it: a `--fresh-explorer` kill loses an unsaved `ABM_SETSTATE`.
+fn save_taskbar_state(state: u32) -> Result<(), String> {
+    let mut bytes = [0u8; 256];
+    let mut size = bytes.len() as u32;
+    // SAFETY: `bytes` holds `size` bytes; both outlive the call.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            STUCK_RECTS,
+            w!("Settings"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(bytes.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .map_err(|e| format!("read StuckRects3: {e}"))?;
+    let Some(byte) = bytes.get_mut(8).filter(|_| size > 8) else {
+        return Err(format!("StuckRects3 Settings is {size} bytes"));
+    };
+    *byte = state as u8;
+    // SAFETY: `bytes` holds `size` bytes and outlives the call.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            STUCK_RECTS,
+            w!("Settings"),
+            REG_BINARY.0,
+            Some(bytes.as_ptr().cast()),
+            size,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("write StuckRects3: {e}"))
+}
+
 /// `ABM_GETSTATE`, or `ABM_SETSTATE` to `set`: the taskbar's `ABS_*` state (before the set).
 fn taskbar_state(set: Option<u32>) -> Result<u32, String> {
     // SAFETY: plain query with a static class name.
@@ -2333,8 +2376,10 @@ impl Drop for AutoHide {
     fn drop(&mut self) {
         // Never panics: this may run while unwinding.
         let back = taskbar_state(Some(self.before));
+        let saved = save_taskbar_state(self.before);
         let mut now = None;
         if back.is_ok()
+            && saved.is_ok()
             && wait_until(TIMEOUT, || {
                 now = primary_work();
                 now == Some(self.work)
@@ -2343,7 +2388,7 @@ impl Drop for AutoHide {
             let _ = fs::remove_file(taskbar_marker());
         } else {
             note(format!(
-                "taskbar: state {} asked back ({back:?}), but the work area is {:?}, want {}; the next reset tries again",
+                "taskbar: state {} asked back ({back:?}, saved {saved:?}), but the work area is {:?}, want {}; the next reset tries again",
                 self.before,
                 now.map(rect_text),
                 rect_text(self.work)
@@ -2374,7 +2419,12 @@ pub fn clear_leftover_autohide() -> Option<String> {
         right: right as i32,
         bottom: bottom as i32,
     };
+    let saved = save_taskbar_state(state as u32);
     let outcome = match taskbar_state(Some(state as u32)) {
+        Err(e) => format!("could not put the taskbar's state {state} back: {e}"),
+        Ok(_) if saved.is_err() => {
+            format!("put the taskbar's state {state} back, not saved: {saved:?}")
+        }
         Ok(_) if wait_until(TIMEOUT, || primary_work() == Some(before)) => {
             format!("put the taskbar's state {state} back (left hiding by itself)")
         }
@@ -2383,7 +2433,6 @@ pub fn clear_leftover_autohide() -> Option<String> {
             primary_work().map(rect_text),
             rect_text(before)
         ),
-        Err(e) => format!("could not put the taskbar's state {state} back: {e}"),
     };
     let _ = fs::remove_file(&marker);
     Some(outcome)
