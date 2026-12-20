@@ -1396,12 +1396,14 @@ pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
     reveal(&w, height)?;
     let screen = w.monitor();
     click_at(w.minimize_button());
-    wait_for(TIMEOUT, || {
+    // Iconic at once, at Windows' minimized spot only once its animation ends.
+    let minimized = wait_for(TIMEOUT, || {
         ensure!(w.is_minimized(), "the window did not minimize");
-        Ok(())
+        let at = w.rect();
+        ensure!(at.left <= -32000, "not at the minimized spot yet: {at:?}");
+        Ok(at)
     })?;
     let reveals = caption_lines(&w, "reveal").len();
-    let minimized = w.rect();
     move_to(POINT {
         x: (screen.left + screen.right) / 2,
         y: screen.top,
