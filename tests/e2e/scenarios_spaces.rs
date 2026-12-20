@@ -806,10 +806,11 @@ pub fn keys_work_while_the_overlay_shows(ctx: &Ctx) -> Result<(), String> {
     let h = TestWindow::open("e2e overlay home");
     let mut a = TestWindow::open("e2e overlay A");
     let (device, home, space_a) = home_and_full(&h, &a)?;
-    let mut b = TestWindow::open("e2e overlay B");
+    // B and C open on a full-screen space: dialogs' frames, so M9 leaves them there as M8 joins them.
+    let mut b = TestWindow::open_dialog("e2e overlay B");
     maximize_by_api(&b);
     let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
-    let mut c = TestWindow::open("e2e overlay C");
+    let mut c = TestWindow::open_dialog("e2e overlay C");
     let id = log_id(&c);
     move_to(centre(primary_screen().rect));
 

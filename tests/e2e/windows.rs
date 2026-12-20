@@ -791,10 +791,35 @@ impl TestWindow {
 
     /// Shown unactivated; maximized (so activated) `after` its show, then nudged for `moving`.
     pub fn open_maximizing_after(title: &str, after: Duration, moving: Duration) -> TestWindow {
+        TestWindow::maximizing_after(title, after, moving, WINDOW_EX_STYLE::default())
+    }
+
+    /// [`TestWindow::open_maximizing_after`] with a dialog's frame (see [`Kind::Dialog`]): M9 leaves it on the shown space.
+    pub fn open_dialog_maximizing_after(
+        title: &str,
+        after: Duration,
+        moving: Duration,
+    ) -> TestWindow {
+        TestWindow::maximizing_after(title, after, moving, WS_EX_DLGMODALFRAME)
+    }
+
+    fn maximizing_after(
+        title: &str,
+        after: Duration,
+        moving: Duration,
+        ex: WINDOW_EX_STYLE,
+    ) -> TestWindow {
         let (sent, received) = mpsc::channel();
         let owned = title.to_owned();
         let pump = thread::spawn(move || {
-            let created = create_window(&owned, SW_SHOWNOACTIVATE);
+            let created = create_window_styled(
+                TEST_CLASS,
+                &owned,
+                SW_SHOWNOACTIVATE,
+                (WS_OVERLAPPEDWINDOW, ex),
+                None,
+                HWND::default(),
+            );
             let hwnd = created.as_ref().ok().copied();
             let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
             let (Some(hwnd), Some(shown)) = (hwnd, SHOWING.get()) else {
