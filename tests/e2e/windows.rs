@@ -1160,6 +1160,26 @@ impl TestWindow {
     /// Ruling AA: a caption above its screen (a full screen's, hidden) shown first, as on a Mac: the pointer rests at the top edge.
     fn caption_shown(&self) {
         let monitor = self.monitor();
+        // A full screen's caption goes up once it settled: first wingspan's word on it, `caption conceal` or `skip`.
+        if !self.is_maximized() && covers(self.frame(), monitor) {
+            let mut said = None;
+            if !wait_until(TIMEOUT, || {
+                said = self.caption_said();
+                said.is_some()
+            }) {
+                note(format!(
+                    "{:?}: full screen, but no `caption conceal` or `skip` line about it",
+                    self.title
+                ));
+            }
+            // A system caption's hide is asked before it lands: till it did, or something came after it.
+            if let Some((true, 0)) = said {
+                wait_until(Duration::from_secs(1), || {
+                    self.frame().top < monitor.top - 1
+                        || self.caption_said().is_some_and(|(_, after)| after > 0)
+                });
+            }
+        }
         // An own title bar's borders may go a pixel past the edge.
         if self.frame().top >= monitor.top - 1 {
             return;
@@ -1176,6 +1196,30 @@ impl TestWindow {
                 self.frame()
             );
         }
+    }
+
+    /// Since its last enter, wingspan's `caption conceal` or `skip` about it: whether it hid a system caption, and how
+    /// many caption lines about it came after; `Some((false, 0))` if it never entered, `None` if not decided yet.
+    fn caption_said(&self) -> Option<(bool, usize)> {
+        let id = log_id(self);
+        let about = |l: &String| l.split(' ').any(|t| t == id);
+        let lines = log_lines();
+        let Some(entered) = lines
+            .iter()
+            .rposition(|l| l.starts_with("enter ") && !l.starts_with("enter failed") && about(l))
+        else {
+            return Some((false, 0));
+        };
+        let caption: Vec<&String> = lines[entered..]
+            .iter()
+            .filter(|l| l.starts_with("caption ") && about(l))
+            .collect();
+        let at = caption
+            .iter()
+            .position(|l| l.starts_with("caption conceal ") || l.starts_with("caption skip "))?;
+        let system =
+            caption[at].starts_with("caption conceal ") && caption[at].contains(" height=");
+        Some((system, caption.len() - at - 1))
     }
 
     /// A point on the caption clear of the icon, the title's start and the buttons.

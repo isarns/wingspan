@@ -2185,8 +2185,9 @@ pub fn drag_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
     let (width, height) = size_of_rect(w.frame());
     maximize_by_api(&w);
     full_screen(&w)?;
-    let full = w.frame();
+    // Where the drag starts: with M11, after the caption point showed the caption.
     let from = w.caption_point();
+    let full = w.frame();
     let to = POINT {
         x: from.x + 200,
         y: from.y + 200,
