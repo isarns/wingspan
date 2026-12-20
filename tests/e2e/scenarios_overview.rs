@@ -1772,7 +1772,7 @@ pub fn card_drag_to_desktop(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let pink = 0xFF00FF;
-    let a = coloured("e2e drag desktop", pink, centre(work1), (560, 360))?;
+    let mut a = coloured("e2e drag desktop", pink, centre(work1), (560, 360))?;
     open_expanded(&d1, work1)?;
     let bar = add_desktop(&d1)?;
     let preview = bar.previews[1];
@@ -1804,7 +1804,18 @@ pub fn card_drag_to_desktop(ctx: &Ctx) -> Result<(), String> {
     shows(centre(bar.previews[1]), pink, "A in Desktop 2's preview")?;
     shoot("moved");
     close_with_esc()?;
+    gone_to_a_hidden_space(&mut a)?;
     finish(&s)
+}
+
+/// A, moved to a space not shown, is hidden there; closed, so no test window stays cloaked.
+fn gone_to_a_hidden_space(a: &mut TestWindow) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a.hwnd()), "A on Desktop 2 is not cloaked");
+        Ok(())
+    })?;
+    a.close();
+    Ok(())
 }
 
 /// A's card dropped in the other screen's windows area: A goes there, keeping B where it was.
@@ -1867,7 +1878,7 @@ pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let pink = 0xFF00FF;
-    let a = coloured("e2e drag plus", pink, centre(work1), (560, 360))?;
+    let mut a = coloured("e2e drag plus", pink, centre(work1), (560, 360))?;
     let first = open_expanded(&d1, work1)?;
     let plus = first
         .plus
@@ -1893,6 +1904,7 @@ pub fn card_drag_to_plus(ctx: &Ctx) -> Result<(), String> {
     let mini = mini_middle(&a, bar.previews[1]);
     shows(mini, pink, "A's mini in Desktop 2's preview")?;
     close_with_esc()?;
+    gone_to_a_hidden_space(&mut a)?;
     finish(&s)
 }
 
