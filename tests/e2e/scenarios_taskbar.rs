@@ -633,19 +633,38 @@ pub fn taskbar_reveal_keeps_for_start(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
-    let esc = Instant::now();
     chord(&[VK_ESCAPE]);
+    ensure!(
+        wait_until(TIMEOUT, || !start_menu_open()),
+        "set-up: Esc did not close the Start menu (foreground {})",
+        foreground_text()
+    );
+    // Esc leaves the focus on the taskbar, which Explorer keeps up: the user clicks back into A.
+    let clicked = Instant::now();
+    a.activate();
     let limit = HIDE_AFTER + Duration::from_secs(1);
-    let down = first_within(esc, limit, || bar_lowered(&main.device)).ok_or_else(|| {
+    let down = first_within(clicked, limit, || bar_lowered(&main.device)).ok_or_else(|| {
         format!(
-            "{}'s taskbar not lowered {} ms after Esc (Start open: {}, {})",
+            "{}'s taskbar not lowered {} ms after A was clicked (foreground {}, {})",
             main.device,
             limit.as_millis(),
-            start_menu_open(),
+            foreground_text(),
             bars_text()
         )
     })?;
-    note(format!("lowered {} ms after Esc", down.as_millis()));
+    holds(OBSERVE, || {
+        ensure!(
+            bar_lowered(&main.device),
+            "{}'s taskbar came back with A focused ({})",
+            main.device,
+            bars_text()
+        );
+        Ok(())
+    })?;
+    note(format!(
+        "lowered {} ms after A was clicked",
+        down.as_millis()
+    ));
     a.close();
     nothing_left()?;
     finish(&s)
