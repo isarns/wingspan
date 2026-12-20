@@ -488,6 +488,32 @@ pub fn startup_migrates_your_desktops(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("Win+Ctrl+Left back home: {e}"))?;
+    move_to(centre(left.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = (strip_of(&primary.device), strip_of(&left.device));
+        ensure!(
+            now.0.as_ref().is_some_and(|x| x.shown == on_primary.shown)
+                && now.1.as_ref().is_some_and(|x| x.shown == z_space),
+            "the last `spaces:` lines say {now:?}, want space {z_space} shown on the left screen only"
+        );
+        ensure!(!is_cloaked(z.hwnd()), "Z is cloaked");
+        ensure!(hidden_by_shell(y.hwnd()), "Y is not cloaked");
+        ensure!(
+            hidden_by_shell(lh.hwnd()),
+            "the left home window is not cloaked"
+        );
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("Win+Ctrl+Right on the left screen: {e}"))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
+        ensure!(hidden_by_shell(z.hwnd()), "Z is not cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("Win+Ctrl+Left back on the left screen: {e}"))?;
     y.close();
     z.close();
     finish(&s)
