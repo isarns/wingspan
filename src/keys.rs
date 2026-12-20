@@ -229,8 +229,9 @@ fn run(sent: Sender<Result<u32, String>>) {
                 SEEN.set(seen);
                 let saw = SAW.replace(false);
                 if saw {
-                    // Called since the last check: it works, whatever a re-set kept failing at.
+                    // Called since the last check: it works, whatever a re-set kept failing at, and a key it misses sets it again at once.
                     HEALTHY.store(true, Ordering::SeqCst);
+                    tries = 0;
                 }
                 let lost = hook_lost(&mut may_lose, TYPED.replace(false), saw);
                 if lost {
@@ -324,6 +325,8 @@ fn set_again(old: HHOOK, why: &str, tries: &mut u32) -> (HHOOK, bool) {
                 log!("keys: hook {why}: failed: {e}");
             }
             *tries += 1;
+            // A call from before the loss is no proof the hook works.
+            SAW.set(false);
             (old, false)
         }
     }
