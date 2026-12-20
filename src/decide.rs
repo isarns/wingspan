@@ -178,7 +178,7 @@ pub fn at_old_size(old: Bounds, now: Bounds, work: Bounds) -> Bounds {
     }
 }
 
-/// Moved at full size (`monitor`'s width ±1 px, its height or taller): the old size there; else `None`.
+/// Moved at full size (`monitor`'s width ±2 px, its height −1 px or taller): the old size there; else `None`.
 pub fn after_moved_off(
     old: Bounds,
     now: Bounds,
@@ -187,8 +187,8 @@ pub fn after_moved_off(
 ) -> Option<Bounds> {
     let size = |b: Bounds| (b.right - b.left, b.bottom - b.top);
     let ((w, h), (mw, mh)) = (size(now), size(monitor));
-    // Taller: a caption M11 had moved above the screen, shown again.
-    (w.abs_diff(mw) <= 1 && h + 1 >= mh).then(|| at_old_size(old, now, work_now))
+    // Taller and 2 px wider: a caption M11 had moved above the screen, shown again.
+    (w.abs_diff(mw) <= 2 && h + 1 >= mh).then(|| at_old_size(old, now, work_now))
 }
 
 /// Full monitor rect, no `WS_CAPTION`: a window merely filling a taskbar-less monitor keeps one.
@@ -1486,6 +1486,26 @@ mod tests {
             ..taller
         };
         assert_eq!(after_moved_off(old, two_short, monitor, work), None);
+        // The caption shown again: the client fills the screen, a 1 px border each side outside it.
+        let bordered = Bounds {
+            left: 199,
+            right: 1225,
+            ..taller
+        };
+        assert_eq!(
+            after_moved_off(old, bordered, monitor, work),
+            Some(Bounds {
+                left: 199,
+                top: 119,
+                right: 799,
+                bottom: 519
+            })
+        );
+        let three_wider = Bounds {
+            right: 1226,
+            ..bordered
+        };
+        assert_eq!(after_moved_off(old, three_wider, monitor, work), None);
     }
 
     #[test]
