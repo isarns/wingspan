@@ -279,8 +279,8 @@ impl Seen {
         let chord_armed = !was_down && chord(held, vk).is_some_and(|c| armed & c.bit() != 0);
         let swallowed = self.swallowed.has(vk);
         let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
-        // A chord keeps its way; a press that went on before the open keeps going on, its up too.
-        let route = armed & ROUTED != 0 && routed(vk) && (swallowed || !was_down);
+        // A chord keeps its way; a press that went on before the open keeps going on, its up too, and so does an up whose press the hook never saw.
+        let route = armed & ROUTED != 0 && routed(vk) && (swallowed || (!was_down && !up));
         if route && !matches!(verdict, Verdict::Act(_)) {
             verdict = Verdict::Route {
                 held,
@@ -699,6 +699,14 @@ mod tests {
         // Print Screen and the volume keys stay Windows'.
         assert_eq!(seen.event(0x2C, false, false, OPEN), Verdict::Pass);
         assert_eq!(seen.event(0xAF, false, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn an_up_with_no_press_seen_goes_on() {
+        // Its press came while the hook was gone: Windows holds Alt down till it sees the up.
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
+        assert_eq!(seen.event(0x41, true, false, OPEN), Verdict::Pass);
     }
 
     #[test]
