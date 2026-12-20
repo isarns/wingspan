@@ -502,7 +502,8 @@ pub fn on_settle() {
     let due: Vec<isize> = STATE.with_borrow_mut(|s| {
         s.held
             .iter_mut()
-            .filter(|h| h.moved && settled(h.placing, now))
+            // A sliding window is judged once its slide ends.
+            .filter(|h| h.slide.is_none() && h.moved && settled(h.placing, now))
             .map(|h| {
                 h.moved = false;
                 h.hwnd
@@ -527,6 +528,7 @@ fn arm() {
         let next = s
             .held
             .iter()
+            .filter(|h| h.slide.is_none())
             .filter_map(|h| match h.placing {
                 Placing::Asked(at) => {
                     let left = at
@@ -1083,16 +1085,11 @@ fn step(key: isize, now: Instant) {
     };
     // Within a pixel: DPI rounding.
     if top.abs_diff(slide.asked) > 1 {
-        // Not landed in time (a hung app, or one that moved itself): judged as any placement (R7).
+        // Not landed in time (a hung app, or one that moved itself): asked for the end rect, judged as any placement.
         if now.saturating_duration_since(slide.posted) >= PLACE_SETTLE {
-            update(key, |h| {
-                h.slide = None;
-                h.placing = Placing::Asked(slide.posted);
-            });
-            if find(key).is_some_and(|h| h.moved) {
-                check(key);
-            }
-            arm();
+            update(key, |h| h.slide = None);
+            // Ruling T: a hung app that wakes lands there, not on a step judged as a fight.
+            place_again(key);
         }
         return;
     }

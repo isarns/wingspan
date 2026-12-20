@@ -29,6 +29,8 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 /// One bit per mouse button held: left, right, middle.
 static PRESSED: AtomicU8 = AtomicU8::new(0);
+/// [`PRESSED`] as [`unstick`] last saw it with no button down; 0 if it did not.
+static STUCK: AtomicU8 = AtomicU8::new(0);
 static ZONES: Mutex<Vec<Zone>> = Mutex::new(Vec::new());
 
 struct Zone {
@@ -116,17 +118,21 @@ pub fn pressed() -> bool {
     PRESSED.load(Ordering::Relaxed) != 0
 }
 
-/// A missed button-up (another desktop had the input) is forgotten once Windows says no button is down.
+/// A missed button-up (another desktop had the input) is forgotten once two ticks in a row see no button down.
 pub fn unstick() {
-    if PRESSED.load(Ordering::Relaxed) == 0 {
-        return;
-    }
+    let pressed = PRESSED.load(Ordering::Relaxed);
     // SAFETY: plain queries; the high bit means "down now".
     let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
         .iter()
         .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
-    if !down {
-        PRESSED.store(0, Ordering::Relaxed);
+    if pressed == 0 || down {
+        STUCK.store(0, Ordering::Relaxed);
+        return;
+    }
+    // The hook runs before the key state follows: a press it sets meanwhile is never erased.
+    if STUCK.swap(pressed, Ordering::Relaxed) == pressed {
+        let _ = PRESSED.compare_exchange(pressed, 0, Ordering::Relaxed, Ordering::Relaxed);
+        STUCK.store(0, Ordering::Relaxed);
     }
 }
 
