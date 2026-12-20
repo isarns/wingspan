@@ -712,10 +712,10 @@ impl Ui {
         if let OverviewKeys::Focus(why) = keyboard {
             log!("overview: keys by focus: {why}");
         }
-        let instant = !animates();
+        let (instant, routed) = (!animates(), keyboard == OverviewKeys::Route);
         let mut made = Vec::new();
         for screen in &snapshot.screens {
-            match ScreenWindows::create(screen.work, screen.scale, colour, shell, instant) {
+            match ScreenWindows::create(screen.work, screen.scale, colour, shell, instant, routed) {
                 Ok(windows) => made.push(windows),
                 Err(e) => {
                     drop(made);
@@ -727,7 +727,7 @@ impl Ui {
         SHOWN.store(true, Ordering::SeqCst);
         log!("overview: {}", expose::open_text(mode, app, by, made.len()));
         // The hook takes the keyboard the whole time it is open; where it cannot see the window in front, the overview's own window does.
-        keys::route(keyboard == OverviewKeys::Route);
+        keys::route(routed);
         // SAFETY: a thread timer: its WM_TIMER comes to this thread's loop with no window.
         let timer = unsafe { SetTimer(None, 0, FOLLOW_MS, None) };
         let placed = vec![None; made.len()];
@@ -795,7 +795,7 @@ impl Ui {
             .and_then(|i| open.screens.get(i))
             .map(ScreenWindows::cards);
         // No ask after a close or quit that came meanwhile; none at all while the hook routes the keys.
-        if let Some(target) = target.filter(|_| keyboard != OverviewKeys::Route) {
+        if let Some(target) = target.filter(|_| !routed) {
             focus_while(target, || OPEN.load(Ordering::SeqCst));
             open.foreground = open.owns(front());
             if !open.foreground {

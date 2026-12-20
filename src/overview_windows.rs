@@ -20,14 +20,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, RegisterClassW,
-    SC_KEYMENU, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, GetWindowRect,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE,
+    MA_NOACTIVATEANDEAT, RegisterClassW, SC_KEYMENU, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDPISCALEDSIZE,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -198,13 +199,14 @@ pub struct ScreenWindows {
 }
 
 impl ScreenWindows {
-    /// Hidden until [`ScreenWindows::show`]; `scale` is DPI / 96, `colour` a `COLORREF`, `shell` the wallpaper's window; `instant`: no animation.
+    /// Hidden until [`ScreenWindows::show`]; `scale` is DPI / 96, `colour` a `COLORREF`, `shell` the wallpaper's window; `instant`: no animation; `routed`: the hook routes the keys, so no click takes the foreground.
     pub fn create(
         work: Rect,
         scale: f32,
         colour: u32,
         shell: Option<HWND>,
         instant: bool,
+        routed: bool,
     ) -> Result<ScreenWindows, String> {
         COLOUR.set(colour);
         CLOSING.set(false);
@@ -233,14 +235,15 @@ impl ScreenWindows {
             alpha: None,
             trail: Vec::new(),
         };
-        // Only `focus` brings it to the front: a click must leave the foreground where it is.
+        // Routed, a click must leave the foreground where it is; by focus, a click may still give it the keyboard.
+        let activate = if routed {
+            WS_EX_NOACTIVATE
+        } else {
+            WINDOW_EX_STYLE(0)
+        };
         made.cards = create(
             CARDS_CLASS,
-            WS_EX_LAYERED
-                | WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_NOACTIVATE
-                | WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | activate | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             work,
         )
         .map_err(|e| format!("the cards window: {e}"))?;
@@ -630,11 +633,7 @@ impl Drop for ScreenWindows {
 }
 
 /// A layered popup over `at`, hidden; it shows nothing until it has its attributes.
-fn create(
-    class: PCWSTR,
-    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
-    at: Rect,
-) -> Result<HWND, String> {
+fn create(class: PCWSTR, style: WINDOW_EX_STYLE, at: Rect) -> Result<HWND, String> {
     // SAFETY: a registered class and a static title.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|e| format!("module handle: {e}"))?;
@@ -770,7 +769,16 @@ extern "system" fn cards_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_ACTIVATEAPP => push(Event::Active(wparam.0 != 0)),
         // A double-click's second click must not take the foreground back from the window just activated.
         WM_MOUSEACTIVATE if CLOSING.get() => return LRESULT(MA_NOACTIVATEANDEAT as isize),
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            // SAFETY: plain query of this thread's own window.
+            let routed = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0;
+            let answer = if routed != 0 {
+                MA_NOACTIVATE
+            } else {
+                MA_ACTIVATE
+            };
+            return LRESULT(answer as isize);
+        }
         WM_GETDPISCALEDSIZE => return LRESULT(1),
         // Alt+F4 and Alt's menu do nothing: the overview closes its own ways.
         WM_CLOSE | WM_ERASEBKGND => return LRESULT(1),
