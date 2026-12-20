@@ -1139,11 +1139,24 @@ impl Ui {
         self.gone();
     }
 
-    /// Windows went: whether any are still shown, and what they said while going is for nobody.
+    /// Windows went: whether any are still shown, and what they said while going is for nobody. Any overview window still about that no live overview owns goes too.
     fn gone(&mut self) {
         let shown = self.open.is_some() || self.closing.is_some();
         SHOWN.store(shown, Ordering::SeqCst);
         screens::forget_events();
+        let live = self.open.iter().chain(&self.closing);
+        let owned: Vec<isize> = live
+            .flat_map(|o| &o.screens)
+            .flat_map(ScreenWindows::handles)
+            .collect();
+        let swept = screens::sweep(&owned);
+        if !swept.is_empty() {
+            log!(
+                "overview: swept {} leftover: {}",
+                swept.len(),
+                swept.join(" ")
+            );
+        }
     }
 }
 

@@ -846,6 +846,15 @@ pub fn may_ask_foreground(asked: u32, front: isize, found: isize) -> bool {
     asked < FOCUS_REQUESTS && (asked == 0 || front == found)
 }
 
+/// After a close: the overview's windows on its thread (`found`) that no live overview owns (`owned`), to go.
+pub fn leftovers(found: &[isize], owned: &[isize]) -> Vec<isize> {
+    found
+        .iter()
+        .copied()
+        .filter(|h| !owned.contains(h))
+        .collect()
+}
+
 /// How the open overview gets the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewKeys {
@@ -2975,6 +2984,15 @@ mod tests {
                 "retry {asked}"
             );
         }
+    }
+
+    #[test]
+    fn only_windows_no_live_overview_owns_are_left_over() {
+        // A closing overview's windows are still its own; the one nobody owns goes.
+        assert_eq!(leftovers(&[0x10, 0x20, 0x30], &[0x20, 0x30]), vec![0x10]);
+        assert_eq!(leftovers(&[0x10, 0x20], &[]), vec![0x10, 0x20]);
+        assert!(leftovers(&[], &[0x20]).is_empty());
+        assert!(leftovers(&[0x20], &[0x20, 0x30]).is_empty());
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
@@ -16,23 +17,25 @@ use windows::Win32::Graphics::Gdi::{
     UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, GetWindowRect,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE,
-    MA_NOACTIVATEANDEAT, RegisterClassW, SC_KEYMENU, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDPISCALEDSIZE,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GWL_EXSTYLE, GetClassNameW,
+    GetWindowLongW, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW,
+    MA_ACTIVATE, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, RegisterClassW, SC_KEYMENU, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::chrome::{Chrome, Scene};
+use crate::chrome::{CHROME_CLASS, Chrome, Scene};
+use crate::decide::leftovers;
 use crate::expose::{Input, Mini, Motion, Part, Source, key_of, level};
 use crate::log;
 use crate::motion::Rect;
@@ -280,6 +283,13 @@ impl ScreenWindows {
 
     pub fn cards(&self) -> HWND {
         self.cards
+    }
+
+    /// Its windows: cards, backdrop and chrome.
+    pub fn handles(&self) -> Vec<isize> {
+        let chrome = self.chrome.as_ref().map(Chrome::window);
+        let all = [Some(self.cards), Some(self.backdrop), chrome];
+        all.into_iter().flatten().map(|h| h.0 as isize).collect()
     }
 
     pub fn owns(&self, hwnd: HWND) -> bool {
@@ -630,6 +640,44 @@ impl Drop for ScreenWindows {
             let _ = DestroyWindow(self.backdrop);
         }
     }
+}
+
+/// Overview windows of this thread that `owned` does not hold are destroyed; their classes, for the log.
+pub fn sweep(owned: &[isize]) -> Vec<String> {
+    let mut found: Vec<(isize, String)> = Vec::new();
+    // SAFETY: `found` outlives the call, which runs `collect_overview` on this thread only.
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(collect_overview),
+            LPARAM(&raw mut found as isize),
+        );
+    }
+    let handles: Vec<isize> = found.iter().map(|f| f.0).collect();
+    let left = leftovers(&handles, owned);
+    for &hwnd in &left {
+        // SAFETY: a window of this thread that no overview owns any longer.
+        let _ = unsafe { DestroyWindow(HWND(hwnd as *mut _)) };
+    }
+    let class = |h: isize| found.iter().find(|f| f.0 == h).map(|f| f.1.clone());
+    left.into_iter().filter_map(class).collect()
+}
+
+/// Collects this thread's windows of the overview's classes, with their class names.
+unsafe extern "system" fn collect_overview(hwnd: HWND, found: LPARAM) -> BOOL {
+    let mut name = [0u16; 64];
+    // SAFETY: plain query into a buffer that outlives it.
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    let name = String::from_utf16_lossy(&name[..usize::try_from(len).unwrap_or(0)]);
+    let ours = [CARDS_CLASS, BACKDROP_CLASS, CHROME_CLASS]
+        // SAFETY: static class names.
+        .map(|c| unsafe { c.to_string() }.unwrap_or_default());
+    if ours.contains(&name) {
+        // SAFETY: `found` is the Vec `sweep` passed, alive for the whole enumeration.
+        let found = unsafe { &mut *(found.0 as *mut Vec<(isize, String)>) };
+        found.push((hwnd.0 as isize, name));
+    }
+    true.into()
 }
 
 /// A layered popup over `at`, hidden; it shows nothing until it has its attributes.
