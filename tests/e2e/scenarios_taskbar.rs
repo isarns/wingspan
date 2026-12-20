@@ -18,7 +18,9 @@ use wingspan::dock::{DWELL, HIDE_AFTER, Marked, parse_journal};
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_life::{lines_starting, restart_shell};
+use crate::scenarios_life::{
+    keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
+};
 use crate::taskbar::{shown, taskbar_on, topmost};
 use crate::windows::*;
 
@@ -28,11 +30,16 @@ pub(crate) const FS_EXE: &str = "e2e-fs.exe";
 /// Before the dwell is up the taskbar must not show (the reveal's timings are wingspan's: no patience).
 const EARLY: Duration = Duration::from_millis(300);
 
-/// The re-marks after an Explorer restart run this long, counted from `TaskbarCreated`.
-const REMARKED: Duration = Duration::from_secs(60);
+/// M8 shows every window after an Explorer restart; a new shell's cloak answers within this (G6).
+const SHELL_SHOWS: Duration = Duration::from_secs(30);
 
 fn bar_shown(device: &str) -> bool {
     taskbar_on(device).is_some_and(|t| shown(&t))
+}
+
+/// Shown and topmost: what a taskbar nobody lowered looks like.
+fn bar_back(device: &str) -> bool {
+    taskbar_on(device).is_some_and(|t| shown(&t) && topmost(&t))
 }
 
 /// What the user sees on top in the middle of that screen's taskbar is something else.
@@ -289,17 +296,37 @@ fn reveal(s: &Screen, a: &TestWindow) -> Result<Duration, String> {
 /// The pointer leaves for the middle: lowered within `HIDE_AFTER` + 500 ms, A's frame held.
 fn conceal(s: &Screen, a: &TestWindow) -> Result<Duration, String> {
     let frame = a.frame();
-    let at = Instant::now();
     move_to(middle_of(s.rect));
+    // From when the pointer is off the row, as wingspan counts: a loaded guest lands the move late.
+    let r = s.rect;
+    let mut p = POINT::default();
+    ensure!(
+        wait_until(TIMEOUT, || {
+            // SAFETY: plain query into a POINT that outlives it.
+            let _ = unsafe { GetCursorPos(&mut p) };
+            p.y != r.bottom - 1
+        }),
+        "set-up: the pointer is still on {}'s bottom row at ({}, {})",
+        s.device,
+        p.x,
+        p.y
+    );
+    let at = Instant::now();
     let limit = HIDE_AFTER + Duration::from_millis(500);
-    let down = first_within(at, limit, || bar_lowered(&s.device)).ok_or_else(|| {
-        format!(
-            "{}'s taskbar not lowered {} ms after the pointer left its bottom row ({})",
+    let Some(down) = first_within(at, limit, || bar_lowered(&s.device)) else {
+        let then = bars_text();
+        // When it did lower, if at all: the failure never disagrees with the note of a run that passed.
+        let late = first_within(at, limit + TIMEOUT, || bar_lowered(&s.device));
+        return Err(format!(
+            "{}'s taskbar not lowered {} ms after the pointer left its bottom row ({then}); {}",
             s.device,
             limit.as_millis(),
-            bars_text()
-        )
-    })?;
+            late.map_or_else(
+                || format!("still not at {} ms", (limit + TIMEOUT).as_millis()),
+                |t| format!("lowered at {} ms", t.as_millis())
+            )
+        ));
+    };
     let now = a.frame();
     ensure!(
         near(now, frame),
@@ -740,23 +767,41 @@ fn quit_brings_back(ctx: &Ctx, title: &str, mid_reveal: bool) -> Result<(), Stri
     nothing_left()
 }
 
-/// Needs M8 Task 5's keeper: until it lands nothing puts the dead wingspan's mark back.
+/// Killed with A full screen: M8's keeper shows A, and M9's `after_replay` there unmarks it.
 pub fn taskbar_back_after_crash(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
     let (main, side) = two_screens()?;
+    let keeper = keeper_started(None)?;
     let a = full_screen_app("e2e taskbar crash A", None)?;
     hidden_first(&main.device)?;
     let killed = Instant::now();
     app.kill();
-    let keeper = patient(TIMEOUT) + Duration::from_secs(2);
+    let limit = patient(TIMEOUT) + Duration::from_secs(2);
     ensure!(
-        first_within(killed, keeper, || bar_shown(&main.device)).is_some(),
-        "needs M8 Task 5: keeper: {}'s taskbar still lowered {} ms after the kill ({})",
-        main.device,
-        keeper.as_millis(),
-        bars_text()
+        first_within(killed, limit, || bar_back(&main.device)
+            && bar_back(&side.device))
+        .is_some(),
+        "keeper: the taskbars are not both shown and topmost {} ms after the kill ({}); keeper lines {:?}",
+        limit.as_millis(),
+        bars_text(),
+        lines_starting("keeper: ")
     );
+    // The keeper's unmark, not a taskbar that came back by itself; read before the next start clears the log.
+    wait_for(TIMEOUT, || {
+        let recovered = lines_starting("taskbar: recovered");
+        ensure!(
+            recovered == ["taskbar: recovered n=1"],
+            "`taskbar: recovered` lines {recovered:?}, want the keeper's [\"taskbar: recovered n=1\"] (keeper lines {:?})",
+            lines_starting("keeper: ")
+        );
+        ensure!(
+            !process_alive(keeper),
+            "the keeper (pid {keeper}) still runs"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
     ensure!(
         a.is_visible() && !is_cloaked(a.hwnd()),
         "A is not visible after the kill"
@@ -781,12 +826,26 @@ pub fn taskbar_back_after_crash(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The keeper killed first, then wingspan: nothing unmarks A till the next start recovers it.
 pub fn taskbar_back_after_crash_and_restart(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let (main, side) = two_screens()?;
+    let keeper = keeper_started(None)?;
     let a = full_screen_app("e2e taskbar restart A", None)?;
     hidden_first(&main.device)?;
+    // Else `taskkill /im` may end wingspan first and the keeper unmark A before its own end.
+    let gone = Command::new("taskkill")
+        .args(["/f", "/pid", &keeper.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("taskkill the keeper: {e}"))?;
+    ensure!(
+        gone.success() && wait_until(TIMEOUT, || !process_alive(keeper)),
+        "set-up: the keeper (pid {keeper}) still runs after taskkill /f /pid ({gone})"
+    );
     let killed = Command::new("taskkill")
         .args(["/f", "/im", "wingspan.exe"])
         .stdin(Stdio::null())
@@ -835,48 +894,55 @@ pub fn taskbar_back_after_crash_and_restart(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-pub fn taskbar_hidden_again_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
+/// M8 Task 5 shows every window after an Explorer restart: A maximized, both taskbars shown, no mark left.
+pub fn taskbar_shown_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (main, _) = two_screens()?;
-    let mut a = full_screen_app("e2e taskbar shell A", None)?;
+    let (main, side) = two_screens()?;
+    let a = open_app("e2e taskbar shell A", None)?;
+    let old = a.rect();
+    make_full(&a)?;
     hidden_first(&main.device)?;
-    let back = restart_shell()?;
-    note(back.to_string());
-    let settled = Instant::now();
-    // Only a lowering after the re-mark counts: a starting Explorer can leave its new taskbar under A.
-    wait_for(REMARKED, || {
-        let again = lines_starting("taskbar: marked again");
+    let back_line = format!("taskbar: back screen={}", main.device);
+    let backs = lines_starting(&back_line).len();
+    let restarted = restart_shell()?;
+    note(restarted.to_string());
+    // Never vacuous: M8 showed all for this restart, A left its space, and M9 unmarked it (not a new shell forgetting the mark).
+    wait_for(SHELL_SHOWS, || {
+        let said = lines_starting("shell: restarted");
         ensure!(
-            !again.is_empty(),
-            "no `taskbar: marked again` line ({})",
-            bars_text()
+            said == ["shell: restarted; showing every window"],
+            "want one `shell: restarted; showing every window` line: {said:?}"
+        );
+        maximized_back("A", &a, old)?;
+        let strip = strip_of(&main.device);
+        ensure!(
+            strip
+                .as_ref()
+                .is_some_and(|x| x.spaces.len() == 1 && !x.spaces[0].1),
+            "the last `spaces: {}` line says {strip:?}, want one normal space",
+            main.device
         );
         ensure!(
-            bar_lowered(&main.device),
-            "{}'s taskbar is not lowered after `taskbar: marked again` ({})",
-            main.device,
+            lines_starting(&back_line).len() > backs,
+            "no new `{back_line}` line ({})",
             bars_text()
         );
-        holds(OBSERVE, || {
+        for one in [&main, &side] {
             ensure!(
-                bar_lowered(&main.device),
-                "{}'s taskbar came back after the re-mark ({})",
-                main.device,
+                bar_back(&one.device),
+                "{}'s taskbar is not shown and topmost ({})",
+                one.device,
                 bars_text()
             );
-            Ok(())
-        })
-    })?;
-    note(format!(
-        "lowered again and held, {} ms after Explorer settled",
-        settled.elapsed().as_millis()
-    ));
-    ensure!(
-        a.is_visible() && !is_cloaked(a.hwnd()),
-        "A is not visible after the restart"
-    );
-    a.close();
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("after Explorer restarted: {e}"))?;
+    note(show_all_line("shell restart")?);
+    // The minute of re-marks after `TaskbarCreated` must not lower it again.
+    a.activate();
+    both_hold_shown(&main, &side).map_err(|e| format!("after the restart, A focused: {e}"))?;
     nothing_left()?;
     finish(&s)
 }

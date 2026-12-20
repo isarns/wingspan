@@ -983,8 +983,8 @@ mod driver {
             taskbar_back_after_crash_and_restart,
         ),
         (
-            "taskbar_hidden_again_after_explorer_restart",
-            taskbar_hidden_again_after_explorer_restart,
+            "taskbar_shown_after_explorer_restart",
+            taskbar_shown_after_explorer_restart,
         ),
         (
             "arrival_other_app_goes_to_normal",
