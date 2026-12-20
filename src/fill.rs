@@ -25,22 +25,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEn
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsIconic, IsZoomed, MSG,
+    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW,
-    SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
+    SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageCallbackW,
+    SendMessageTimeoutW, SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
+    TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP,
+    WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
+    WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
 use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
     drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
-    hook_lost, is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect,
+    hook_lost, is_double_click, may_drag_away, note_gesture, on_button, pack_frame, past_drag_rect,
     press_caption, rearm, remembered_size_framed, resolve, standard_frame, window_for,
     within_a_pixel,
 };
@@ -235,11 +236,9 @@ pub fn clicked_on(window: isize, since: Instant, button: Option<RECT>) -> bool {
             .is_some_and(|(at, p)| pressed.is_some_and(|down| at >= down) && within(p, button))
 }
 
-/// Within `button`, give or take 2 px; nowhere without one.
+/// See [`on_button`].
 fn within(p: POINT, button: Option<RECT>) -> bool {
-    button.is_some_and(|b| {
-        p.x >= b.left - 2 && p.x < b.right + 2 && p.y >= b.top - 2 && p.y < b.bottom + 2
-    })
+    on_button(p.x, p.y, button.map(from_win))
 }
 
 /// Drops its Fill gestures: a click wingspan acted on is no title double-click.
@@ -935,6 +934,8 @@ pub struct Covered {
     pub maximized: bool,
     /// Where `back` came from: `normal` (its restore rect) or `measured` (its rect then), for the log.
     pub back_from: &'static str,
+    /// A restore under way when covered: how long the cover waited for it, and whether it landed.
+    pub waited: Option<(Duration, bool)>,
 }
 
 /// Normal, its frame on its monitor's `rcMonitor`; old place = its restore rect if maximized, else its rect.
@@ -946,24 +947,30 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
     let work = from_win(monitor.rcWork);
     let holding =
         |m: Option<(Bounds, Bounds)>| m.is_some_and(|(w, f)| covers(w, work) || covers(f, work));
-    // SAFETY: plain queries.
-    let state = || unsafe { (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
     let started = Instant::now();
-    // Unmaximized at the maximized rect: a restore under way; till it lands its normal rect reads as that too.
-    let (maximized, measured) = loop {
-        let (maximized, minimized) = state();
-        let measured = if maximized || minimized {
-            None
-        } else {
-            measure(hwnd)
-        };
-        if maximized || minimized || !holding(measured) || started.elapsed() >= RESTORE_LANDS {
-            break (maximized, measured);
+    let mut waited = None;
+    // One placement says maximized and holds its restore rect; read apart, a restore between them gave the maximized rect.
+    let (mut placement, measured) = loop {
+        let placement = placement_of(hwnd)?;
+        let normal = placement.showCmd != SW_SHOWMAXIMIZED.0 as u32
+            && placement.showCmd != SW_SHOWMINIMIZED.0 as u32;
+        let measured = if normal { measure(hwnd) } else { None };
+        // Normal at the maximized rect: a restore under way; till it lands its normal rect reads as that too.
+        let restoring = normal
+            && (holding(measured) || covers(to_screen(from_win(placement.rcNormalPosition)), work));
+        let spent = started.elapsed();
+        if restoring && spent < RESTORE_LANDS {
+            waited = Some((spent, false));
+            thread::sleep(Duration::from_millis(5));
+            continue;
         }
-        thread::sleep(Duration::from_millis(5));
+        if let Some(w) = waited.as_mut() {
+            *w = (spent, !restoring);
+        }
+        break (placement, measured);
     };
-    let mut placement = placement_of(hwnd)?;
-    // Holding the work area is a maximize under way (or a normal window that size): its normal place is kept.
+    let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+    // Holding the work area is a restore that never landed (or a normal window that size): its normal place is kept.
     let (back, back_from) = match measured {
         Some((window, _)) if !holding(measured) => (to_workspace(window), "measured"),
         _ => (from_win(placement.rcNormalPosition), "normal"),
@@ -981,6 +988,7 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
         monitor: target,
         maximized,
         back_from,
+        waited,
     })
 }
 

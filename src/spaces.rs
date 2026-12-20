@@ -835,8 +835,12 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         .unwrap_or_default();
     match apply(before, change, Focus::Window(hwnd), how) {
         Ok(applied) => {
+            let waited = covered.waited.map_or_else(String::new, |(spent, landed)| {
+                let landed = if landed { "yes" } else { "no" };
+                format!(" waited_ms={} landed={landed}", spent.as_millis())
+            });
             log!(
-                "enter {} screen={screen} space={} app={} back={}{}",
+                "enter {} screen={screen} space={} app={} back={}{waited}{}",
                 id(h),
                 space.0,
                 desktops::app_name(hwnd),
@@ -875,7 +879,9 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why) -> Result<(), SpacesError> {
         Why::Toggle | Why::WinDown => {
             refused = fill::put_back(hwnd, full.back).err();
             // Landed before a queued look reads it: still maximized, it would enter again.
-            wait_restored(hwnd);
+            if refused.is_none() {
+                wait_restored(hwnd);
+            }
         }
         Why::Moved(Some(frame)) => fill::move_frame(hwnd, frame),
         Why::Screen => {

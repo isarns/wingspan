@@ -309,6 +309,11 @@ pub fn back_to(
     }
 }
 
+/// The point `(x, y)` within `button`, give or take 2 px; nowhere without one.
+pub fn on_button(x: i32, y: i32, button: Option<Bounds>) -> bool {
+    button.is_some_and(|b| x >= b.left - 2 && x < b.right + 2 && y >= b.top - 2 && y < b.bottom + 2)
+}
+
 /// Every edge within a pixel: DPI rounding, so a measured frame this close to the work area is filled.
 pub fn within_a_pixel(a: Bounds, b: Bounds) -> bool {
     [
@@ -1163,6 +1168,30 @@ mod tests {
         assert_eq!(
             unpack_frame(pack_frame(huge)),
             rect(edge.0, 0, edge.1, edge.1)
+        );
+    }
+
+    #[test]
+    fn a_press_on_the_button_allows_two_pixels_and_needs_a_button() {
+        let b = Bounds {
+            left: 940,
+            top: 1,
+            right: 986,
+            bottom: 31,
+        };
+        assert!(!on_button(960, 16, None), "no button, no press on it");
+        assert!(on_button(960, 16, Some(b)));
+        assert!(on_button(938, -1, Some(b)), "2 px out at the top-left");
+        assert!(on_button(987, 32, Some(b)), "2 px out at the bottom-right");
+        assert!(!on_button(937, 16, Some(b)), "3 px left");
+        assert!(
+            !on_button(988, 16, Some(b)),
+            "3 px right (right is exclusive)"
+        );
+        assert!(!on_button(960, -2, Some(b)), "3 px above");
+        assert!(
+            !on_button(960, 33, Some(b)),
+            "3 px below (bottom is exclusive)"
         );
     }
 
