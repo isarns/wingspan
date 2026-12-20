@@ -75,6 +75,11 @@ fn marked_of(w: &TestWindow) -> Marked {
 
 /// The primary and the screen left of it (by place), both taskbars shown; a set-up failure otherwise.
 fn two_screens() -> Result<(Screen, Screen), String> {
+    // wingspan leaves an auto-hiding taskbar to Windows: nothing here could be lowered.
+    ensure!(
+        !taskbar_auto_hides(),
+        "set-up: the guest's taskbar auto-hides"
+    );
     let main = primary_screen();
     let side = left_screen().ok_or("set-up: no screen left of the primary")?;
     wait_for(TIMEOUT, || {

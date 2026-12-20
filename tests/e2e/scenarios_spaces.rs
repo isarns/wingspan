@@ -356,12 +356,13 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
     aside(&b);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&b, &a)?;
-    let button = wait_for_button(&b)?;
-    // M9 lowers the taskbar behind a full screen: the bottom edge brings it up first.
+    // M9 lowers the taskbar behind a full screen: bring it up, then read the button where it is now.
     reveal_taskbar(&primary_screen())?;
+    let button = settled_button(&b)?;
     click_at(centre(button));
-    let line = followed(&device, home, &b, &[&a])?;
-    note(line);
+    let line = followed(&device, home, &b, &[&a]);
+    no_stray_front(&format!("B's taskbar button at {button:?}"))?;
+    note(line?);
     a.close();
     finish(&s)
 }
@@ -394,11 +395,12 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
     group.iter().for_each(aside);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&group[1], &a)?;
-    let button = settled_button(&group[0])?;
+    let mut button = RECT::default();
     let mut thumbnail = None;
     for click in 1..=2 {
-        // M9 lowers the taskbar behind a full screen: the bottom edge brings it up first.
+        // M9 lowers the taskbar behind a full screen: bring it up, then read the button where it is now.
         reveal_taskbar(&primary_screen())?;
+        button = settled_button(&group[0])?;
         click_at(centre(button));
         if wait_until(TIMEOUT, || {
             thumbnail = shell_items()
@@ -409,6 +411,8 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         }) {
             break;
         }
+        // A pin beside the button opened instead: no second click.
+        no_stray_front(&format!("group button click {click} at {button:?}"))?;
         note(format!(
             "group button click {click}: no thumbnail named \"e2e follow G…\" ({})",
             shell_views_text()
@@ -444,14 +448,30 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         &group[0]
     };
     click_at(centre(thumbnail.rect));
-    let line = followed(&device, home, target, &[&a])
-        .map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
+    let line = followed(&device, home, target, &[&a]);
+    no_stray_front(&format!("group thumbnail {:?}", thumbnail.name))?;
+    let line = line.map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
     note(format!(
         "Explorer restarted ({restarted}); group thumbnail {:?}: {line}",
         thumbnail.name
     ));
     a.close();
     finish(&s)
+}
+
+/// A taskbar click that brought another program's window to the front (a pin beside the button)
+/// leaves it over every later scenario: fail with its title, and the run stops.
+fn no_stray_front(click: &str) -> Result<(), String> {
+    let front = foreground();
+    let shell = Some(window_pid(front)) == shell_pid() && class_name(front) != "CabinetWClass";
+    if front.is_invalid() || shell || test_windows().contains(&front) {
+        return Ok(());
+    }
+    Err(stop_the_run(format!(
+        "{click} brought {} ({}) to the front, not a test window",
+        named(front),
+        describe(front)
+    )))
 }
 
 /// Its taskbar button once two reads 500 ms apart agree: the centred taskbar slides its buttons as one comes.

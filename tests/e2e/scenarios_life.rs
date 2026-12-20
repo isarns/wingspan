@@ -121,13 +121,16 @@ pub fn show_all_line(why: &str) -> Result<String, String> {
 /// Explorer stopped on purpose while this lives; dropped (a failed scenario), it restarts it.
 pub struct ShellDown {
     up: bool,
+    /// The taskbar's state before the kill, set again once Explorer is back (see [`taskbar_state_back`]).
+    taskbar: Option<u32>,
 }
 
 impl ShellDown {
     /// Waits until the taskbar and the desktop API are gone; tells the watchdog it is on purpose.
     pub fn kill() -> Result<ShellDown, String> {
+        let taskbar = taskbar_state_now().ok();
         expect_shell_restart();
-        let down = ShellDown { up: false };
+        let down = ShellDown { up: false, taskbar };
         let killed = Command::new("taskkill")
             .args(["/f", "/im", "explorer.exe"])
             .stdin(Stdio::null())
@@ -147,7 +150,11 @@ impl ShellDown {
     /// Starts Explorer again (see [`start_shell`]).
     pub fn start(mut self) -> Result<ShellBack, String> {
         self.up = true;
-        start_shell()
+        let back = start_shell()?;
+        if let Some(state) = self.taskbar {
+            taskbar_state_back(state)?;
+        }
+        Ok(back)
     }
 }
 
@@ -157,6 +164,9 @@ impl Drop for ShellDown {
             && let Ok(back) = start_shell()
         {
             note(format!("started again after the scenario: {back}"));
+            if let Some(Err(e)) = self.taskbar.map(taskbar_state_back) {
+                note(e);
+            }
         }
     }
 }

@@ -3643,6 +3643,43 @@ fn taskbar_state(set: Option<u32>) -> Result<u32, String> {
     Ok(before)
 }
 
+/// The taskbar's `ABS_*` state now (see [`taskbar_state_back`]).
+pub fn taskbar_state_now() -> Result<u32, String> {
+    taskbar_state(None)
+}
+
+/// The taskbar is set to hide by itself (`ABS_AUTOHIDE`).
+pub fn taskbar_auto_hides() -> bool {
+    taskbar_state(None).is_ok_and(|state| state & ABS_AUTOHIDE != 0)
+}
+
+/// After a driver's Explorer restart: auto-hide as `before` it, as a restarted Explorer reloads the
+/// saved setting (`StuckRects3`), which `ABM_SETSTATE` (an [`AutoHide`], a marker's reset) never writes.
+pub fn taskbar_state_back(before: u32) -> Result<(), String> {
+    let hides = |state: u32| state & ABS_AUTOHIDE != 0;
+    let came = taskbar_state(None)?;
+    if hides(came) == hides(before) {
+        return Ok(());
+    }
+    taskbar_state(Some(before))?;
+    let mut now = came;
+    let back = wait_until(TIMEOUT, || {
+        now = taskbar_state(None).unwrap_or(now);
+        hides(now) == hides(before)
+            && primary_monitor().is_some_and(|m| (m.rcWork == m.rcMonitor) == hides(before))
+    });
+    if !back {
+        return Err(format!(
+            "Explorer came back with taskbar state {came}; asked {before} again, it reads {now}, work area {:?}",
+            primary_work().map(rect_text)
+        ));
+    }
+    note(format!(
+        "taskbar: state {before} again after Explorer's restart (it came back {came})"
+    ));
+    Ok(())
+}
+
 /// The taskbar set to hide by itself, so the primary's work area is its monitor; back on drop.
 pub struct AutoHide {
     /// The taskbar's state (`ABS_*`) before.

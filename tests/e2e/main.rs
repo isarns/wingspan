@@ -1621,6 +1621,15 @@ mod driver {
                         );
                         break 'rounds;
                     }
+                    Ran::Stopped => {
+                        failed += 1;
+                        // Later scenarios would only fail on that window, hiding this one.
+                        println!(
+                            "e2e: stopping: a window that is not a test window came to the front; {} scenarios not run",
+                            total - passed - failed
+                        );
+                        break 'rounds;
+                    }
                 }
             }
         }
@@ -1728,12 +1737,24 @@ mod driver {
         Failed,
         /// It failed, and Explorer restarted while it ran.
         ShellRestarted,
+        /// It failed through [`stop_the_run`].
+        Stopped,
+    }
+
+    /// Set by [`stop_the_run`] during a scenario.
+    static STOP_THE_RUN: AtomicBool = AtomicBool::new(false);
+
+    /// `reason`, and the run stops after this scenario: what it left would fail every later one.
+    pub fn stop_the_run(reason: String) -> String {
+        STOP_THE_RUN.store(true, Ordering::Relaxed);
+        reason
     }
 
     /// Runs one scenario between two resets and prints its line.
     fn run_one(ctx: &Ctx, name: &str, scenario: Scenario) -> Ran {
         let shell = shell_at_start();
         SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
+        STOP_THE_RUN.store(false, Ordering::Relaxed);
         // From here on the log is that of the wingspan this scenario starts.
         *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
         set_update_url(None);
@@ -1797,6 +1818,8 @@ mod driver {
             println!("FAIL {name}: {}", problems.join("; "));
             if shell_restarted {
                 Ran::ShellRestarted
+            } else if STOP_THE_RUN.load(Ordering::Relaxed) {
+                Ran::Stopped
             } else {
                 Ran::Failed
             }
