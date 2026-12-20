@@ -133,7 +133,7 @@ fn later_window(a: &TestWindow, title: &str) -> Result<TestWindow, String> {
     Ok(TestWindow::adopt(found.unwrap_or_default(), title, a.app()))
 }
 
-/// Every 10 ms, what changed: A's cloak flags, the foreground window, new log lines; printed when a check fails.
+/// What changed, as it changed: A's cloak flags and the foreground every ms, new log lines every 10 ms; printed when a check fails.
 struct Timeline {
     stop: Arc<AtomicBool>,
     seen: Option<JoinHandle<Vec<String>>>,
@@ -147,7 +147,7 @@ impl Timeline {
         let seen = thread::spawn(move || {
             let (started, a) = (Instant::now(), HWND(raw as *mut _));
             let (mut cloak, mut front, mut lines) = (u32::MAX, -1isize, log_lines().len());
-            let mut seen = Vec::new();
+            let (mut seen, mut read) = (Vec::new(), Instant::now());
             while !stopping.load(Ordering::Relaxed) {
                 let ms = started.elapsed().as_millis();
                 let now = cloak_flags(a);
@@ -160,12 +160,14 @@ impl Timeline {
                     seen.push(format!("{ms:>5} ms foreground {}", describe(fg)));
                     front = fg.0 as isize;
                 }
-                let all = log_lines();
-                for line in all.iter().skip(lines) {
-                    seen.push(format!("{ms:>5} ms log: {line}"));
+                if read.elapsed() >= Duration::from_millis(10) {
+                    let all = log_lines();
+                    for line in all.iter().skip(lines) {
+                        seen.push(format!("{ms:>5} ms log: {line}"));
+                    }
+                    (lines, read) = (lines.max(all.len()), Instant::now());
                 }
-                lines = lines.max(all.len());
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(1));
             }
             seen
         });
