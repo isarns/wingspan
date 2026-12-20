@@ -116,6 +116,14 @@ pub fn verdict(held: Held, vk: u16, up: bool, swallowed_down: bool, armed: bool)
     chord(held, vk).map_or(Verdict::Pass, Verdict::Act)
 }
 
+/// While the overview routes keys, only its own chords and the space arrows (the Mac's Ctrl+←/→ in Mission Control) act; any other chord, one added later too, reaches it as a plain key (R96).
+pub fn acts_while_routed(c: Chord) -> bool {
+    matches!(
+        c,
+        Chord::Mission | Chord::AppWindows | Chord::SpaceLeft | Chord::SpaceRight
+    )
+}
+
 /// As the log names it.
 pub fn word(c: Chord) -> &'static str {
     match c {
@@ -283,12 +291,15 @@ impl Seen {
             return Verdict::Pass;
         }
         // A repeat of a press that went on goes on, its up too, whatever the modifiers now.
-        let chord_armed = !was_down && chord(held, vk).is_some_and(|c| armed & c.bit() != 0);
+        // While the overview routes, a chord it does not allow is one more key for it (R96).
+        let open = armed & ROUTED != 0;
+        let chord_armed = !was_down
+            && chord(held, vk)
+                .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));
         let swallowed = self.swallowed.has(vk);
         let mut verdict = verdict(held, vk, up, swallowed, chord_armed);
         // A chord keeps its way, its repeats too; a press that went on before the open keeps going on, its up too, and so does an up whose press the hook never saw.
-        let route =
-            armed & ROUTED != 0 && routed(vk) && (self.routed.has(vk) || (!was_down && !up));
+        let route = open && routed(vk) && (self.routed.has(vk) || (!was_down && !up));
         if route && !matches!(verdict, Verdict::Act(_)) {
             verdict = Verdict::Route {
                 held,
@@ -756,6 +767,97 @@ mod tests {
         let mut seen = Seen::new();
         assert_eq!(seen.event(LALT, true, false, OPEN), Verdict::Pass);
         assert_eq!(seen.event(0x41, true, false, OPEN), Verdict::Pass);
+    }
+
+    /// Every chord of `spaces` armed, as over a full-screen window with spaces either side.
+    const SPACES: u32 = Chord::SpaceLeft.bit()
+        | Chord::SpaceRight.bit()
+        | Chord::LeaveFullScreen.bit()
+        | Chord::KeepFullScreen.bit();
+
+    #[test]
+    fn win_down_reaches_the_open_overview_though_leave_full_screen_is_armed() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, OPEN | SPACES);
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, OPEN | SPACES),
+            routed_as(WIN, false)
+        );
+    }
+
+    #[test]
+    fn win_up_reaches_the_open_overview_though_keep_full_screen_is_armed() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, OPEN | SPACES);
+        assert_eq!(
+            seen.event(VK_UP, false, false, OPEN | SPACES),
+            routed_as(WIN, false)
+        );
+    }
+
+    #[test]
+    fn the_space_arrows_still_act_in_the_open_overview() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, OPEN | SPACES);
+        seen.event(0xA2, false, false, OPEN | SPACES);
+        assert_eq!(
+            seen.event(VK_RIGHT, false, false, OPEN | SPACES),
+            Verdict::Act(Chord::SpaceRight)
+        );
+        assert_eq!(
+            seen.event(VK_RIGHT, true, false, OPEN | SPACES),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            seen.event(VK_LEFT, false, false, OPEN | SPACES),
+            Verdict::Act(Chord::SpaceLeft)
+        );
+    }
+
+    #[test]
+    fn win_down_leaves_full_screen_while_the_overview_is_closed() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL | SPACES);
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, ALL | SPACES),
+            Verdict::Act(Chord::LeaveFullScreen)
+        );
+        assert_eq!(
+            seen.event(VK_DOWN, true, false, ALL | SPACES),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            seen.event(VK_UP, false, false, ALL | SPACES),
+            Verdict::Act(Chord::KeepFullScreen)
+        );
+    }
+
+    #[test]
+    fn a_routed_win_down_routes_its_repeat_and_up_and_acts_nothing() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, OPEN | SPACES);
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, OPEN | SPACES),
+            routed_as(WIN, false)
+        );
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, OPEN | SPACES),
+            routed_as(WIN, true)
+        );
+        assert_eq!(
+            seen.event(VK_DOWN, true, false, OPEN | SPACES),
+            routed_as(WIN, true)
+        );
+        // Nothing left held: the next press is routed afresh, and Win's up goes on.
+        assert_eq!(
+            seen.event(VK_DOWN, false, false, OPEN | SPACES),
+            routed_as(WIN, false)
+        );
+        assert_eq!(
+            seen.event(VK_DOWN, true, false, OPEN | SPACES),
+            routed_as(WIN, true)
+        );
+        assert_eq!(seen.event(LWIN, true, false, OPEN | SPACES), Verdict::Pass);
     }
 
     #[test]
