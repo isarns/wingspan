@@ -559,6 +559,14 @@ impl Layout {
     }
 }
 
+/// A slide's way from `from` to `to`, both found in one strip (`after`'s, else `before`'s: one may be gone).
+pub fn slide_step(before: &Strip, after: &Strip, from: SpaceId, to: SpaceId) -> Option<Step> {
+    [after, before].iter().find_map(|strip| {
+        let (i, j) = (strip.index(from)?, strip.index(to)?);
+        Some(if j > i { Step::Right } else { Step::Left })
+    })
+}
+
 /// The keys hook's view: per screen, whether a space lies left and right (published by the main thread).
 pub fn can_step(layout: &Layout, screen: &ScreenId) -> (bool, bool) {
     (
@@ -1026,6 +1034,29 @@ mod tests {
             .iter()
             .map(|x| x.id)
             .collect()
+    }
+
+    #[test]
+    fn a_slide_goes_the_way_its_target_lies() {
+        let mut l = Layout::new(&[s(1)]);
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let n2 = l.new_space(&s(1)).unwrap();
+        l.move_window(2, &s(1), n2).unwrap();
+        let n1 = l.strip(&s(1)).unwrap().shown;
+        let first = l.clone();
+        let (full, _) = l.enter_full_screen(2).unwrap();
+        let entered = l.clone();
+        let way = |a: &Layout, b: &Layout, from, to| {
+            slide_step(a.strip(&s(1)).unwrap(), b.strip(&s(1)).unwrap(), from, to)
+        };
+        assert_eq!(ids(&entered, &s(1)), vec![n1, full, n2]);
+        assert_eq!(way(&first, &entered, n1, full), Some(Step::Right));
+        l.end_full_screen(2, false).unwrap();
+        // Back to N2, right of the full screen's space, which is gone now.
+        assert_eq!(ids(&l, &s(1)), vec![n1, n2]);
+        assert_eq!(way(&entered, &l, full, n2), Some(Step::Right));
+        assert_eq!(way(&l, &l, n2, n1), Some(Step::Left));
     }
 
     #[test]

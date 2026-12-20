@@ -41,7 +41,7 @@ use crate::keys;
 use crate::layout::{
     Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Strip, Traits,
     aim, armed, can_step, classify, holds_focus, journal_entries, journal_text, key_do,
-    migrate as fold, parse_journal, place,
+    migrate as fold, parse_journal, place, slide_step,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -571,6 +571,14 @@ struct Planned {
     step: Step,
 }
 
+impl Planned {
+    /// `h` left out of the space that goes: resized under the overlay, it shows only where it lands.
+    fn without(mut self, h: Hwnd) -> Planned {
+        self.from.0.retain(|&x| x != h);
+        self
+    }
+}
+
 /// `None` unless exactly one screen shows another space.
 fn planned(before: &Layout, after: &Layout, change: &Change) -> Option<Planned> {
     let [(screen, to)] = change.shown.as_slice() else {
@@ -580,14 +588,15 @@ fn planned(before: &Layout, after: &Layout, change: &Change) -> Option<Planned> 
     if was.shown == *to {
         return None;
     }
-    let at = |strip: &Strip, id: SpaceId| strip.spaces.iter().position(|x| x.id == id);
-    let (i, j) = (at(was, was.shown)?, at(now, *to)?);
-    let side = |x: &Space| (x.windows.clone(), x.kind != Kind::Normal);
+    let side = |strip: &Strip, id: SpaceId| {
+        let x = strip.spaces.iter().find(|x| x.id == id)?;
+        Some((x.windows.clone(), x.kind != Kind::Normal))
+    };
     Some(Planned {
         screen: screen.clone(),
-        from: side(&was.spaces[i]),
-        to: side(&now.spaces[j]),
-        step: if j > i { Step::Right } else { Step::Left },
+        from: side(was, was.shown)?,
+        to: side(now, *to)?,
+        step: slide_step(was, now, was.shown, *to)?,
     })
 }
 
@@ -678,12 +687,10 @@ pub(crate) fn enter_slide(hwnd: HWND) -> Option<anim::Slide> {
         }
         l.enter_full_screen(h).map(|(_, change)| change)
     })?;
-    let from = planned.from.0.iter().copied().filter(|&x| x != h).collect();
     slide_of(
         Planned {
-            from: (from, planned.from.1),
             to: (Vec::new(), true),
-            ..planned
+            ..planned.without(h)
         },
         anim::Curve::Out,
     )
@@ -1033,9 +1040,8 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     // Up before the cover: the window grows to its monitor under it.
     let slide = (how == How::Slide && anim::slides())
         .then(|| {
-            slide_up(preview(|l| {
-                l.enter_full_screen(h).map(|(_, change)| change)
-            }))
+            let planned = preview(|l| l.enter_full_screen(h).map(|(_, change)| change));
+            slide_up(planned.map(|p| p.without(h)))
         })
         .flatten();
     let covered = fill::cover_monitor(hwnd).map_err(|e| {
@@ -1107,8 +1113,7 @@ fn uncover(hwnd: HWND, covered: &fill::Covered) {
     };
 }
 
-/// Ends a full screen: hooks, geometry, then the layout (to the space it came from); logged `leave`.
-/// `How::Slide`: a slide up before the geometry, run once the cloaks are made.
+/// Ends a full screen: hooks, a slide's start (`How::Slide`), geometry, then the layout; logged `leave`.
 pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), SpacesError> {
     let h = raw(hwnd);
     let full = with(|s| s.full.iter().find(|f| f.hwnd == h).copied())
@@ -1116,7 +1121,10 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
         .ok_or(SpacesError::NoSpace)?;
     run_before_leave(h);
     let slide = (how == How::Slide && anim::slides())
-        .then(|| slide_up(preview(|l| l.end_full_screen(h, why == Why::Closed))))
+        .then(|| {
+            let planned = preview(|l| l.end_full_screen(h, why == Why::Closed));
+            slide_up(planned.map(|p| p.without(h)))
+        })
         .flatten();
     let mut refused = None;
     match why {

@@ -1170,7 +1170,14 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
     if let Effect::Instant(from) = effect {
         rest(&mut flight, from);
     }
-    was_up |= take_down(flight.seq);
+    // Done: the window's thumbnail only; a leave's slide runs on, under the guard and its watchdog.
+    was_up |= if matches!(effect, Effect::Finish) {
+        animator
+            .as_ref()
+            .is_some_and(|a| a.take_down_window(flight.seq))
+    } else {
+        take_down(flight.seq)
+    };
     stop_watchdog();
     let how = match effect {
         Effect::Finish => "done",

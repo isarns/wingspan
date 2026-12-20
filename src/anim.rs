@@ -420,13 +420,8 @@ impl Animator {
         }
     }
 
-    /// From the engine's thread without waiting (the animation thread may hang in DWM); true if up.
-    pub fn take_down(&self, seq: u64) -> bool {
-        // Not wanted first, then the slot: a thread that saw it wanted already filled the slot.
-        let _ = self
-            .shared
-            .wanted
-            .compare_exchange(seq, 0, Ordering::SeqCst, Ordering::SeqCst);
+    /// As [`Self::take_down`], the window's thumbnail only: a leave's slide runs on after `DONE`.
+    pub fn take_down_window(&self, seq: u64) -> bool {
         let taken = {
             let mut slot = lock(&self.shared.thumbnail);
             match *slot {
@@ -434,13 +429,28 @@ impl Animator {
                 _ => None,
             }
         };
+        if let Some(thumbnail) = taken {
+            // SAFETY: a thumbnail of this process, taken out of the shared slot: unregistered once.
+            let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
+        }
+        taken.is_some()
+    }
+
+    /// From the engine's thread without waiting (the animation thread may hang in DWM); true if up.
+    pub fn take_down(&self, seq: u64) -> bool {
+        // Not wanted first, then the slot: a thread that saw it wanted already filled the slot.
+        let _ = self
+            .shared
+            .wanted
+            .compare_exchange(seq, 0, Ordering::SeqCst, Ordering::SeqCst);
+        let taken = self.take_down_window(seq);
         let slid: Vec<Thumbnail> = {
             let mut slot = lock(&self.shared.slide);
             let (gone, kept) = slot.iter().partition(|t| t.seq <= seq);
             *slot = kept;
             gone
         };
-        for thumbnail in taken.iter().chain(&slid) {
+        for thumbnail in &slid {
             // SAFETY: a thumbnail of this process, taken out of the shared slot: unregistered once.
             let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
         }
@@ -450,7 +460,7 @@ impl Animator {
             let _ = unsafe { ShowWindowAsync(backdrop, SW_HIDE) };
         }
         let _ = self.send(Command::Abort { seq });
-        taken.is_some() || !slid.is_empty()
+        taken || !slid.is_empty()
     }
 
     pub fn is_up(&self) -> bool {
@@ -504,8 +514,7 @@ pub fn slides() -> bool {
     SLIDES_ON.get() && served().is_some_and(|a| a.ready()) && windows_animates().effects
 }
 
-/// Up showing `from` at rest, waited for; the switch is made beneath it, then [`run_slide`] runs it.
-/// An error (logged `anim: slide: <e>; instant`) leaves nothing up: that switch is instant.
+/// Up showing `from` at rest, waited for, then [`run_slide`]; an error (logged) leaves that switch instant.
 pub fn slide(
     screen: Bounds,
     from: Layer,
@@ -1113,8 +1122,7 @@ impl Overlay {
         }
     }
 
-    /// A failure leaves nothing up and is `FAILED` (logged once); one given up on is dropped.
-    /// A slide's thumbnails go under the window's: an enter's runs from the first frame.
+    /// A failure leaves nothing up and is `FAILED` (logged once); a slide's thumbnails go under the window's.
     fn begin(
         &mut self,
         seq: u64,
@@ -1128,7 +1136,10 @@ impl Overlay {
             return;
         }
         let made = slide
-            .map(|slide| self.prepare_slide(seq, slide))
+            .map(|slide| {
+                self.prepare_slide(seq, slide)
+                    .map_err(|e| format!("slide: {e}"))
+            })
             .transpose()
             .and_then(|sliding| {
                 self.put_up(seq, HWND(source as *mut _), monitor)?;
@@ -1142,10 +1153,14 @@ impl Overlay {
             Err(why) => {
                 self.hide();
                 if self.wanted(seq) {
-                    log!(
-                        "anim: failed hwnd={source:#x} us={} seq={seq}: {why}; instant",
-                        log::micros()
-                    );
+                    if why.starts_with("slide: ") {
+                        log!("anim: {why}; instant");
+                    } else {
+                        log!(
+                            "anim: failed hwnd={source:#x} us={} seq={seq}: {why}; instant",
+                            log::micros()
+                        );
+                    }
                     self.tell(FAILED, seq);
                 }
                 return;
@@ -1331,8 +1346,7 @@ impl Overlay {
         unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &props) }.map_err(|e| e.to_string())
     }
 
-    /// The next rects, for the composition that shows them ([`motion::Grow`], the slide's curve);
-    /// `AT_END` at the grow's end; at the slide's, see [`Self::slid`].
+    /// The next rects for the composition that shows them; `AT_END` at the grow's end, [`Self::slid`] at the slide's.
     fn frame(&mut self) {
         if self.growing() && !self.step_grow() {
             return;
@@ -1619,7 +1633,9 @@ impl Overlay {
         asked: Instant,
         reply: &Sender<Result<usize, String>>,
     ) {
-        self.cut("the next one came", false);
+        // One slide at a time (P40): one on another screen ends at once; its end state is right.
+        let flight = self.running.is_some();
+        self.cut("the next one came", flight);
         if !self.wanted(seq) {
             let _ = reply.send(Err("given up on".to_owned()));
             return;
