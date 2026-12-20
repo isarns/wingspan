@@ -622,6 +622,14 @@ impl By {
             By::Foreground => "foreground",
         }
     }
+
+    /// P24: an app frame (`ApplicationFrameWindow`) uncloaks itself, so its uncloak counts only in front.
+    pub fn counts(self, app_frame: bool, in_front: bool) -> bool {
+        match self {
+            By::Uncloak => !app_frame || in_front,
+            By::Foreground => in_front,
+        }
+    }
 }
 
 /// Every cause a window's turn was told of: it follows if any still holds.
@@ -1174,6 +1182,19 @@ mod tests {
             (By::Uncloak.word(), By::Foreground.word()),
             ("uncloak", "foreground")
         );
+    }
+
+    #[test]
+    fn an_app_frame_uncloaking_itself_is_followed_only_in_front() {
+        assert!(By::Uncloak.counts(false, false), "any other window");
+        assert!(By::Uncloak.counts(false, true));
+        assert!(!By::Uncloak.counts(true, false), "a frame behind");
+        assert!(By::Uncloak.counts(true, true), "a frame in front");
+        assert!(
+            By::Foreground.counts(true, true) && By::Foreground.counts(false, true),
+            "its foreground event follows"
+        );
+        assert!(!By::Foreground.counts(false, false));
     }
 
     #[test]

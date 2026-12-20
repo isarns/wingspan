@@ -29,7 +29,8 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, after_moved_off, at_old_size, may_request_focus, shell_gone, view_late,
+    Bounds, STORE_FRAME_CLASS, after_moved_off, at_old_size, may_request_focus, shell_gone,
+    view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -1079,7 +1080,21 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
         let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
         !ours && s.hid(hwnd).is_some()
     });
-    hid == Some(true) && holds(by, hwnd)
+    if hid != Some(true) || !holds(by, hwnd) {
+        return false;
+    }
+    // SAFETY: plain query.
+    let in_front = hwnd == unsafe { GetForegroundWindow() };
+    let frame = anim::class_of(hwnd) == STORE_FRAME_CLASS;
+    let counts = by.counts(frame, in_front);
+    if !counts {
+        log!(
+            "follow {} by={}: an app frame behind; not followed",
+            id(h),
+            by.word()
+        );
+    }
+    counts
 }
 
 /// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
