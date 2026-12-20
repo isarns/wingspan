@@ -33,9 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::decide::{
     Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
-    alone_vertically, bar, bottom_short, caption_of, contains, covers_most, fullscreen_window,
-    hover, journal_text, lowered, parse_journal, placed, recover_to, slide_offset, top_edge,
-    within_a_pixel,
+    alone_vertically, bar, bottom_short, caption_of, contains, covers, covers_most,
+    fullscreen_window, hover, journal_text, lowered, parse_journal, placed, recover_to,
+    slide_offset, top_edge, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -131,8 +131,8 @@ struct State {
     ticking: bool,
     /// The published zones: per screen, the window whose bar it shows and the strip.
     zoned: Vec<(isize, Bounds)>,
-    /// A held window in Windows' move loop: where the loop began, and its hold once let go there.
-    moving: Option<(isize, Bounds, Option<Held>)>,
+    /// The hold let go at a move loop's first move, judged again when the loop ends (minor 5, Ruling AF).
+    moving: Option<Held>,
 }
 
 thread_local! {
@@ -168,6 +168,7 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
     if let Some(held) = find(key) {
         return Ok(held.caption);
     }
+    STATE.with_borrow_mut(|s| s.moving.take_if(|m| m.hwnd == key));
     if unwatch(key) {
         after_change();
     }
@@ -292,7 +293,10 @@ pub fn owns_geometry(hwnd: Hwnd) -> bool {
 
 /// M8's leave: the hold ends where the window is, for M8 to put back; a user's move is let go as `check` would (Ruling AC).
 pub fn forget(key: Hwnd) {
-    STATE.with_borrow_mut(|s| s.fought.retain(|&f| f != key));
+    STATE.with_borrow_mut(|s| {
+        s.fought.retain(|&f| f != key);
+        s.moving.take_if(|m| m.hwnd == key);
+    });
     let Some(held) = find(key) else {
         return;
     };
@@ -313,6 +317,7 @@ pub fn forget(key: Hwnd) {
 pub fn release_all() {
     let (held, watched) = STATE.with_borrow_mut(|s| {
         s.fought.clear();
+        s.moving = None;
         (std::mem::take(&mut s.held), std::mem::take(&mut s.watched))
     });
     for h in held.iter().filter(|h| exists(h.hwnd)) {
@@ -653,8 +658,12 @@ struct Measured {
 
 /// `None` if a rect can't be read, or the client is not inside the window.
 fn measure(hwnd: HWND) -> Option<Measured> {
-    let window = window_rect(hwnd)?;
-    let client = client_on_screen(hwnd)?;
+    // A move landing between the reads (M8's last correction, still in flight) skews the insets: read till it stayed put.
+    let (window, client) = (0..3).find_map(|_| {
+        let window = window_rect(hwnd)?;
+        let client = client_on_screen(hwnd)?;
+        (window_rect(hwnd)? == window).then_some((window, client))
+    })?;
     let inside = client.left >= window.left
         && client.top >= window.top
         && client.right <= window.right
@@ -811,17 +820,17 @@ unsafe extern "system" fn on_event(
         return;
     }
     let key = hwnd.0 as isize;
-    if event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE {
+    if event == EVENT_OBJECT_DESTROY {
         STATE.with_borrow_mut(|s| {
             s.fought.retain(|&f| f != key);
-            s.moving.take_if(|m| m.0 == key);
+            s.moving.take_if(|m| m.hwnd == key);
         });
         if unwatch(key) {
             after_change();
         }
     }
     if event == EVENT_SYSTEM_MOVESIZEEND {
-        return move_ended(key);
+        return move_ended(hwnd);
     }
     if event == EVENT_OBJECT_LOCATIONCHANGE
         && let Some(watched) = watching(key)
@@ -840,10 +849,6 @@ unsafe extern "system" fn on_event(
             unsafe { IsWindow(hwnd) }.as_bool().then_some(held.plain),
             false,
         ),
-        EVENT_SYSTEM_MOVESIZESTART => {
-            let start = window_rect(hwnd).map(|r| (key, r, None));
-            STATE.with_borrow_mut(|s| s.moving = start);
-        }
         EVENT_OBJECT_LOCATIONCHANGE => {
             update(key, |h| h.moved = true);
             check(key);
@@ -1232,28 +1237,42 @@ fn moved_by_user(hwnd: HWND, held: &Held) -> Option<(&'static str, Option<Bounds
         .then(|| ("moved", back_on_screen(hwnd, held, window, frame)))
 }
 
-/// Minor 5: a move loop that ends where it began is no move; the hold it let go comes back as it was (a cancelled key move).
-fn move_ended(key: isize) {
-    let moving = STATE.with_borrow_mut(|s| s.moving.take_if(|m| m.0 == key));
-    let Some((_, start, Some(held))) = moving else {
-        return;
-    };
-    if window_rect(HWND(key as *mut _)) != Some(start) {
-        return;
+/// The move loop ended: a frame still over its screen (M8's `covers`, ±1 px) was no move, so it is held again; a watched one gets its `look`.
+fn move_ended(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let kept = STATE.with_borrow_mut(|s| s.moving.take_if(|m| m.hwnd == key));
+    if let Some(held) = kept
+        && let Some(window) = window_rect(hwnd)
+        && covers(
+            anim::frame_bounds(hwnd).map_or(window, bounds),
+            held.monitor,
+        )
+    {
+        return hold_again(held);
     }
+    if let Some(watched) = watching(key) {
+        look(hwnd, &watched);
+    }
+}
+
+/// Minor 5, Ruling AF: M8 keeps it full screen, so the hold comes back as it was, the window put back at `target`.
+fn hold_again(held: Held) {
+    let key = held.hwnd;
     unwatch(key);
-    STATE.with_borrow_mut(|s| {
-        s.held.push(Held {
-            own_menu: false,
-            moved: false,
-            ..held
-        })
-    });
+    let held = Held {
+        own_menu: false,
+        moved: false,
+        placing: Placing::Asked(Instant::now()),
+        ..held
+    };
+    STATE.with_borrow_mut(|s| s.held.push(held));
+    if let Err(e) = place(HWND(key as *mut _), target(&held), HIDE) {
+        log!("caption: {e}");
+    }
     log!("caption keep hwnd={key:#x} reason=unmoved");
     after_change();
-    arm();
-    publish();
-    keep_ticking();
+    // One tick reads the pointer: a bar left down goes up with the pointer away.
+    start_tick();
 }
 
 /// Ruling K: a caption Windows moved with the window stays above its screen; at `plain` on its own, lowered on another.
@@ -1268,11 +1287,11 @@ fn back_on_screen(hwnd: HWND, held: &Held, window: Bounds, frame: Bounds) -> Opt
     })
 }
 
-/// Ruling L: Windows gave a watched window its `set` back (an un-snap, a cancelled move), so the caption comes back.
-/// Only the top is matched: Windows clamps the height it gives back to the screen's max-track size.
+/// Ruling L: Windows gave a watched window its `set` back (an un-snap), so the caption comes back; only the top is matched (max-track clamps the height).
 fn look(hwnd: HWND, watched: &Concealment) {
-    // Ruling N: never mid-drag.
-    if in_move_size(hwnd) {
+    // Ruling N: never mid-drag; nor while its move loop's end is still to be judged (Ruling AF).
+    if in_move_size(hwnd) || STATE.with_borrow(|s| s.moving.is_some_and(|m| m.hwnd == watched.hwnd))
+    {
         return;
     }
     let Some(window) = window_rect(hwnd) else {
@@ -1332,9 +1351,9 @@ fn let_go(key: isize, reason: &str, to: Option<Bounds>, watch: bool) {
         if watch {
             s.watched.push(entry(&held));
         }
-        // Kept till the loop ends: back where it began, it was no move.
-        if let Some(m) = s.moving.as_mut().filter(|m| m.0 == key && reason == "drag") {
-            m.2 = Some(held);
+        // Judged again when the loop ends: still over its screen, it was no move.
+        if reason == "drag" {
+            s.moving = Some(held);
         }
     });
     log!("caption letgo hwnd={key:#x} reason={reason}");
