@@ -93,6 +93,13 @@ fn two_screens() -> Result<(Screen, Screen), String> {
 
 /// Another app's window, placed on `on` if given, made full screen by its maximize button.
 fn full_screen_app(title: &str, on: Option<&Screen>) -> Result<TestWindow, String> {
+    let w = open_app(title, on)?;
+    make_full(&w)?;
+    Ok(w)
+}
+
+/// Opened and placed while no full-screen space is shown where it opens (else it would arrive on one).
+fn open_app(title: &str, on: Option<&Screen>) -> Result<TestWindow, String> {
     let exe = renamed_driver(FS_EXE);
     let w = TestWindow::open_helper(
         title,
@@ -109,9 +116,15 @@ fn full_screen_app(title: &str, on: Option<&Screen>) -> Result<TestWindow, Strin
             screen.device
         );
     }
-    w.click_maximize_button();
-    full_screen(&w).map_err(|e| format!("set-up: {title}: {e}"))?;
     Ok(w)
+}
+
+/// Full screen by its maximize button, as a user does.
+fn make_full(w: &TestWindow) -> Result<(), String> {
+    w.click_maximize_button();
+    full_screen(w)
+        .map(|_| ())
+        .map_err(|e| format!("set-up: {}: {e}", w.title()))
 }
 
 fn wait_lowered(device: &str, what: &str) -> Result<(), String> {
@@ -395,9 +408,11 @@ pub fn taskbar_both_screens_fullscreen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (main, side) = two_screens()?;
-    let mut a = full_screen_app("e2e taskbar both A", None)?;
+    let mut a = open_app("e2e taskbar both A", None)?;
+    let mut b = open_app("e2e taskbar both B", Some(&side))?;
+    make_full(&a)?;
     hidden_first(&main.device)?;
-    let mut b = full_screen_app("e2e taskbar both B", Some(&side))?;
+    make_full(&b)?;
     wait_lowered(&side.device, "with B full screen on it")?;
     ensure!(
         bar_lowered(&main.device),
