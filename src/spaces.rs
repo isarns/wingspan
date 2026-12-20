@@ -801,7 +801,7 @@ fn dump(screen: &ScreenId) -> String {
 pub(crate) enum Why {
     /// Maximized again: its button, a title double-click, a program.
     Toggle,
-    #[allow(dead_code)]
+    /// `Win+↓` on it, which wingspan takes (P17).
     WinDown,
     /// Closed or hidden.
     Closed,
@@ -1058,6 +1058,29 @@ pub(crate) enum By {
     Foreground,
 }
 
+/// Every cause a window's turn was told of: it follows if any still holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Causes {
+    pub uncloak: bool,
+    pub foreground: bool,
+}
+
+impl Causes {
+    pub fn of(by: By) -> Causes {
+        Causes {
+            uncloak: by == By::Uncloak,
+            foreground: by == By::Foreground,
+        }
+    }
+
+    pub fn and(self, other: Causes) -> Causes {
+        Causes {
+            uncloak: self.uncloak || other.uncloak,
+            foreground: self.foreground || other.foreground,
+        }
+    }
+}
+
 impl By {
     fn word(self) -> &'static str {
         match self {
@@ -1099,9 +1122,20 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
 }
 
 /// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
-pub(crate) fn follow(hwnd: HWND, by: By) {
+pub(crate) fn follow(hwnd: HWND, told: Causes) {
     // Looked at again: wingspan may have shown or hidden it meanwhile (no loop).
-    if is_away() || !by.holds(hwnd) {
+    let causes = [
+        (told.uncloak, By::Uncloak),
+        (told.foreground, By::Foreground),
+    ];
+    let Some(by) = causes
+        .into_iter()
+        .find(|&(said, by)| said && by.holds(hwnd))
+        .map(|(_, by)| by)
+    else {
+        return;
+    };
+    if is_away() {
         return;
     }
     let target = with(|s| {
@@ -1164,7 +1198,7 @@ pub(crate) fn on_chord(chord: Chord) {
         }
         (KeyDo::Leave, _) => {
             log!("keys: {} leave", screen_word(foreground));
-            leave_full_screen(raw(foreground), How::Slide)
+            end_full_screen(foreground, Why::WinDown)
         }
         (KeyDo::Stay, _) => {
             log!("keys: {} stay", screen_word(foreground));

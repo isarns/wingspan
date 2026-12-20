@@ -36,7 +36,7 @@ use crate::fill;
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
-use crate::spaces::{self, By, How, Why};
+use crate::spaces::{self, By, Causes, How, Why};
 use crate::tray::{self, TrayState};
 use crate::triggers::Chord;
 
@@ -188,7 +188,7 @@ struct Seen {
     /// It waited once for a double-click's hit-test already ([`wait_for_hit`]).
     waited: bool,
     /// A window wingspan hid came up ([`spaces::wants_follow`]): its space is shown first.
-    follow: Option<By>,
+    follow: Causes,
 }
 
 impl Seen {
@@ -200,7 +200,7 @@ impl Seen {
             moved_first: None,
             moved: None,
             waited: false,
-            follow: None,
+            follow: Causes::default(),
         }
     }
 
@@ -211,7 +211,7 @@ impl Seen {
         self.moved_first = earliest(self.moved_first, other.moved_first);
         self.moved = self.moved.max(other.moved);
         self.waited |= other.waited;
-        self.follow = self.follow.or(other.follow);
+        self.follow = self.follow.and(other.follow);
     }
 }
 
@@ -786,16 +786,22 @@ unsafe extern "system" fn on_event(
             foreground_seen(hwnd);
             spaces::arm_keys();
             if spaces::wants_follow(hwnd, By::Foreground) {
-                observe(hwnd, false, None, happened(time), Some(By::Foreground));
+                observe(
+                    hwnd,
+                    false,
+                    None,
+                    happened(time),
+                    Causes::of(By::Foreground),
+                );
             }
         }
         return;
     }
-    let mut follow = None;
+    let mut follow = Causes::default();
     if event == EVENT_OBJECT_UNCLOAKED {
         // Before it is no longer expected: wingspan's own uncloak is never followed.
         if spaces::wants_follow(hwnd, By::Uncloak) {
-            follow = Some(By::Uncloak);
+            follow = Causes::of(By::Uncloak);
         }
         spaces::uncloaked(hwnd);
     }
@@ -819,7 +825,7 @@ fn happened(time: u32) -> Instant {
 const STALE_EVENT: Duration = Duration::from_secs(60);
 
 /// Queues the event if the turn is taken; ends this window's animation if it no longer stands.
-fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant, follow: Option<By>) {
+fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant, follow: Causes) {
     if STATE.with_borrow(|s| s.phase != Phase::Ready) {
         return;
     }
@@ -1276,8 +1282,8 @@ fn belongs(hwnd: HWND, destroyed: bool) {
 fn handle(hwnd: HWND, seen: Seen) {
     let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
-    if let Some(by) = seen.follow {
-        spaces::follow(hwnd, by);
+    if seen.follow != Causes::default() {
+        spaces::follow(hwnd, seen.follow);
     }
     belongs(hwnd, destroyed);
     forget_dragged(key);
@@ -1294,7 +1300,7 @@ fn handle(hwnd: HWND, seen: Seen) {
                     hwnd,
                     Seen {
                         first: maximized_at,
-                        follow: None,
+                        follow: Causes::default(),
                         ..seen
                     },
                 );
@@ -1385,7 +1391,7 @@ fn handle(hwnd: HWND, seen: Seen) {
         && wait_for_hit(
             key,
             Seen {
-                follow: None,
+                follow: Causes::default(),
                 ..seen
             },
         )
