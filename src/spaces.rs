@@ -1377,9 +1377,12 @@ fn taskbar() -> Option<(Hwnd, u32)> {
 /// `TaskbarCreated`: a new taskbar is a new Explorer, whose cloaks know nothing of wingspan's.
 pub(crate) fn on_taskbar_created() {
     let now = taskbar();
+    // No taskbar (Explorer away; another app's broadcast): the one remembered stays.
     let restarted = with(|s| {
-        let was = std::mem::replace(&mut s.taskbar, now);
-        was.is_some() && now.is_some() && was != now
+        let Some(now) = now else {
+            return false;
+        };
+        s.taskbar.replace(now).is_some_and(|was| was != now)
     });
     if restarted == Some(true) {
         log!("shell: restarted; showing every window");
