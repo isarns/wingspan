@@ -60,6 +60,8 @@ mod scenarios_scaling;
 #[cfg(windows)]
 mod scenarios_spaces;
 #[cfg(windows)]
+mod scenarios_taskbar;
+#[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
@@ -103,6 +105,7 @@ mod driver {
     use crate::scenarios_rules::*;
     use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
+    use crate::scenarios_taskbar::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
@@ -928,6 +931,57 @@ mod driver {
         (
             "redirect_to_other_host_is_refused",
             redirect_to_other_host_is_refused,
+        ),
+        (
+            "taskbar_hides_on_fullscreen_screen",
+            taskbar_hides_on_fullscreen_screen,
+        ),
+        (
+            "taskbar_hides_on_left_screen_only",
+            taskbar_hides_on_left_screen_only,
+        ),
+        (
+            "taskbar_both_screens_fullscreen",
+            taskbar_both_screens_fullscreen,
+        ),
+        (
+            "taskbar_returns_on_normal_space",
+            taskbar_returns_on_normal_space,
+        ),
+        (
+            "taskbar_returns_when_fullscreen_ends",
+            taskbar_returns_when_fullscreen_ends,
+        ),
+        (
+            "taskbar_returns_when_fullscreen_window_closes",
+            taskbar_returns_when_fullscreen_window_closes,
+        ),
+        (
+            "taskbar_stays_hidden_with_focus_elsewhere",
+            taskbar_stays_hidden_with_focus_elsewhere,
+        ),
+        (
+            "taskbar_reveal_at_bottom_edge",
+            taskbar_reveal_at_bottom_edge,
+        ),
+        (
+            "taskbar_reveal_on_left_screen",
+            taskbar_reveal_on_left_screen,
+        ),
+        ("taskbar_reveal_needs_dwell", taskbar_reveal_needs_dwell),
+        (
+            "taskbar_reveal_keeps_for_start",
+            taskbar_reveal_keeps_for_start,
+        ),
+        ("taskbar_back_after_quit", taskbar_back_after_quit),
+        ("taskbar_back_after_crash", taskbar_back_after_crash),
+        (
+            "taskbar_back_after_crash_and_restart",
+            taskbar_back_after_crash_and_restart,
+        ),
+        (
+            "taskbar_hidden_again_after_explorer_restart",
+            taskbar_hidden_again_after_explorer_restart,
         ),
         ("gate_elevated_cloaks", gate_elevated_cloaks),
         ("gate_store_cloaks", gate_store_cloaks),
