@@ -320,6 +320,16 @@ fn normal_spaces(device: &str, n: usize) -> Result<Strip, String> {
     Ok(strip)
 }
 
+/// The slide focused `w` (the top window of the space it showed).
+fn focused(w: &TestWindow, name: &str) -> Result<(), String> {
+    ensure!(
+        foreground() == w.hwnd(),
+        "{name} is not focused (foreground: {})",
+        foreground_text()
+    );
+    Ok(())
+}
+
 /// `line` is logged before `ready:`.
 fn before_ready(line: &str) -> Result<(), String> {
     let lines = log_lines();
@@ -478,14 +488,14 @@ pub fn startup_migrates_your_desktops(ctx: &Ctx) -> Result<(), String> {
         ensure!(hidden_by_shell(z.hwnd()), "Z is not cloaked");
         ensure!(hidden_by_shell(h.hwnd()), "the home window is not cloaked");
         ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
-        Ok(())
+        focused(&y, "Y")
     })
     .map_err(|e| format!("Win+Ctrl+Right on the primary: {e}"))?;
     win_ctrl(VK_LEFT);
     wait_for(TIMEOUT, || {
         ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
         ensure!(hidden_by_shell(y.hwnd()), "Y is not cloaked");
-        Ok(())
+        focused(&h, "the home window")
     })
     .map_err(|e| format!("Win+Ctrl+Left back home: {e}"))?;
     move_to(centre(left.rect));
@@ -504,14 +514,14 @@ pub fn startup_migrates_your_desktops(ctx: &Ctx) -> Result<(), String> {
             "the left home window is not cloaked"
         );
         ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
-        Ok(())
+        focused(&z, "Z")
     })
     .map_err(|e| format!("Win+Ctrl+Right on the left screen: {e}"))?;
     win_ctrl(VK_LEFT);
     wait_for(TIMEOUT, || {
         ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
         ensure!(hidden_by_shell(z.hwnd()), "Z is not cloaked");
-        Ok(())
+        focused(&lh, "the left home window")
     })
     .map_err(|e| format!("Win+Ctrl+Left back on the left screen: {e}"))?;
     y.close();
@@ -605,6 +615,7 @@ pub fn start_fills_windows_on_other_desktops(ctx: &Ctx) -> Result<(), String> {
             w.is_visible() && !is_cloaked(w.hwnd()),
             "the window does not show on its space"
         );
+        focused(&w, "the window")?;
         filled()
     })
     .map_err(|e| format!("on its space: {e}{}", story()))?;
