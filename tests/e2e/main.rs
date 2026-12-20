@@ -269,6 +269,10 @@ mod driver {
         ("new_window_joins_shown_space", new_window_joins_shown_space),
         ("dialog_follows_owner", dialog_follows_owner),
         (
+            "closed_hidden_window_leaves_the_journal",
+            closed_hidden_window_leaves_the_journal,
+        ),
+        (
             "keys_switch_screen_under_pointer",
             keys_switch_screen_under_pointer,
         ),

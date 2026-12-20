@@ -792,6 +792,35 @@ pub struct Entry {
     pub full: Option<Bounds>,
 }
 
+/// Every window wingspan hid or is about to hide, then each shown full screen; a gone window (`pid` 0) is left out.
+pub fn journal_entries(
+    layout: &Layout,
+    cloaked: &[Hwnd],
+    full: &[(Hwnd, Bounds)],
+    pid: impl Fn(Hwnd) -> u32,
+) -> Vec<Entry> {
+    let mut hidden = cloaked.to_vec();
+    for h in layout.hidden() {
+        if !hidden.contains(&h) {
+            hidden.push(h);
+        }
+    }
+    let back = |h: Hwnd| full.iter().find(|&&(x, _)| x == h).map(|&(_, b)| b);
+    let shown_full = full.iter().filter(|(h, _)| !hidden.contains(h));
+    hidden
+        .iter()
+        .map(|&h| (h, Some(Hidden::Cloak)))
+        .chain(shown_full.map(|&(h, _)| (h, None)))
+        .map(|(h, state)| Entry {
+            hwnd: h,
+            pid: pid(h),
+            hidden: state,
+            full: back(h),
+        })
+        .filter(|e| e.pid != 0)
+        .collect()
+}
+
 pub const JOURNAL_HEADER: &str = "wingspan cloaked 1";
 
 pub fn journal_text(entries: &[Entry]) -> String {
@@ -1182,6 +1211,51 @@ mod tests {
             (By::Uncloak.word(), By::Foreground.word()),
             ("uncloak", "foreground")
         );
+    }
+
+    #[test]
+    fn a_window_closed_while_hidden_leaves_the_journal() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        l.add_window(3, &s(1));
+        l.enter_full_screen(3).unwrap();
+        let back = Bounds {
+            left: 10,
+            top: 20,
+            right: 300,
+            bottom: 200,
+        };
+        let full = [(3, back)];
+        let pid = |h: Hwnd| if h == 9 { 0 } else { 100 + h as u32 };
+        let before = journal_entries(&l, &[1, 2, 9], &full, pid);
+        let listed: Vec<(Hwnd, Option<Hidden>)> =
+            before.iter().map(|e| (e.hwnd, e.hidden)).collect();
+        assert_eq!(
+            listed,
+            [
+                (1, Some(Hidden::Cloak)),
+                (2, Some(Hidden::Cloak)),
+                (3, None)
+            ],
+            "a gone window (pid 0) is never listed"
+        );
+        assert_eq!(before[2].full, Some(back));
+        assert_eq!(before[0].pid, 101);
+        // Closed while hidden: it leaves its space and wingspan's cloaked list.
+        l.remove_window(1);
+        let after = journal_entries(&l, &[2], &full, pid);
+        assert_eq!(
+            after.iter().map(|e| e.hwnd).collect::<Vec<_>>(),
+            [2, 3],
+            "the closed window leaves the journal, the other hidden one stays"
+        );
+        assert!(
+            journal_text(&after)
+                .lines()
+                .all(|line| !line.starts_with("0x1 "))
+        );
+        assert_eq!(parse_journal(&journal_text(&after)), after);
     }
 
     #[test]

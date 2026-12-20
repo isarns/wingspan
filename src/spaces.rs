@@ -38,7 +38,7 @@ use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
     Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim,
-    armed, can_step, classify, journal_text, key_do, parse_journal, place,
+    armed, can_step, classify, journal_entries, journal_text, key_do, parse_journal, place,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -545,27 +545,8 @@ impl State {
 
     /// Every window hidden by wingspan or about to be, and every full screen with its old place.
     fn entries(&self) -> Vec<Entry> {
-        let mut hidden = self.cloaked.clone();
-        for h in self.layout.hidden() {
-            if !hidden.contains(&h) {
-                hidden.push(h);
-            }
-        }
-        let back = |h: Hwnd| self.full.iter().find(|f| f.hwnd == h).map(|f| f.back);
-        let shown_full = self.full.iter().filter(|f| !hidden.contains(&f.hwnd));
-        let mut entries: Vec<Entry> = hidden
-            .iter()
-            .map(|&h| (h, Some(Hidden::Cloak)))
-            .chain(shown_full.map(|f| (f.hwnd, None)))
-            .map(|(h, state)| Entry {
-                hwnd: h,
-                pid: pid_of(handle(h)),
-                hidden: state,
-                full: back(h),
-            })
-            .collect();
-        entries.retain(|e| e.pid != 0);
-        entries
+        let full: Vec<(Hwnd, Bounds)> = self.full.iter().map(|f| (f.hwnd, f.back)).collect();
+        journal_entries(&self.layout, &self.cloaked, &full, |h| pid_of(handle(h)))
     }
 
     /// Logs `journal: <n> hidden, <m> full` when the counts change.
@@ -1204,20 +1185,30 @@ pub(crate) fn seen(hwnd: HWND) {
 /// Destroyed or hidden, it leaves its space; a full screen is watch's to end, one wingspan cloaked waits for its destroy.
 pub(crate) fn gone(hwnd: HWND, destroyed: bool) {
     let h = raw(hwnd);
-    with(|s| {
+    let unlisted = with(|s| {
         if s.full.iter().any(|f| f.hwnd == h) || (!destroyed && s.cloaked.contains(&h)) {
-            return;
+            return false;
         }
+        let listed = s.cloaked.contains(&h) || s.layout.hidden().contains(&h);
         s.layout.remove_window(h);
         s.owners.retain(|&(owned, _)| owned != h);
-        if destroyed {
-            s.cloaked.retain(|&x| x != h);
-            s.retry.retain(|&(x, _)| x != h);
-            s.given_up.retain(|&x| x != h);
-            s.expected.retain(|&(x, _)| x != h);
-            s.maximized.retain(|&(x, _)| x != h);
+        if !destroyed {
+            return listed;
         }
+        s.cloaked.retain(|&x| x != h);
+        s.retry.retain(|&(x, _)| x != h);
+        s.given_up.retain(|&x| x != h);
+        s.expected.retain(|&(x, _)| x != h);
+        s.maximized.retain(|&(x, _)| x != h);
+        listed
     });
+    // P29: off the journal at once; a reused pid would otherwise match it at the next replay.
+    if unlisted == Some(true) {
+        with(|s| {
+            s.write_journal()
+                .unwrap_or_else(|e| log!("spaces: journal: {e}"))
+        });
+    }
 }
 
 /// Rule 7: the windows open now join the space shown on their screen (owned ones their owner's).

@@ -9,6 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CLOAKED, EVENT_SYSTEM_FOREGROUND};
 use wingspan::cloak::Shell;
+use wingspan::layout::{Entry, Hidden};
 use wingspan::look::CMD_ENABLED;
 
 use crate::checks::*;
@@ -689,5 +690,45 @@ pub fn keys_work_while_the_overlay_shows(ctx: &Ctx) -> Result<(), String> {
     c.close();
     b.close();
     a.close();
+    finish(&s)
+}
+
+/// P29: a window closed while hidden leaves the journal at once; another hidden one stays listed.
+pub fn closed_hidden_window_leaves_the_journal(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut closed = TestWindow::open("e2e closed hidden 1");
+    let kept = TestWindow::open("e2e closed hidden 2");
+    let a = TestWindow::open("e2e closed hidden A");
+    let old = a.frame();
+    home_and_full(&closed, &a)?;
+    let (one, two) = (closed.hwnd().0 as isize, kept.hwnd().0 as isize);
+    let hidden_in = |listed: &[Entry], h: isize| {
+        listed
+            .iter()
+            .any(|e| e.hwnd == h && e.hidden == Some(Hidden::Cloak))
+    };
+    let listed = journal();
+    ensure!(
+        hidden_in(&listed, one) && hidden_in(&listed, two),
+        "set-up: the journal does not list both home windows hidden: {listed:?}"
+    );
+    closed.close();
+    thread::sleep(OBSERVE);
+    ensure!(
+        hidden_by_shell(kept.hwnd()),
+        "set-up: the other home window is no longer cloaked"
+    );
+    let listed = journal();
+    ensure!(
+        !listed.iter().any(|e| e.hwnd == one),
+        "the closed window is still in the journal {OBSERVE:?} later: {listed:?}"
+    );
+    ensure!(
+        hidden_in(&listed, two),
+        "the other hidden window left the journal: {listed:?}"
+    );
+    leave_by_api(&a);
+    left_full_screen(&a, old)?;
     finish(&s)
 }
