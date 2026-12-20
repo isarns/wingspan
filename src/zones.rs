@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, PostMessageW, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -111,6 +114,20 @@ pub fn at(message: u32, x: i32, y: i32) {
 /// A mouse button is held now.
 pub fn pressed() -> bool {
     PRESSED.load(Ordering::Relaxed) != 0
+}
+
+/// A missed button-up (another desktop had the input) is forgotten once Windows says no button is down.
+pub fn unstick() {
+    if PRESSED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: plain queries; the high bit means "down now".
+    let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .iter()
+        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
+    if !down {
+        PRESSED.store(0, Ordering::Relaxed);
+    }
 }
 
 fn post(target: HWND, owner: u8, index: usize, inside: bool) {

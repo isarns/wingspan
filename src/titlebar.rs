@@ -17,15 +17,16 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUPOPUPEND,
-    EVENT_SYSTEM_MENUSTART, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
-    GUITHREADINFO, GWL_STYLE, GetClientRect, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION,
-    SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement,
-    SetWindowPos, USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUEND,
+    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, GUI_INMENUMODE, GUI_INMOVESIZE,
+    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetCursorPos,
+    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_MENU,
+    OBJID_SYSMENU, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED,
+    SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos,
+    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
 use crate::anim;
@@ -95,6 +96,10 @@ struct Held {
     slide: Option<Slide>,
     /// The client's bottom a pixel short, so Explorer shows that screen's taskbar (Ruling M).
     uncovered: bool,
+    /// Its own menu bar or system menu is open (Ruling R): `EVENT_SYSTEM_MENUSTART` said so.
+    own_menu: bool,
+    /// Seen minimized: no zone, and its restore is placed again (I2).
+    iconic: bool,
 }
 
 /// The bar sliding down or up: one top-only move at a time, each once the last has landed.
@@ -108,8 +113,6 @@ struct Slide {
     planned: Duration,
     /// The top last asked for, or `from`.
     asked: i32,
-    /// The top before that move landed.
-    landed: i32,
     /// When the last move was asked, or the slide began.
     posted: Instant,
     steps: u32,
@@ -212,6 +215,8 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
         hover: Hover::Hidden,
         slide: None,
         uncovered: false,
+        own_menu: false,
+        iconic: false,
     };
     let mut journal = entries();
     journal.push(entry(&held));
@@ -442,17 +447,29 @@ pub fn on_timer() {
     let mut at = POINT::default();
     // SAFETY: plain query; `at` outlives it. It fails while another desktop has the input.
     let cursor = unsafe { GetCursorPos(&mut at) }.is_ok().then_some(at);
+    zones::unstick();
     let zoned = STATE.with_borrow(|s| s.zoned.clone());
     let mut changed = false;
     for (key, zone) in zoned {
         let Some(held) = find(key) else {
             continue;
         };
-        let gui = gui_flags(HWND(key as *mut _));
+        let hwnd = HWND(key as *mut _);
+        let gui = gui_info(hwnd);
+        let flags = gui.map_or(0, |g| g.flags.0);
+        let any_menu = flags & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0) != 0;
+        if held.own_menu && !any_menu {
+            // A missed MENUEND.
+            update(key, |h| h.own_menu = false);
+        }
+        // Ruling R: its menu bar or system menu shows the bar; any menu only keeps it.
+        let own_menu = gui.is_some_and(|g| g.hwndMenuOwner == hwnd)
+            && (flags & GUI_SYSTEMMENUMODE.0 != 0
+                || held.own_menu && flags & GUI_INMENUMODE.0 != 0);
         let pointer = Pointer {
             inside: cursor.is_some_and(|p| contains(zone, p.x, p.y)),
-            pressed: zones::pressed() || gui & GUI_INMOVESIZE.0 != 0,
-            menu: gui & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0) != 0,
+            pressed: zones::pressed() || flags & GUI_INMOVESIZE.0 != 0,
+            menu: own_menu || bar_down(&held) && any_menu,
         };
         let (next, motion) = hover(held.hover, pointer, now);
         if next != held.hover {
@@ -819,7 +836,7 @@ unsafe extern "system" fn on_event(
     _time: u32,
 ) {
     if (EVENT_SYSTEM_MENUSTART..=EVENT_SYSTEM_MENUPOPUPEND).contains(&event) {
-        return on_menu(hwnd, thread);
+        return on_menu(event, hwnd, object, thread);
     }
     if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
@@ -862,9 +879,17 @@ unsafe extern "system" fn on_event(
     }
 }
 
-/// A menu of a zoned window opened or closed: the tick shows or hides its bar.
-fn on_menu(hwnd: HWND, thread: u32) {
+/// A menu of a zoned window's thread opened or closed: the tick shows, keeps or hides its bar.
+fn on_menu(event: u32, hwnd: HWND, object: i32, thread: u32) {
     let key = hwnd.0 as isize;
+    // Ruling R: a menu bar or system menu says OBJID_MENU or OBJID_SYSMENU; a context menu OBJID_WINDOW.
+    match event {
+        EVENT_SYSTEM_MENUSTART if object == OBJID_MENU.0 || object == OBJID_SYSMENU.0 => {
+            update(key, |h| h.own_menu = true);
+        }
+        EVENT_SYSTEM_MENUEND => update(key, |h| h.own_menu = false),
+        _ => {}
+    }
     let zoned = STATE.with_borrow(|s| s.zoned.clone());
     let ours = zoned.iter().any(|&(k, _)| {
         // SAFETY: plain query.
@@ -907,17 +932,17 @@ fn wanted_client(h: &Held) -> Bounds {
     }
 }
 
-/// Per screen, the last hidden uncloaked system caption gets a zone: its top edge, or its bar while down.
-/// Any other window's bar goes straight back up (another space, or no longer the screen's).
+/// Per screen, the last held window on screen, a system caption, gets a zone; any other bar goes straight up.
 fn publish() {
     let held = STATE.with_borrow(|s| s.held.clone());
+    let mut taken: Vec<Bounds> = Vec::new();
     let mut picked: Vec<Held> = Vec::new();
     for h in held.iter().rev() {
-        let system = matches!(h.caption, Caption::System { .. });
-        if system
-            && !picked.iter().any(|p| p.monitor == h.monitor)
-            && !anim::cloaked(HWND(h.hwnd as *mut _))
-        {
+        if taken.contains(&h.monitor) || !on_screen(HWND(h.hwnd as *mut _)) {
+            continue;
+        }
+        taken.push(h.monitor);
+        if matches!(h.caption, Caption::System { .. }) {
             picked.push(*h);
         }
     }
@@ -947,22 +972,46 @@ fn publish() {
     }
 }
 
-/// Hidden at once, no slide; a bar on screen or on its way goes back to `set`.
+/// Neither cloaked (another space), minimized nor hidden.
+fn on_screen(hwnd: HWND) -> bool {
+    // SAFETY: plain queries.
+    let shown = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    shown && !anim::cloaked(hwnd)
+}
+
+/// Hidden at once, no slide; a bar on screen or on its way goes back to `set`, a minimized one's by its restore rect.
 fn straight_up(key: isize) {
     let Some(held) = find(key) else {
         return;
     };
-    if held.hover == Hover::Hidden && held.slide.is_none() {
-        return;
-    }
+    let hwnd = HWND(key as *mut _);
+    // SAFETY: plain query.
+    let iconic = unsafe { IsIconic(hwnd) }.as_bool();
     let moving = bar_down(&held) || held.slide.is_some();
     update(key, |h| {
         h.hover = Hover::Hidden;
         h.slide = None;
+        h.own_menu = false;
+        h.iconic |= iconic;
     });
     if !moving {
         return;
     }
+    let Some(held) = find(key) else {
+        return;
+    };
+    if iconic {
+        // I2: its restore comes back hidden, not as a fight.
+        if let Err(e) = restore_rect(hwnd, target(&held)) {
+            log!("caption: {e}");
+        }
+        return;
+    }
+    place_again(key);
+}
+
+/// To the rect wanted now with the hide flags, not counted as a try: wingspan's own change or the user's.
+fn place_again(key: isize) {
     let Some(held) = find(key) else {
         return;
     };
@@ -1001,6 +1050,7 @@ fn begin(key: isize, motion: Bar, now: Instant) {
             steps: 0,
             ..old
         },
+        // Not there yet (a hide still landing): the first step waits for it.
         None => Slide {
             bar: motion,
             from,
@@ -1008,8 +1058,6 @@ fn begin(key: isize, motion: Bar, now: Instant) {
             start: now,
             planned,
             asked: from,
-            // Not there yet (a hide still landing): the first step waits for it.
-            landed: window_rect(HWND(key as *mut _)).map_or(from, |r| r.top),
             posted: now,
             steps: 0,
         },
@@ -1026,18 +1074,24 @@ fn step(key: isize, now: Instant) {
         return;
     };
     let hwnd = HWND(key as *mut _);
+    // SAFETY: plain query.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return check(key);
+    }
     let Some(top) = window_rect(hwnd).map(|r| r.top) else {
         return;
     };
-    if top != slide.asked {
-        // Neither landed nor still on its way: someone else placed it, judged as any placement.
-        if top != slide.landed && now.saturating_duration_since(slide.posted) >= PLACE_SETTLE {
+    // Within a pixel: DPI rounding.
+    if top.abs_diff(slide.asked) > 1 {
+        // Not landed in time (a hung app, or one that moved itself): judged as any placement (R7).
+        if now.saturating_duration_since(slide.posted) >= PLACE_SETTLE {
             update(key, |h| {
                 h.slide = None;
                 h.placing = Placing::Asked(slide.posted);
-                h.moved = true;
             });
-            check(key);
+            if find(key).is_some_and(|h| h.moved) {
+                check(key);
+            }
             arm();
         }
         return;
@@ -1054,10 +1108,11 @@ fn step(key: isize, now: Instant) {
             log!("caption: {e}");
             return;
         }
-        slide.landed = slide.asked;
         slide.asked = want;
         slide.posted = now;
         slide.steps += 1;
+        // A location change from here on is this step's or someone else's.
+        update(key, |h| h.moved = false);
     }
     if elapsed < slide.planned || slide.asked != slide.to {
         return update(key, |h| h.slide = Some(slide));
@@ -1083,11 +1138,16 @@ fn step(key: isize, now: Instant) {
 
 /// Starts [`TITLEBAR_TIMER`] if it is not running.
 fn start_tick() {
-    let (window, ticking) =
-        STATE.with_borrow_mut(|s| (s.window, std::mem::replace(&mut s.ticking, true)));
-    if !ticking {
-        // SAFETY: a timer of wingspan's own window, on its thread.
-        unsafe { SetTimer(window, TITLEBAR_TIMER, TICK, None) };
+    let (window, ticking) = STATE.with_borrow(|s| (s.window, s.ticking));
+    if ticking {
+        return;
+    }
+    // SAFETY: a timer of wingspan's own window, on its thread.
+    let set = unsafe { SetTimer(window, TITLEBAR_TIMER, TICK, None) } != 0;
+    if set {
+        STATE.with_borrow_mut(|s| s.ticking = true);
+    } else {
+        log!("caption: SetTimer: {}", windows::core::Error::from_win32());
     }
 }
 
@@ -1110,8 +1170,8 @@ fn keep_ticking() {
     }
 }
 
-/// The `GUI_*` flags of the window's thread; 0 if unread.
-fn gui_flags(hwnd: HWND) -> u32 {
+/// The window's thread's menus, move loop and focus; `None` if unread. Nothing is sent to the app.
+fn gui_info(hwnd: HWND) -> Option<GUITHREADINFO> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -1121,7 +1181,7 @@ fn gui_flags(hwnd: HWND) -> u32 {
         let thread = GetWindowThreadProcessId(hwnd, None);
         thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
     };
-    if read { gui.flags.0 } else { 0 }
+    read.then_some(gui)
 }
 
 /// A held window moved: the user's move lets go (R8); an app's undo is placed again (R7).
@@ -1144,6 +1204,12 @@ fn check(key: isize) {
     }
     // SAFETY: plain query.
     if unsafe { IsIconic(hwnd) }.as_bool() {
+        // I2: no bar and no zone while minimized.
+        if !held.iconic || bar_down(&held) || held.slide.is_some() {
+            straight_up(key);
+            publish();
+            keep_ticking();
+        }
         // Judged at its next move, not by the timer.
         return update(key, |h| h.moved = false);
     }
@@ -1167,6 +1233,14 @@ fn check(key: isize) {
         return;
     };
     let matches = within_a_pixel(client, wanted_client(&held));
+    if held.iconic {
+        // Restored: its zone back; the user's restore, so placed again if needed, not counted (I2).
+        update(key, |h| h.iconic = false);
+        publish();
+        if !matches {
+            return place_again(key);
+        }
+    }
     let (placing, verdict) = placed(held.placing, matches, held.tries, Instant::now());
     match verdict {
         Verdict::Fine | Verdict::Wait => update(key, |h| h.placing = placing),
@@ -1217,16 +1291,7 @@ fn look(hwnd: HWND, watched: &Concealment) {
 
 /// The user drags it: Windows' move loop runs on its thread for this window.
 fn in_move_size(hwnd: HWND) -> bool {
-    let mut gui = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries; `gui` outlives them.
-    let read = unsafe {
-        let thread = GetWindowThreadProcessId(hwnd, None);
-        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
-    };
-    read && gui.flags.0 & GUI_INMOVESIZE.0 != 0 && gui.hwndMoveSize == hwnd
+    gui_info(hwnd).is_some_and(|g| g.flags.0 & GUI_INMOVESIZE.0 != 0 && g.hwndMoveSize == hwnd)
 }
 
 /// The app undid the placement: measured and placed again, journaled first.
