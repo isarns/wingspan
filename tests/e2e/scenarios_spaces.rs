@@ -1,4 +1,4 @@
-//! M8's keys and follow: the keys switch the screen under the pointer; a hidden window brought up shows its space.
+//! M8's keys, follow and away: the keys switch the screen under the pointer; a hidden window brought up shows its space.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use crate::scenarios_anim::{anim_lines, overlay, shown_since};
 use crate::scenarios_core::{maximize_by_api, on_left_screen, start_menu_stayed_shut};
 use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
 use crate::scenarios_life::restart_shell;
+use crate::scenarios_rules::new_desktop;
 use crate::scenarios_tray::{command, logs};
 use crate::windows::*;
 
@@ -731,4 +732,154 @@ pub fn closed_hidden_window_leaves_the_journal(ctx: &Ctx) -> Result<(), String> 
     leave_by_api(&a);
     left_full_screen(&a, old)?;
     finish(&s)
+}
+
+/// A log line `line` came after the first `since` lines.
+fn logged_since(since: usize, line: &str) -> Result<(), String> {
+    let lines = log_lines();
+    ensure!(
+        lines
+            .get(since..)
+            .unwrap_or_default()
+            .iter()
+            .any(|l| l == line),
+        "no {line:?} line: {:?}",
+        lines.get(since..).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Ruling 8: on another Windows desktop wingspan is away: a maximize stays one, the keys reach Windows.
+pub fn windows_desktop_away(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e away home");
+    let mut a = TestWindow::open("e2e away A");
+    let old = a.frame();
+    let (device, _, space) = home_and_full(&h, &a)?;
+    let other = new_desktop()?;
+    let since = log_lines().len();
+    go_to(other);
+    let mut w = TestWindow::open("e2e away W");
+    ensure!(
+        desktop_of(w.hwnd()) == Some(other),
+        "set-up: W did not open on the other desktop"
+    );
+    wait_for(TIMEOUT, || {
+        logged_since(since, "away: on another Windows desktop")
+    })?;
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    let id = log_id(&w);
+    maximize_by_api(&w);
+    holds(OBSERVE, || {
+        ensure!(w.is_maximized(), "W is not maximized");
+        ensure!(!is_cloaked(w.hwnd()), "W is cloaked");
+        ensure!(
+            current() == other,
+            "the other desktop is no longer on screen"
+        );
+        let enters = enter_lines(&id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("maximized on the other desktop: {e}"))?;
+
+    let since = log_lines().len();
+    move_to(centre(primary.rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            current() == s.desktop,
+            "Windows did not switch back to the first desktop"
+        );
+        logged_since(since, "away: back")
+    })
+    .map_err(|e| format!("Win+Ctrl+Left on the other desktop: {e}"))?;
+    let taken: Vec<String> = log_lines()
+        .get(since..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|l| l.starts_with("keys: ") && !l.starts_with("keys: hook"))
+        .cloned()
+        .collect();
+    ensure!(taken.is_empty(), "wingspan took the keys: {taken:?}");
+    wait_for(TIMEOUT, || {
+        shows(&device, space)?;
+        ensure!(!is_cloaked(a.hwnd()), "A is cloaked");
+        ensure!(hidden_by_shell(h.hwnd()), "the home window is not cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("back on the first desktop: {e}"))?;
+    w.close();
+    // Gone first: the leave's checks want one Windows desktop.
+    winvd::remove_desktop(other, s.desktop)
+        .map_err(|e| format!("remove the other desktop: {e:?}"))?;
+    leave_by_api(&a);
+    left_full_screen(&a, old).map_err(|e| format!("A left: {e}"))?;
+    maximize_by_api(&a);
+    full_screen(&a).map_err(|e| format!("A maximized again: {e}"))?;
+    a.close();
+    finish(&s)
+}
+
+/// A window wingspan hid, moved to another Windows desktop, is let go there: shown on it, no longer wingspan's.
+pub fn window_moved_to_other_desktop_is_shown(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut b = TestWindow::open("e2e moved B");
+    let mut a = TestWindow::open("e2e moved A");
+    let (device, _, space) = home_and_full(&b, &a)?;
+    let other = new_desktop()?;
+    winvd::move_window_to_desktop(other, &b.hwnd())
+        .map_err(|e| format!("set-up: move B: {e:?}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || desktop_of(b.hwnd()) == Some(other)),
+        "set-up: B did not move to the other desktop"
+    );
+    let id = log_id(&b);
+    let forgot = |line: &String| line.starts_with("away: forgot ") && field_is(line, &id);
+    go_to(other);
+    let line = wait_for(TIMEOUT, || {
+        ensure!(
+            !is_cloaked(b.hwnd()) && b.is_visible(),
+            "B does not show on the desktop it was moved to"
+        );
+        log_lines()
+            .into_iter()
+            .find(forgot)
+            .ok_or_else(|| format!("no `away: forgot {id} …` line"))
+    })
+    .map_err(|e| format!("on the other desktop: {e}"))?;
+    let since = log_lines().len();
+    go_to(s.desktop);
+    wait_for(TIMEOUT, || {
+        logged_since(since, "away: back")?;
+        shows(&device, space)?;
+        ensure!(!is_cloaked(a.hwnd()), "A is cloaked");
+        ensure!(
+            hidden_by_shell(b.hwnd()),
+            "B shows on the first desktop, not on its own"
+        );
+        let listed = journal();
+        ensure!(
+            !listed.iter().any(|e| e.hwnd == b.hwnd().0 as isize),
+            "the journal still lists B: {listed:?}"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("back on the first desktop: {e}"))?;
+    note(line);
+    b.close();
+    a.close();
+    winvd::remove_desktop(other, s.desktop)
+        .map_err(|e| format!("remove the other desktop: {e:?}"))?;
+    finish(&s)
+}
+
+/// The line names the window logged as `id` (a word of its own).
+fn field_is(line: &str, id: &str) -> bool {
+    line.split(' ').any(|t| t == id)
 }

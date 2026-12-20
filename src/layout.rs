@@ -901,11 +901,14 @@ pub struct Migration {
     pub layout: Layout,
     pub full_screen: Vec<Hwnd>,
     pub change: Change,
+    /// Per old desktop, in Task View order, the spaces it became (one per screen, or its full-screen one).
+    pub became: Vec<Vec<(ScreenId, SpaceId)>>,
 }
 
 pub fn migrate(desktops: &[OldDesktop], current: usize, screens: &[ScreenId]) -> Migration {
     let mut layout = Layout::new(&[]);
     let mut shown: Vec<Option<SpaceId>> = vec![None; screens.len()];
+    let mut became = vec![Vec::new(); desktops.len()];
     for screen in screens {
         layout.strips.push(Strip {
             screen: screen.clone(),
@@ -944,6 +947,7 @@ pub fn migrate(desktops: &[OldDesktop], current: usize, screens: &[ScreenId]) ->
             if d == current {
                 shown[n] = Some(id);
             }
+            became[d].push((screens[n].clone(), id));
             layout.strips[n].spaces.push(space);
         }
     }
@@ -994,6 +998,7 @@ pub fn migrate(desktops: &[OldDesktop], current: usize, screens: &[ScreenId]) ->
         layout,
         full_screen,
         change,
+        became,
     }
 }
 
@@ -1827,6 +1832,46 @@ mod tests {
         let strip = m.layout.strip(&s(2)).unwrap();
         assert_eq!(strip.shown, strip.spaces[1].id);
         assert_eq!(m.change.cloak, vec![3, 1]);
+    }
+
+    #[test]
+    fn migration_names_the_spaces_each_desktop_became() {
+        // Desktop 1 (current, empty), Desktop 2 marked with C maximized on 2, Desktop 3 yours.
+        let desktops = [
+            OldDesktop {
+                marked: false,
+                windows: vec![],
+            },
+            OldDesktop {
+                marked: true,
+                windows: vec![(3, s(2), true)],
+            },
+            OldDesktop {
+                marked: false,
+                windows: vec![(4, s(1), false)],
+            },
+        ];
+        let m = migrate(&desktops, 0, &[s(1), s(2)]);
+        let spaces = |screen| {
+            m.layout
+                .strip(&screen)
+                .unwrap()
+                .spaces
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>()
+        };
+        let (one, two) = (spaces(s(1)), spaces(s(2)));
+        assert_eq!(m.became.len(), 3);
+        assert_eq!(m.became[0], vec![(s(1), one[0]), (s(2), two[0])]);
+        assert_eq!(
+            m.became[1],
+            vec![(s(2), two[1])],
+            "full screen: its own screen only"
+        );
+        assert_eq!(m.became[2], vec![(s(1), one[1]), (s(2), two[2])]);
+        assert_eq!(m.layout.space_of(3), Some((s(2), two[1])));
+        assert_eq!(m.layout.space_of(4), Some((s(1), one[1])));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{GUID, PCWSTR, w};
 
 pub use crate::layout::{
     Arrival, Entry, How, Hwnd, Kind, Screen, ScreenId, Space, SpaceId, SpacesError, SpacesEvent,
@@ -31,8 +31,8 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, STORE_FRAME_CLASS, after_moved_off, at_old_size, may_request_focus, shell_gone,
-    view_late,
+    Bounds, STORE_FRAME_CLASS, after_moved_off, at_old_size, away_after, may_request_focus,
+    shell_gone, view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -40,7 +40,8 @@ use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
     Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim,
-    armed, can_step, classify, journal_entries, journal_text, key_do, parse_journal, place,
+    armed, can_step, classify, journal_entries, journal_text, key_do, migrate as fold,
+    parse_journal, place,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -64,6 +65,8 @@ const RETRY_TIMER: usize = 31;
 const EXPECTED_TIMER: usize = 32;
 /// The show-all after Explorer restarted, tried again till the new shell answers.
 const SHELL_TIMER: usize = 33;
+/// A look at the Windows desktop shortly after a cloak wingspan did not make (a desktop switch cloaks many).
+const DESKTOP_TIMER: usize = 35;
 
 const DISPLAY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Measured on the VM: a new window's view comes up to ~350 ms late (m8-gates G1).
@@ -74,6 +77,9 @@ const EXPECTED_FOR: Duration = Duration::from_secs(1);
 pub(crate) const SHELL_RETRY_EVERY: Duration = Duration::from_secs(1);
 pub(crate) const SHELL_RETRY_FOR: Duration = Duration::from_secs(30);
 const SHELL_RETRY_LATER: Duration = Duration::from_secs(30);
+const DESKTOP_DEBOUNCE: Duration = Duration::from_millis(100);
+/// How long the start waits for the covers of folded-in full screens to land.
+const COVER_LANDS: Duration = Duration::from_secs(1);
 /// A maximize wingspan made ([`maximized_by_wingspan`]) is no maximize by hand for this long.
 const MAXIMIZED_FOR: Duration = Duration::from_secs(2);
 /// How long show-all and the replay wait for the maximizes they posted.
@@ -126,6 +132,10 @@ struct State {
     restart: Option<Instant>,
     /// Its 30 s are over: tried every 30 s, and maximizes enter again.
     gave_up: bool,
+    /// wingspan's Windows desktop (ruling 8); `None` if winvd did not answer at the start (no away check).
+    desktop: Option<GUID>,
+    /// The user is on another Windows desktop.
+    away: bool,
 }
 
 /// The chords spaces arms (P17).
@@ -191,6 +201,8 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         taskbar: taskbar(),
         restart: None,
         gave_up: false,
+        desktop: None,
+        away: false,
     }));
     Ok(())
 }
@@ -253,7 +265,7 @@ pub fn screen_at(x: i32, y: i32) -> Option<ScreenId> {
 
 /// On another Windows desktop: nothing switches.
 pub fn is_away() -> bool {
-    false
+    with(|s| s.away).unwrap_or(false)
 }
 
 /// While on, no change moves the foreground (M10's overview, S17); show-all and quit turn it off.
@@ -278,6 +290,9 @@ pub fn focus_shown(screen: &ScreenId) {
 /// Shows a space on its screen; `How::Instant` leaves the foreground alone unless the foreground
 /// window would be hidden; `How::Slide` focuses the target space's top window.
 pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesError> {
+    if is_away() {
+        return Err(SpacesError::Away);
+    }
     let (before, change) = change(|l| l.show(screen, space))?;
     let rule = match how {
         How::Slide => FocusRule::Top,
@@ -843,6 +858,9 @@ impl Why {
 pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, SpacesError> {
     let h = raw(hwnd);
     ready()?;
+    if is_away() {
+        return Err(SpacesError::Away);
+    }
     if is_full(h) {
         return Err(SpacesError::FullScreenSpace);
     }
@@ -1147,7 +1165,7 @@ pub(crate) fn arm_keys() {
     let foreground = raw(unsafe { GetForegroundWindow() });
     let Some(now) = with(|s| {
         let full = s.full.iter().any(|f| f.hwnd == foreground);
-        armed(&s.layout, is_away(), full)
+        armed(&s.layout, s.away, full)
     }) else {
         return;
     };
@@ -1202,8 +1220,11 @@ fn screen_word(hwnd: HWND) -> String {
     space_of(raw(hwnd)).map_or_else(|| "?".to_owned(), |(screen, _)| screen.0)
 }
 
-/// A window shown, moved or seen for the first time: it joins a space, or follows its screen.
+/// A window shown, moved or seen for the first time: it joins a space, or follows its screen; nothing while away.
 pub(crate) fn seen(hwnd: HWND) {
+    if is_away() {
+        return;
+    }
     match with(|s| s.layout.space_of(raw(hwnd))) {
         Some(Some((screen, _))) => follow_screen(hwnd, &screen),
         Some(None) => {
@@ -1245,12 +1266,13 @@ pub(crate) fn gone(hwnd: HWND, destroyed: bool) {
     }
 }
 
-/// Rule 7: the windows open now join the space shown on their screen (owned ones their owner's).
+/// Rule 7: the windows open now and not yet known join the space shown on their screen (owned ones their owner's).
 pub(crate) fn record_existing() {
-    let mut found: Vec<HWND> = Vec::new();
-    // SAFETY: `collect` only runs during this call, while `found` lives.
-    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
-    let members: Vec<(HWND, Member)> = found.into_iter().map(|h| (h, member(h))).collect();
+    let members: Vec<(HWND, Member)> = top_level()
+        .into_iter()
+        .filter(|&h| space_of(raw(h)).is_none())
+        .map(|h| (h, member(h)))
+        .collect();
     let alone = members.iter().filter(|(_, m)| *m == Member::Alone);
     let owned = members
         .iter()
@@ -1260,8 +1282,16 @@ pub(crate) fn record_existing() {
     }
 }
 
+/// Every top-level window, top first.
+pub(crate) fn top_level() -> Vec<HWND> {
+    let mut found: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` only runs during this call, while `found` lives.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
+    found
+}
+
 unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
-    // SAFETY: `found` is the `Vec` that `record_existing` passed in.
+    // SAFETY: `found` is the `Vec` that `top_level` passed in.
     unsafe { (*(found.0 as *mut Vec<HWND>)).push(hwnd) };
     TRUE
 }
@@ -1371,6 +1401,202 @@ fn refused(rest: &[Entry]) -> Vec<Hwnd> {
         .collect()
 }
 
+/// The primary screen.
+pub(crate) fn primary() -> Option<ScreenId> {
+    with(|s| s.primary.clone())
+}
+
+/// Ruling 8: old Windows desktops become spaces, then go; the Windows desktops left (0: winvd does not answer).
+pub(crate) fn migrate() -> usize {
+    let found = desktops::old_desktops();
+    let here = desktops::current().ok();
+    with(|s| s.desktop = here);
+    let skipped = |e: &str| {
+        log!("migrate: skipped: {e}");
+        desktops::api_ok().map_or(0, |n| n as usize)
+    };
+    let (old, at) = match found {
+        Ok(found) => found,
+        Err(e) => return skipped(&e),
+    };
+    let (Some(here), true) = (here, old.len() > 1) else {
+        return old.len();
+    };
+    let Some(ids) = with(|s| s.screens.iter().map(|x| x.id.clone()).collect::<Vec<_>>()) else {
+        return old.len();
+    };
+    let folded = fold(&old, at, &ids);
+    // Moved first: on the desktop shown, the shell shows them; the hides below are wingspan's own.
+    let elsewhere = old.iter().enumerate().filter(|&(d, _)| d != at);
+    for &(h, ..) in elsewhere.flat_map(|(_, desk)| &desk.windows) {
+        if let Err(e) = desktops::move_here(handle(h)) {
+            return skipped(&e);
+        }
+    }
+    // Whatever was not moved lands on the shown space, visible.
+    let removed = match desktops::remove_others(here) {
+        Ok(n) => n,
+        Err(e) => return skipped(&e),
+    };
+    let mut layout = folded.layout;
+    let mut full = Vec::new();
+    for &h in &folded.full_screen {
+        // SAFETY: plain query.
+        let maximized = unsafe { IsZoomed(handle(h)) }.as_bool();
+        match maximized.then(|| fill::cover_monitor(handle(h))) {
+            Some(Ok(covered)) => full.push(Full {
+                hwnd: h,
+                back: covered.back,
+                entered: Instant::now(),
+                settled: false,
+                corrected: false,
+            }),
+            // Not maximized after all, or refused: a normal window on the normal space left of it.
+            other => {
+                if let Some(Err(e)) = other {
+                    log!("migrate: {} stays normal: {e}", id(h));
+                }
+                let _ = layout.end_full_screen(h, false);
+            }
+        }
+    }
+    // Landed before rule 7 reads them: a cover seen as a restore would be a leave.
+    wait_zoomed(
+        &full.iter().map(|f| f.hwnd).collect::<Vec<_>>(),
+        false,
+        COVER_LANDS,
+    );
+    let Some(before) = with(|s| {
+        s.full.extend(&full);
+        std::mem::replace(&mut s.layout, layout)
+    }) else {
+        return 1;
+    };
+    let change = Change {
+        changed: ids,
+        ..Change::default()
+    };
+    if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
+        // The journal refused: nothing is hidden; the full screens are maximized back where they were.
+        with(|s| s.full.clear());
+        for f in &full {
+            let _ = fill::maximize_back(handle(f.hwnd), f.back);
+        }
+        log!("migrate: skipped: {e:?}");
+        return 1;
+    }
+    for (d, spaces) in folded.became.iter().enumerate() {
+        let whose = if old[d].marked { "wingspan" } else { "yours" };
+        for (screen, space) in spaces {
+            log!(
+                "migrate: desktop {} ({whose}) -> {} space {}",
+                d + 1,
+                screen.0,
+                space.0
+            );
+        }
+    }
+    log!("migrate: removed {removed} desktops");
+    1
+}
+
+/// A cloak or uncloak event: one wingspan did not make may be a desktop switch, looked at once they stop.
+pub(crate) fn cloak_changed(hwnd: HWND, cloaked: bool) {
+    let h = raw(hwnd);
+    with(|s| {
+        let ours = if cloaked {
+            s.cloaked.contains(&h)
+        } else {
+            s.expected.iter().any(|&(x, _)| x == h)
+        };
+        if s.desktop.is_some() && !ours {
+            s.set_timer(DESKTOP_TIMER, DESKTOP_DEBOUNCE);
+        }
+    });
+}
+
+/// A look at the Windows desktop: true if the user just went away or came back (then [`rescan`]).
+pub(crate) fn check_desktop() -> bool {
+    let Some((Some(ours), away)) = with(|s| (s.desktop, s.away)) else {
+        return false;
+    };
+    let now = desktops::current().ok();
+    let listed = now.is_none() || now == Some(ours) || desktops::exists(ours);
+    let (mine, away_now) = away_after(ours, away, now, listed);
+    with(|s| {
+        s.desktop = Some(mine);
+        s.away = away_now;
+    });
+    if mine != ours {
+        log!("away: wingspan's Windows desktop was removed; the one shown is its own now");
+    }
+    if away_now != away {
+        log!(
+            "{}",
+            if away_now {
+                "away: on another Windows desktop"
+            } else {
+                "away: back"
+            }
+        );
+        arm_keys();
+    }
+    mine != ours || away_now != away
+}
+
+/// Known windows now on another Windows desktop are let go (shown if wingspan hid them); back, new ones join.
+pub(crate) fn rescan() {
+    let Some((Some(ours), away)) = with(|s| (s.desktop, s.away)) else {
+        return;
+    };
+    let known: Vec<Hwnd> = with(|s| {
+        s.layout
+            .strips()
+            .iter()
+            .flat_map(|x| x.spaces.iter().flat_map(|y| y.windows.iter().copied()))
+            .collect()
+    })
+    .unwrap_or_default();
+    for h in known {
+        if desktops::is_on(handle(h), ours) == Some(false) {
+            forget(h);
+        }
+    }
+    if !away {
+        record_existing();
+    }
+}
+
+/// On another Windows desktop now: out of the layout, shown if wingspan hid it, a full screen maximized back.
+fn forget(h: Hwnd) {
+    let full = with(|s| s.full.iter().find(|f| f.hwnd == h).copied()).flatten();
+    if full.is_some() {
+        run_before_leave(h);
+    }
+    let done = change(|l| match full {
+        Some(_) => l.end_full_screen(h, true),
+        None => {
+            l.remove_window(h);
+            Ok(Change::default())
+        }
+    });
+    with(|s| {
+        s.full.retain(|f| f.hwnd != h);
+        s.owners.retain(|&(owned, _)| owned != h);
+    });
+    // The plan shows it: hidden by wingspan and on no space now.
+    if let Err(e) = done.and_then(|(before, change)| {
+        apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+    }) {
+        log!("away: forget {}: {e:?}", id(h));
+    }
+    if let Some(f) = full {
+        let _ = fill::maximize_back(handle(h), f.back);
+        with(|s| s.maximized.push((h, Instant::now())));
+    }
+    log!("away: forgot {} (on another Windows desktop)", id(h));
+}
+
 fn taskbar() -> Option<(Hwnd, u32)> {
     // SAFETY: plain query with a static class name.
     let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
@@ -1475,6 +1701,12 @@ pub(crate) fn on_timer(timer: usize) -> bool {
         DISPLAY_TIMER => screens_changed(),
         RETRY_TIMER => retry_hides(),
         SHELL_TIMER => retry_shell(true),
+        DESKTOP_TIMER => {
+            with(|s| s.kill_timer(DESKTOP_TIMER));
+            if check_desktop() {
+                rescan();
+            }
+        }
         EXPECTED_TIMER => {
             with(|s| {
                 s.expected.retain(|(_, at)| at.elapsed() < EXPECTED_FOR);
@@ -1568,7 +1800,18 @@ fn retry_hides() {
 
 /// How a window counts (P6, Alt+Tab's rule): its traits read here, judged by [`classify`].
 fn member(hwnd: HWND) -> Member {
+    member_of(hwnd, false)
+}
+
+/// It counts alone; `elsewhere`: on another Windows desktop, whose shell cloak hides it.
+pub(crate) fn counted(hwnd: HWND, elsewhere: bool) -> bool {
+    member_of(hwnd, elsewhere) == Member::Alone
+}
+
+/// [`member`]; `elsewhere`, a shell cloak is the other desktop's, not a reason to leave it out.
+fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
     let ours = |h: HWND| with(|s| s.cloaked.contains(&raw(h))).unwrap_or(false);
+    let other_cloak = |h: HWND| anim::cloaked(h) && !(elsewhere && is_shell_cloaked(h));
     // SAFETY: plain queries; a stale handle just answers no.
     unsafe {
         let pid = pid_of(hwnd);
@@ -1588,7 +1831,7 @@ fn member(hwnd: HWND) -> Member {
         let owner = (owned && root != hwnd).then_some(raw(root));
         classify(Traits {
             candidate,
-            cloaked_by_other: anim::cloaked(hwnd) && !ours(hwnd) && !(owned && ours(root)),
+            cloaked_by_other: other_cloak(hwnd) && !ours(hwnd) && !(owned && ours(root)),
             app_window: ex & WS_EX_APPWINDOW.0 != 0,
             no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
             tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
@@ -1712,14 +1955,19 @@ fn wait_restored(hwnd: HWND) {
 
 /// Till every maximize posted has landed (or the window is gone), at most [`MAXIMIZE_LANDS`].
 fn wait_maximized(windows: &[Hwnd]) {
+    wait_zoomed(windows, true, MAXIMIZE_LANDS);
+}
+
+/// Till every window is maximized (`zoomed`) or not, or gone, at most `limit`.
+fn wait_zoomed(windows: &[Hwnd], zoomed: bool, limit: Duration) {
     let started = Instant::now();
     // SAFETY: plain queries.
     let landed = || {
-        windows
-            .iter()
-            .all(|&h| unsafe { !IsWindow(handle(h)).as_bool() || IsZoomed(handle(h)).as_bool() })
+        windows.iter().all(|&h| unsafe {
+            !IsWindow(handle(h)).as_bool() || IsZoomed(handle(h)).as_bool() == zoomed
+        })
     };
-    while !landed() && started.elapsed() < MAXIMIZE_LANDS {
+    while !landed() && started.elapsed() < limit {
         thread::sleep(Duration::from_millis(10));
     }
 }

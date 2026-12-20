@@ -15,13 +15,14 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
+    EnumChildWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsZoomed,
 };
 use windows::core::{GUID, HSTRING, PWSTR};
 
 use crate::decide;
-use crate::log;
+use crate::layout::{Hwnd, OldDesktop};
 use crate::settings;
+use crate::spaces;
 
 /// A step that failed: which one, and the desktop API's error.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,66 +66,102 @@ fn named_desktops() -> Result<Vec<(GUID, String)>, StepError> {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Swept {
-    pub removed: u32,
-    /// Why it ended early (Explorer away or starting): rerun once Explorer answers; caller logs it.
-    pub put_off: Option<String>,
+/// The desktop on screen now.
+pub fn current() -> Result<GUID, String> {
+    step(
+        "current desktop",
+        winvd::get_current_desktop().and_then(|d| d.get_id()),
+    )
+    .map_err(|e| e.to_string())
 }
 
-/// Rule 7's first half, sparing `keep`, one at a time, never the last ([`decide::next_leftover`]).
-pub fn sweep_leftovers(keep: &[GUID]) -> Swept {
+/// True if the desktop still exists, or winvd cannot say.
+pub fn exists(desktop: GUID) -> bool {
+    named_desktops()
+        .ok()
+        .is_none_or(|all| all.iter().any(|(id, _)| *id == desktop))
+}
+
+/// Every desktop in Task View order with the counted windows on it (pinned ones skipped), and the current one's index.
+pub fn old_desktops() -> Result<(Vec<OldDesktop>, usize), String> {
+    let desktops = named_desktops().map_err(|e| e.to_string())?;
+    let here = current()?;
+    let at = desktops
+        .iter()
+        .position(|(id, _)| *id == here)
+        .ok_or("the current desktop is not listed")?;
+    let mut old: Vec<OldDesktop> = desktops
+        .iter()
+        .map(|(_, name)| OldDesktop {
+            marked: decide::is_own_desktop_name(name),
+            windows: Vec::new(),
+        })
+        .collect();
+    if desktops.len() < 2 {
+        return Ok((old, at));
+    }
+    let primary = spaces::primary().ok_or("no screen")?;
+    // Counted anywhere first: winvd is asked only about those.
+    for hwnd in spaces::top_level()
+        .into_iter()
+        .filter(|&h| spaces::counted(h, true))
+    {
+        let Some(on) = desktop_of(hwnd)? else {
+            continue;
+        };
+        let Some(d) = desktops.iter().position(|(id, _)| *id == on) else {
+            continue;
+        };
+        let elsewhere = d != at;
+        if (!elsewhere && !spaces::counted(hwnd, false)) || (elsewhere && pinned(hwnd)) {
+            continue;
+        }
+        let screen = spaces::screen_of(hwnd).unwrap_or_else(|| primary.clone());
+        // SAFETY: plain query.
+        let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        old[d].windows.push((hwnd.0 as Hwnd, screen, maximized));
+    }
+    Ok((old, at))
+}
+
+/// The desktop a window is on; `None` if it has none (no view); an `Err` if Explorer is away.
+fn desktop_of(hwnd: HWND) -> Result<Option<GUID>, String> {
+    match step(
+        "desktop of a window",
+        winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id()),
+    ) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.shell_away() => Err(e.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Shown on every desktop: it belongs to none of them.
+fn pinned(hwnd: HWND) -> bool {
+    winvd::is_pinned_window(hwnd).unwrap_or(false) || winvd::is_pinned_app(hwnd).unwrap_or(false)
+}
+
+/// To the desktop on screen.
+pub fn move_here(hwnd: HWND) -> Result<(), String> {
+    let here = current()?;
+    step("move here", winvd::move_window_to_desktop(here, &hwnd)).map_err(|e| e.to_string())
+}
+
+/// Every desktop but `keep`, whatever is left on them going to `keep`; how many went.
+pub fn remove_others(keep: GUID) -> Result<usize, String> {
+    let desktops = named_desktops().map_err(|e| e.to_string())?;
     let mut removed = 0;
-    let mut passes_left = None;
-    let put_off = |removed, why| Swept {
-        removed,
-        put_off: Some(why),
-    };
-    loop {
-        let desktops = match named_desktops() {
-            Ok(desktops) => desktops,
-            Err(e) if e.shell_away() => return put_off(removed, e.to_string()),
-            Err(e) => {
-                log!("leftover sweep failed: {e}");
-                break;
-            }
-        };
-        // Each pass removes one: cap the passes at the starting count, whatever Windows reports.
-        let left = passes_left.get_or_insert(desktops.len());
-        if *left == 0 {
-            break;
-        }
-        *left -= 1;
-        let marks: Vec<(GUID, bool)> = desktops
-            .iter()
-            .map(|(id, name)| (*id, decide::is_own_desktop_name(name) && !keep.contains(id)))
-            .collect();
-        let Some((leftover, fallback)) = decide::next_leftover(&marks) else {
-            break;
-        };
-        let name = desktops
-            .iter()
-            .find(|(id, _)| *id == leftover)
-            .map(|(_, name)| name.trim_end_matches(decide::MARKER))
-            .unwrap_or_default();
-        if let Err(e) = step("remove", winvd::remove_desktop(leftover, fallback)) {
-            if e.shell_away() {
-                return put_off(removed, format!("desktop={leftover:?} name={name:?}: {e}"));
-            }
-            // Left for the next start (or quit): the next pass would pick the same desktop.
-            log!(
-                "leftover not removed desktop={leftover:?} name={name:?}: {:?}",
-                e.error
-            );
-            break;
-        }
+    for (id, _) in desktops.into_iter().filter(|(id, _)| *id != keep) {
+        step("remove", winvd::remove_desktop(id, keep)).map_err(|e| e.to_string())?;
         removed += 1;
-        log!("leftover removed desktop={leftover:?} name={name:?} fallback={fallback:?}");
     }
-    Swept {
-        removed,
-        put_off: None,
-    }
+    Ok(removed)
+}
+
+/// Whether the window is on `desktop` (pinned ones are on all); `None` if winvd cannot say.
+pub fn is_on(hwnd: HWND, desktop: GUID) -> Option<bool> {
+    let on = desktop_of(hwnd).ok()??;
+    Some(on == desktop || pinned(hwnd))
 }
 
 /// Whether the virtual-desktop API answers; `Ok` carries the desktop count.

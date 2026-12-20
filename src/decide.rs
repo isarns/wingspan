@@ -765,7 +765,7 @@ pub fn may_request_focus(asked: u32, since_switch: Duration) -> bool {
     asked < FOCUS_REQUESTS && since_switch < FOCUS_BUDGET
 }
 
-/// Ends each desktop name wingspan gives, for rule 7's sweep; invisible in Task View.
+/// Ends each desktop name wingspan gave (before M8), read when old desktops are folded in; invisible in Task View.
 pub const MARKER: &str = "\u{2060}\u{200B}\u{2060}";
 
 pub fn own_desktop_name(app: &str) -> String {
@@ -776,14 +776,21 @@ pub fn is_own_desktop_name(name: &str) -> bool {
     name.ends_with(MARKER)
 }
 
-/// Rule 7 step: the first marked desktop and the neighbour taking its windows (left, else right).
-pub fn next_leftover<T: Copy>(desktops: &[(T, bool)]) -> Option<(T, T)> {
-    if desktops.len() < 2 {
-        return None;
+/// wingspan's Windows desktop and whether the user is away from it, after a look at the current one.
+/// `current`: `None` if winvd cannot say (nothing changes); `ours_listed`: whether ours still exists.
+pub fn away_after<T: PartialEq + Copy>(
+    ours: T,
+    away: bool,
+    current: Option<T>,
+    ours_listed: bool,
+) -> (T, bool) {
+    match current {
+        None => (ours, away),
+        Some(now) if now == ours => (ours, false),
+        // Removed by the user: Windows put its windows on the one shown now.
+        Some(now) if !ours_listed => (now, false),
+        Some(_) => (ours, true),
     }
-    let at = desktops.iter().position(|&(_, marked)| marked)?;
-    let fallback = if at > 0 { at - 1 } else { at + 1 };
-    Some((desktops[at].0, desktops[fallback].0))
 }
 
 const RPC_E_DISCONNECTED: u32 = 0x8001_0108;
@@ -2765,71 +2772,23 @@ mod tests {
         }
     }
 
-    /// Rule 7 run to the end: the desktops left, and where each desktop's windows ended.
-    fn sweep(
-        desktops: &[(&'static str, bool)],
-    ) -> (Vec<&'static str>, Vec<(&'static str, &'static str)>) {
-        let mut now = desktops.to_vec();
-        let mut lands: Vec<(&str, &str)> = desktops.iter().map(|&(d, _)| (d, d)).collect();
-        while let Some((gone, to)) = next_leftover(&now) {
-            assert!(now.len() > 1);
-            now.retain(|&(d, _)| d != gone);
-            for (_, at) in &mut lands {
-                if *at == gone {
-                    *at = to;
-                }
-            }
-        }
-        (now.into_iter().map(|(d, _)| d).collect(), lands)
-    }
-
     #[test]
-    fn nothing_marked_nothing_removed() {
-        assert_eq!(next_leftover(&[("h", false), ("x", false)]), None);
-        assert_eq!(next_leftover::<&str>(&[]), None);
-        // The last desktop stays, marked or not.
-        assert_eq!(next_leftover(&[("m", true)]), None);
-    }
-
-    #[test]
-    fn a_leftover_falls_back_left_or_right_if_first() {
+    fn away_only_on_another_desktop_that_is_not_ours() {
+        assert_eq!(away_after(1, false, Some(1), true), (1, false));
         assert_eq!(
-            next_leftover(&[("h", false), ("m", true)]),
-            Some(("m", "h"))
+            away_after(1, false, Some(2), true),
+            (1, true),
+            "another desktop"
         );
+        assert_eq!(away_after(1, true, Some(1), true), (1, false), "back");
+        assert_eq!(away_after(1, true, Some(2), true), (1, true));
         assert_eq!(
-            next_leftover(&[("m", true), ("h", false)]),
-            Some(("m", "h"))
+            away_after(1, true, Some(2), false),
+            (2, false),
+            "ours removed: the current one is ours"
         );
-        assert_eq!(
-            next_leftover(&[("a", false), ("m", true), ("b", false), ("n", true)]),
-            Some(("m", "a"))
-        );
-    }
-
-    #[test]
-    fn every_marking_sweeps_to_the_plain_desktops() {
-        let names = ["a", "b", "c", "d", "e"];
-        for n in 1..=names.len() {
-            for bits in 0u32..(1 << n) {
-                let desktops: Vec<(&str, bool)> =
-                    (0..n).map(|i| (names[i], bits & (1 << i) != 0)).collect();
-                let plain: Vec<&str> = desktops.iter().filter(|d| !d.1).map(|d| d.0).collect();
-                let (left, lands) = sweep(&desktops);
-                if plain.is_empty() {
-                    assert_eq!(left.len(), 1, "{desktops:?}: one desktop always stays");
-                    continue;
-                }
-                assert_eq!(left, plain, "{desktops:?}");
-                for (i, &(from, to)) in lands.iter().enumerate() {
-                    // The nearest plain desktop to the left, else to the right.
-                    let left_of = desktops[..=i].iter().rev().find(|d| !d.1);
-                    let right_of = desktops[i..].iter().find(|d| !d.1);
-                    let want = left_of.or(right_of).map(|d| d.0);
-                    assert_eq!(Some(to), want, "{desktops:?}: what was on {from}");
-                }
-            }
-        }
+        assert_eq!(away_after(1, true, None, true), (1, true), "winvd silent");
+        assert_eq!(away_after(1, false, None, false), (1, false));
     }
 
     #[test]

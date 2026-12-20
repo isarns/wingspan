@@ -164,8 +164,6 @@ struct State {
     /// wingspan's window: its message loop gets the timers.
     timer_window: HWND,
     probe_set: bool,
-    /// The start's sweep was put off (Explorer away or starting); a probe runs it once it answers.
-    sweep_due: bool,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
     /// Apps seen in front or maximized, most recent first (see [`recent_apps`]).
@@ -179,11 +177,13 @@ struct State {
     errands: VecDeque<Errand>,
 }
 
-/// Work for `spaces` from outside the window events ([`show_all`], [`taskbar_created`]).
+/// Work for `spaces` from outside the window events ([`show_all`], [`taskbar_created`], a desktop change).
 #[derive(Debug, Clone, Copy)]
 enum Errand {
     ShowAll(&'static str),
     Taskbar,
+    /// Away or back: the windows are looked at again ([`spaces::rescan`]).
+    Desktop,
 }
 
 /// A turn's events: when the first happened (later ones are often ours), and if one said destroyed.
@@ -286,26 +286,12 @@ pub fn start(window: HWND, at_login: bool) {
     });
 }
 
-/// Ruling 17: ready once the shell cloak answers; winvd only counts and sweeps desktops (rule 7).
+/// Ruling 17: ready once the shell cloak answers; winvd only folds old desktops in and tells when away (ruling 8).
 fn begin() -> Result<(), String> {
     let window = STATE.with_borrow(|s| s.timer_window);
     spaces::start(window).map_err(|e| format!("shell cloak unavailable: {e}"))?;
-    let count = match desktops::api_ok() {
-        Ok(count) => {
-            let swept = desktops::sweep_leftovers(&[]);
-            STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
-            if let Some(why) = &swept.put_off {
-                log!("leftover sweep put off: {why}; Explorer is away, trying again later");
-                start_probe();
-            }
-            count.saturating_sub(swept.removed)
-        }
-        Err(e) => {
-            log!("virtual desktops unavailable: {e}; no leftover sweep");
-            0
-        }
-    };
     spaces::replay_journal();
+    let count = spaces::migrate();
     spaces::record_existing();
     record_existing(STATE.with_borrow(|s| s.at_login));
     if let Err(e) = hook() {
@@ -754,27 +740,18 @@ pub fn display_changed() {
     }
 }
 
-/// Idle: starts work once the shell answers; ready: the sweep put off; busy: skipped.
+/// Idle: starts work once the shell answers; busy: skipped.
 fn on_probe_timer() {
     if !STATE.with_borrow(|s| s.probe_set) {
         return;
     }
     exclusive(|| match STATE.with_borrow(|s| s.phase) {
         Phase::Idle => {
-            if begin().is_ok() && !STATE.with_borrow(|s| s.sweep_due) {
+            if begin().is_ok() {
                 stop_probe();
             }
         }
-        Phase::Ready => {
-            if desktops::api_ok().is_ok() {
-                let swept = desktops::sweep_leftovers(&[]);
-                STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
-            }
-            if !STATE.with_borrow(|s| s.sweep_due) {
-                stop_probe();
-            }
-        }
-        Phase::Stopped => stop_probe(),
+        Phase::Ready | Phase::Stopped => stop_probe(),
     });
 }
 
@@ -791,8 +768,11 @@ unsafe extern "system" fn on_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        // Not in exclusive(): it only reads the state, notes the app as seen and arms the keys.
+        // Not in exclusive(): it reads the state, notes the app as seen and arms the keys; a desktop change waits its turn.
         if STATE.with_borrow(|s| s.phase == Phase::Ready) {
+            if spaces::check_desktop() {
+                errand(Errand::Desktop);
+            }
             foreground_seen(hwnd);
             spaces::arm_keys();
             if spaces::wants_follow(hwnd, By::Foreground) {
@@ -808,6 +788,11 @@ unsafe extern "system" fn on_event(
         return;
     }
     let mut follow = Causes::default();
+    if (event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED)
+        && STATE.with_borrow(|s| s.phase == Phase::Ready)
+    {
+        spaces::cloak_changed(hwnd, event == EVENT_OBJECT_CLOAKED);
+    }
     if event == EVENT_OBJECT_UNCLOAKED {
         // Before it is no longer expected: wingspan's own uncloak is never followed.
         if spaces::wants_follow(hwnd, By::Uncloak) {
@@ -993,6 +978,7 @@ fn run_errand(what: Errand) {
     match what {
         Errand::ShowAll(why) => spaces::show_all(why),
         Errand::Taskbar => spaces::on_taskbar_created(),
+        Errand::Desktop => spaces::rescan(),
     }
 }
 
@@ -1467,6 +1453,12 @@ fn handle(hwnd: HWND, seen: Seen) {
                 desktops::app_name(hwnd)
             );
         }
+        Action::Enter if !tracked && counts(hwnd) && spaces::is_away() => {
+            log!(
+                "skip hwnd={key:#x} app={} reason=away",
+                desktops::app_name(hwnd)
+            );
+        }
         Action::Enter if !tracked && counts(hwnd) => {
             if let Some(flight) = start_enter(hwnd, &pending.known, seen.first) {
                 fly(flight, hwnd, pending);
@@ -1632,12 +1624,14 @@ fn fill_first_seen(
     record(pending);
 }
 
-/// After the settings, so paused or excluded ones stay maximized; the start's replay maximized its own (P14).
+/// After the settings, so paused or excluded ones stay maximized; replayed (P14) and folded-in full screens are not filled.
 fn fill_existing() {
     let windows: Vec<(isize, WindowState)> = STATE.with_borrow(|s| {
         s.windows
             .iter()
-            .filter(|&(&key, _)| !spaces::maximized_by_wingspan(HWND(key as *mut _)))
+            .filter(|&(&key, _)| {
+                !spaces::maximized_by_wingspan(HWND(key as *mut _)) && !spaces::is_full(key)
+            })
             .map(|(&key, w)| (key, w.clone()))
             .collect()
     });

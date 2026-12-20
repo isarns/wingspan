@@ -1,10 +1,11 @@
-//! Life-cycle scenarios: rule 7, rule 8, crash, session end, elevated windows, Explorer away.
+//! Life-cycle scenarios: old desktops folded in (ruling 8), rule 8, crash, session end, elevated windows, Explorer away.
 
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::GUID;
 use wingspan::decide::own_desktop_name;
@@ -13,7 +14,9 @@ use wingspan::settings::Animation;
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::input::{move_to, win_ctrl};
 use crate::scenarios_core::*;
+use crate::scenarios_gates::centre;
 use crate::scenarios_rules::*;
 use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, open_menu};
 use crate::windows::*;
@@ -293,71 +296,304 @@ pub fn restart_shell() -> Result<ShellBack, String> {
     ShellDown::kill()?.start()
 }
 
-/// Rule 7: two marked leftovers with a gap; each goes, the desktop left of it taking its windows.
-pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
-    let s = Start::now();
-    let name = own_desktop_name("Left over");
-    let first = new_named_desktop(&name)?;
-    let plain = new_desktop()?;
-    let last = new_named_desktop(&name)?;
-    let w = TestWindow::open("e2e left over");
-    winvd::move_window_to_desktop(last, &w.hwnd())
-        .map_err(|e| format!("move the window to the last leftover: {e:?}"))?;
+/// Moves `w` to `desktop` with winvd and waits till Windows says it is there.
+fn move_to_desktop(w: &TestWindow, desktop: GUID) -> Result<(), String> {
+    winvd::move_window_to_desktop(desktop, &w.hwnd())
+        .map_err(|e| format!("set-up: move {}: {e:?}", named(w.hwnd())))?;
     ensure!(
-        wait_until(TIMEOUT, || desktop_of(w.hwnd()) == Some(last)),
-        "set-up: the window did not move to the last leftover"
+        wait_until(TIMEOUT, || desktop_of(w.hwnd()) == Some(desktop)),
+        "set-up: {} did not move to the other desktop",
+        named(w.hwnd())
     );
-    go_to(first);
+    Ok(())
+}
+
+/// The screen's last `spaces:` line, if it lists `n` normal spaces with the first shown.
+fn normal_spaces(device: &str, n: usize) -> Result<Strip, String> {
+    let strip = strip_of(device).ok_or_else(|| format!("no `spaces: {device}` line"))?;
     ensure!(
-        marked() == [first, last],
-        "set-up: marked desktops {}, want the two leftovers",
+        strip.spaces.len() == n
+            && strip.spaces.iter().all(|&(_, full)| !full)
+            && strip.shown == strip.spaces[0].0,
+        "the last `spaces: {device}` line says {strip:?}, want {n} normal spaces, the first shown"
+    );
+    Ok(strip)
+}
+
+/// `line` is logged before `ready:`.
+fn before_ready(line: &str) -> Result<(), String> {
+    let lines = log_lines();
+    let ready = lines.iter().position(|l| l.starts_with("ready:"));
+    let at = lines.iter().position(|l| l == line);
+    ensure!(
+        at.is_some() && at < ready,
+        "want {line:?} before `ready:`: {lines:?}"
+    );
+    Ok(())
+}
+
+/// Ruling 8: a marked desktop holding one maximized window becomes its full-screen space right of home.
+pub fn startup_migrates_marked_desktops(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let primary = primary_screen();
+    let n = TestWindow::open("e2e migrate N");
+    let m = TestWindow::open("e2e migrate M");
+    let old = m.frame();
+    maximize_by_api(&m);
+    ensure!(
+        wait_until(TIMEOUT, || m.is_maximized()),
+        "set-up: M did not maximize"
+    );
+    let own = new_named_desktop(&own_desktop_name("Full screen"))?;
+    move_to_desktop(&m, own)?;
+    ensure!(
+        marked() == [own] && desktops() == [s.desktop, own],
+        "set-up: desktops {}, marked {}, want home and one marked",
+        order(&desktops()),
         order(&marked())
     );
 
     let _app = App::start(&ctx.app);
-    let after = [s.desktop, plain];
-    wait_for(TIMEOUT, || {
-        let now = desktops();
+    let strip = wait_for(TIMEOUT, || {
+        one_desktop()?;
+        ensure!(current() == s.desktop, "home is not on screen");
         ensure!(
-            now == after,
-            "desktops {}, want {}",
-            order(&now),
-            order(&after)
+            desktop_of(m.hwnd()) == Some(s.desktop),
+            "M is not on the one Windows desktop"
         );
+        ensure!(hidden_by_shell(m.hwnd()), "M is not cloaked");
+        ensure!(!m.is_maximized(), "M is maximized, not full screen");
+        let (frame, screen) = (m.frame(), m.monitor());
         ensure!(
-            current() == s.desktop,
-            "the user is not on home, left of the leftover they were on"
+            covers(frame, screen),
+            "M's frame {frame:?} does not cover its screen {screen:?}"
         );
+        ensure!(!is_cloaked(n.hwnd()), "N is cloaked");
+        let strip = strip_of(&primary.device)
+            .ok_or_else(|| format!("no `spaces: {}` line", primary.device))?;
         ensure!(
-            desktop_of(w.hwnd()) == Some(plain),
-            "the window is not on the plain desktop left of its leftover"
+            matches!(strip.spaces[..], [(home, false), (_, true)] if strip.shown == home),
+            "the last `spaces: {}` line says {strip:?}, want home shown and a full-screen space right of it",
+            primary.device
         );
-        Ok(())
-    })?;
-    go_to(plain);
+        Ok(strip)
+    })
+    .map_err(|e| format!("after the start: {e}"))?;
+    let full = strip.spaces[1].0;
+    before_ready(&format!(
+        "migrate: desktop 2 (wingspan) -> {} space {full}",
+        primary.device
+    ))?;
+    before_ready("migrate: removed 1 desktops")?;
+    let ready = log_lines().into_iter().find(|l| l.starts_with("ready:"));
     ensure!(
-        wait_until(TIMEOUT, || w.is_visible() && !is_cloaked(w.hwnd())),
-        "the window does not show on its new desktop"
+        ready.as_deref() == Some("ready: 1 desktops"),
+        "ready line {ready:?}, want \"ready: 1 desktops\""
     );
 
-    let lines = log_lines();
-    let removed: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].starts_with("leftover removed"))
-        .collect();
-    let ready = lines.iter().position(|l| l.starts_with("ready:"));
-    ensure!(
-        removed.len() == 2 && removed.iter().all(|&at| Some(at) < ready),
-        "want two `leftover removed` lines before `ready:`: {lines:?}"
+    move_to(centre(primary.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = strip_of(&primary.device);
+        ensure!(
+            now.as_ref().is_some_and(|x| x.shown == full),
+            "the last `spaces: {}` line says {now:?}, want space {full} shown",
+            primary.device
+        );
+        ensure!(!is_cloaked(m.hwnd()), "M is cloaked");
+        ensure!(!m.is_maximized(), "M is maximized");
+        ensure!(
+            covers(m.frame(), m.monitor()),
+            "M does not cover its screen"
+        );
+        ensure!(hidden_by_shell(n.hwnd()), "N is not cloaked");
+        ensure!(
+            foreground() == m.hwnd(),
+            "M is not focused (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("Win+Ctrl+Right: {e}"))?;
+    m.click_maximize_button();
+    let line = left_full_screen(&m, old).map_err(|e| format!("M's maximize button: {e}"))?;
+    note(line);
+    finish(&s)
+}
+
+/// Ruling 8: a plain desktop becomes a normal space on every screen, each window on its own screen's.
+pub fn startup_migrates_your_desktops(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e migrate home");
+    let lh = TestWindow::open("e2e migrate left home");
+    let left = on_left_screen(&lh)?;
+    let mut y = TestWindow::open("e2e migrate Y");
+    let mut z = TestWindow::open("e2e migrate Z");
+    on_left_screen(&z)?;
+    let yours = new_desktop()?;
+    move_to_desktop(&y, yours)?;
+    move_to_desktop(&z, yours)?;
+    ensure!(marked().is_empty(), "set-up: a desktop carries the marker");
+
+    let _app = App::start(&ctx.app);
+    let (on_primary, on_left) = wait_for(TIMEOUT, || {
+        one_desktop()?;
+        for (name, w) in [("Y", &y), ("Z", &z)] {
+            ensure!(
+                desktop_of(w.hwnd()) == Some(s.desktop),
+                "{name} is not on the one Windows desktop"
+            );
+            ensure!(hidden_by_shell(w.hwnd()), "{name} is not cloaked");
+        }
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
+        Ok((
+            normal_spaces(&primary.device, 2)?,
+            normal_spaces(&left.device, 2)?,
+        ))
+    })
+    .map_err(|e| format!("after the start: {e}"))?;
+    let (y_space, z_space) = (on_primary.spaces[1].0, on_left.spaces[1].0);
+    before_ready(&format!(
+        "migrate: desktop 2 (yours) -> {} space {y_space}",
+        primary.device
+    ))?;
+    before_ready(&format!(
+        "migrate: desktop 2 (yours) -> {} space {z_space}",
+        left.device
+    ))?;
+    before_ready("migrate: removed 1 desktops")?;
+
+    move_to(centre(primary.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = (strip_of(&primary.device), strip_of(&left.device));
+        ensure!(
+            now.0.as_ref().is_some_and(|x| x.shown == y_space)
+                && now.1.as_ref().is_some_and(|x| x.shown == on_left.shown),
+            "the last `spaces:` lines say {now:?}, want space {y_space} shown on the primary only"
+        );
+        ensure!(!is_cloaked(y.hwnd()), "Y is cloaked");
+        ensure!(hidden_by_shell(z.hwnd()), "Z is not cloaked");
+        ensure!(hidden_by_shell(h.hwnd()), "the home window is not cloaked");
+        ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("Win+Ctrl+Right on the primary: {e}"))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        ensure!(hidden_by_shell(y.hwnd()), "Y is not cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("Win+Ctrl+Left back home: {e}"))?;
+    y.close();
+    z.close();
+    finish(&s)
+}
+
+/// P25 (M7.1's intent on spaces): a maximized window folded in from a plain desktop is filled on its hidden space.
+pub fn start_fills_windows_on_other_desktops(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let other = new_desktop()?;
+    go_to(other);
+    let mut w = TestWindow::open_helper(
+        "e2e maximized on another desktop",
+        &Helper {
+            flags: &["--show-maximized"],
+            ..Helper::default()
+        },
     );
     ensure!(
-        lines.get(ready.unwrap_or(0)).map(String::as_str) == Some("ready: 2 desktops"),
-        "ready line {:?}, want \"ready: 2 desktops\"",
-        ready.map(|at| &lines[at])
+        w.is_maximized(),
+        "set-up: the window did not open maximized"
     );
-    note(lines[removed[0]].clone());
+    ensure!(
+        desktop_of(w.hwnd()) == Some(other),
+        "set-up: the window did not open on the other desktop"
+    );
     go_to(s.desktop);
-    winvd::remove_desktop(plain, s.desktop)
-        .map_err(|e| format!("remove the plain desktop: {e:?}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || is_cloaked(w.hwnd())),
+        "set-up: the window still shows on home"
+    );
+    let (work, screen) = (
+        w.work_area(),
+        screen_of(w.hwnd()).ok_or("set-up: no screen")?,
+    );
+    let _app = App::start(&ctx.app);
+    let id = log_id(&w);
+    let story = || {
+        let lines: Vec<String> = log_lines()
+            .into_iter()
+            .filter(|l| {
+                l.starts_with("ready:")
+                    || l.starts_with("migrate:")
+                    || l.split(' ').any(|t| t == id)
+            })
+            .collect();
+        format!(
+            "; maximized {}, cloaked {}, frame {:?}, work area {}; log lines: {lines:?}",
+            w.is_maximized(),
+            is_cloaked(w.hwnd()),
+            frame_of(w.hwnd()).map(rect_text),
+            rect_text(work)
+        )
+    };
+    let filled = || {
+        ensure!(!w.is_maximized(), "the window is still maximized");
+        let frame = frame_of(w.hwnd()).ok_or("DWM gives no frame for it")?;
+        ensure!(
+            near(frame, work),
+            "the window's frame is {}, want the work area {}",
+            rect_text(frame),
+            rect_text(work)
+        );
+        Ok(())
+    };
+    let strip = settles(|| {
+        one_desktop()?;
+        ensure!(current() == s.desktop, "home is not on screen");
+        filled()?;
+        ensure!(hidden_by_shell(w.hwnd()), "the window shows on home");
+        let strip = normal_spaces(&screen.device, 2)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        let fills = logged("fill", &id);
+        ensure!(fills.len() == 1, "fill lines {fills:?}, want one");
+        Ok(strip)
+    })
+    .map_err(|e| format!("from home: {e}{}", story()))?;
+    let space = strip.spaces[1].0;
+    move_to(centre(screen.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = strip_of(&screen.device);
+        ensure!(
+            now.as_ref().is_some_and(|x| x.shown == space),
+            "the last `spaces: {}` line says {now:?}, want space {space} shown",
+            screen.device
+        );
+        ensure!(
+            w.is_visible() && !is_cloaked(w.hwnd()),
+            "the window does not show on its space"
+        );
+        filled()
+    })
+    .map_err(|e| format!("on its space: {e}{}", story()))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        let now = strip_of(&screen.device);
+        ensure!(
+            now.as_ref().is_some_and(|x| x.shown == strip.shown),
+            "the last `spaces: {}` line says {now:?}, want home shown",
+            screen.device
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("back home: {e}"))?;
+    w.close();
     finish(&s)
 }
 

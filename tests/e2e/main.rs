@@ -293,6 +293,11 @@ mod driver {
             second_full_screen_goes_right_of_shown,
         ),
         ("focus_moves_off_before_cloak", focus_moves_off_before_cloak),
+        ("windows_desktop_away", windows_desktop_away),
+        (
+            "window_moved_to_other_desktop_is_shown",
+            window_moved_to_other_desktop_is_shown,
+        ),
         (
             "keys_work_while_the_overlay_shows",
             keys_work_while_the_overlay_shows,
@@ -350,7 +355,18 @@ mod driver {
             "settings_torn_write_is_survived",
             settings_torn_write_is_survived,
         ),
-        ("startup_sweeps_leftovers", startup_sweeps_leftovers),
+        (
+            "startup_migrates_marked_desktops",
+            startup_migrates_marked_desktops,
+        ),
+        (
+            "startup_migrates_your_desktops",
+            startup_migrates_your_desktops,
+        ),
+        (
+            "start_fills_windows_on_other_desktops",
+            start_fills_windows_on_other_desktops,
+        ),
         (
             "existing_maximized_is_not_entered",
             existing_maximized_is_not_entered,
