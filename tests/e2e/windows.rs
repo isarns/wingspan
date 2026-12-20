@@ -1227,8 +1227,8 @@ impl TestWindow {
         rect
     }
 
-    /// Where it goes when restored (`rcNormalPosition`), in screen coordinates.
-    pub fn normal_rect(&self) -> RECT {
+    /// `rcNormalPosition` as Windows holds it: in its own screen's workspace coordinates.
+    pub fn normal_placement(&self) -> RECT {
         let mut placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -1236,7 +1236,12 @@ impl TestWindow {
         // SAFETY: plain query into a WINDOWPLACEMENT that outlives it.
         unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
             .unwrap_or_else(|e| panic!("placement of {:?}: {e}", self.title));
-        let r = placement.rcNormalPosition;
+        placement.rcNormalPosition
+    }
+
+    /// Where it goes when restored (`rcNormalPosition`), in screen coordinates.
+    pub fn normal_rect(&self) -> RECT {
+        let r = self.normal_placement();
         // SAFETY: plain query.
         let screen = screen_info(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
             .unwrap_or_else(primary_screen);

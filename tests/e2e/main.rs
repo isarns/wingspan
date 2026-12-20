@@ -146,6 +146,10 @@ mod driver {
         ),
         ("fill_with_left_appbar", fill_with_left_appbar),
         ("fill_with_top_appbar", fill_with_top_appbar),
+        (
+            "full_screen_with_an_appbar_on_the_primary",
+            full_screen_with_an_appbar_on_the_primary,
+        ),
         ("filled_then_button_enters", filled_then_button_enters),
         (
             "filled_then_quick_button_enters",
@@ -254,6 +258,10 @@ mod driver {
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
+        (
+            "full_screen_from_fill_is_not_dragged_away",
+            full_screen_from_fill_is_not_dragged_away,
+        ),
         (
             "other_window_on_full_screen_space_goes_home",
             other_window_on_full_screen_space_goes_home,

@@ -11,13 +11,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
 };
 use wingspan::decide::{
-    Bounds, FILL_SETTLE, GESTURE_WINDOW, HIT_LIFE, is_own_desktop_name, own_desktop_name,
+    Bounds, FILL_SETTLE, GESTURE_WINDOW, HIT_LIFE, at_old_size, is_own_desktop_name,
+    own_desktop_name,
 };
 use wingspan::settings::Animation;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_anim::MAC;
 use crate::scenarios_life::lines_starting;
 use crate::windows::*;
 
@@ -911,6 +913,62 @@ pub fn fill_with_left_appbar(ctx: &Ctx) -> Result<(), String> {
 
 pub fn fill_with_top_appbar(ctx: &Ctx) -> Result<(), String> {
     fill_with_appbar(ctx, Edge::Top)
+}
+
+/// A top appbar offsets only the primary's workspace: full screen on either screen comes back exactly.
+pub fn full_screen_with_an_appbar_on_the_primary(ctx: &Ctx) -> Result<(), String> {
+    let _bar = Appbar::reserve(Edge::Top, APPBAR_PX)?;
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let p = TestWindow::open("e2e appbar primary");
+    let l = TestWindow::open("e2e appbar left");
+    on_left_screen(&l)?;
+    let offset = |w: &TestWindow| {
+        let (work, monitor) = (w.work_area(), w.monitor());
+        (work.left - monitor.left, work.top - monitor.top)
+    };
+    ensure!(
+        offset(&p) == (0, APPBAR_PX) && offset(&l) != offset(&p),
+        "set-up: workspace offsets: the primary's {:?}, the left screen's {:?}; want (0, {APPBAR_PX}) and another",
+        offset(&p),
+        offset(&l)
+    );
+    let windows = [("P", &p), ("L", &l)];
+    // The cover and the old place go through each screen's own offset, the real frames say.
+    for (name, w) in windows {
+        w.activate();
+        let old = w.frame();
+        maximize_by_api(w);
+        full_screen(w).map_err(|e| format!("{name}: {e}"))?;
+        w.click_maximize_button();
+        left_full_screen(w, old).map_err(|e| format!("{name}, left by the button: {e}"))?;
+    }
+    // Both full screen again, then a quit: each maximized back, restoring to what Windows held.
+    let mut held = Vec::new();
+    for (name, w) in windows {
+        w.activate();
+        let before = w.normal_placement();
+        maximize_by_api(w);
+        full_screen(w).map_err(|e| format!("{name}, again: {e}"))?;
+        held.push((name, w, before));
+    }
+    app.quit();
+    settles(|| {
+        for &(name, w, before) in &held {
+            ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+            ensure!(w.is_maximized(), "{name} is not maximized");
+            let normal = w.normal_placement();
+            ensure!(
+                near(normal, before),
+                "{name} restores to {} (its screen's workspace), want {} as before full screen",
+                rect_text(normal),
+                rect_text(before)
+            );
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("after the quit: {e}"))?;
+    finish(&s)
 }
 
 /// When the helper drops its caption: before wingspan's Fill can land, and well after it has.
@@ -2029,6 +2087,81 @@ pub fn drag_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
             "the window is not focused (foreground: {})",
             foreground_text()
         );
+        Ok(line)
+    })?;
+    note(line);
+    finish(&s)
+}
+
+/// Filled where the work area is the whole monitor, then full screen: the cover is the Fill's frame.
+pub fn full_screen_from_fill_is_not_dragged_away(ctx: &Ctx) -> Result<(), String> {
+    // Before wingspan starts: a Fill reads the work area, so the screen is set up first.
+    let (monitor, _hiding) = taskbar_less_screen()?;
+    // Mac: the flight's last look is the turn that read the cover as the Fill's frame.
+    let _app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let w = TestWindow::open("e2e full screen from fill");
+    w.place(monitor.left + 160, monitor.top + 120, 640, 420);
+    let work = w.work_area();
+    ensure!(
+        work == monitor,
+        "set-up: the window's work area is {}, want its whole monitor {}",
+        rect_text(work),
+        rect_text(monitor)
+    );
+    let small = w.frame();
+    w.double_click_title();
+    filled(&s, &w, work)
+        .map_err(|e| format!("after the double-click: {e}{}", fill_story(&w, work)))?;
+    let old = w.frame();
+    w.click_maximize_button();
+    full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+    let full = w.frame();
+    ensure!(
+        near(full, old),
+        "set-up: full screen at {}, not at the Fill's frame {}, so nothing to test",
+        rect_text(full),
+        rect_text(old)
+    );
+    // Down off the top, on its own screen: no longer covering it, a move.
+    let from = w.caption_point();
+    drag(
+        from,
+        POINT {
+            x: from.x,
+            y: from.y + 200,
+        },
+    );
+    let moved = RECT {
+        top: full.top + 200,
+        bottom: full.bottom + 200,
+        ..full
+    };
+    let b = at_old_size(bounds(old), bounds(moved), bounds(work));
+    let want = RECT {
+        left: b.left,
+        top: b.top,
+        right: b.right,
+        bottom: b.bottom,
+    };
+    let id = log_id(&w);
+    let line = settles(|| {
+        let dragged = lines_starting(&format!("fill: dragged away {id} "));
+        ensure!(
+            dragged.is_empty(),
+            "the hook took it for a filled window and gave it its pre-Fill size: {dragged:?}"
+        );
+        let line = left_by(&id, "moved")?;
+        ensure!(!w.is_maximized(), "the window is maximized");
+        let frame = w.frame();
+        ensure!(
+            near_by(frame, want, 2),
+            "the window's frame is {}, want its old size where the move left it: {} (before the Fill: {})",
+            rect_text(frame),
+            rect_text(want),
+            rect_text(small)
+        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         Ok(line)
     })?;
     note(line);

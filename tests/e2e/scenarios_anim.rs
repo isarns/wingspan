@@ -33,7 +33,7 @@ use crate::scenarios_life::*;
 use crate::scenarios_rules::GRACE_MARGIN;
 use crate::windows::*;
 
-const MAC: &str = "animation = mac\n";
+pub const MAC: &str = "animation = mac\n";
 
 /// The log's `anim:` lines, oldest first.
 pub fn anim_lines() -> Vec<String> {
