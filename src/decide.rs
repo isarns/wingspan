@@ -796,6 +796,11 @@ pub fn rearm(armed: &mut bool, lost: bool, reset_ok: bool) {
     }
 }
 
+/// The keys hook: a raw key it never saw sets it again at once ([`hook_lost`]), but while re-sets fail only each check tries again ([`rearm`]).
+pub fn missed_key_lost(armed: &mut bool, failing: bool) -> bool {
+    !failing && hook_lost(armed, true, false)
+}
+
 /// One more raw key came: true if that makes more raw keys than the hook let through, then the count starts again from `passed`.
 pub fn raw_key_missed(raws: &mut u32, passed: u32) -> bool {
     let next = raws.wrapping_add(1);
@@ -2127,6 +2132,42 @@ mod tests {
         let mut idle = false;
         rearm(&mut idle, false, false);
         assert!(!idle);
+    }
+
+    #[test]
+    fn a_missed_key_sets_a_lost_hook_again_at_once_till_a_reset_fails() {
+        // A fresh loss: the first key the hook never saw.
+        let mut armed = true;
+        assert!(missed_key_lost(&mut armed, false));
+        assert!(!armed);
+        // Set again and no key seen since: nothing.
+        assert!(!missed_key_lost(&mut armed, false));
+        // A re-set failing: keys leave it to the check, armed for it.
+        let mut armed = true;
+        assert!(!missed_key_lost(&mut armed, true));
+        assert!(armed);
+    }
+
+    #[test]
+    fn a_failed_keys_reset_is_tried_again_at_each_check_with_keys_typed() {
+        // (typed, saw) at each check.
+        let mut armed = true;
+        assert!(missed_key_lost(&mut armed, false));
+        rearm(&mut armed, true, false);
+        // Failing: more missed keys wait for the check.
+        assert!(!missed_key_lost(&mut armed, true));
+        assert!(!missed_key_lost(&mut armed, true));
+        // A check with nothing typed tells nothing; one after keys the hook missed tries again.
+        assert!(!hook_lost(&mut armed, false, false));
+        assert!(hook_lost(&mut armed, true, false));
+        rearm(&mut armed, true, false);
+        assert!(hook_lost(&mut armed, true, false));
+        // It worked: disarmed till the hook sees a key, then a missed key sets it again at once.
+        rearm(&mut armed, true, true);
+        assert!(!missed_key_lost(&mut armed, false));
+        assert!(!hook_lost(&mut armed, true, false));
+        assert!(!hook_lost(&mut armed, false, true));
+        assert!(missed_key_lost(&mut armed, false));
     }
 
     #[test]

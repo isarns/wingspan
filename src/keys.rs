@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::decide::{forget_eaten, hook_lost, raw_key_missed};
+use crate::decide::{forget_eaten, hook_lost, missed_key_lost, raw_key_missed, rearm};
 use crate::log;
 use crate::triggers::{Chord, MARK, MASK_VK, ROUTED, Routed, Seen, Verdict};
 
@@ -196,6 +196,8 @@ fn run(sent: Sender<Result<u32, String>>) {
     // SAFETY: plain query.
     let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
     let mut may_lose = true;
+    // Re-sets failed in a row; while some did, each check tries again.
+    let mut tries = 0u32;
     // The hook is called from inside GetMessageW.
     // SAFETY: `msg` outlives each call.
     let ended = loop {
@@ -209,24 +211,35 @@ fn run(sent: Sender<Result<u32, String>>) {
                 let mut seen = SEEN.get();
                 seen.still(is_down);
                 SEEN.set(seen);
-                if hook_lost(&mut may_lose, TYPED.replace(false), SAW.replace(false)) {
-                    hook = set_again(hook, AGAIN[0]);
+                let lost = hook_lost(&mut may_lose, TYPED.replace(false), SAW.replace(false));
+                if lost {
+                    let (new, ok) = set_again(hook, AGAIN[0], &mut tries);
+                    hook = new;
+                    rearm(&mut may_lose, lost, ok);
                 }
                 // Keys a later hook took after this one let them through never get a raw key: forgotten a check later, as newer ones may still have theirs on the way.
                 let mut raws = RAWS.get();
                 forget_eaten(&mut raws, PASSED_THEN.replace(PASSED.get()));
                 RAWS.set(raws);
             }
-            WM_SET_AGAIN => hook = set_again(hook, AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0])),
+            WM_SET_AGAIN => {
+                let why = AGAIN.get(msg.wParam.0).unwrap_or(&AGAIN[0]);
+                let (new, ok) = set_again(hook, why, &mut tries);
+                hook = new;
+                // Failed: armed again, so each check after keys it missed tries once more.
+                rearm(&mut may_lose, true, ok);
+            }
             _ => {
                 if msg.message == WM_INPUT {
                     TYPED.set(true);
                     let mut raws = RAWS.get();
                     let missed = raw_key_missed(&mut raws, PASSED.get());
                     RAWS.set(raws);
-                    // The first key the hook never saw sets it again, not the next check.
-                    if missed && hook_lost(&mut may_lose, true, false) {
-                        hook = set_again(hook, AGAIN[0]);
+                    // The first key the hook never saw sets it again, not the next check; after a failed re-set only the checks try.
+                    if missed && missed_key_lost(&mut may_lose, tries > 0) {
+                        let (new, ok) = set_again(hook, AGAIN[0], &mut tries);
+                        hook = new;
+                        rearm(&mut may_lose, true, ok);
                     }
                 }
                 if !msg.hwnd.is_invalid() {
@@ -260,7 +273,8 @@ fn set_hook() -> Result<HHOOK, String> {
 }
 
 /// A new hook first, so none is missing meanwhile; then the old one goes. What it missed is dropped.
-fn set_again(old: HHOOK, why: &str) -> HHOOK {
+/// Whether it was set; a run of failures is logged once, and its end with how many tries it took.
+fn set_again(old: HHOOK, why: &str, tries: &mut u32) -> (HHOOK, bool) {
     let mut seen = SEEN.get();
     seen.still(is_down);
     SEEN.set(seen);
@@ -270,12 +284,20 @@ fn set_again(old: HHOOK, why: &str) -> HHOOK {
                 // SAFETY: the hook this thread set; removed by Windows already, this fails.
                 let _ = unsafe { UnhookWindowsHookEx(old) };
             }
-            log!("keys: hook {why}");
-            new
+            if *tries == 0 {
+                log!("keys: hook {why}");
+            } else {
+                log!("keys: hook set again after {} tries", *tries + 1);
+            }
+            *tries = 0;
+            (new, true)
         }
         Err(e) => {
-            log!("keys: hook {why}: failed: {e}");
-            old
+            if *tries == 0 {
+                log!("keys: hook {why}: failed: {e}");
+            }
+            *tries += 1;
+            (old, false)
         }
     }
 }
