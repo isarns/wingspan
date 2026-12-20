@@ -1,22 +1,26 @@
 //! Real apps: File Explorer, whose title bar is a child window, and Google Chrome.
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowRect, HTCAPTION, IsWindow, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NULL,
+    FindWindowExW, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindowRect, HTCAPTION, IsWindow,
+    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NCHITTEST,
+    WM_NULL,
 };
 use windows::core::{HSTRING, PCWSTR};
-use wingspan::decide::app_label;
+use wingspan::decide::{HIT_LIFE, app_label};
 use wingspan::desktops::version_string;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::*;
+use crate::scenarios_drag::drags_and_rests;
 use crate::windows::*;
 
 /// How to start a real app and know its top-level window.
@@ -337,5 +341,203 @@ pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
     let at = spot_noted(&EXPLORER, &w, "filled")?;
     double_click_at(at);
     unfilled(&s, &w, before, 0).map_err(|e| format!("after the double-click: {e}"))?;
+    finish(&s)
+}
+
+/// File Explorer filled, dragged by its title row (a window of its own): at full size, as in M7 (C39).
+pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&EXPLORER)?;
+    let id = log_id(&w);
+    let at = spot_noted(&EXPLORER, &w, "normal")?;
+    let fills = logged("fill", &id).len();
+    double_click_at(at);
+    filled_again(&s, &w, fills).map_err(|e| format!("after the double-click: {e}"))?;
+    let at = spot_noted(&EXPLORER, &w, "filled")?;
+    let (filled, monitor) = (w.frame(), w.monitor());
+    // To the middle, 250 px down: with the follow moves the pointer stays 150 px or more from every edge.
+    let to = POINT {
+        x: (monitor.left + monitor.right) / 2,
+        y: monitor.top + 250,
+    };
+    let by = (to.x - at.x, to.y - at.y);
+    let full = (filled.right - filled.left, filled.bottom - filled.top);
+    note(format!(
+        "File Explorer: filled {}, dragged from ({}, {}) by {by:?}",
+        rect_text(filled),
+        at.x,
+        at.y
+    ));
+    drags_and_rests(&s, &w, at, by, full, 0).map_err(|e| format!("dragged: {e}"))?;
+    finish(&s)
+}
+
+/// From Enter in the address bar to the double-click: Explorer is busy with the folder by then.
+const ENTER_TO_CLICK: Duration = Duration::from_millis(20);
+
+/// wingspan's old synchronous limit: an answer later than this missed it on the base build.
+const BUSY_MS: u128 = 50;
+
+/// The probe and the watch after the double-click give up after this.
+const PROBE_LIMIT: Duration = Duration::from_secs(3);
+
+/// A folder Explorer is busy with for a while: `WINGSPAN_E2E_BUSY_DIR` if set, else System32.
+fn busy_folder() -> Result<PathBuf, String> {
+    let dir = std::env::var_os("WINGSPAN_E2E_BUSY_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let root = std::env::var_os("SystemRoot").filter(|root| !root.is_empty());
+            PathBuf::from(root.unwrap_or_else(|| r"C:\Windows".into())).join("System32")
+        });
+    ensure!(dir.is_dir(), "set-up: no busy folder {}", dir.display());
+    Ok(dir)
+}
+
+/// Keys go to the window in front: it must be `w` or a window of it, else a set-up failure.
+fn in_front(w: &TestWindow) -> Result<(), String> {
+    let front = foreground();
+    // SAFETY: plain queries.
+    let (root, owner) = unsafe {
+        (
+            GetAncestor(front, GA_ROOT),
+            GetAncestor(front, GA_ROOTOWNER),
+        )
+    };
+    ensure!(
+        [front, root, owner].contains(&w.hwnd()),
+        "set-up: foreground is {}, not File Explorer {}",
+        foreground_text(),
+        describe(w.hwnd())
+    );
+    Ok(())
+}
+
+/// From a thread of its own: how long `hwnd` took to answer a hit-test at `at`, `None` if it did not.
+fn time_hit_test(hwnd: HWND, at: POINT) -> JoinHandle<(Option<Duration>, Duration)> {
+    // MAKELPARAM(x, y), as wingspan sends it; a handle crosses threads as a number.
+    let lparam = ((u32::from(at.y as u16) << 16) | u32::from(at.x as u16)) as isize;
+    let window = hwnd.0 as isize;
+    thread::spawn(move || {
+        let started = Instant::now();
+        let mut hit = 0usize;
+        // SAFETY: plain call from a thread with no windows; `hit` outlives it.
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                HWND(window as *mut _),
+                WM_NCHITTEST,
+                WPARAM(0),
+                LPARAM(lparam),
+                SMTO_ABORTIFHUNG,
+                PROBE_LIMIT.as_millis() as u32,
+                Some(&mut hit),
+            )
+        }
+        .0 != 0;
+        (answered.then(|| started.elapsed()), started.elapsed())
+    })
+}
+
+/// A File Explorer busy with a folder it was just sent to still fills on a title double-click.
+pub fn fill_busy_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
+    let folder = busy_folder()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&EXPLORER)?;
+    let id = log_id(&w);
+    let before = w.frame();
+    // Found while it is idle, kept relative to the window: busy, it cannot be asked.
+    let at = spot_noted(&EXPLORER, &w, "idle")?;
+    let offset = (at.x - before.left, at.y - before.top);
+    let under = hit_chain(at, 500)
+        .first()
+        .map(|h| h.window)
+        .ok_or_else(|| format!("set-up: no window under ({}, {})", at.x, at.y))?;
+    let fills = logged("fill", &id).len();
+    in_front(&w)?;
+    chord(&[VK_MENU, VK_D]);
+    thread::sleep(Duration::from_millis(300));
+    in_front(&w)?;
+    type_text(&folder.display().to_string());
+    thread::sleep(Duration::from_millis(200));
+    let frame = w.frame();
+    let spot = POINT {
+        x: frame.left + offset.0,
+        y: frame.top + offset.1,
+    };
+    in_front(&w)?;
+    chord(&[VK_RETURN]);
+    thread::sleep(ENTER_TO_CLICK);
+    double_click_at(spot);
+    let clicked = Instant::now();
+    // At most a few ms apart from wingspan's ask: it adds one hit-test's work to Explorer's queue.
+    let probe = time_hit_test(under, spot);
+    let work = w.work_area();
+    // Window state from DWM and its style only: nothing is sent to Explorer.
+    let (mut maximized_ms, mut moved_ms) = (None, None);
+    while clicked.elapsed() < PROBE_LIMIT {
+        let ms = clicked.elapsed().as_millis();
+        let (maximized, now) = (w.is_maximized(), w.frame());
+        if maximized_ms.is_none() && maximized {
+            maximized_ms = Some(ms);
+        }
+        if moved_ms.is_none() && now != frame {
+            moved_ms = Some(ms);
+        }
+        // Moved and filled: nothing more to time (a maximize left as it is waits out the limit).
+        if moved_ms.is_some() && !maximized && near(now, work) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (answer, waited) = probe.join().unwrap_or((None, Duration::ZERO));
+    let shown = |ms: Option<u128>| ms.map_or("never".to_owned(), |ms| format!("{ms} ms"));
+    let answered = answer.map_or(format!("no answer in {} ms", waited.as_millis()), |t| {
+        format!("{} ms", t.as_millis())
+    });
+    let timing = format!(
+        " in {}; spot ({}, {}) on {:#x}, Explorer answered a hit-test after the double-click in {answered}; maximized {} and first moved {} after the double-click; frame before {}",
+        folder.display(),
+        spot.x,
+        spot.y,
+        under.0 as usize,
+        shown(maximized_ms),
+        shown(moved_ms),
+        rect_text(frame)
+    );
+    note(format!("busy File Explorer{timing}"));
+    match answer {
+        Some(t) if t.as_millis() < BUSY_MS => {
+            return Err(format!(
+                "set-up: Explorer answered in {} ms, not busy{timing}{}",
+                t.as_millis(),
+                fill_story(&w, work)
+            ));
+        }
+        Some(t) if t < HIT_LIFE => {}
+        _ => {
+            return Err(format!(
+                "set-up: Explorer busy past wingspan's {} ms hit-test life (full screen by design): {answered}{timing}{}",
+                HIT_LIFE.as_millis(),
+                fill_story(&w, work)
+            ));
+        }
+    }
+    filled_again(&s, &w, fills).map_err(|e| {
+        format!(
+            "after the busy double-click: {e}{timing}{}",
+            fill_story(&w, work)
+        )
+    })?;
+    settle(EXPLORER.name, &w)?;
+    let at = spot_noted(&EXPLORER, &w, "filled, idle again")?;
+    double_click_at(at);
+    unfilled(&s, &w, before, 1).map_err(|e| {
+        format!(
+            "after the second double-click: {e}{timing}{}",
+            fill_story(&w, work)
+        )
+    })?;
     finish(&s)
 }

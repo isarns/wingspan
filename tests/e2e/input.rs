@@ -8,11 +8,11 @@ use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL,
-    VK_DOWN, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU,
-    VK_RWIN, VK_SHIFT, VK_UP,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_RBUTTON,
+    VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -142,6 +142,46 @@ pub fn drag_holding(
     outcome
 }
 
+/// `steps` evenly spaced points after `from`, the last one `to`.
+pub fn steps(from: POINT, to: POINT, steps: i32) -> Vec<POINT> {
+    (1..=steps)
+        .map(|step| POINT {
+            x: from.x + (to.x - from.x) * step / steps,
+            y: from.y + (to.y - from.y) * step / steps,
+        })
+        .collect()
+}
+
+/// Press at `from`, `still`, `still_held`, `path` a `step` apart, `held`; then let go where it is.
+pub fn drag_path(
+    from: POINT,
+    still: Duration,
+    path: &[POINT],
+    step: Duration,
+    still_held: impl FnOnce() -> Result<(), String>,
+    held: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    send(&[mouse_at(from, MOUSE_EVENT_FLAGS(0))], "drag");
+    thread::sleep(Duration::from_millis(50));
+    send(&[mouse_at(from, MOUSEEVENTF_LEFTDOWN)], "drag");
+    thread::sleep(still);
+    let mut outcome = still_held();
+    for &at in path {
+        if outcome.is_err() {
+            break;
+        }
+        if !try_send(&[mouse_at(at, MOUSE_EVENT_FLAGS(0))]) {
+            outcome = Err("SendInput refused a move".to_owned());
+            break;
+        }
+        thread::sleep(step);
+    }
+    let outcome = outcome.and_then(|()| held());
+    // Where the pointer is: `held` may have moved it on.
+    send(&[mouse(MOUSEEVENTF_LEFTUP)], "drag");
+    outcome
+}
+
 pub fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if [
@@ -171,6 +211,26 @@ pub fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
             },
         },
     }
+}
+
+/// `text` typed as characters (`VK_PACKET`), whatever the keyboard layout.
+pub fn type_text(text: &str) {
+    let inputs: Vec<INPUT> = text
+        .encode_utf16()
+        .flat_map(|unit| {
+            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            })
+        })
+        .collect();
+    send(&inputs, "text");
 }
 
 /// One batch, released in reverse, so nothing can stay held down in between.

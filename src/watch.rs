@@ -28,9 +28,10 @@ use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Back, Bounds, FILL_SETTLE, Facts, Gesture, Trigger, decide, is_fullscreen,
-    just_filled, maximized_late, may_request_focus, opening_at, spends_gesture, stale_gesture,
-    ticks_ago, trigger_for, was_maximized_after,
+    Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP,
+    Trigger, arm_with, correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled,
+    maximized_late, may_request_focus, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
+    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops::{self, Pair};
 use crate::fill;
@@ -62,10 +63,28 @@ struct WindowState {
     filled: Option<Back>,
     /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
     filled_at: Option<Instant>,
-    /// The frame its last Fill asked for, till [`settle_fill`] lets it go.
+    /// The frame its last Fill asked for; kept (stale) once the flag clears: "filled" is `filled_now`.
     fill_target: Option<Rect>,
+    /// How far its last Fill has settled ([`settle_fill`]).
+    settle: Settle,
+    /// wingspan filled it and has not seen it elsewhere since (M7.1-R6): a Fill puts it back.
+    filled_now: bool,
+    /// The frame DWM reported once its last Fill settled: it is still filled there.
+    fill_settled: Option<Rect>,
     /// When a turn last saw its maximized state change: Fill gestures before are spent.
     gesture_spent: Option<Instant>,
+}
+
+/// A Fill on its way: [`settle_fill`] corrects it once, then notes the frame it settled at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Settle {
+    /// Settled, or no Fill: nothing more to do.
+    #[default]
+    Done,
+    /// Asked for, not yet seen normal.
+    Landing,
+    /// Corrected once: the next other frame DWM reports is where it settled.
+    Corrected,
 }
 
 impl WindowState {
@@ -92,6 +111,9 @@ impl WindowState {
             filled: None,
             filled_at: None,
             fill_target: None,
+            settle: Settle::Done,
+            filled_now: false,
+            fill_settled: None,
             gesture_spent: None,
         }
     }
@@ -106,18 +128,22 @@ pub struct Frames {
     pub maximized: Option<Rect>,
 }
 
-/// Where DWM does not say, the frame seen before stays.
-fn frames_after(hwnd: HWND, known: Frames, now: &Now, tracked: bool) -> Frames {
+/// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
+fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
     let shown = !now.gone && !now.minimized && !now.fullscreen;
-    let restored = if shown && !now.maximized {
-        anim::frame_bounds(hwnd).or(known.restored)
-    } else {
-        known.restored
+    shown.then(|| anim::frame_bounds(hwnd)).flatten()
+}
+
+/// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`].
+fn frames_after(known: Frames, now: &Now, frame: Option<Rect>, tracked: bool) -> Frames {
+    let restored = match frame {
+        Some(frame) if !now.maximized => Some(frame),
+        _ => known.restored,
     };
-    let maximized = match (tracked, shown && now.maximized) {
+    let maximized = match (tracked, frame) {
         (false, _) => None,
-        (true, true) => anim::frame_bounds(hwnd).or(known.maximized),
-        (true, false) => known.maximized,
+        (true, Some(frame)) if now.maximized => Some(frame),
+        (true, _) => known.maximized,
     };
     Frames {
         restored,
@@ -145,6 +171,9 @@ struct State {
     busy: bool,
     /// Windows whose events arrived while busy (see [`Seen`]).
     queue: VecDeque<(isize, Seen)>,
+    /// Maximizes waiting for a double-click's hit-test ([`wait_for_hit`]), with when they are due.
+    waiting: Vec<(isize, Seen, Instant)>,
+    hit_timer_set: bool,
     /// Doing an action's work now, not waiting in the message loop for an animation's next message.
     working: bool,
     /// The animated enter or leave under way; it holds the turn (`busy`) until it is over.
@@ -172,6 +201,8 @@ struct State {
     /// The animation thread, started when `animation = mac` was first in force ([`set_settings`]).
     animator: Option<Rc<Animator>>,
     watchdog_set: bool,
+    /// Windows the hook dragged away ([`on_dragged`]): their next turn forgets their Fill first.
+    dragged: Vec<isize>,
 }
 
 /// A turn's events: when the first happened (later ones are often ours), and if one said destroyed.
@@ -179,8 +210,12 @@ struct State {
 struct Seen {
     destroyed: bool,
     first: Instant,
+    /// The first location change: within the grace of `first`, a window found maximized opened so.
+    moved_first: Option<Instant>,
     /// The last location change: a maximize the turn finds happened by then (cloaks come later).
     moved: Option<Instant>,
+    /// It waited once for a double-click's hit-test already ([`wait_for_hit`]).
+    waited: bool,
 }
 
 impl Seen {
@@ -189,8 +224,19 @@ impl Seen {
         Seen {
             destroyed: false,
             first: Instant::now(),
+            moved_first: None,
             moved: None,
+            waited: false,
         }
+    }
+
+    /// One turn for both.
+    fn merge(&mut self, other: Seen) {
+        self.destroyed |= other.destroyed;
+        self.first = self.first.min(other.first);
+        self.moved_first = earliest(self.moved_first, other.moved_first);
+        self.moved = self.moved.max(other.moved);
+        self.waited |= other.waited;
     }
 }
 
@@ -286,6 +332,8 @@ const REORDER_TIMER: usize = 1;
 /// The look's timer; ids share our window (settings reload 2, tray 4, updater 6).
 const PROBE_TIMER: usize = 3;
 const WATCHDOG_TIMER: usize = 5;
+/// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
+const HIT_TIMER: usize = 7;
 
 /// How often wingspan looks at the desktop API while idle, or while waiting for Explorer.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
@@ -390,7 +438,92 @@ pub fn set_settings(settings: &Settings) {
         } else {
             TrayState::Paused
         });
+        arm_filled();
     }
+}
+
+/// Paused, no drag gives a size back (stock Windows); on again, every filled window is armed.
+fn arm_filled() {
+    let (enabled, filled) = STATE.with_borrow(|s| {
+        let filled: Vec<(isize, WindowState)> = s
+            .windows
+            .iter()
+            .filter(|(_, w)| w.filled_now)
+            .map(|(&key, w)| (key, w.clone()))
+            .collect();
+        (s.settings.enabled, filled)
+    });
+    if !enabled {
+        fill::disarm_all();
+        return;
+    }
+    for (key, known) in filled {
+        let hwnd = HWND(key as *mut _);
+        let now = read_known(hwnd, false, &known);
+        arm_if_filled(hwnd, &known, known.filled_now, &now, frame_now(hwnd, &now));
+    }
+}
+
+/// The hook may drag it away while filled, not excluded, normal and shown, and wingspan is on.
+fn arm_if_filled(hwnd: HWND, known: &WindowState, filled: bool, now: &Now, frame: Option<Rect>) {
+    let enabled = STATE.with_borrow(|s| s.settings.enabled);
+    // Excluded since its Fill, or elevated (the hook's resize would be refused): stock Windows.
+    let excluded = listed(known) || known.above.is_some();
+    let back = known.filled;
+    match arm_with(
+        filled,
+        excluded,
+        now.maximized,
+        frame.is_some(),
+        enabled,
+        back,
+    ) {
+        Some(back) => fill::arm(hwnd, back),
+        None => fill::disarm(hwnd),
+    }
+}
+
+/// The hook gave a filled window its size back as its title was dragged (M7.1-R1).
+pub fn on_dragged(window: usize, frame: isize) {
+    let hwnd = HWND(window as *mut _);
+    let key = hwnd.0 as isize;
+    let to = unpack_frame(frame as i64);
+    fill::disarm(hwnd);
+    log!(
+        "fill: dragged away hwnd={key:#x} to={},{},{},{}",
+        to.left,
+        to.top,
+        to.right,
+        to.bottom
+    );
+    let ready = STATE.with_borrow_mut(|s| {
+        let ready = s.phase == Phase::Ready;
+        if ready && !s.dragged.contains(&key) {
+            s.dragged.push(key);
+        }
+        ready
+    });
+    // Before or after its resize's own turn: either way this turn ends with its Fill forgotten.
+    if ready {
+        take_turn(hwnd, Seen::now());
+    }
+}
+
+/// Dragged away ([`on_dragged`]): no longer filled, nothing to come back to, before the turn reads it.
+fn forget_dragged(key: isize) {
+    STATE.with_borrow_mut(|s| {
+        let Some(at) = s.dragged.iter().position(|&k| k == key) else {
+            return;
+        };
+        s.dragged.swap_remove(at);
+        if let Some(w) = s.windows.get_mut(&key) {
+            w.filled_now = false;
+            w.filled = None;
+            w.fill_target = None;
+            w.settle = Settle::Done;
+            w.fill_settled = None;
+        }
+    });
 }
 
 /// Most recent first, each once ignoring case, at most [`settings::RECENT_MAX`]; in memory only.
@@ -476,9 +609,13 @@ pub fn stop() {
     stop_reorder_timer();
     stop_probe();
     stop_watchdog();
+    stop_hit_timer();
+    fill::disarm_all();
     let animator = STATE.with_borrow_mut(|s| {
         s.phase = Phase::Stopped;
         s.queue.clear();
+        s.waiting.clear();
+        s.dragged.clear();
         s.animator.take()
     });
     if let Some(animator) = animator {
@@ -611,7 +748,95 @@ pub fn on_timer(id: usize) {
         REORDER_TIMER => on_reorder_timer(),
         PROBE_TIMER => on_probe_timer(),
         WATCHDOG_TIMER => on_watchdog_timer(),
+        HIT_TIMER => on_hit_timer(),
         _ => {}
+    }
+}
+
+/// Its turn again [`HIT_WAIT`] from now; false (decide now) if no timer can be set.
+fn wait_for_hit(key: isize, seen: Seen) -> bool {
+    let set = STATE.with_borrow(|s| s.hit_timer_set) || set_hit_timer(HIT_WAIT);
+    if !set {
+        return false;
+    }
+    let first = STATE.with_borrow_mut(|s| match s.waiting.iter_mut().find(|(k, ..)| *k == key) {
+        Some((_, waiting, _)) => {
+            waiting.merge(seen);
+            false
+        }
+        None => {
+            s.waiting.push((key, seen, Instant::now() + HIT_WAIT));
+            true
+        }
+    });
+    if first {
+        log!(
+            "fill: hit-test on hwnd={key:#x} pending; decided again in {} ms",
+            HIT_WAIT.as_millis()
+        );
+    }
+    true
+}
+
+/// Never early: rounded up to the next ms, at least 1 ms.
+fn set_hit_timer(after: Duration) -> bool {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let ms = u32::try_from(after.as_micros().div_ceil(1000))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    // SAFETY: as in `start_reorder_timer`; a timer with this id is replaced.
+    let set = unsafe { SetTimer(window, HIT_TIMER, ms, None) } != 0;
+    if !set {
+        log!(
+            "fill: no timer to wait for a hit-test: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+    STATE.with_borrow_mut(|s| s.hit_timer_set = set);
+    set
+}
+
+fn stop_hit_timer() {
+    let (window, set) =
+        STATE.with_borrow_mut(|s| (s.timer_window, std::mem::take(&mut s.hit_timer_set)));
+    if set {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, HIT_TIMER) };
+    }
+}
+
+/// Those due decide again, once: never waiting a second time; a stale `WM_TIMER` finds none.
+fn on_hit_timer() {
+    if !STATE.with_borrow(|s| s.hit_timer_set) {
+        return;
+    }
+    stop_hit_timer();
+    let now = Instant::now();
+    let (mut due, next) = STATE.with_borrow_mut(|s| {
+        let (due, left): (Vec<_>, Vec<_>) = std::mem::take(&mut s.waiting)
+            .into_iter()
+            .partition(|&(.., at)| at <= now);
+        let next = left.iter().map(|&(.., at)| at).min();
+        s.waiting = left;
+        (due, next)
+    });
+    if let Some(next) = next
+        && !set_hit_timer(next.saturating_duration_since(now))
+    {
+        // No timer for the rest: they decide now rather than never.
+        due.extend(STATE.with_borrow_mut(|s| std::mem::take(&mut s.waiting)));
+    }
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        return;
+    }
+    for (key, seen, _) in due {
+        take_turn(
+            HWND(key as *mut _),
+            Seen {
+                waited: true,
+                ..seen
+            },
+        );
     }
 }
 
@@ -788,24 +1013,29 @@ fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant) {
     if STATE.with_borrow(|s| s.phase != Phase::Ready) {
         return;
     }
-    let seen = Seen {
-        destroyed,
-        first: at,
-        moved,
-    };
+    take_turn(
+        hwnd,
+        Seen {
+            destroyed,
+            first: at,
+            moved_first: moved,
+            moved,
+            waited: false,
+        },
+    );
+}
+
+/// The window's turn now, or queued (one per window) if the turn is taken.
+fn take_turn(hwnd: HWND, seen: Seen) {
     if exclusive(|| handle(hwnd, seen)) {
         return;
     }
     let key = hwnd.0 as isize;
     STATE.with_borrow_mut(|s| match s.queue.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, queued)) => {
-            queued.destroyed |= destroyed;
-            queued.first = queued.first.min(at);
-            queued.moved = queued.moved.max(moved);
-        }
+        Some((_, queued)) => queued.merge(seen),
         None => s.queue.push_back((key, seen)),
     });
-    abort_if_changed(hwnd, destroyed);
+    abort_if_changed(hwnd, seen.destroyed);
 }
 
 /// Events from wingspan's own steps (cloak and uncloak by the move and switch) end nothing.
@@ -1108,6 +1338,28 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
     }
 }
 
+/// [`read`]; where wingspan filled it, a window is filled, not fullscreen ([`seen_fullscreen`]).
+fn read_known(hwnd: HWND, destroyed: bool, known: &WindowState) -> Now {
+    let mut now = read(hwnd, destroyed);
+    if now.fullscreen {
+        now.fullscreen = seen_fullscreen(
+            true,
+            known.filled_now,
+            anim::frame_bounds(hwnd).map(fill::bounds),
+            known.fill_target.map(fill::bounds),
+            known.fill_settled.map(fill::bounds),
+        );
+    }
+    now
+}
+
+/// A Store app's frame names its app once the app is in it.
+fn named(hwnd: HWND, known: &mut WindowState) {
+    if known.exe.is_none() {
+        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    }
+}
+
 /// A second look before a leave: browsers restore an instant before F11 or a re-maximize.
 pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 
@@ -1115,12 +1367,13 @@ pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 fn handle(hwnd: HWND, seen: Seen) {
     let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
+    forget_dragged(key);
     let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
             let mut first = WindowState::first_sight(hwnd, Some(seen.first));
             let maximized_at = seen.moved.unwrap_or(seen.first);
-            // Shown, then maximized past its grace while wingspan was held up: that maximize.
-            let late = maximized_late(read(hwnd, false).maximized, seen.first, maximized_at);
+            // Shown, then first moved past its grace while wingspan was held up: that maximize.
+            let late = maximized_late(read(hwnd, false).maximized, seen.first, seen.moved_first);
             first.was_maximized &= !late;
             STATE.with_borrow_mut(|s| s.windows.insert(key, first.clone()));
             if late {
@@ -1138,15 +1391,12 @@ fn handle(hwnd: HWND, seen: Seen) {
         }
         return;
     };
-    if known.exe.is_none() && !destroyed {
-        // A Store app's frame names its app once the app is in it.
-        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
+    if !destroyed {
+        named(hwnd, &mut known);
     }
 
-    let mut now = read(hwnd, destroyed);
-    if let Some(target) = known.fill_target {
-        known.fill_target = settle_fill(hwnd, target, &known, &now, seen.first);
-    }
+    let mut now = read_known(hwnd, destroyed, &known);
+    settle_fill(hwnd, &mut known, &now, seen.first);
     if now.maximized && !known.was_maximized {
         seen_recently(known.exe.as_deref(), known.above);
     }
@@ -1168,6 +1418,8 @@ fn handle(hwnd: HWND, seen: Seen) {
         );
     }
     let opening = opening_since.is_some();
+    // Before the facts: an answer notes its gesture first, then closes its ticket.
+    let hit_pending = fill::hit_pending(key);
     let found = facts(hwnd, &known, &now, opening, seen.first);
     let mut action = decide(found);
     if let Some(above) = known.above
@@ -1188,8 +1440,12 @@ fn handle(hwnd: HWND, seen: Seen) {
     if action == Action::Leave && !now.gone {
         // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
         thread::sleep(RESTORE_SETTLE);
-        now = read(hwnd, destroyed);
+        now = read_known(hwnd, destroyed, &known);
         action = decide(facts(hwnd, &known, &now, opening, seen.first));
+    }
+    if action == Action::Enter && !seen.waited && hit_pending && wait_for_hit(key, seen) {
+        // Nothing recorded: decided again once the double-click's hit-test has had its time.
+        return;
     }
     let gesture = fill::gesture(key);
     if action == Action::Enter
@@ -1262,16 +1518,31 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
     let known = &mut pending.known;
     // Opened or dragged: a later Fill puts back the place Windows holds, not a frame seen meanwhile.
     let before = if opened { None } else { known.frames.restored };
-    match fill::apply(hwnd, before, known.filled, opened || dragged) {
+    match fill::apply(
+        hwnd,
+        before,
+        known.filled,
+        opened || dragged,
+        known.filled_now,
+    ) {
         Ok(fill::Applied {
             to,
             settle,
             remember,
+            filled,
         }) => {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
             known.fill_target = settle;
-            pending.now = read(hwnd, false);
+            known.settle = if settle.is_some() {
+                Settle::Landing
+            } else {
+                Settle::Done
+            };
+            // Set by a Fill, cleared by a put-back; `record` clears it once seen elsewhere.
+            known.filled_now = filled;
+            known.fill_settled = None;
+            pending.now = read_known(hwnd, false, known);
             log!(
                 "fill hwnd={key:#x} app={} to={},{},{},{}",
                 desktops::app_name(hwnd),
@@ -1293,10 +1564,7 @@ fn fill_first_seen(
     why: &str,
     since: Option<Duration>,
 ) {
-    if known.exe.is_none() {
-        // A Store app's frame names its app once the app is in it.
-        known.exe = desktops::exe_file_name(hwnd).map(Rc::from);
-    }
+    named(hwnd, &mut known);
     let now = read(hwnd, false);
     let key = hwnd.0 as isize;
     if now.maximized && !now.minimized && !now.gone {
@@ -1341,26 +1609,49 @@ fn fill_existing() {
     }
 }
 
-/// Kept till the Fill is seen done (one correction then), maximized again or [`FILL_SETTLE`] over.
-fn settle_fill(
-    hwnd: HWND,
-    target: Rect,
-    known: &WindowState,
-    now: &Now,
-    happened: Instant,
-) -> Option<Rect> {
-    let over = known
-        .filled_at
-        .is_none_or(|at| happened.saturating_duration_since(at) >= FILL_SETTLE);
+/// One correction when seen normal, then where it settled; over by [`FILL_SETTLE`], [`SETTLE_CAP`].
+fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant) {
+    let (Some(target), Some(filled_at)) = (known.fill_target, known.filled_at) else {
+        known.settle = Settle::Done;
+        return;
+    };
+    if known.settle == Settle::Done {
+        return;
+    }
+    let age = filled_at.elapsed();
+    let over = happened.saturating_duration_since(filled_at) >= FILL_SETTLE || age >= SETTLE_CAP;
     if over || now.gone || now.minimized || now.fullscreen {
-        return None;
+        known.settle = Settle::Done;
+        return;
     }
     if now.maximized {
-        // Seen normal since, it is maximized again (the fight); else the Fill is still on its way.
-        return known.was_maximized.then_some(target);
+        // Not yet seen normal, it is still on its way; else it is maximized again (the fight).
+        let landing = known.settle == Settle::Landing && known.was_maximized;
+        if !landing {
+            known.settle = Settle::Done;
+        }
+        return;
     }
-    fill::correct(hwnd, target);
-    None
+    let Some(frame) = anim::frame_bounds(hwnd) else {
+        return;
+    };
+    match known.settle {
+        Settle::Landing => {
+            known.fill_settled = Some(frame);
+            known.settle = if correct_wanted(fill::bounds(frame), fill::bounds(target), age) {
+                fill::correct(hwnd, target, frame);
+                Settle::Corrected
+            } else {
+                Settle::Done
+            };
+        }
+        Settle::Corrected if known.fill_settled != Some(frame) => {
+            known.fill_settled = Some(frame);
+            known.settle = Settle::Done;
+        }
+        // The same frame: the correction is still on its way.
+        Settle::Corrected | Settle::Done => {}
+    }
 }
 
 /// What an animated action needs to be under way, before it has a window to record.
@@ -1405,7 +1696,10 @@ fn record(pending: Pending, outcome: Outcome) {
         entered,
         postponed,
     } = outcome;
-    let frames = frames_after(hwnd, known.frames, &now, tracked.is_some());
+    let frame = frame_now(hwnd, &now);
+    let frames = frames_after(known.frames, &now, frame, tracked.is_some());
+    let filled_now = still_filled(&known, &now, frame);
+    arm_if_filled(hwnd, &known, filled_now, &now, frame);
     let left = known.tracked.is_some() && tracked.is_none();
     let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
         let entered_at = if entered {
@@ -1440,6 +1734,9 @@ fn record(pending: Pending, outcome: Outcome) {
                     filled: known.filled,
                     filled_at: known.filled_at,
                     fill_target: known.fill_target,
+                    settle: known.settle,
+                    filled_now,
+                    fill_settled: known.fill_settled,
                     gesture_spent: known.gesture_spent,
                 },
             );
@@ -1456,6 +1753,21 @@ fn record(pending: Pending, outcome: Outcome) {
         // Explorer crashed on a move 3 ms after a leave removed a desktop: a whole delay again.
         start_reorder_timer();
     }
+}
+
+/// The filled flag after a turn ([`filled_after`]), from what the turn saw.
+fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
+    filled_after(FilledFacts {
+        flag: known.filled_now,
+        settling: known.settle != Settle::Done,
+        age: known.filled_at.map_or(Duration::MAX, |at| at.elapsed()),
+        maximized: now.maximized,
+        minimized: now.minimized,
+        gone: now.gone,
+        frame: frame.map(fill::bounds),
+        target: known.fill_target.map(fill::bounds),
+        settled: known.fill_settled.map(fill::bounds),
+    })
 }
 
 fn listed(known: &WindowState) -> bool {
