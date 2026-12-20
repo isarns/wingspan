@@ -20,9 +20,9 @@ pub struct Settings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Animation {
-    /// Custom-drawn: enters grow, restores hand over under a freeze-frame; switches are instant.
+    /// Custom-drawn: enters grow over the sliding desktop, leaves slide it back; other switches slide.
     Mac,
-    /// Windows' own desktop slide (`slide`).
+    /// wingspan's per-screen slide (`slide`).
     Slide,
     /// None: the switch is instant (`off`).
     Off,

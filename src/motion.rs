@@ -16,8 +16,13 @@ fn bezier(a: f64, b: f64, s: f64) -> f64 {
 
 /// Progress at time share `t` (clamped); x rises with `s`, so 50 halvings find `s` within 1e-15.
 pub fn ease(t: f64) -> f64 {
+    cubic(CONTROL, t)
+}
+
+/// The CSS `cubic-bezier` with inner control points `control`, at time share `t` (clamped).
+fn cubic(control: [(f64, f64); 2], t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
-    let [(x1, y1), (x2, y2)] = CONTROL;
+    let [(x1, y1), (x2, y2)] = control;
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..50 {
         let mid = (low + high) / 2.0;
@@ -240,6 +245,95 @@ pub fn monotonic(frames: &[Rect], from: Rect, to: Rect) -> bool {
             let (a, b) = (edges(pair[0]), edges(pair[1]));
             (0..4).all(|i| toward(i, a[i], b[i]))
         })
+}
+
+/// The Mac's desktop slide on enter (mac-timing), used for every key and follow slide.
+pub const SLIDE_MS: u32 = 417;
+
+/// `cubic-bezier(0.48, 0.23, 0.59, 0.73)` over [`SLIDE_RUN_MS`] from [`SLIDE_LEAD_MS`] in.
+const SLIDE_CONTROL: [(f64, f64); 2] = [(0.48, 0.23), (0.59, 0.73)];
+const SLIDE_LEAD_MS: f64 = 13.0;
+const SLIDE_RUN_MS: f64 = 394.0;
+
+/// The old space's travel in screen widths, 0 to 1.
+pub fn slide_out(t: Duration) -> f64 {
+    let along = (t.as_secs_f64() * 1000.0 - SLIDE_LEAD_MS) / SLIDE_RUN_MS;
+    if along <= 0.0 {
+        0.0
+    } else if along >= 1.0 {
+        1.0
+    } else {
+        cubic(SLIDE_CONTROL, along)
+    }
+}
+
+/// The home space coming back on the Mac's leave (mac-timing).
+pub const LEAVE_MS: u32 = 500;
+
+/// Measured exit (ms, visible share): the home space is 0.43 in when it first shows.
+const LEAVE_POINTS: [(f64, f64); 9] = [
+    (0.0, 0.43),
+    (67.0, 0.516),
+    (133.0, 0.600),
+    (200.0, 0.689),
+    (267.0, 0.798),
+    (333.0, 0.896),
+    (400.0, 0.967),
+    (467.0, 0.997),
+    (483.0, 1.0),
+];
+
+/// The coming space's visible share, straight between the measured points.
+pub fn slide_in(t: Duration) -> f64 {
+    let ms = t.as_secs_f64() * 1000.0;
+    let mut last = LEAVE_POINTS[0];
+    for point in LEAVE_POINTS {
+        if ms <= point.0 {
+            if point.0 <= last.0 {
+                return point.1;
+            }
+            return last.1 + (point.1 - last.1) * (ms - last.0) / (point.0 - last.0);
+        }
+        last = point;
+    }
+    1.0
+}
+
+/// How a slide moves: the Mac's enter curve, or its leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Curve {
+    /// [`slide_out`] over [`SLIDE_MS`]: keys, follow, enter.
+    Out,
+    /// [`slide_in`] over [`LEAVE_MS`]: the leave.
+    In,
+}
+
+impl Curve {
+    pub fn length(self) -> Duration {
+        Duration::from_millis(u64::from(match self {
+            Curve::Out => SLIDE_MS,
+            Curve::In => LEAVE_MS,
+        }))
+    }
+
+    /// The share of the way from the old space to the new one, `t` after the slide began.
+    pub fn at(self, t: Duration) -> f64 {
+        match self {
+            Curve::Out => slide_out(t),
+            Curve::In => slide_in(t),
+        }
+    }
+}
+
+/// Where the old (`from`) and new (`to`) spaces sit across a screen `width` wide at progress `p`.
+pub fn slide_offsets(width: i32, p: f64, toward_right: bool) -> (i32, i32) {
+    let w = f64::from(width);
+    let gone = (w * p.clamp(0.0, 1.0)).round() as i32;
+    if toward_right {
+        (-gone, width - gone)
+    } else {
+        (gone, gone - width)
+    }
 }
 
 /// Enter: asked, moved, switched, over; leave (a freeze-frame): asked, switched, over.
@@ -794,6 +888,66 @@ mod tests {
         assert!(!monotonic(&[FROM, wrong, TO], FROM, TO));
         // A shrink is monotonic toward its own end.
         assert!(monotonic(&[TO, mid, FROM], TO, FROM));
+    }
+
+    /// Never falls over `range`, one ms at a time.
+    fn monotonic_f(f: impl Fn(u64) -> f64, range: std::ops::RangeInclusive<u64>) -> bool {
+        let values: Vec<f64> = range.map(f).collect();
+        values.windows(2).all(|pair| pair[1] >= pair[0])
+    }
+
+    #[test]
+    fn slide_out_follows_the_mac_desktop() {
+        assert_eq!(slide_out(ms(0)), 0.0);
+        assert!(slide_out(ms(13)) < 0.01);
+        let mid = slide_out(ms(210));
+        assert!((0.40..0.50).contains(&mid), "{mid}"); // measured 0.421 at 200 ms, 0.477 at 217 ms
+        assert!(slide_out(ms(407)) > 0.99);
+        assert_eq!(slide_out(ms(SLIDE_MS as u64)), 1.0);
+        assert!(monotonic_f(|t| slide_out(ms(t)), 0..=SLIDE_MS as u64));
+    }
+
+    #[test]
+    fn slide_in_follows_the_measured_exit() {
+        assert!((slide_in(ms(67)) - 0.516).abs() < 1e-9);
+        assert!((slide_in(ms(300)) - 0.847).abs() < 1e-3);
+        assert_eq!(slide_in(ms(LEAVE_MS as u64)), 1.0);
+        assert!(monotonic_f(|t| slide_in(ms(t)), 0..=LEAVE_MS as u64));
+    }
+
+    #[test]
+    fn a_slide_moves_the_old_space_out_and_the_new_one_in() {
+        assert_eq!(slide_offsets(1024, 0.0, true), (0, 1024));
+        assert_eq!(slide_offsets(1024, 0.5, true), (-512, 512));
+        assert_eq!(slide_offsets(1024, 1.0, true), (-1024, 0));
+        // Mirrored for a step left.
+        assert_eq!(slide_offsets(1024, 0.25, false), (256, -768));
+        assert_eq!(slide_offsets(1024, 1.0, false), (1024, 0));
+        // Side by side all the way, never past either end.
+        for i in -10..=110 {
+            let p = f64::from(i) / 100.0;
+            for right in [true, false] {
+                let (from, to) = slide_offsets(1920, p, right);
+                assert_eq!((to - from).abs(), 1920, "p {p} right {right}");
+                assert!(
+                    from.abs() <= 1920 && to.abs() <= 1920,
+                    "p {p} right {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_curve_ends_its_slide_at_its_length() {
+        assert_eq!(Curve::Out.length(), ms(u64::from(SLIDE_MS)));
+        assert_eq!(Curve::In.length(), ms(u64::from(LEAVE_MS)));
+        for curve in [Curve::Out, Curve::In] {
+            assert_eq!(curve.at(curve.length()), 1.0, "{curve:?}");
+            assert_eq!(curve.at(ms(10_000)), 1.0, "{curve:?}");
+        }
+        // The leave's home space is part way in when it first shows; the enter's old space is still home.
+        assert_eq!(Curve::Out.at(Duration::ZERO), 0.0);
+        assert!((Curve::In.at(Duration::ZERO) - 0.43).abs() < 1e-9);
     }
 
     #[test]

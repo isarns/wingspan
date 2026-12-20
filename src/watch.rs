@@ -349,11 +349,11 @@ fn unhook() {
     }
 }
 
-/// Moves no window; the first `animation = mac` starts the animation thread without waiting.
+/// Moves no window; the first `animation` other than `off` starts the animation thread without waiting.
 pub fn set_settings(settings: &Settings) {
     let (phase, start_animator) = STATE.with_borrow_mut(|s| {
         s.settings = settings.clone();
-        let start = (settings.animation == Animation::Mac
+        let start = (settings.animation != Animation::Off
             && s.animator.is_none()
             && s.phase != Phase::Stopped)
             .then_some(s.timer_window);
@@ -363,6 +363,8 @@ pub fn set_settings(settings: &Settings) {
         let animator = anim::start(window);
         STATE.with_borrow_mut(|s| s.animator = Some(Rc::new(animator)));
     }
+    let animator = STATE.with_borrow(|s| s.animator.clone());
+    anim::serve(animator, settings.animation != Animation::Off);
     if phase == Phase::Ready {
         tray::set_state(if settings.enabled {
             TrayState::Running
@@ -538,6 +540,7 @@ fn halt() {
         s.chords.clear();
         s.animator.take()
     });
+    anim::serve(None, false);
     if let Some(animator) = animator {
         animator.stop();
     }
@@ -1043,10 +1046,16 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
             }
             return None;
         }
-        (Effect::Switch, Job::Enter) => {
-            enter_standing(hwnd, "switch", flight.asked, &mut flight.button)
+        (Effect::Switch, Job::Enter) => enter_standing(
+            hwnd,
+            "switch",
+            How::Instant,
+            flight.asked,
+            &mut flight.button,
+        ),
+        (Effect::GoHome, Job::Leave) => {
+            spaces::end_full_screen(hwnd, Why::Toggle, How::Instant).is_ok()
         }
-        (Effect::GoHome, Job::Leave) => spaces::end_full_screen(hwnd, Why::Toggle).is_ok(),
         _ => return None,
     };
     if !done {
@@ -1059,7 +1068,13 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
 }
 
 /// Entered unless it no longer stands (logged); false too if its maximize button was clicked as it entered.
-fn enter_standing(hwnd: HWND, at: &str, asked: Instant, button: &mut Option<RECT>) -> bool {
+fn enter_standing(
+    hwnd: HWND,
+    at: &str,
+    how: How,
+    asked: Instant,
+    button: &mut Option<RECT>,
+) -> bool {
     let key = hwnd.0 as isize;
     // Read while maximized: a press there toggles the window on release.
     *button = fill::maximize_button(hwnd);
@@ -1083,7 +1098,7 @@ fn enter_standing(hwnd: HWND, at: &str, asked: Instant, button: &mut Option<RECT
         );
         return false;
     }
-    if spaces::enter(hwnd, How::Instant, asked).is_err() {
+    if spaces::enter(hwnd, how, asked).is_err() {
         return false;
     }
     pending |= toggled(checked);
@@ -1122,7 +1137,7 @@ fn leave_for_click(hwnd: HWND, since: Instant, button: Option<RECT>) -> bool {
     log!("click hwnd={key:#x} during the enter: leave");
     // With the press before it made a title double-click: no Fill for the next maximize.
     fill::spend_gesture(key);
-    spaces::end_full_screen(hwnd, Why::Toggle).is_ok()
+    spaces::end_full_screen(hwnd, Why::Toggle, How::Instant).is_ok()
 }
 
 /// Polls every 10 ms until `done` or `limit`; whether it came.
@@ -1195,10 +1210,22 @@ fn rest(flight: &mut Flight, from: Stage) {
     match (from, flight.job) {
         (Stage::EnterAsked, Job::Enter) if read(hwnd, false).gone => {}
         (Stage::EnterAsked, Job::Enter) => {
-            enter_standing(hwnd, "the start", flight.asked, &mut flight.button);
+            enter_standing(
+                hwnd,
+                "the start",
+                How::Instant,
+                flight.asked,
+                &mut flight.button,
+            );
         }
         (Stage::EnterMoved, Job::Enter) => {
-            enter_standing(hwnd, "switch", flight.asked, &mut flight.button);
+            enter_standing(
+                hwnd,
+                "switch",
+                How::Instant,
+                flight.asked,
+                &mut flight.button,
+            );
         }
         (Stage::LeaveAsked, Job::Leave) => {
             let why = if read(hwnd, false).gone {
@@ -1206,10 +1233,19 @@ fn rest(flight: &mut Flight, from: Stage) {
             } else {
                 Why::Toggle
             };
-            let _ = spaces::end_full_screen(hwnd, why);
+            let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
         // Switched: the work is done; only the overlay was left.
         _ => {}
+    }
+}
+
+/// An enter or leave with no flight: wingspan's slide with `animation = slide`, else instant.
+fn plain_how() -> How {
+    if STATE.with_borrow(|s| s.settings.animation == Animation::Slide) {
+        How::Slide
+    } else {
+        How::Instant
     }
 }
 
@@ -1466,7 +1502,7 @@ fn handle(hwnd: HWND, seen: Seen) {
                 fly(flight, hwnd, pending);
                 return;
             }
-            let _ = enter_standing(hwnd, "instant", seen.first, &mut None);
+            let _ = enter_standing(hwnd, "instant", plain_how(), seen.first, &mut None);
         }
         Action::Fill => {
             let opened = found.opening && !found.just_filled;
@@ -1475,14 +1511,14 @@ fn handle(hwnd: HWND, seen: Seen) {
             fill_window(hwnd, &mut pending, opened, dragged);
         }
         Action::Leave if tracked && pending.now.gone => {
-            let _ = spaces::end_full_screen(hwnd, Why::Closed);
+            let _ = spaces::end_full_screen(hwnd, Why::Closed, How::Slide);
         }
         Action::Leave if tracked => {
             if let Some(flight) = start_leave(hwnd) {
                 fly(flight, hwnd, pending);
                 return;
             }
-            let _ = spaces::end_full_screen(hwnd, Why::Toggle);
+            let _ = spaces::end_full_screen(hwnd, Why::Toggle, plain_how());
         }
         Action::Forget if tracked => {
             let why = if found_moved_screen(hwnd) {
@@ -1490,7 +1526,7 @@ fn handle(hwnd: HWND, seen: Seen) {
             } else {
                 Why::Moved(spaces::after_move(hwnd))
             };
-            let _ = spaces::end_full_screen(hwnd, why);
+            let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
         Action::Nothing | Action::Enter | Action::Leave | Action::Forget => {}
     }
@@ -1854,7 +1890,7 @@ fn start_enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Option<Ask
         }
     }
     let asked = enter_place(hwnd, known.frames.restored)
-        .and_then(|(from, to, monitor)| animator.enter(hwnd, from, to, monitor, event_at));
+        .and_then(|place| animator.enter(hwnd, place, event_at, spaces::enter_slide(hwnd)));
     match asked {
         Ok((seq, asked)) => {
             arm_watchdog(asked);
@@ -1897,7 +1933,7 @@ fn start_leave(hwnd: HWND) -> Option<Asked> {
     }
     let key = hwnd.0 as isize;
     let asked = match (anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
-        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor),
+        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor, spaces::leave_slide(hwnd)),
         (None, _) => Err("no frame".to_owned()),
         (_, None) => Err("no monitor".to_owned()),
     };

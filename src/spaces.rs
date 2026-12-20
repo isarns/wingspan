@@ -17,10 +17,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput}
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
     GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -39,9 +39,9 @@ use crate::fill;
 use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
-    Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Traits, aim,
-    armed, can_step, classify, holds_focus, journal_entries, journal_text, key_do, migrate as fold,
-    parse_journal, place,
+    Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Strip, Traits,
+    aim, armed, can_step, classify, holds_focus, journal_entries, journal_text, key_do,
+    migrate as fold, parse_journal, place,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -343,8 +343,8 @@ pub fn enter_full_screen(hwnd: Hwnd, how: How) -> Result<SpaceId, SpacesError> {
 }
 
 /// Old place, back to the space it came from (M11's title bar button, `Win+↓`).
-pub fn leave_full_screen(hwnd: Hwnd, _how: How) -> Result<(), SpacesError> {
-    end_full_screen(handle(hwnd), Why::Toggle).map(|_| ())
+pub fn leave_full_screen(hwnd: Hwnd, how: How) -> Result<(), SpacesError> {
+    end_full_screen(handle(hwnd), Why::Toggle, how).map(|_| ())
 }
 
 /// Uncloak everything, full-screen windows maximized with their old place, one space per screen;
@@ -491,17 +491,32 @@ fn apply(
     rule: FocusRule,
     how: How,
 ) -> Result<Applied, SpacesError> {
-    apply_then(before, change, rule, how, |_| {})
+    apply_then(before, change, rule, how, |_| {}, Slid::Here)
 }
 
-/// As `apply`, with `first` logged before the `space shown` lines.
+/// A change's slide: one to put up here (`How::Slide`), or one put up before the change began.
+#[derive(Debug, Clone, Copy)]
+enum Slid {
+    Here,
+    Made(Option<u64>),
+}
+
+/// As `apply`, with `first` logged before the `space shown` lines; a slide runs once the cloaks are made.
 fn apply_then(
     before: Layout,
     change: Change,
     rule: FocusRule,
     how: How,
     first: impl FnOnce(&Option<Result<Focused, String>>),
+    slid: Slid,
 ) -> Result<Applied, SpacesError> {
+    let slide = match slid {
+        Slid::Made(slide) => slide,
+        Slid::Here if how == How::Slide && anim::slides() => {
+            slide_up(with(|s| planned(&before, &s.layout, &change)).flatten())
+        }
+        Slid::Here => None,
+    };
     let plan = with(|s| {
         s.carry_owned();
         let plan = s.plan();
@@ -518,10 +533,12 @@ fn apply_then(
             }
         }
     })
-    .ok_or(SpacesError::NotReady)?;
+    .ok_or(SpacesError::NotReady)
+    .inspect_err(|_| cancel(slide))?;
     let (hide, show) = match plan {
         Ok(plan) => plan,
         Err(e) => {
+            cancel(slide);
             log!("spaces: journal: {e}; nothing changed");
             return Err(SpacesError::Refused(format!("journal: {e}")));
         }
@@ -533,6 +550,9 @@ fn apply_then(
     for &h in &hide {
         cloak(h);
     }
+    if let Some(seq) = slide {
+        anim::run_slide(seq);
+    }
     with(|s| {
         s.write_journal()
             .unwrap_or_else(|e| log!("spaces: journal: {e}"))
@@ -541,6 +561,147 @@ fn apply_then(
     report(&change, how);
     arm_keys();
     Ok(Applied { focused, shown })
+}
+
+/// One screen's change of shown space as a slide's two spaces: windows (unplaced), black if full screen.
+struct Planned {
+    screen: ScreenId,
+    from: (Vec<Hwnd>, bool),
+    to: (Vec<Hwnd>, bool),
+    step: Step,
+}
+
+/// `None` unless exactly one screen shows another space.
+fn planned(before: &Layout, after: &Layout, change: &Change) -> Option<Planned> {
+    let [(screen, to)] = change.shown.as_slice() else {
+        return None;
+    };
+    let (was, now) = (before.strip(screen)?, after.strip(screen)?);
+    if was.shown == *to {
+        return None;
+    }
+    let at = |strip: &Strip, id: SpaceId| strip.spaces.iter().position(|x| x.id == id);
+    let (i, j) = (at(was, was.shown)?, at(now, *to)?);
+    let side = |x: &Space| (x.windows.clone(), x.kind != Kind::Normal);
+    Some(Planned {
+        screen: screen.clone(),
+        from: side(&was.spaces[i]),
+        to: side(&now.spaces[j]),
+        step: if j > i { Step::Right } else { Step::Left },
+    })
+}
+
+/// What `op` would do to the layout, as a slide's spaces; the layout itself is left as it is.
+fn preview(op: impl FnOnce(&mut Layout) -> Result<Change, SpacesError>) -> Option<Planned> {
+    with(|s| {
+        let mut after = s.layout.clone();
+        let change = op(&mut after).ok()?;
+        planned(&s.layout, &after, &change)
+    })
+    .flatten()
+}
+
+/// A space as a slide shows it: its windows on screen, back to front, at their rects now.
+fn layer(windows: &[Hwnd], black: bool) -> anim::Layer {
+    let mut shown: Vec<Hwnd> = windows
+        .iter()
+        .copied()
+        .filter(|&h| {
+            let w = handle(h);
+            // SAFETY: plain queries.
+            unsafe {
+                IsWindow(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool()
+            }
+        })
+        .collect();
+    by_z_order(&mut shown);
+    let windows = shown
+        .into_iter()
+        .rev()
+        .filter_map(|h| {
+            let mut r = RECT::default();
+            // SAFETY: plain query into a RECT that outlives it.
+            unsafe { GetWindowRect(handle(h), &mut r) }.ok()?;
+            let at = Bounds {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            Some((handle(h), at))
+        })
+        .collect();
+    let backdrop = if black {
+        anim::Backdrop::Black
+    } else {
+        anim::Backdrop::Desktop
+    };
+    anim::Layer { windows, backdrop }
+}
+
+fn slide_of(planned: Planned, curve: anim::Curve) -> Option<anim::Slide> {
+    let screen = with(|s| s.screen(&planned.screen).map(|x| x.monitor)).flatten()?;
+    Some(anim::Slide {
+        screen,
+        from: layer(&planned.from.0, planned.from.1),
+        to: layer(&planned.to.0, planned.to.1),
+        step: planned.step,
+        curve,
+    })
+}
+
+/// Up over its screen now (`None`: instant); the change is made beneath it, then it runs.
+fn slide_up(planned: Option<Planned>) -> Option<u64> {
+    let slide = slide_of(planned?, anim::Curve::Out)?;
+    anim::slide(slide.screen, slide.from, slide.to, slide.step, slide.curve).ok()
+}
+
+/// A slide put up for a change that was not made goes unseen.
+fn cancel(slide: Option<u64>) {
+    if let Some(seq) = slide {
+        anim::cancel_slide(seq);
+    }
+}
+
+/// `mac`'s enter: the window's space, without it, slides away over black (the grow shows it).
+pub(crate) fn enter_slide(hwnd: HWND) -> Option<anim::Slide> {
+    if !anim::slides() {
+        return None;
+    }
+    let h = raw(hwnd);
+    let screen = screen_of(hwnd);
+    let planned = preview(|l| {
+        if l.space_of(h).is_none()
+            && let Some(screen) = &screen
+        {
+            l.add_window(h, screen);
+        }
+        l.enter_full_screen(h).map(|(_, change)| change)
+    })?;
+    let from = planned.from.0.iter().copied().filter(|&x| x != h).collect();
+    slide_of(
+        Planned {
+            from: (from, planned.from.1),
+            to: (Vec::new(), true),
+            ..planned
+        },
+        anim::Curve::Out,
+    )
+}
+
+/// `mac`'s leave: black slides away for the window's home space, the window in it (under its freeze-frame first).
+pub(crate) fn leave_slide(hwnd: HWND) -> Option<anim::Slide> {
+    if !anim::slides() {
+        return None;
+    }
+    let planned = preview(|l| l.end_full_screen(raw(hwnd), false))?;
+    slide_of(
+        Planned {
+            from: (Vec::new(), true),
+            ..planned
+        },
+        anim::Curve::In,
+    )
 }
 
 impl State {
@@ -869,7 +1030,16 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     {
         with(|s| s.layout.add_window(h, &screen));
     }
+    // Up before the cover: the window grows to its monitor under it.
+    let slide = (how == How::Slide && anim::slides())
+        .then(|| {
+            slide_up(preview(|l| {
+                l.enter_full_screen(h).map(|(_, change)| change)
+            }))
+        })
+        .flatten();
     let covered = fill::cover_monitor(hwnd).map_err(|e| {
+        cancel(slide);
         log!("enter failed {} at cover: {e}", id(h));
         SpacesError::Refused(e)
     })?;
@@ -880,10 +1050,14 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         Ok(change)
     })
     .inspect_err(|e| {
+        cancel(slide);
         uncover(hwnd, &covered);
         log!("enter failed {} at layout: {e:?}", id(h));
     })?;
-    let space = made.ok_or(SpacesError::NoSpace)?;
+    let Some(space) = made else {
+        cancel(slide);
+        return Err(SpacesError::NoSpace);
+    };
     with(|s| {
         s.full.push(Full {
             hwnd: h,
@@ -898,7 +1072,8 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         .first()
         .map(|x| x.0.0.clone())
         .unwrap_or_default();
-    match apply(before, change, FocusRule::Window(raw(hwnd)), how) {
+    let rule = FocusRule::Window(raw(hwnd));
+    match apply_then(before, change, rule, how, |_| {}, Slid::Made(slide)) {
         Ok(applied) => {
             let waited = covered.waited.map_or_else(String::new, |(spent, landed)| {
                 let landed = if landed { "yes" } else { "no" };
@@ -933,12 +1108,16 @@ fn uncover(hwnd: HWND, covered: &fill::Covered) {
 }
 
 /// Ends a full screen: hooks, geometry, then the layout (to the space it came from); logged `leave`.
-pub(crate) fn end_full_screen(hwnd: HWND, why: Why) -> Result<(), SpacesError> {
+/// `How::Slide`: a slide up before the geometry, run once the cloaks are made.
+pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), SpacesError> {
     let h = raw(hwnd);
     let full = with(|s| s.full.iter().find(|f| f.hwnd == h).copied())
         .ok_or(SpacesError::NotReady)?
         .ok_or(SpacesError::NoSpace)?;
     run_before_leave(h);
+    let slide = (how == How::Slide && anim::slides())
+        .then(|| slide_up(preview(|l| l.end_full_screen(h, why == Why::Closed))))
+        .flatten();
     let mut refused = None;
     match why {
         Why::Toggle | Why::WinDown => {
@@ -976,7 +1155,8 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why) -> Result<(), SpacesError> {
             }
         }
         Ok(change)
-    })?;
+    })
+    .inspect_err(|_| cancel(slide))?;
     with(|s| s.full.retain(|f| f.hwnd != h));
     let rule = match why {
         Why::Toggle | Why::WinDown => FocusRule::Window(raw(hwnd)),
@@ -988,7 +1168,7 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why) -> Result<(), SpacesError> {
         let note = note(focused);
         log!("leave {} reason={}{note}{refused}", id(h), why.word());
     };
-    match apply_then(before, change, rule, How::Instant, say) {
+    match apply_then(before, change, rule, how, say, Slid::Made(slide)) {
         Ok(_) => Ok(()),
         Err(e) => {
             with(|s| s.full.push(full));
@@ -1152,7 +1332,14 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
         log!("follow {} by={}{}", id(h), by.word(), note(focused));
     };
     let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
-        apply_then(before, change, FocusRule::Window(h), How::Slide, say)
+        apply_then(
+            before,
+            change,
+            FocusRule::Window(h),
+            How::Slide,
+            say,
+            Slid::Here,
+        )
     });
     if let Err(e) = done {
         log!("follow {} by={}: {e:?}", id(h), by.word());
@@ -1199,7 +1386,7 @@ pub(crate) fn on_chord(chord: Chord) {
         }
         (KeyDo::Leave, _) => {
             log!("keys: {} leave", screen_word(foreground));
-            end_full_screen(foreground, Why::WinDown)
+            end_full_screen(foreground, Why::WinDown, How::Slide)
         }
         (KeyDo::Stay, _) => {
             log!("keys: {} stay", screen_word(foreground));

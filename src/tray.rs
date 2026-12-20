@@ -715,7 +715,7 @@ fn build_menu(
         item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
         let animation = submenu(menu, w!("Animation"))?;
         item(animation, CMD_ANIM_MAC, "Mac-style", false)?;
-        item(animation, CMD_ANIM_SLIDE, "Windows slide", false)?;
+        item(animation, CMD_ANIM_SLIDE, "Slide", false)?;
         item(animation, CMD_ANIM_OFF, "Off", false)?;
         let chosen = match settings.animation {
             Animation::Mac => CMD_ANIM_MAC,
