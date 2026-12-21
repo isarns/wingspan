@@ -277,7 +277,7 @@ pub fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
     filled_short(Some(s), w, work, 0)
 }
 
-/// [`filled`] with Explorer away: no desktop API to list, so no [`at_start`].
+/// [`filled`] with Explorer away: no desktop API, so no [`at_start`] (spaces, desktops and journal unchecked).
 pub fn filled_shell_away(w: &TestWindow, work: RECT) -> Result<(), String> {
     filled_short(None, w, work, 0)
 }

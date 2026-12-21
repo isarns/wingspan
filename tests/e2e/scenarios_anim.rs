@@ -760,8 +760,15 @@ fn leave_round(
     let own = full_screen(w)?;
     if mac {
         // The enter's slide runs on past the switch: its overlay goes before the leave is watched.
-        all_over(id, set_up).map_err(|e| format!("set-up: {e}"))?;
         wait_for(TIMEOUT, || {
+            let lines = log_lines().split_off(set_up.min(log_lines().len()));
+            let all = told(&lines, id);
+            ensure!(!all.is_empty(), "set-up: the enter told nothing yet");
+            ensure!(
+                all.iter()
+                    .all(|t| t.over.is_some() && !slide_open(&lines, t.seq)),
+                "set-up: the enter is not over: {all:?}"
+            );
             ensure!(!overlay_shown(), "set-up: the enter's overlay is still up");
             Ok(())
         })?;
