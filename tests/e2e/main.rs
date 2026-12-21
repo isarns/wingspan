@@ -1407,7 +1407,6 @@ mod driver {
 
     /// From `tasklist`, minus ended processes (one stays listed while a handle to it is open).
     pub fn running_wingspans() -> Result<Vec<u32>, String> {
-        let keepers = keeper_pids();
         let listed = Command::new("tasklist")
             .args(["/fi", "imagename eq wingspan.exe", "/fo", "csv", "/nh"])
             .stdin(Stdio::null())
@@ -1420,6 +1419,8 @@ mod driver {
             listed.status,
             String::from_utf8_lossy(&listed.stdout)
         );
+        // After the list: a keeper started meanwhile has logged its pid by now.
+        let keepers = keeper_pids();
         // `"wingspan.exe","1234","Console","1","10,000 K"` per process; one other line for none.
         Ok(String::from_utf8_lossy(&listed.stdout)
             .lines()
