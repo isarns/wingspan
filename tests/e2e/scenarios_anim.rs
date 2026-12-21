@@ -718,8 +718,7 @@ fn enter_round(
     let before = log_lines().len();
     let events = WindowEvents::start();
     maximize_by_api(w);
-    let own = full_screen(w)?;
-    let full = w.rect();
+    full_screen(w)?;
     // Recording stops once the animation is over: the overlay hides two frames after the space shows.
     let all = if mac {
         all_over(id, before)?
@@ -727,11 +726,21 @@ fn enter_round(
         Vec::new()
     };
     let events = events.stop();
+    // A Mac enter's guessed border is corrected once its slide is over: the end is read after.
+    let _ = wait_for(TIMEOUT, || {
+        ensure!(w.frame() == w.monitor(), "the frame is not its screen yet");
+        Ok(())
+    });
+    let full = w.rect();
     let lines = log_lines().split_off(before);
     let enter = lines
         .iter()
         .find(|l| l.starts_with(&format!("enter {id} ")))
         .ok_or_else(|| format!("no enter line: {lines:?}"))?;
+    // This round's space: `full_screen` can return an older round's enter line's.
+    let own: SpaceNo = field(enter, "space")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("no space in {enter:?}"))?;
     let end = (shape(enter, own), full);
     leave_by_api(w);
     left_full_screen(w, restored).map_err(|e| format!("after the leave: {e}"))?;
