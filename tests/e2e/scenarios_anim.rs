@@ -83,6 +83,21 @@ pub fn overlay(app: &App) -> Result<HWND, String> {
     })
 }
 
+/// Any wingspan overlay on screen.
+fn overlay_shown() -> bool {
+    let mut after = HWND::default();
+    // SAFETY: plain queries with a static class name.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, OVERLAY_CLASS, PCWSTR::null()) }
+    {
+        if visible(next) {
+            return true;
+        }
+        after = next;
+    }
+    false
+}
+
 fn visible(window: HWND) -> bool {
     // SAFETY: plain query.
     unsafe { IsWindowVisible(window) }.as_bool()
@@ -740,8 +755,17 @@ fn leave_round(
     if foreground() != w.hwnd() {
         w.activate();
     }
+    let set_up = log_lines().len();
     maximize_by_api(w);
     let own = full_screen(w)?;
+    if mac {
+        // The enter's slide runs on past the switch: its overlay goes before the leave is watched.
+        all_over(id, set_up).map_err(|e| format!("set-up: {e}"))?;
+        wait_for(TIMEOUT, || {
+            ensure!(!overlay_shown(), "set-up: the enter's overlay is still up");
+            Ok(())
+        })?;
+    }
     let before = log_lines().len();
     let events = WindowEvents::start();
     leave_by_api(w);
