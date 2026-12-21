@@ -69,8 +69,8 @@ const GUARD_TIMER: usize = 1;
 /// The engine's watchdog of a running slide, on wingspan's window (M8's timer range).
 pub const SLIDE_TIMER: usize = 36;
 
-/// How long a slide's switch waits for the overlay to come up; then the switch is instant.
-const SLIDE_UP_WITHIN: Duration = Duration::from_millis(400);
+/// How long a slide's switch waits for the overlay to come up (a first one took 513 ms on the VM); then the switch is instant.
+const SLIDE_UP_WITHIN: Duration = WATCHDOG;
 
 /// One space as a slide shows it.
 #[derive(Debug, Clone, Default)]
