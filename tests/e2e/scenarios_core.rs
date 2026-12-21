@@ -274,11 +274,16 @@ fn near_short(frame: RECT, work: RECT, short: i32) -> bool {
 
 /// A normal window whose frame is `work`, shown, no space added, filled once.
 pub fn filled(s: &Start, w: &TestWindow, work: RECT) -> Result<(), String> {
-    filled_short(s, w, work, 0)
+    filled_short(Some(s), w, work, 0)
+}
+
+/// [`filled`] with Explorer away: no desktop API to list, so no [`at_start`].
+pub fn filled_shell_away(w: &TestWindow, work: RECT) -> Result<(), String> {
+    filled_short(None, w, work, 0)
 }
 
 /// [`filled`] for an app that sizes itself in steps: right and bottom up to `short` px inside.
-fn filled_short(s: &Start, w: &TestWindow, work: RECT, short: i32) -> Result<(), String> {
+fn filled_short(s: Option<&Start>, w: &TestWindow, work: RECT, short: i32) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window is maximized");
@@ -288,7 +293,9 @@ fn filled_short(s: &Start, w: &TestWindow, work: RECT, short: i32) -> Result<(),
             "the window's frame is {frame:?}, want the work area {work:?} (right, bottom up to {short} px inside)"
         );
         ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
-        at_start(s)?;
+        if let Some(s) = s {
+            at_start(s)?;
+        }
         let enters = logged("enter", &id);
         ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
         let fills = logged("fill", &id);
@@ -450,7 +457,7 @@ pub fn fill_by_drag_borderless_stepped_toggles_back(ctx: &Ctx) -> Result<(), Str
     )?;
     let (before, work) = (w.frame(), w.work_area());
     w.drag_to_top();
-    filled_short(&s, &w, work, SIZE_STEP - 1)
+    filled_short(Some(&s), &w, work, SIZE_STEP - 1)
         .map_err(|e| format!("after the drag: {e}{}", fill_story(&w, work)))?;
     // What the flag is for: DWM measures the filled window off the work area.
     let frame = w.frame();

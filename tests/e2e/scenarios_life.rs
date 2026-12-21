@@ -1431,7 +1431,7 @@ pub fn explorer_down_leave_finishes_later(ctx: &Ctx) -> Result<(), String> {
     let d = TestWindow::open("e2e shell down D");
     let work = d.work_area();
     d.double_click_title();
-    filled(&s, &d, work)
+    filled_shell_away(&d, work)
         .map_err(|e| format!("D's title double-clicked with Explorer away: {e}"))?;
     let back = shell.start()?;
     wait_for(Duration::from_secs(30), || {
