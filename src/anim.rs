@@ -69,8 +69,8 @@ const GUARD_TIMER: usize = 1;
 /// The engine's watchdog of a running slide, on wingspan's window (M8's timer range).
 pub const SLIDE_TIMER: usize = 36;
 
-/// How long a slide's switch waits for the overlay to come up (a first one took 513 ms on the VM); then the switch is instant.
-const SLIDE_UP_WITHIN: Duration = WATCHDOG;
+/// How long a slide's switch waits for the overlay to come up; then the switch is instant.
+const SLIDE_UP_WITHIN: Duration = Duration::from_millis(1000);
 
 /// One space as a slide shows it.
 #[derive(Debug, Clone, Default)]
@@ -1644,7 +1644,6 @@ impl Overlay {
             // SAFETY: the overlay, on its own thread.
             let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
             self.show_backdrop(&sliding.plan);
-            self.arm_guard(WATCHDOG);
             let layers = sliding.parts.len();
             self.slide = Some(sliding);
             self.composed()
@@ -1656,6 +1655,8 @@ impl Overlay {
                 if let Some(slide) = &self.slide {
                     log!("{}", slide_line(slide, asked));
                 }
+                // From "up": the switch gets the whole watchdog, however long the put-up took.
+                self.arm_guard(WATCHDOG);
                 if reply.send(Ok(layers)).is_err() {
                     self.cut("not waited for", false);
                 }
