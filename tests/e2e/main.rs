@@ -963,6 +963,10 @@ mod driver {
             taskbar_returns_when_fullscreen_ends,
         ),
         (
+            "taskbar_hides_after_a_called_off_sign_out",
+            taskbar_hides_after_a_called_off_sign_out,
+        ),
+        (
             "taskbar_returns_when_fullscreen_window_closes",
             taskbar_returns_when_fullscreen_window_closes,
         ),

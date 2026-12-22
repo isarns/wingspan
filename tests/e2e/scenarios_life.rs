@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SendMessageW, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION,
+};
 use windows::core::GUID;
 use wingspan::decide::own_desktop_name;
 use wingspan::layout::{Entry, Hidden};
@@ -1454,13 +1456,25 @@ pub fn explorer_down_leave_finishes_later(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Sign-out asked: every window shown first; called off (`WM_ENDSESSION` false), wingspan runs on.
-pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
-    };
+/// Asks wingspan whether the user may sign out, as Windows does; whether it agreed.
+pub(crate) fn sign_out_asked(window: HWND) -> bool {
+    sign_out(window, WM_QUERYENDSESSION) != 0
+}
+
+/// The sign-out asked for goes no further, as when the user cancels it.
+pub(crate) fn sign_out_called_off(window: HWND) {
+    sign_out(window, WM_ENDSESSION);
+}
+
+fn sign_out(window: HWND, message: u32) -> isize {
     /// `lParam` of both messages: the user is signing out.
     const ENDSESSION_LOGOFF: isize = 0x8000_0000;
+    // SAFETY: a plain message to wingspan's window; no pointers.
+    unsafe { SendMessageW(window, message, WPARAM(0), LPARAM(ENDSESSION_LOGOFF)) }.0
+}
+
+/// Sign-out asked: every window shown first; called off (`WM_ENDSESSION` false), wingspan runs on.
+pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let b = TestWindow::open("e2e session end B");
@@ -1469,16 +1483,10 @@ pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     maximize_by_api(&a);
     full_screen(&a)?;
     let window = app.window()?;
-    // SAFETY: plain messages to wingspan's window; no pointers.
-    let allowed = unsafe {
-        SendMessageW(
-            window,
-            WM_QUERYENDSESSION,
-            WPARAM(0),
-            LPARAM(ENDSESSION_LOGOFF),
-        )
-    };
-    ensure!(allowed.0 != 0, "wingspan refused the end of the session");
+    ensure!(
+        sign_out_asked(window),
+        "wingspan refused the end of the session"
+    );
     settles(|| {
         ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
         maximized_back("A", &a, old)?;
@@ -1487,8 +1495,7 @@ pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after WM_QUERYENDSESSION: {e}"))?;
-    // SAFETY: as above.
-    unsafe { SendMessageW(window, WM_ENDSESSION, WPARAM(0), LPARAM(ENDSESSION_LOGOFF)) };
+    sign_out_called_off(window);
     holds(OBSERVE, || {
         ensure!(app.is_running(), "wingspan ended");
         Ok(())

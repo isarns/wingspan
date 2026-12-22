@@ -22,9 +22,10 @@ use crate::input::*;
 use crate::scenarios_apps::{
     CALCULATOR, CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open,
 };
-use crate::scenarios_core::maximize_by_api;
+use crate::scenarios_core::{maximize_by_api, restore_by_api};
 use crate::scenarios_life::{
-    keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
+    keeper_started, lines_starting, maximized_back, restart_shell, show_all_line, sign_out_asked,
+    sign_out_called_off,
 };
 use crate::scenarios_overview::{close_with_esc, open_overview};
 use crate::scenarios_titlebar::hidden;
@@ -592,6 +593,41 @@ pub fn taskbar_returns_when_fullscreen_ends(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
+/// A sign-out called off: the taskbar is back meanwhile, then a full screen hides it and the bottom edge brings it up as before.
+pub fn taskbar_hides_after_a_called_off_sign_out(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let mut a = full_screen_app("e2e taskbar sign-out A", None)?;
+    hidden_first(&main.device)?;
+    let window = app.window()?;
+    ensure!(sign_out_asked(window), "wingspan refused the sign-out");
+    wait_shown(&main.device, "once the sign-out is asked for")?;
+    sign_out_called_off(window);
+    restore_by_api(&a);
+    ensure!(
+        wait_until(TIMEOUT, || !a.is_maximized()),
+        "set-up: A stays maximized"
+    );
+    // wingspan logs nothing when it sees an untracked window restored.
+    thread::sleep(OPEN_WAIT);
+    make_full(&a)?;
+    wait_lowered(
+        &main.device,
+        "with a full screen after the called-off sign-out",
+    )?;
+    let up = reveal(&main, &a)?;
+    let down = conceal(&main, &a)?;
+    note(format!(
+        "up in {} ms, down in {} ms",
+        up.as_millis(),
+        down.as_millis()
+    ));
     a.close();
     nothing_left()?;
     finish(&s)

@@ -57,6 +57,11 @@ pub fn step(state: Reveal, at_edge: bool, keep: bool, now: Instant) -> (Reveal, 
     }
 }
 
+/// Whether wingspan ends after a show-all of `why`; a sign-out can still be called off, and wingspan then runs on.
+pub fn ends_after(why: &str) -> bool {
+    matches!(why, "quit" | "update")
+}
+
 /// Whether a foreground window is a shell surface opened from the taskbar.
 pub fn keeps_taskbar(exe: &str, class: &str) -> bool {
     let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
@@ -242,6 +247,16 @@ mod tests {
             step(Reveal::Leaving(t), false, false, t + ms(300)),
             (Reveal::Hidden, Some(Change::Hide))
         );
+    }
+
+    #[test]
+    fn a_sign_out_called_off_leaves_the_taskbar_to_wingspan() {
+        for why in ["menu", "shell restart", "session end"] {
+            assert!(!ends_after(why), "{why}");
+        }
+        for why in ["quit", "update"] {
+            assert!(ends_after(why), "{why}");
+        }
     }
 
     #[test]

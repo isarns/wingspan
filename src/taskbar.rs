@@ -137,9 +137,9 @@ fn follow(event: &SpacesEvent) {
     }
 }
 
-/// The process ends after these; after `"menu"` or `"shell restart"` the leaves give the taskbar back.
+/// Before a quit the worker ends too ([`dock::ends_after`]); otherwise the leaves give the taskbar back.
 fn at_show_all(why: &str) {
-    if matches!(why, "quit" | "session end" | "update") {
+    if dock::ends_after(why) {
         stop();
     }
 }
