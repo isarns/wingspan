@@ -2147,13 +2147,13 @@ fn held_past_the_second(
     let length = if what == "enter" {
         Duration::from_millis(u64::from(DURATION_MS))
     } else {
-        let held = HeldOverlay::hold(overlay)?;
+        let held = HeldThread::hold(overlay)?;
         watch_till(asked + LATE_UP, || true);
         drop(held);
         Duration::ZERO
     };
     let switched = said_since(&format!("{what} {id} "), since);
-    let held = HeldOverlay::hold(overlay)?;
+    let held = HeldThread::hold(overlay)?;
     watch_till(asked + WATCHDOG + PAST_THE_SECOND, || true);
     drop(held);
     ensure!(switched, "no `{what}` line: {:?}", anim_about(id));
@@ -2209,8 +2209,8 @@ pub fn animation_up_too_late_is_instant(ctx: &Ctx) -> Result<(), String> {
         maximize_by_api(&w);
         let asked = said_since(&format!("anim: asked {id} "), since).then(Instant::now);
         if let Some(asked) = asked {
-            let drawing = HeldOverlay::hold(overlay)?;
-            let engine = HeldOverlay::hold(app.window()?)?;
+            let drawing = HeldThread::hold(overlay)?;
+            let engine = HeldThread::hold(app.window()?)?;
             watch_till(asked + WATCHDOG + PAST_THE_SECOND, || true);
             drop(drawing);
             // Up or cut, before the engine hears of anything.
@@ -2279,7 +2279,7 @@ pub fn given_up_on_as_it_comes_up_shows_nothing(ctx: &Ctx) -> Result<(), String>
         while !visible(backdrop) && asked.elapsed() < WATCHDOG {
             thread::yield_now();
         }
-        let held = HeldOverlay::hold(overlay)?;
+        let held = HeldThread::hold(overlay)?;
         let caught = visible(backdrop) && alpha(backdrop) == Some(0);
         let over = said_since(&format!("anim: over {id} "), since);
         drop(held);
@@ -2412,7 +2412,7 @@ fn comes_down(
         return Ok(Err(format!("no `{}` line", hang.from)));
     }
     let hung = if hang.engine { app.window()? } else { overlay };
-    let held = HeldOverlay::hold(hung)?;
+    let held = HeldThread::hold(hung)?;
     let before = at_left(w.monitor());
     let ends = if hang.engine {
         vec![
@@ -2550,7 +2550,7 @@ pub fn next_animation_after_a_hang_keeps_its_backdrop(ctx: &Ctx) -> Result<(), S
         let entered = log_lines().len();
         maximize_by_api(&w);
         let switched = said_since(&format!("enter {id} "), entered);
-        let held = HeldOverlay::hold(overlay)?;
+        let held = HeldThread::hold(overlay)?;
         let over = said_since(&format!("anim: over {id} "), entered);
         full_screen(&w)?;
         let left = log_lines().len();
@@ -2732,7 +2732,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         let _ = go.send(());
         // A fast guest's grow is over before B's grace: held past it, as a slow guest holds it.
         let held = wait_until(TIMEOUT, || a_said(&began))
-            .then(|| HeldOverlay::hold(overlay))
+            .then(|| HeldThread::hold(overlay))
             .transpose()?;
         let a_animated = held.is_some();
         // The window says when it maximized just after it did.
@@ -2903,35 +2903,35 @@ fn watch_till(until: Instant, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// wingspan's overlay thread paused, as a slow compositor holds the grow; going on when dropped.
-struct HeldOverlay {
+/// The thread of one of wingspan's windows paused (the overlay's, as a slow compositor holds the grow); going on when dropped.
+pub(crate) struct HeldThread {
     thread: HANDLE,
-    /// When it was paused, right after A's first `anim:` line.
-    since: Instant,
+    /// When it was paused.
+    pub(crate) since: Instant,
 }
 
-impl HeldOverlay {
-    fn hold(overlay: HWND) -> Result<HeldOverlay, String> {
-        // SAFETY: plain query; the thread that made the overlay draws on it.
-        let thread = unsafe { GetWindowThreadProcessId(overlay, None) };
+impl HeldThread {
+    pub(crate) fn hold(window: HWND) -> Result<HeldThread, String> {
+        // SAFETY: plain query; the thread that made the window runs it.
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
         // SAFETY: plain call; the handle is closed by `drop`, or below.
         let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, thread) }
-            .map_err(|e| format!("the overlay's thread: {e}"))?;
+            .map_err(|e| format!("the window's thread: {e}"))?;
         // SAFETY: a thread handle with the right to pause it.
         if unsafe { SuspendThread(handle) } == u32::MAX {
             let e = windows::core::Error::from_win32();
             // SAFETY: the handle opened above.
             let _ = unsafe { CloseHandle(handle) };
-            return Err(format!("pause the overlay's thread: {e}"));
+            return Err(format!("pause the window's thread: {e}"));
         }
-        Ok(HeldOverlay {
+        Ok(HeldThread {
             thread: handle,
             since: Instant::now(),
         })
     }
 }
 
-impl Drop for HeldOverlay {
+impl Drop for HeldThread {
     fn drop(&mut self) {
         // SAFETY: the handle `hold` opened and paused; closed last.
         unsafe {
@@ -3023,7 +3023,7 @@ pub fn last_act_during_an_enter_counts(ctx: &Ctx) -> Result<(), String> {
                 look_until(TIMEOUT, || {
                     covered() && (entering || logged_since(&entered, since))
                 });
-                let held = HeldOverlay::hold(engine)?;
+                let held = HeldThread::hold(engine)?;
                 // The enter's first line after the cover: before it, the keys used to be Windows' still.
                 let shown = logged_since(&["space shown ".to_owned()], since);
                 let done = logged_since(&entered, since);

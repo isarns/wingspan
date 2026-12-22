@@ -1,13 +1,15 @@
 //! wingspan's one low-level keyboard hook: takes the chords in `triggers::CHORDS` while armed, and the open overview's keys.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
@@ -29,7 +31,9 @@ use windows::core::{PCWSTR, w};
 
 use crate::decide::{forget_eaten, hook_lost, missed_key_lost, raw_key_missed, rearm};
 use crate::log;
-use crate::triggers::{Chord, MARK, MASK_VK, ROUTED, Routed, Seen, Verdict, passed_shortcut};
+use crate::triggers::{
+    Chord, MARK, MASK_VK, ROUTED, Routed, SILENT, Seen, Verdict, passed_shortcut, silent,
+};
 
 /// Posted to wingspan's window for a taken chord; `wParam` is the [`Chord`].
 pub const WM_KEYS: u32 = WM_APP + 40;
@@ -43,6 +47,9 @@ pub const WM_ROUTED: u32 = WM_APP + 44;
 /// Posted to wingspan's window once the hook hands Alt+Tab to Windows ([`Verdict::HandOver`]): the open overview closes.
 pub const WM_HANDED: u32 = WM_APP + 45;
 
+/// Posted to wingspan's window, which says it got it ([`answered`]): the hook's proof that its keys are acted on.
+pub const WM_ASKED: u32 = WM_APP + 46;
+
 /// Why the hook is set again, as `WM_SET_AGAIN`'s `wParam` gives it.
 const AGAIN: [&str; 3] = [
     "lost; set again",
@@ -55,6 +62,9 @@ const ALT_SCAN: u16 = 0x38;
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
+
+/// How often the hook thread asks wingspan's window ([`WM_ASKED`]).
+const ASK_MS: u32 = 1000;
 
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
@@ -73,6 +83,9 @@ static ARMED: AtomicU32 = AtomicU32::new(0);
 
 /// Chords posted to wingspan's window that it has not read yet.
 static POSTED: AtomicU32 = AtomicU32::new(0);
+
+/// When the question still open was asked (`GetTickCount64`); 0 once wingspan's window answered it.
+static ASKED_AT: AtomicU64 = AtomicU64::new(0);
 
 /// When the hook last let a Windows shortcut through while it routed (`GetTickCount`); 0 for none since routing last changed.
 static SHORTCUT_AT: AtomicU32 = AtomicU32::new(0);
@@ -168,6 +181,48 @@ pub fn shortcut_at() -> Option<u32> {
     Some(SHORTCUT_AT.load(Ordering::Relaxed)).filter(|&at| at != 0)
 }
 
+/// On [`WM_ASKED`]: wingspan's window handles its messages, so the hook may take its keys.
+pub fn answered() {
+    ASKED_AT.store(0, Ordering::SeqCst);
+}
+
+/// Asks wingspan's window unless a question is open. Never waited for: a hook that answers later than a second at most (`LowLevelHooksTimeout`) is removed by Windows.
+fn ask(given_back: &mut bool) {
+    let waited = waited();
+    if silent(waited) != *given_back {
+        *given_back = !*given_back;
+        if *given_back {
+            log!("keys: given back: the main thread does not answer");
+        } else {
+            log!("keys: taken again: the main thread answers");
+        }
+    }
+    if waited.is_none() {
+        // Before the post: the answer can come at once.
+        // SAFETY: plain query.
+        ASKED_AT.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
+        let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+        // SAFETY: posting to wingspan's window; no pointers.
+        if unsafe { PostMessageW(window, WM_ASKED, WPARAM(0), LPARAM(0)) }.is_err() {
+            answered();
+        }
+    }
+}
+
+/// How long the question has been open; `None` once it is answered.
+fn waited() -> Option<Duration> {
+    let asked = ASKED_AT.load(Ordering::SeqCst);
+    // SAFETY: plain query.
+    let now = unsafe { GetTickCount64() };
+    (asked != 0).then(|| Duration::from_millis(now.saturating_sub(asked)))
+}
+
+/// The armed mask as the hook may use it now: with [`SILENT`] while the main thread does not answer.
+fn armed_now() -> u32 {
+    let quiet = if silent(waited()) { SILENT } else { 0 };
+    ARMED.load(Ordering::Relaxed) | quiet
+}
+
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile, and keys it took are forgotten, as their ups may have come unseen.
 pub fn on_session(message: u32, wparam: usize) {
     let why = match (message, wparam as u32) {
@@ -208,6 +263,10 @@ fn run(sent: Sender<Result<u32, String>>) {
     let listener = listen();
     // SAFETY: plain call; a thread timer: its `WM_TIMER` comes to this loop.
     let _ = unsafe { SetTimer(None, 0, CHECK_MS, None) };
+    // SAFETY: as above; its id tells the two apart.
+    let asks = unsafe { SetTimer(None, 0, ASK_MS, None) };
+    let mut given_back = false;
+    ask(&mut given_back);
     LIVE.store(true, Ordering::SeqCst);
     // SAFETY: plain query.
     let _ = sent.send(Ok(unsafe { GetCurrentThreadId() }));
@@ -223,6 +282,7 @@ fn run(sent: Sender<Result<u32, String>>) {
             _ => {}
         }
         match msg.message {
+            WM_TIMER if msg.hwnd.is_invalid() && msg.wParam.0 == asks => ask(&mut given_back),
             WM_TIMER if msg.hwnd.is_invalid() => {
                 let mut seen = SEEN.get();
                 seen.still(is_down);
@@ -394,38 +454,32 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     if code == HC_ACTION as i32 {
         // SAFETY: with HC_ACTION, `lparam` points at this event's KBDLLHOOKSTRUCT.
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if taken(event) {
+        let armed = armed_now();
+        if taken(event, armed) {
             return LRESULT(1);
         }
         PASSED.set(PASSED.get().wrapping_add(1));
-        note_shortcut(event);
+        note_shortcut(event, armed);
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
 }
 
 /// A Windows shortcut let through while the hook routes: stamped with its time, as `KBDLLHOOKSTRUCT` gives it on the `GetTickCount` clock.
-fn note_shortcut(event: &KBDLLHOOKSTRUCT) {
+fn note_shortcut(event: &KBDLLHOOKSTRUCT, armed: u32) {
     let up = event.flags.0 & LLKHF_UP.0 != 0;
     let marked = event.dwExtraInfo == MARK;
-    if ARMED.load(Ordering::Relaxed) & ROUTED != 0
-        && passed_shortcut(event.vkCode as u16, up, marked)
-    {
+    if armed & (ROUTED | SILENT) == ROUTED && passed_shortcut(event.vkCode as u16, up, marked) {
         SHORTCUT_AT.store(event.time, Ordering::Relaxed);
     }
 }
 
 /// True if nobody else may see the event ([`Seen::event`]); wingspan's own keys always go on.
-fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
+fn taken(event: &KBDLLHOOKSTRUCT, armed: u32) -> bool {
     let vk = event.vkCode as u16;
     let up = event.flags.0 & LLKHF_UP.0 != 0;
     let mut seen = SEEN.get();
-    let verdict = seen.event(
-        vk,
-        up,
-        event.dwExtraInfo == MARK,
-        ARMED.load(Ordering::Relaxed),
-    );
+    let verdict = seen.event(vk, up, event.dwExtraInfo == MARK, armed);
     let (message, wparam, masks) = match verdict {
         Verdict::Act(chord) => (WM_KEYS, chord as usize, chord.needs_mask()),
         // Win let go after a routed key must not open Start either; a Win shortcut that goes on needs no tap, as Windows saw its key.

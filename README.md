@@ -225,6 +225,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - Mission Control and App Exposé never take the keyboard focus: wingspan reads their keys before any app does. A screen reader therefore has nothing to read while they are open. (With a program running as administrator, or a wingspan window that takes the keyboard, in front, they take the focus as Windows needs.)
 - Mission Control's keys don't work while a wingspan window that takes the keyboard is in front: Windows does not let a program see its own keys then.
 - A window running as administrator in front blinds wingspan's keys, so `Win+Tab` is Windows' then. Task View is still replaced, and Mission Control takes the keyboard focus.
+- When Explorer hangs, wingspan can hang with it, and nothing answers `Win+Tab` or `Win+Ctrl+←/→` then. After about two seconds wingspan gives its keys back to Windows, and it takes them again once it answers (`keys: given back` and `keys: taken again` in the log).
 - Mission Control closes when you bring another window to the front.
 
 ## Troubleshooting

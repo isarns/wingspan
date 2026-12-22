@@ -41,6 +41,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::frames::Frames;
 use crate::input::*;
+use crate::scenarios_anim::HeldThread;
 use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::open_on_left_screen;
 use crate::scenarios_gates::wait_for_button;
@@ -294,6 +295,112 @@ pub fn keys_hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
             log_lines()
         );
     }
+    finish(&s)
+}
+
+/// Windows has the key down: the hook let its press through, not its up.
+fn windows_has(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: plain query; the high bit means "down now".
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) }) < 0
+}
+
+/// F24, a key no app answers, goes down or up; Windows must have it down (`want`) then, or not.
+fn f24(up: bool, want: bool, when: &str) -> Result<(), String> {
+    send(&[key(VK_F24, up)], "F24");
+    let way = if up { "up" } else { "down" };
+    let right = wait_until(TIMEOUT, || windows_has(VK_F24) == want)
+        && holds(Duration::from_millis(200), || {
+            ensure!(windows_has(VK_F24) == want, "changed");
+            Ok(())
+        })
+        .is_ok();
+    ensure!(
+        right,
+        "{when}: after F24 {way}, Windows has it down: {}",
+        !want
+    );
+    Ok(())
+}
+
+/// wingspan's main thread hangs: for a moment its keys wait for it; past two seconds new presses are Windows' till it answers, and each key's up goes where its press went.
+pub fn keys_given_back_while_wingspan_hangs(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let _w = TestWindow::open("e2e keys given back");
+    let window = app_window().ok_or("wingspan's window is gone")?;
+    let said = |line: &str| log_lines().iter().filter(|l| l.starts_with(line)).count();
+    let says = |line: &str, act: &mut dyn FnMut() -> Result<(), String>| {
+        let before = said(line);
+        act()?;
+        ensure!(
+            wait_until(HOOK_CHECK, || said(line) > before),
+            "no new `{line}` line: {:?}",
+            log_lines()
+        );
+        Ok::<(), String>(())
+    };
+    let (back, again) = ("keys: given back", "keys: taken again");
+    let hang = || {
+        let mut held = None;
+        says(back, &mut || {
+            held = Some(HeldThread::hold(window)?);
+            Ok(())
+        })?;
+        held.ok_or_else(|| "set-up: nothing held".to_owned())
+    };
+    let answer = |held: HeldThread| {
+        let mut held = Some(held);
+        says(again, &mut || {
+            held.take();
+            Ok(())
+        })
+    };
+
+    // Busy for a moment: the chord waits for it.
+    let held = HeldThread::hold(window)?;
+    chord(&[VK_LWIN, VK_TAB]);
+    thread::sleep(Duration::from_millis(700));
+    let pressed_within = held.since.elapsed();
+    ensure!(
+        pressed_within < triggers::SILENT_AFTER,
+        "set-up: held for {pressed_within:?}, no moment"
+    );
+    taken(|| drop(held), &["mission"]).map_err(|e| format!("busy for a moment: {e}"))?;
+    ensure!(
+        !said_keys_by_focus(),
+        "set-up: the hook does not route the overview's keys"
+    );
+
+    // With Mission Control open the hook takes every key, a press from before the hang up to its up.
+    f24(false, false, "Mission Control open")?;
+    let held = hang()?;
+    f24(true, false, "pressed before the hang")?;
+    f24(false, true, "pressed in the hang")?;
+    answer(held)?;
+    f24(true, false, "let go after the hang")?;
+    f24(false, false, "Mission Control open again")?;
+    f24(true, false, "Mission Control open again")?;
+    close_with_esc()?;
+
+    // A chord in the hang is Windows' own.
+    let held = hang()?;
+    let keys = [VK_LWIN, VK_CONTROL, VK_UP];
+    send(&keys.map(|k| key(k, false)), "Win+Ctrl+Up down");
+    let got = wait_until(TIMEOUT, || windows_has(VK_UP));
+    send(
+        &[VK_UP, VK_CONTROL, VK_LWIN].map(|k| key(k, true)),
+        "Win+Ctrl+Up up",
+    );
+    ensure!(got, "Win+Ctrl+Up in the hang did not reach Windows");
+    ensure!(
+        wait_until(TIMEOUT, || !windows_has(VK_UP)),
+        "Up stays down after the hang's chord"
+    );
+    answer(held)?;
+    taken(|| chord(&[VK_LWIN, VK_TAB]), &["mission", "mission"])
+        .map_err(|e| format!("once it answers again: {e}"))?;
+    close_with_esc()?;
+    nothing_held()?;
     finish(&s)
 }
 

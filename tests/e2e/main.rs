@@ -294,6 +294,10 @@ mod driver {
         ("alt_tab_untouched", alt_tab_untouched),
         ("keys_hook_failure_falls_back", keys_hook_failure_falls_back),
         ("keys_hook_lost_is_set_again", keys_hook_lost_is_set_again),
+        (
+            "keys_given_back_while_wingspan_hangs",
+            keys_given_back_while_wingspan_hangs,
+        ),
         ("task_view_is_replaced", task_view_is_replaced),
         (
             "win_tab_without_hook_is_replaced",

@@ -521,6 +521,11 @@ mod window {
                 }
                 LRESULT(0)
             }
+            // The keyboard hook asks whether this thread still handles its messages.
+            wingspan::keys::WM_ASKED => {
+                wingspan::keys::answered();
+                LRESULT(0)
+            }
             wingspan::keys::WM_ROUTED => {
                 let key = wingspan::triggers::Routed::from_wparam(wparam.0);
                 wingspan::overview::on_key(key);

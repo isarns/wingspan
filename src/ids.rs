@@ -25,6 +25,7 @@ const _: () = assert!(distinct(&[
     crate::autostart::WM_FIRST_RUN as usize,
     crate::fill::WM_FILL_DRAG as usize,
     crate::keeper::WM_KEEPER_ENDED as usize,
+    crate::keys::WM_ASKED as usize,
     crate::keys::WM_HANDED as usize,
     crate::keys::WM_KEYS as usize,
     crate::keys::WM_ROUTED as usize,

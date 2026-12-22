@@ -63,6 +63,17 @@ pub const OVERVIEW_CHORDS: &[Chord] = &[Chord::Mission, Chord::AppWindows];
 /// In the hook's armed mask, past every [`Chord::bit`]: the open overview takes the keyboard ([`routed`]).
 pub const ROUTED: u32 = 1 << 31;
 
+/// In the hook's armed mask: the main thread does not answer ([`silent`]), so every new press is Windows'.
+pub const SILENT: u32 = 1 << 30;
+
+/// A main thread busy for less than this still gets its keys.
+pub const SILENT_AFTER: Duration = Duration::from_millis(2000);
+
+/// `waited`: how long the hook's question to the main thread has been open; `None` once it is answered.
+pub fn silent(waited: Option<Duration>) -> bool {
+    waited.is_some_and(|waited| waited >= SILENT_AFTER)
+}
+
 const WIN: Held = Held {
     win: true,
     ctrl: false,
@@ -319,6 +330,7 @@ impl Seen {
         }
         // Once handed over, Windows has the keyboard as if the overview were closed.
         let open = armed & ROUTED != 0 && !self.handed;
+        let answers = armed & SILENT == 0;
         // Alt+Tab, Shift too, is Windows' switcher's: Alt is no longer the overview's, so its up goes on (R102).
         if open && vk == VK_TAB && !up && !was_down && held.alt && !held.win && !held.ctrl {
             for alt in [0x12, 0xA4, 0xA5] {
@@ -331,7 +343,8 @@ impl Seen {
             };
         }
         // A press that went on keeps going, its repeats and its up too, whatever the modifiers; while the overview routes, a chord it does not allow is one more key for it (R96).
-        let chord_armed = !was_down
+        let chord_armed = answers
+            && !was_down
             && chord(held, vk)
                 .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));
         let swallowed = self.swallowed.has(vk);
@@ -345,7 +358,9 @@ impl Seen {
             && !alts.iter().any(|&alt| self.swallowed.has(alt));
         // A chord keeps its way, its repeats too; a press that went on before the open keeps going on, its up too, and so does an up whose press the hook never saw.
         let fresh = !was_down && !up && !windows_own;
-        let route = open && routed(vk) && (self.routed.has(vk) || fresh);
+        // A main thread that hangs still hears that a key it was told of went up.
+        let told = self.routed.has(vk) && (up || answers);
+        let route = open && routed(vk) && (told || (fresh && answers));
         if route && !matches!(verdict, Verdict::Act(_)) {
             verdict = Verdict::Route {
                 held,
@@ -835,6 +850,110 @@ mod tests {
         // Print Screen and the volume keys stay Windows'.
         assert_eq!(seen.event(0x2C, false, false, OPEN), Verdict::Pass);
         assert_eq!(seen.event(0xAF, false, false, OPEN), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_main_thread_busy_for_a_moment_keeps_its_keys() {
+        assert!(!silent(None));
+        for ms in [0, 1, 500, 1999] {
+            assert!(!silent(Some(Duration::from_millis(ms))), "{ms} ms");
+        }
+        for ms in [2000, 2001, 60_000] {
+            assert!(silent(Some(Duration::from_millis(ms))), "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_silent_main_thread_gives_every_new_press_back() {
+        let every = CHORDS.iter().fold(0, |bits, &(_, _, c)| bits | c.bit());
+        for armed in [every | SILENT, every | ROUTED | SILENT] {
+            // Every chord, press, repeat and up.
+            for &(held, vk, c) in CHORDS {
+                let mut seen = Seen::new();
+                seen.event(LWIN, false, false, armed);
+                if held.ctrl {
+                    seen.event(0xA2, false, false, armed);
+                }
+                for up in [false, false, true] {
+                    let got = seen.event(vk, up, false, armed);
+                    assert_eq!(got, Verdict::Pass, "{c:?} up={up} armed={armed:#x}");
+                }
+            }
+            // The open overview's keys, Alt too.
+            for vk in [0x41, VK_ESCAPE, VK_LEFT, LALT] {
+                let mut seen = Seen::new();
+                for up in [false, false, true] {
+                    let got = seen.event(vk, up, false, armed);
+                    assert_eq!(got, Verdict::Pass, "{vk:#x} up={up} armed={armed:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chord_taken_before_the_silence_stays_taken_till_its_up() {
+        let mut seen = Seen::new();
+        seen.event(LWIN, false, false, ALL);
+        assert_eq!(
+            seen.event(VK_TAB, false, false, ALL),
+            Verdict::Act(Chord::Mission)
+        );
+        let quiet = ALL | SILENT;
+        assert_eq!(seen.event(VK_TAB, false, false, quiet), Verdict::Swallow);
+        assert_eq!(seen.event(VK_TAB, true, false, quiet), Verdict::Swallow);
+        // Its next press is Windows', Win still held.
+        assert_eq!(seen.event(VK_TAB, false, false, quiet), Verdict::Pass);
+        assert_eq!(seen.event(VK_TAB, true, false, quiet), Verdict::Pass);
+        assert_eq!(seen.event(LWIN, true, false, quiet), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_routed_press_from_before_the_silence_ends_with_the_overview() {
+        let mut seen = Seen::new();
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        let quiet = OPEN | SILENT;
+        let alt = Held { alt: true, ..NONE };
+        // No repeats pile up for a main thread that hangs, but it hears that Alt went up.
+        assert_eq!(seen.event(LALT, false, false, quiet), Verdict::Swallow);
+        assert_eq!(seen.event(LALT, true, false, quiet), routed_as(alt, true));
+        assert_eq!(seen.event(LALT, false, false, quiet), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, quiet), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_press_given_back_goes_on_after_the_silence() {
+        let mut seen = Seen::new();
+        let quiet = OPEN | SILENT;
+        seen.event(LWIN, false, false, quiet);
+        assert_eq!(seen.event(VK_TAB, false, false, quiet), Verdict::Pass);
+        assert_eq!(seen.event(0x41, false, false, quiet), Verdict::Pass);
+        // It answers again: what Windows saw go down, it sees go up.
+        for vk in [VK_TAB, 0x41] {
+            assert_eq!(seen.event(vk, false, false, OPEN), Verdict::Pass);
+            assert_eq!(seen.event(vk, true, false, OPEN), Verdict::Pass);
+        }
+        assert_eq!(
+            seen.event(VK_TAB, false, false, OPEN),
+            Verdict::Act(Chord::Mission)
+        );
+        seen.event(VK_TAB, true, false, OPEN);
+        seen.event(LWIN, true, false, OPEN);
+        assert_eq!(seen.event(0x41, false, false, OPEN), routed_as(NONE, false));
+    }
+
+    #[test]
+    fn alt_tab_still_goes_to_windows_in_the_silence() {
+        let mut seen = Seen::new();
+        let quiet = OPEN | SILENT;
+        // Windows never saw this Alt: the hook sends it with Tab.
+        assert_eq!(seen.event(LALT, false, false, OPEN), routed_as(NONE, false));
+        assert_eq!(
+            seen.event(VK_TAB, false, false, quiet),
+            Verdict::HandOver { alt: LALT }
+        );
+        handed_back(&mut seen, LALT);
+        assert_eq!(seen.event(VK_TAB, true, false, quiet), Verdict::Pass);
+        assert_eq!(seen.event(LALT, true, false, quiet), Verdict::Pass);
     }
 
     #[test]
