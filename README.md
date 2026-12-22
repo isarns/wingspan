@@ -15,7 +15,7 @@ Maximize a window on Windows 11 and it goes full screen on a space of its own, r
 - Press the maximize button of a full-screen window again and it goes back to the space it came from, at its old size. Close it, or hide it to the tray, and you go back there if you were looking at it. Its space is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
 - Hidden windows are never lost: wingspan shows them all when it quits, crashes or Explorer restarts, and **Show all windows** in the tray menu does it at any time.
-- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): the windows on the space every screen shows, with each screen's spaces in a bar along its top. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
+- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): the windows on the space every screen shows, with each screen's spaces in a bar along its top. It takes the place of Windows' Task View, which you get back while wingspan is paused. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
 - Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
