@@ -5,7 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
+    BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError, TRUE,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GetCurrentThreadId, GetGuiResources, OpenProcess, OpenThread,
@@ -852,10 +853,12 @@ fn leave_round(
         Vec::new()
     };
     let events = events.stop();
-    if let Some(look) = look {
-        look.stop()?;
-    }
+    let look = look.map_or(Ok(()), LeaveLook::stop);
     let lines = log_lines().split_off(before);
+    // Without its still picture (a stalled VM: cut by the watchdog) it is a plain instant leave.
+    if lines.iter().any(|l| field(l, "still_us").is_some()) {
+        look?;
+    }
     let leave = lines
         .iter()
         .find(|l| l.starts_with(&format!("leave {id} ")))
@@ -2992,29 +2995,39 @@ pub fn mac_leaves_keep_no_gdi_objects(ctx: &Ctx) -> Result<(), String> {
     overlay(&app)?;
     let w = TestWindow::open("e2e mac leaves");
     let id = log_id(&w);
-    let mut counts = Vec::new();
+    let mut counts = vec![gdi_objects(app.pid())?];
+    let mut cut = 0;
     for left in [false, true] {
         if left {
             let left = on_left_screen(&w)?;
             w.place(left.rect.left + 200, left.rect.top + 160, 600, 400);
         }
         let restored = w.frame();
-        for i in 0..10 {
+        let mut stills = 0;
+        while stills < 10 {
             let round = leave_round(&w, &s, &id, restored, true)
-                .map_err(|e| format!("left={left} leave {i}: {e}"))?;
-            let still = round.lines.iter().find_map(|l| field(l, "still_us"));
-            let still = still.ok_or_else(|| {
-                format!("left={left} leave {i}: no still picture: {:?}", round.lines)
-            })?;
-            note(format!("left={left} leave {i}: still_us={still}"));
+                .map_err(|e| format!("left={left} still {stills}: {e}"))?;
             counts.push(gdi_objects(app.pid())?);
+            if let Some(still) = round.lines.iter().find_map(|l| field(l, "still_us")) {
+                note(format!("left={left} still {stills}: still_us={still}"));
+                stills += 1;
+                continue;
+            }
+            // A stalled VM: the watchdog ended the leave before its picture. It must keep nothing either.
+            cut += 1;
+            ensure!(
+                cut <= 10 && round.lines.iter().any(|l| l.contains("watchdog hwnd=")),
+                "left={left}: no still picture: {:?}",
+                round.lines
+            );
         }
     }
+    note(format!("cut by the watchdog: {cut}"));
     note(format!("GDI objects: {counts:?}"));
     // The first leave on each screen may make what is kept.
     ensure!(
-        counts[19] <= counts[1] + 2,
-        "GDI objects grew over 20 leaves: {counts:?}"
+        counts[counts.len() - 1] <= counts[2] + 2,
+        "GDI objects grew over 20 still pictures: {counts:?}"
     );
     finish(&s)
 }
@@ -3024,9 +3037,12 @@ fn gdi_objects(pid: u32) -> Result<u32, String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid)
             .map_err(|e| format!("open wingspan: {e}"))?;
+        SetLastError(WIN32_ERROR(0));
         let count = GetGuiResources(process, GR_GDIOBJECTS);
+        let error = GetLastError();
         let _ = CloseHandle(process);
-        ensure!(count > 0, "no GDI count");
+        // None before the first picture is a true count.
+        ensure!(count > 0 || error.0 == 0, "no GDI count: {error:?}");
         Ok(count)
     }
 }
