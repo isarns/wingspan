@@ -921,8 +921,9 @@ fn owner_moved_beside(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
         let case = format!("home shown {home_shown}");
         w.activate();
         maximize_by_api(&w);
-        let space = full_screen(&w).map_err(|e| format!("{case}: {e}"))?;
-        shows(&left.device, space)?;
+        // Again while its last `enter` line is still the first round's.
+        wait_for(TIMEOUT, || shows(&left.device, full_screen(&w)?))
+            .map_err(|e| format!("{case}: {e}"))?;
         if home_shown {
             move_to(centre(left.rect));
             win_ctrl(VK_LEFT);
