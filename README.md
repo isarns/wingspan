@@ -82,7 +82,7 @@ Click the wingspan icon for its settings panel. Right-click it, or pick it with 
 - `Esc` or a click elsewhere closes it. `Tab` moves between its parts, `Space` or `Enter` acts, and `←` and `→` change the animation when it has the focus.
 - With High Contrast on, a click opens the menu instead.
 
-<img src="docs/media/tray-menu.png" width="448" alt="The wingspan tray menu over a dark taskbar, with its Updates submenu open: Check automatically, which is ticked, and Check now.">
+<img src="docs/media/tray-menu.png" width="448" alt="The wingspan tray menu over a dark taskbar, with Open log, Show all windows and Quit wingspan at the bottom, and its Updates submenu open: Check automatically, which is ticked, and Check now.">
 
 | Item | What it does |
 |---|---|
@@ -183,9 +183,10 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator never go full screen and are never filled.
+- While such a window is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
 - If Windows refuses to hide a window, it stays visible (`cloak failed` in the log).
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
-- `taskkill /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
+- `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
 - When a screen is unplugged, its spaces are gone; plugging it in again does not bring them back.
 - Only one slide runs at a time. If a second screen switches meanwhile, the first slide jumps to its end.
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.

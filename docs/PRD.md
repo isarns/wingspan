@@ -101,7 +101,7 @@ Notes:
 - **Which windows.** A space holds the windows `Alt+Tab` lists, and the dialogs of each go where it goes. A new window joins the space its screen shows, a full-screen one too (M9 changes that). Excluded apps never go full screen, but hide and show with their space like any other.
 - **Switching.** `Win+Ctrl+←/→` shows the next space on the screen under the pointer. A hidden window that comes in front or is shown by someone else (the taskbar, `Alt+Tab`, Task View, the app itself) is followed: its screen shows its space. The focus moves to the space being shown before anything is hidden.
 - **Hiding.** Before wingspan hides a window it writes it to the journal. No journal written: nothing is hidden and the switch does not happen. Every kind of window tested can be hidden this way (Store, WinUI and administrator ones too), so there is no second way to hide. A window Windows refuses to hide stays visible, and the log says `cloak failed`.
-- **Away.** While the user is on a Windows desktop they made themselves, wingspan stands aside: no full screen, no following, and `Win+Ctrl+←/→` goes to Windows. It carries on when they come back. A window moved to such a desktop leaves its space. The next start folds that desktop in.
+- **Away.** While the user is on a Windows desktop they made themselves, wingspan stands aside: no full screen, no following, and `Win+Ctrl+←/→` goes to Windows. It carries on when they come back. A window moved to such a desktop leaves its space once the user goes to that desktop. The next start folds that desktop in.
 - **Screens.** A screen that is plugged in gets one normal space. The windows of one that is unplugged join the space shown on the primary screen, and its full screens end.
 - **Windows refuses a step** (for example the window belongs to a program running as administrator): undo what was done so far, stop, leave the window maximized where it is. A Fill that fails is logged, and the window stays maximized too.
 - **Hidden API unreachable** (the shell's cloak does not answer, typically after a Windows feature update): write one line to the log, show it in the tray tooltip, and sit idle. Maximize then behaves as stock Windows. No crash loop, no dialogs.
@@ -118,9 +118,9 @@ Notes:
 
 **Mac-style, starting point for the builder.** This is a candidate to evaluate, not a mandate:
 
-- A borderless, click-through, always-on-top overlay window covering the window's monitor, pinned to all desktops so it stays visible across the switch.
+- A borderless, click-through, always-on-top overlay window covering the window's monitor. wingspan never hides it, so it stays visible across the switch.
 - Live window thumbnails from the compositor (`DwmRegisterThumbnail`) drawn on the overlay and animated frame by frame from the window's restored rectangle to the full monitor, in step with the compositor.
-- Under the overlay, do the real work with instant calls: create the desktop, move the window, switch. Take the overlay away last.
+- Under the overlay, do the real work with instant calls: cover the monitor with the window, make its space, show and hide windows. Take the overlay away last.
 - If thumbnails cannot look right, the next candidate is window capture plus composition visuals.
 
 **Known hard part:** wingspan only learns about a maximize after Windows has started its own maximize animation. Stopping the two from showing together is the main problem to solve.
@@ -131,7 +131,7 @@ Notes:
 - Only the monitor that switches is animated. The others do not switch.
 - **The owner judges, from the PC.** They send screen recordings of each test build; compare them with the Mac recording frame by frame.
 
-**Slide, how (M8):** the overlay comes up showing the old space, the windows are hidden and shown beneath it, then the old space slides out and the new one in on the Mac's measured curve (417 ms; 500 ms on a Mac-style leave). `Slide` uses it for every switch. `Mac-style` uses it for the keys (`Win+↓` too), for following a window and for a close, runs the grow over it on enter, and slides home back in on leave. If the overlay is not up within a second, the switch is instant. With Windows' animation effects off, every switch is instant.
+**Slide, how (M8):** the overlay comes up showing the old space, the windows are hidden and shown beneath it, then the old space slides out and the new one in on the Mac's measured curve (417 ms; 500 ms on a Mac-style leave). `Slide` uses it for the keys, for following a window, and for enter, leave and close. A full screen that ends because its window was moved or resized, and **Show all windows**, are instant in every mode. `Mac-style` uses it for the keys (`Win+↓` too), for following a window and for a close, runs the grow over it on enter, and slides home back in on leave. If the overlay is not up within a second, the switch is instant. With Windows' animation effects off, every switch is instant.
 
 ## 6. Tray, settings, exclusions, start at login
 
@@ -312,7 +312,7 @@ In the repo:
 
 - **Mac-like setup** (optional): taskbar auto-hide; PowerToys Keyboard Manager remaps for `Win+Ctrl+←/→`.
 - **Slide and Mac-style need** Settings → Accessibility → Visual effects → Animation effects turned on.
-- **Known limits:** the taskbar stays on top of a full-screen window; it stops working when Microsoft changes the hidden interface (a few times a year) until an update is installed; the exe is not code-signed for Windows, so SmartScreen warns on first run; administrator windows never go full screen; an Explorer restart shows every window and the spaces start over; `taskkill /im wingspan.exe` ends the keeper too.
+- **Known limits:** the taskbar stays on top of a full-screen window; it stops working when Microsoft changes the hidden interface (a few times a year) until an update is installed; the exe is not code-signed for Windows, so SmartScreen warns on first run; administrator windows never go full screen, and while one is in front `Win+Ctrl+←/→` does not reach wingspan; an Explorer restart shows every window and the spaces start over; `taskkill /f /im wingspan.exe` ends the keeper too.
 - **Credits:** `winvd` / VirtualDesktopAccessor, MaximizeToVirtualDesktop, MScholtes/VirtualDesktop.
 
 ## 15. Left to the builder

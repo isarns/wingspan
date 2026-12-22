@@ -3,7 +3,7 @@ name = "wingspan"
 version = "0.1.0-rc.5"
 edition = "2024"
 license = "MIT"
-description = "Mac-style maximize-to-own-desktop for Windows 11"
+description = "Mac-style full screen spaces, per screen, for Windows 11"
 repository = "https://github.com/isarns/wingspan"
 publish = false
 

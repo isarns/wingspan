@@ -14,7 +14,7 @@ pub struct Settings {
     pub animation: Animation,
     pub start_at_login: bool,
     pub check_for_updates: bool,
-    /// Exe file names whose windows never get their own desktop.
+    /// Exe file names whose windows never go full screen and are never filled.
     pub exclude: Vec<String>,
 }
 
