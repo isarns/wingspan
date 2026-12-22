@@ -1004,6 +1004,10 @@ mod driver {
         ),
         ("arrival_owned_window_stays", arrival_owned_window_stays),
         (
+            "arrival_window_of_an_unseen_owner_goes_to_normal",
+            arrival_window_of_an_unseen_owner_goes_to_normal,
+        ),
+        (
             "arrival_same_app_gets_own_fullscreen",
             arrival_same_app_gets_own_fullscreen,
         ),

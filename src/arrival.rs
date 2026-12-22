@@ -9,6 +9,7 @@ pub struct Arrival {
     /// On the exclusion list, or a program running above wingspan.
     pub excluded: bool,
     pub fullscreen_shown: bool,
+    /// By a real owner: a hidden or empty one counts as none.
     pub owned: bool,
     pub tool: bool,
     pub dialog: bool,
@@ -80,9 +81,8 @@ mod glue {
 
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-        PostMessageW, WM_APP, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-        WS_THICKFRAME,
+        GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, PostMessageW, WM_APP,
+        WS_CAPTION, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
     };
 
     use super::{Arrival, Placement, beside, is_dialog, normal_space, place, same_app};
@@ -129,11 +129,10 @@ mod glue {
         let hwnd = HWND(h as *mut _);
         let (enabled, excluded) = watch::enabled_and_excluded(hwnd);
         // SAFETY: plain queries; a stale handle reads as zero.
-        let (style, ex, owned) = unsafe {
+        let (style, ex) = unsafe {
             (
                 GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
-                GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
             )
         };
         let has = |bits: u32| style & bits == bits;
@@ -142,7 +141,7 @@ mod glue {
             enabled,
             excluded,
             fullscreen_shown: true,
-            owned,
+            owned: spaces::real_owners(hwnd).next().is_some(),
             tool: ex & WS_EX_TOOLWINDOW.0 != 0,
             dialog: is_dialog(&anim::class_of(hwnd), ex & WS_EX_DLGMODALFRAME.0 != 0),
             caption: has(WS_CAPTION.0),

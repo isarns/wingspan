@@ -342,6 +342,52 @@ pub fn arrival_owned_window_stays(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Behind a hidden or an empty owner it is a main window: it goes to the normal space.
+pub fn arrival_window_of_an_unseen_owner_goes_to_normal(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let hidden = TestWindow::open("e2e arrival hidden owner");
+    hidden.hide();
+    let empty = TestWindow::open_helper(
+        "e2e arrival empty owner",
+        &Helper {
+            flags: &["--empty"],
+            // Nothing there to click.
+            no_activate: true,
+            ..Helper::default()
+        },
+    );
+    ensure!(
+        wait_until(TIMEOUT, || !is_window_visible(hidden.hwnd())),
+        "set-up: the hidden owner is visible"
+    );
+    ensure!(
+        is_window_visible(empty.hwnd()) && is_empty(empty.hwnd()),
+        "set-up: the empty owner is not a visible empty window"
+    );
+    let mut a = full_screen_a("e2e arrival unseen A", &[], None)?;
+    for (owner, what) in [(&hidden, "hidden"), (&empty, "empty")] {
+        let title = format!("e2e arrival of a {what} owner");
+        let mut b = open_other(&title, &["--owned-by", &hex(owner)]);
+        arrived(&b, &main, "normal").map_err(|e| format!("{what} owner: {e}"))?;
+        wait_for(TIMEOUT, || {
+            ensure!(!is_cloaked(b.hwnd()), "{what} owner: B is cloaked");
+            ensure!(hidden_by_shell(a.hwnd()), "{what} owner: A is not cloaked");
+            Ok(())
+        })?;
+        // A in front again, for the next one to arrive on.
+        key_right(&main)?;
+        wait_for(TIMEOUT, || {
+            ensure!(!is_cloaked(a.hwnd()), "{what} owner: A is still cloaked");
+            Ok(())
+        })?;
+        b.close();
+    }
+    a.close();
+    finish(&s)
+}
+
 pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
