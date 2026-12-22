@@ -21,8 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
     GW_OWNER, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindow, GetWindowLongW,
     GetWindowRect, IsWindowVisible, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
-    WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WindowFromPoint,
+    PostThreadMessageW, SetWindowLongW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CLOSE, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW,
+    WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 use windows::core::w;
 use wingspan::anim::WATCHDOG;
@@ -2955,24 +2956,92 @@ pub fn card_drag_to_other_screen_real(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `w`'s card dragged onto `device`'s "+". The foreground right before the drag.
+fn drag_to_plus(device: &str, work: RECT, w: &TestWindow) -> Result<HWND, String> {
+    let first = open_expanded(device, work)?;
+    let plus = first
+        .plus
+        .ok_or_else(|| format!("{device}'s bar has no +: {first:?}"))?;
+    park(work);
+    bar_is(device, "collapsed", |b| !b.expanded)?;
+    let card = card_now(device, w)?;
+    let front = foreground();
+    let up = strip_above(work, centre(card));
+    let opened = || bar_is(device, "expanded under the drag", |b| b.expanded).map(|_| ());
+    drag_via(centre(card), up, opened, centre(plus), || Ok(()))?;
+    Ok(front)
+}
+
+/// The card of a window A owns, dropped on another desktop of their screen, takes A along, as on a Mac.
+pub fn owned_card_drag_takes_its_owner(ctx: &Ctx) -> Result<(), String> {
+    owned_card_drag(ctx, false)
+}
+
+/// The same, dropped on "+".
+pub fn owned_card_drag_to_plus_takes_its_owner(ctx: &Ctx) -> Result<(), String> {
+    owned_card_drag(ctx, true)
+}
+
+fn owned_card_drag(ctx: &Ctx, plus: bool) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (mut a, b) = a_and_b(work1, "owned card")?;
+    let owner = format!("{:#x}", a.hwnd().0 as usize);
+    let mut d = TestWindow::open_helper(
+        "e2e owned card d",
+        &Helper {
+            flags: &["--owned-by", &owner, "--no-activate"],
+            no_activate: true,
+            ..Helper::default()
+        },
+    );
+    // Only such an owned window has a card of its own.
+    // SAFETY: an extended style of this test's own window.
+    unsafe {
+        let ex = GetWindowLongW(d.hwnd(), GWL_EXSTYLE);
+        SetWindowLongW(d.hwnd(), GWL_EXSTYLE, ex | WS_EX_APPWINDOW.0 as i32);
+    }
+    let closes = close_lines().len();
+    let front = if plus {
+        drag_to_plus(&d1, work1, &d)?
+    } else {
+        drag_to_new_desktop(&d1, work1, &d)?
+    };
+    bar_is(&d1, "Desktop 1 holding B, Desktop 2 the family", |bar| {
+        bar.labels == ["Desktop 1", "Desktop 2"]
+            && bar.holds(0, b.hwnd())
+            && [&a, &d]
+                .iter()
+                .all(|w| bar.holds(1, w.hwnd()) && !bar.holds(0, w.hwnd()))
+    })?;
+    if plus {
+        let hwnd = hex(d.hwnd());
+        asked_ok(&format!("overview: ask new-space screen={d1} with={hwnd}"))?;
+    }
+    shoot("dropped");
+    front_kept(front, closes)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(a.hwnd()), "A on Desktop 2 is not cloaked");
+        ensure!(hidden_by_shell(d.hwnd()), "its window is not cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B on Desktop 1 is cloaked");
+        Ok(())
+    })?;
+    focus_left(&a, &b)?;
+    d.close();
+    a.close();
+    finish(&s)
+}
+
 /// A dropped on "+": a new Desktop 2 holds A, the foreground stays put while open, and A is cloaked after the close; B stays shown.
 pub fn card_drag_to_plus_real(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (mut a, b) = a_and_b(work1, "real plus")?;
-    let first = open_expanded(&d1, work1)?;
-    let plus = first
-        .plus
-        .ok_or_else(|| format!("{d1}'s bar has no +: {first:?}"))?;
-    park(work1);
-    bar_is(&d1, "collapsed", |b| !b.expanded)?;
-    let card = card_now(&d1, &a)?;
-    let front = foreground();
     let closes = close_lines().len();
-    let up = strip_above(work1, centre(card));
-    let opened = || bar_is(&d1, "expanded under the drag", |b| b.expanded).map(|_| ());
-    drag_via(centre(card), up, opened, centre(plus), || Ok(()))?;
+    let front = drag_to_plus(&d1, work1, &a)?;
     bar_is(
         &d1,
         "Desktop 1 holding B, a new Desktop 2 holding A",

@@ -1555,6 +1555,13 @@ pub fn calls(ask: &Ask, of: &Snapshot) -> Result<Vec<Call>, String> {
     Ok(vec![call])
 }
 
+/// The window a drop of `hwnd`'s card moves: to another space of its own screen an owned one goes with its last owner there, as on a Mac.
+/// `owners`: nearest first, with their screens; the rest of the family follows that owner.
+pub fn drop_moves(hwnd: Hwnd, on: &ScreenId, to: &ScreenId, owners: &[(Hwnd, ScreenId)]) -> Hwnd {
+    let last = owners.iter().rfind(|(_, screen)| screen == on);
+    last.filter(|_| on == to).map_or(hwnd, |&(h, _)| h)
+}
+
 /// `<word> <field>=<value> …`, as [`ask_text`] and [`failed_text`] give it.
 fn ask_words(ask: &Ask, of: &Snapshot) -> String {
     let device = |screen: usize| {
@@ -2694,6 +2701,20 @@ mod tests {
 
     fn d1() -> ScreenId {
         ScreenId(r"\\.\DISPLAY1".into())
+    }
+
+    #[test]
+    fn an_owned_windows_card_moves_its_owner_on_the_same_screen() {
+        let (one, two) = (ScreenId("1".to_owned()), ScreenId("2".to_owned()));
+        let on = |h: Hwnd, s: &ScreenId| (h, s.clone());
+        assert_eq!(drop_moves(3, &one, &one, &[]), 3, "no owner");
+        // 3 owned by 2, 2 by 1.
+        let family = [on(2, &one), on(1, &one)];
+        assert_eq!(drop_moves(3, &one, &one, &family), 1);
+        assert_eq!(drop_moves(3, &one, &two, &family), 3, "to another screen");
+        // An owner on the other screen does not come along.
+        assert_eq!(drop_moves(3, &one, &one, &[on(2, &one), on(1, &two)]), 2);
+        assert_eq!(drop_moves(3, &one, &one, &[on(1, &two)]), 3);
     }
 
     #[test]

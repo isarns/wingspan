@@ -406,6 +406,14 @@ mod driver {
             card_drag_cut_to_other_screen,
         ),
         ("card_drag_to_plus_real", card_drag_to_plus_real),
+        (
+            "owned_card_drag_takes_its_owner",
+            owned_card_drag_takes_its_owner,
+        ),
+        (
+            "owned_card_drag_to_plus_takes_its_owner",
+            owned_card_drag_to_plus_takes_its_owner,
+        ),
         ("app_windows_other_space_real", app_windows_other_space_real),
         (
             "quit_after_moves_shows_everything_real",

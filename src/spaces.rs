@@ -1485,8 +1485,8 @@ fn owner_chain(hwnd: HWND) -> impl Iterator<Item = Hwnd> {
         .map(raw)
 }
 
-/// Those on a space.
-fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
+/// Those on a space, nearest first.
+pub(crate) fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
     owner_chain(hwnd)
         .filter(|&h| space_of(h).is_some())
         .collect()
