@@ -3002,10 +3002,11 @@ pub fn mac_leaves_keep_no_gdi_objects(ctx: &Ctx) -> Result<(), String> {
         for i in 0..10 {
             let round = leave_round(&w, &s, &id, restored, true)
                 .map_err(|e| format!("left={left} leave {i}: {e}"))?;
-            note(format!(
-                "left={left} leave {i}: {:?}",
-                round.lines.iter().find_map(|l| field(l, "still_us"))
-            ));
+            let still = round.lines.iter().find_map(|l| field(l, "still_us"));
+            let still = still.ok_or_else(|| {
+                format!("left={left} leave {i}: no still picture: {:?}", round.lines)
+            })?;
+            note(format!("left={left} leave {i}: still_us={still}"));
             counts.push(gdi_objects(app.pid())?);
         }
     }

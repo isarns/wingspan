@@ -130,6 +130,8 @@ struct State {
     taskbar: Option<(Hwnd, u32)>,
     /// Since when the show-all after a shell restart is tried again.
     restart: Option<Instant>,
+    /// Since when an uncloak has been refused.
+    refused: Option<Instant>,
     /// Its 30 s are over: tried every 30 s, and maximizes enter again.
     gave_up: bool,
     /// wingspan's Windows desktop (ruling 8); `None` if winvd did not answer at the start (no away check).
@@ -200,6 +202,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         timers: Vec::new(),
         taskbar: taskbar(),
         restart: None,
+        refused: None,
         gave_up: false,
         desktop: None,
         away: false,
@@ -845,7 +848,14 @@ fn uncloak(h: Hwnd) -> bool {
                         e.text
                     );
                 }
-                s.set_timer(RETRY_TIMER, RETRY_EVERY);
+                // Its app may never show it: after 30 s only now and then.
+                let since = *s.refused.get_or_insert_with(Instant::now);
+                let every = if s.retry.is_empty() && since.elapsed() >= SHELL_RETRY_FOR {
+                    SHELL_RETRY_LATER
+                } else {
+                    RETRY_EVERY
+                };
+                s.set_timer(RETRY_TIMER, every);
             });
             false
         }
@@ -1996,15 +2006,25 @@ fn screens_changed() {
 
 /// Failed uncloaks, then hides refused for a late view: those tried every 250 ms for a second, then left shown.
 fn retry_hides() {
-    let stuck = if is_away() { Vec::new() } else { left_hidden() };
-    // One still refused sets the timer again below.
-    let refused = stuck.into_iter().filter(|&h| !uncloak(h)).count() > 0;
+    // After a shell restart its show-all shows them.
+    let skip = is_away() || with(|s| s.restart.is_some()).unwrap_or(true);
+    let stuck = if skip { Vec::new() } else { left_hidden() };
+    let tried = stuck.len();
+    let refused = stuck.into_iter().filter(|&h| !uncloak(h)).count();
+    let freed = refused < tried;
+    let refused = refused > 0;
     let Some(Some(due)) = with(|s| {
         let hidden = s.layout.hidden();
         s.retry
             .retain(|(h, _)| hidden.contains(h) && !s.cloaked.contains(h));
-        if s.retry.is_empty() && !refused {
-            s.kill_timer(RETRY_TIMER);
+        if !refused {
+            s.refused = None;
+        }
+        if s.retry.is_empty() {
+            if !refused {
+                s.kill_timer(RETRY_TIMER);
+            }
+            return Some(Vec::new());
         }
         // Journal first, as in `apply`: no hide it does not list.
         match s.write_journal() {
@@ -2032,6 +2052,9 @@ fn retry_hides() {
     }) else {
         return;
     };
+    if due.is_empty() && !freed {
+        return;
+    }
     for (h, since) in due {
         cloak(h);
         let still = with(|s| s.retry.iter().any(|&(x, _)| x == h)).unwrap_or(false);

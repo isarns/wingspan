@@ -1199,6 +1199,11 @@ impl Overlay {
                 self.tell(FAILED, seq);
                 return;
             }
+            // Given up on during the capture: the picture is old by now.
+            if !self.wanted(seq) {
+                self.hide();
+                return;
+            }
             self.unshow();
         }
         let slide_line = slid.as_ref().map(|s| slide_line(s, asked));
