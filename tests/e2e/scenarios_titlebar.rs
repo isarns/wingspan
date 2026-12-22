@@ -24,7 +24,9 @@ use crate::input::*;
 use crate::scenarios_anim::WindowsAnimation;
 use crate::scenarios_apps::{CHROME, CONSOLE, WPF, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
-use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_maximized};
+use crate::scenarios_life::{
+    QUIT_WITHIN, keeper_started, lines_starting, maximized_back, shown_maximized,
+};
 use crate::scenarios_tray::{open_menu, shown_menu};
 use crate::windows::*;
 
@@ -856,7 +858,7 @@ pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Ruling Z2: killed with A's caption hidden, M8's keeper maximizes A back; `after_replay` → `recover` leaves its caption on screen.
+/// Ruling Z2: killed with A's caption hidden, M8's keeper puts A's caption back, then maximizes A.
 pub fn titlebar_fullscreen_kill_watchdog_uncovers(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -891,12 +893,73 @@ pub fn titlebar_fullscreen_kill_watchdog_uncovers(ctx: &Ctx) -> Result<(), Strin
     })
     .map_err(|e| format!("after the kill: {e}"))?;
     no_journal(&journal)?;
-    // Concern 3: whichever lands first, M8's maximize or `recover`'s put-back, the end is the same.
     note(format!(
         "{}; recover lines {:?}",
         lines_starting("keeper: ").join("; "),
         caption_lines(&a, "recover")
     ));
+    finish(&s)
+}
+
+/// Killed while A does not answer: A gets the keeper's put-back, then its maximize, and ends maximized at full size.
+pub fn titlebar_kill_with_busy_app_ends_maximized(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    let keeper = keeper_started(None).map_err(|e| format!("set-up: {e}"))?;
+    let a = TestWindow::open("e2e titlebar keeper busy A");
+    let before = a.rect();
+    hide_caption(&a)?;
+    a.freeze(BUSY_FOR);
+    app.kill();
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !process_alive(keeper),
+            "the keeper (pid {keeper}) still runs"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        a.frozen(),
+        "set-up: the app woke before the keeper was done: {:?}",
+        lines_starting("keeper: ")
+    );
+    let whole = || {
+        maximized_back("A", &a, before)?;
+        caption_on_screen(&a)?;
+        let (frame, work) = (a.frame(), a.work_area());
+        ensure!(
+            near(frame, work),
+            "A is maximized at {frame:?}, want {work:?}"
+        );
+        Ok(())
+    };
+    wait_for(BUSY_FOR + TIMEOUT, whole).map_err(|e| format!("once the app woke: {e}"))?;
+    holds(OBSERVE, whole)?;
+    no_journal(&journal)?;
+    finish(&s)
+}
+
+/// Killed with no window in `cloaked.txt`: the keeper still puts the caption back.
+pub fn titlebar_kill_without_hidden_windows_uncovers(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    keeper_started(None).map_err(|e| format!("set-up: {e}"))?;
+    let a = TestWindow::open("e2e titlebar keeper alone A");
+    let before = a.rect();
+    hide_caption(&a)?;
+    let cloaked = journal_path().ok_or("set-up: no LOCALAPPDATA")?;
+    std::fs::write(&cloaked, "")
+        .map_err(|e| format!("set-up: empty {}: {e}", cloaked.display()))?;
+    app.kill();
+    settles(|| {
+        let now = a.rect();
+        ensure!(near(now, before), "A is at {now:?}, want {before:?}");
+        caption_on_screen(&a)
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
+    no_journal(&journal)?;
     finish(&s)
 }
 

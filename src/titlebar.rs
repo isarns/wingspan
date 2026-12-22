@@ -365,7 +365,7 @@ pub fn release_all() {
 
 /// After a crash, also from another process: each journaled window left as wingspan left it goes back.
 pub fn recover() {
-    // Ruling AD: a live run's journal is its own, never recovered (M8 may replay again after the start).
+    // Ruling AD: a live run's journal is its own, never recovered.
     if STATE.with_borrow(|s| !s.held.is_empty() || !s.watched.is_empty()) {
         return;
     }

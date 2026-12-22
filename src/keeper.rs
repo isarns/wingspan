@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::spaces::{self, SHELL_RETRY_EVERY, SHELL_RETRY_FOR};
 use crate::update::exit_code_text;
-use crate::{autostart, log};
+use crate::{autostart, log, titlebar};
 
 /// `wingspan --keeper <pid>`: run as the keeper of that wingspan.
 pub const KEEPER_ARG: &str = "--keeper";
@@ -72,8 +72,12 @@ pub fn run(parent: u32) -> i32 {
             return 1;
         }
     };
+    // Before any maximize, as at a start: a slow app takes both in order, and ends maximized.
+    titlebar::recover();
     let (was, entries) = spaces::journal_now();
     if entries.is_empty() {
+        // The taskbars' marks have a journal of their own.
+        spaces::run_after_replay(&entries);
         return 0;
     }
     log!(

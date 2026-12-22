@@ -187,8 +187,6 @@ fn register_hooks() {
     });
     spaces::before_leave(titlebar::forget);
     spaces::before_show_all(|_| titlebar::release_all());
-    // At the start `titlebar::start` recovered already; this is for the keeper.
-    spaces::after_replay(|_| titlebar::recover());
     // Its reveal, hide, slide and bottom-pixel moves are never the user's.
     spaces::set_geometry_owner(titlebar::owns_geometry);
 }

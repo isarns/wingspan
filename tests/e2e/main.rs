@@ -1178,6 +1178,14 @@ mod driver {
             titlebar_fullscreen_kill_watchdog_uncovers,
         ),
         (
+            "titlebar_kill_with_busy_app_ends_maximized",
+            titlebar_kill_with_busy_app_ends_maximized,
+        ),
+        (
+            "titlebar_kill_without_hidden_windows_uncovers",
+            titlebar_kill_without_hidden_windows_uncovers,
+        ),
+        (
             "titlebar_fullscreen_show_all_uncovers",
             titlebar_fullscreen_show_all_uncovers,
         ),
