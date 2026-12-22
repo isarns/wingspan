@@ -146,6 +146,11 @@ pub fn workspace_offset(monitor: Bounds, work: Bounds) -> (i32, i32) {
     (work.left - monitor.left, work.top - monitor.top)
 }
 
+/// The pointer on the bottom row counts for the taskbar's reveal; under Mission Control only to keep one already `up`.
+pub fn bottom_edge_counts(at_edge: bool, up: bool, overview: bool) -> bool {
+    at_edge && (up || !overview)
+}
+
 /// Every edge of `frame` at or beyond `monitor`'s, within a pixel: "still full screen" (oversize allowed).
 pub fn covers(frame: Bounds, monitor: Bounds) -> bool {
     frame.left <= monitor.left + 1
@@ -2977,6 +2982,17 @@ mod tests {
         assert_eq!(carried(new, new, new, true), new);
         // A window the user can't resize keeps its size, its top-left on the screen.
         assert_eq!(carried(wide, old, new, false), rect(-1024, 90, 176, 390));
+    }
+
+    #[test]
+    fn mission_control_starts_no_taskbar_reveal() {
+        assert!(!bottom_edge_counts(true, false, true));
+        // One already up ends the normal way: the pointer leaves the row.
+        assert!(bottom_edge_counts(true, true, true));
+        assert!(!bottom_edge_counts(false, true, true));
+        assert!(bottom_edge_counts(true, false, false));
+        assert!(bottom_edge_counts(true, true, false));
+        assert!(!bottom_edge_counts(false, false, false));
     }
 
     #[test]

@@ -971,6 +971,10 @@ mod driver {
             "taskbar_reveal_on_left_screen",
             taskbar_reveal_on_left_screen,
         ),
+        (
+            "taskbar_edge_quiet_under_mission_control",
+            taskbar_edge_quiet_under_mission_control,
+        ),
         ("taskbar_reveal_needs_dwell", taskbar_reveal_needs_dwell),
         (
             "taskbar_reveal_keeps_for_start",

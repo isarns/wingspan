@@ -21,6 +21,7 @@ use crate::input::*;
 use crate::scenarios_life::{
     keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
 };
+use crate::scenarios_overview::{close_with_esc, open_overview};
 use crate::taskbar::{shown, taskbar_on, topmost};
 use crate::windows::*;
 
@@ -637,6 +638,38 @@ pub fn taskbar_reveal_needs_dwell(ctx: &Ctx) -> Result<(), String> {
     on_bottom_row(&main)?;
     move_to(middle_of(main.rect));
     holds(OBSERVE, never_shown)?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
+/// Under Mission Control the bottom edge brings no taskbar; once it closes, the same resting pointer does.
+pub fn taskbar_edge_quiet_under_mission_control(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let mut a = full_screen_app("e2e taskbar mission A", None)?;
+    hidden_first(&main.device)?;
+    move_to(middle_of(main.rect));
+    let reveals = || lines_starting(&format!("taskbar: reveal screen={}", main.device)).len();
+    let before = reveals();
+    open_overview()?;
+    move_to(edge_of(&main));
+    on_bottom_row(&main)?;
+    holds(DWELL + OBSERVE, || {
+        ensure!(
+            reveals() == before,
+            "the taskbar was revealed under Mission Control ({})",
+            bars_text()
+        );
+        Ok(())
+    })?;
+    on_bottom_row(&main)?;
+    close_with_esc()?;
+    wait_shown(&main.device, "after Mission Control closed")?;
+    ensure!(reveals() > before, "no `taskbar: reveal` line after it");
+    move_to(middle_of(main.rect));
+    wait_lowered(&main.device, "with the pointer away")?;
     a.close();
     nothing_left()?;
     finish(&s)

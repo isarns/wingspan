@@ -30,10 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::decide::Bounds;
+use crate::decide::{Bounds, bottom_edge_counts};
 use crate::dock::{self, Change, Marked, Reveal};
 use crate::layout::{Entry, Hwnd, ScreenId, SpacesEvent};
-use crate::{desktops, log, spaces, tray};
+use crate::{desktops, log, overview, spaces, tray};
 
 /// The reveal poll, every [`dock::POLL`] while a screen is hidden (ids 91–99 are M9's).
 pub const REVEAL_TIMER: usize = 91;
@@ -417,8 +417,13 @@ fn poll() {
         let Some(monitor) = monitor else {
             continue;
         };
-        let at_edge = dock::at_bottom_edge(point.x, point.y, monitor);
-        let keep = matches!(reveal, Reveal::Shown | Reveal::Leaving(_))
+        let up = matches!(reveal, Reveal::Shown | Reveal::Leaving(_));
+        let at_edge = bottom_edge_counts(
+            dock::at_bottom_edge(point.x, point.y, monitor),
+            up,
+            overview::is_open(),
+        );
+        let keep = up
             && !at_edge
             && (taskbar_rect(&device).is_some_and(|r| dock::inside(point.x, point.y, r))
                 || foreground_keeps());
