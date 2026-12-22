@@ -783,6 +783,42 @@ fn reopened(w: &TestWindow) -> Result<(), String> {
     })
 }
 
+/// Ruling 4: a dialog that takes the foreground from a hidden space shows its owner's space.
+pub fn activating_dialog_shows_its_owner(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e asking owner");
+    let mut a = TestWindow::open("e2e asking A");
+    let (device, home, _) = home_and_full(&h, &a)?;
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let since = log_lines().len();
+    let d = TestWindow::open_helper(
+        "e2e asking dialog",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            takes_foreground: true,
+            ..Helper::default()
+        },
+    );
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&d, &[&a])?;
+        ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
+        Ok(())
+    })?;
+    // The shell's uncloak of the owner moves nothing after that.
+    thread::sleep(OBSERVE);
+    in_front(&d, &[&a])?;
+    let lines = log_lines().split_off(since);
+    let count = |what: &str| lines.iter().filter(|l| l.starts_with(what)).count();
+    ensure!(
+        count("space shown ") == 1 && count("follow ") == 1,
+        "not one switch: {lines:?}"
+    );
+    a.close();
+    finish(&s)
+}
+
 /// A log line `line` came after the first `since` lines.
 fn logged_since(since: usize, line: &str) -> Result<(), String> {
     let lines = log_lines();
