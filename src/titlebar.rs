@@ -256,6 +256,12 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
 /// Ruling M: the client's bottom a pixel short (`on`), so Explorer shows that screen's taskbar; false if not held.
 pub fn uncover_bottom(key: Hwnd, on: bool) -> bool {
     let Some(held) = find(key) else {
+        // Let go for a move loop: held again as asked last.
+        STATE.with_borrow_mut(|s| {
+            if let Some(m) = s.moving.as_mut().filter(|m| m.hwnd == key) {
+                m.uncovered = on;
+            }
+        });
         return false;
     };
     if held.uncovered == on {

@@ -52,7 +52,7 @@ fn full_screen_by_api(w: &TestWindow) -> Result<(), String> {
 }
 
 /// The client is the screen exactly, the caption's `height` rows above it, the window normal.
-fn hidden(w: &TestWindow, height: i32) -> Result<(), String> {
+pub(crate) fn hidden(w: &TestWindow, height: i32) -> Result<(), String> {
     let (client, monitor, frame) = (w.client_on_screen(), w.monitor(), w.frame());
     ensure!(
         client == monitor,

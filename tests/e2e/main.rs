@@ -975,6 +975,18 @@ mod driver {
             taskbar_reveal_on_left_screen,
         ),
         (
+            "taskbar_reveal_over_hidden_title_bar",
+            taskbar_reveal_over_hidden_title_bar,
+        ),
+        (
+            "taskbar_reveal_over_own_title_bar",
+            taskbar_reveal_over_own_title_bar,
+        ),
+        (
+            "taskbar_reveal_undone_when_fullscreen_goes",
+            taskbar_reveal_undone_when_fullscreen_goes,
+        ),
+        (
             "taskbar_edge_quiet_under_mission_control",
             taskbar_edge_quiet_under_mission_control,
         ),

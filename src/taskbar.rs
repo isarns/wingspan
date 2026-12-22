@@ -35,7 +35,7 @@ use windows::core::{PCWSTR, w};
 use crate::decide::{Bounds, STORE_FRAME_CLASS, bottom_edge_counts};
 use crate::dock::{self, Change, Marked, Reveal};
 use crate::layout::{Entry, Hwnd, ScreenId, SpacesEvent};
-use crate::{desktops, log, overview, spaces, tray};
+use crate::{desktops, log, overview, spaces, titlebar, tray};
 
 /// The reveal poll, every [`dock::POLL`] while a screen is hidden (ids 91–99 are M9's).
 pub const REVEAL_TIMER: usize = 91;
@@ -202,6 +202,7 @@ pub fn stop() {
         return;
     };
     for (device, h) in hidden {
+        titlebar::uncover_bottom(h.window, false);
         let _ = jobs.send(Job::Unmark { hwnd: h.window });
         log!("taskbar: back screen={device}");
     }
@@ -255,6 +256,7 @@ pub fn set_fullscreen(screen: &ScreenId, window: Option<Hwnd>) {
     }
     refresh_monitors();
     if let Some(old) = old {
+        titlebar::uncover_bottom(old, false);
         unmark_unless_held(device, old);
     }
     match window {
@@ -464,23 +466,18 @@ fn poll() {
         });
         match change {
             Some(Change::Show) => {
-                uncover(window, true);
+                titlebar::uncover_bottom(window, true);
                 send(Job::Reveal { hwnd: window });
                 log!("taskbar: reveal screen={device}");
             }
             Some(Change::Hide) => {
                 send(Job::Conceal { hwnd: window });
-                uncover(window, false);
+                titlebar::uncover_bottom(window, false);
                 log!("taskbar: reveal over screen={device}");
             }
             None => {}
         }
     }
-}
-
-// ponytail: M11's titlebar::uncover_bottom replaces this at merge (S9).
-fn uncover(_hwnd: Hwnd, _on: bool) -> bool {
-    false
 }
 
 /// A wingspan window or a shell surface opened from the taskbar is in front (M9-R4).
@@ -528,6 +525,7 @@ fn marks_again() {
         return;
     }
     for (hwnd, pid) in marks {
+        titlebar::uncover_bottom(hwnd, false);
         send(Job::Mark {
             hwnd,
             pid,

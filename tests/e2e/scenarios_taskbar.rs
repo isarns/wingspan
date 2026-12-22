@@ -1,7 +1,7 @@
 //! M9: a screen that shows a full-screen space lowers its own taskbar, its bottom edge pops it back, nothing stays hidden.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,10 +22,12 @@ use crate::input::*;
 use crate::scenarios_apps::{
     CALCULATOR, CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open,
 };
+use crate::scenarios_core::maximize_by_api;
 use crate::scenarios_life::{
     keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
 };
 use crate::scenarios_overview::{close_with_esc, open_overview};
+use crate::scenarios_titlebar::hidden;
 use crate::taskbar::{on_top, shown, taskbar_on, topmost};
 use crate::windows::*;
 
@@ -698,6 +700,157 @@ pub fn taskbar_reveal_needs_dwell(ctx: &Ctx) -> Result<(), String> {
     on_bottom_row(&main)?;
     move_to(middle_of(main.rect));
     holds(OBSERVE, never_shown)?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
+/// The title bar still hidden, the client's bottom a pixel short of the screen's.
+fn hidden_and_uncovered(w: &TestWindow, height: i32) -> Result<(), String> {
+    let (client, monitor) = (w.client_on_screen(), w.monitor());
+    let want = RECT {
+        bottom: monitor.bottom - 1,
+        ..monitor
+    };
+    ensure!(client == want, "the client is at {client:?}, want {want:?}");
+    ensure!(
+        w.frame().top == monitor.top - height,
+        "the frame's top is at {}, want {} ({height} px above the screen)",
+        w.frame().top,
+        monitor.top - height
+    );
+    Ok(())
+}
+
+/// A window with its system title bar hidden (M11) and its taskbar lowered; the title bar's height and the old frame.
+fn hidden_title_bar_app(title: &str, main: &Screen) -> Result<(TestWindow, i32, RECT), String> {
+    let a = open_app(title, None)?;
+    let old = a.frame();
+    let height = a.client_on_screen().top - a.frame().top;
+    make_full(&a)?;
+    hidden_first(&main.device)?;
+    wait_for(TIMEOUT, || hidden(&a, height)).map_err(|e| format!("set-up: {e}"))?;
+    Ok((a, height, old))
+}
+
+pub fn taskbar_reveal_over_hidden_title_bar(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let (mut a, height, _) = hidden_title_bar_app("e2e taskbar over A", &main)?;
+    reveal(&main, &a)?;
+    holds(OBSERVE, || {
+        ensure!(
+            bar_shown(&main.device),
+            "{}'s taskbar went with the pointer on its bottom row ({})",
+            main.device,
+            bars_text()
+        );
+        Ok(())
+    })?;
+    wait_for(TIMEOUT, || hidden_and_uncovered(&a, height))?;
+    conceal(&main, &a)?;
+    wait_for(TIMEOUT, || hidden(&a, height)).map_err(|e| format!("the pointer away: {e}"))?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
+/// The same over an app that draws its own title bar, with and without `WS_CAPTION`.
+pub fn taskbar_reveal_over_own_title_bar(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let exe = renamed_driver(FS_EXE);
+    // Without a caption wingspan does not place the window (M11): the unmark alone.
+    let kinds: [(&[&str], bool); 3] = [
+        (&["--own-caption"], true),
+        (&["--custom-frame"], true),
+        (&["--custom-frame", "--captionless"], false),
+    ];
+    for (flags, placed) in kinds {
+        over_own_title_bar(&main, &exe, flags, placed)
+            .map_err(|e| format!("{}: {e}", flags.join(" ")))?;
+    }
+    nothing_left()?;
+    finish(&s)
+}
+
+fn over_own_title_bar(
+    main: &Screen,
+    exe: &Path,
+    flags: &[&str],
+    placed: bool,
+) -> Result<(), String> {
+    let mut a = TestWindow::open_helper(
+        "e2e taskbar own A",
+        &Helper {
+            exe: Some(exe),
+            flags,
+            ..Helper::default()
+        },
+    );
+    move_to(middle_of(main.rect));
+    maximize_by_api(&a);
+    full_screen(&a).map_err(|e| format!("set-up: {e}"))?;
+    hidden_first(&main.device)?;
+    let client = |bottom: i32| {
+        let (now, monitor) = (a.client_on_screen(), a.monitor());
+        let want = RECT { bottom, ..monitor };
+        ensure!(now == want, "the client is at {now:?}, want {want:?}");
+        Ok(())
+    };
+    wait_for(TIMEOUT, || client(main.rect.bottom)).map_err(|e| format!("set-up: {e}"))?;
+    reveal(main, &a)?;
+    holds(OBSERVE, || {
+        ensure!(
+            bar_shown(&main.device),
+            "the taskbar went ({})",
+            bars_text()
+        );
+        Ok(())
+    })?;
+    wait_for(TIMEOUT, || client(main.rect.bottom - i32::from(placed)))?;
+    conceal(main, &a)?;
+    wait_for(TIMEOUT, || client(main.rect.bottom))?;
+    a.close();
+    wait_shown(&main.device, "after the window closed")
+}
+
+/// Another space, then a leave, each during a reveal: the bottom pixel comes back with neither.
+pub fn taskbar_reveal_undone_when_fullscreen_goes(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let (mut a, height, old) = hidden_title_bar_app("e2e taskbar undone A", &main)?;
+    reveal(&main, &a)?;
+    wait_for(TIMEOUT, || hidden_and_uncovered(&a, height))?;
+    chord(&[VK_LWIN, VK_CONTROL, VK_LEFT]);
+    wait_for(TIMEOUT, || {
+        ensure!(is_cloaked(a.hwnd()), "A is still shown");
+        hidden(&a, height)
+    })
+    .map_err(|e| format!("another space during the reveal: {e}"))?;
+    wait_shown(&main.device, "on its normal space")?;
+    move_to(middle_of(main.rect));
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    wait_lowered(&main.device, "back on A's full-screen space")?;
+    reveal(&main, &a)?;
+    wait_for(TIMEOUT, || hidden_and_uncovered(&a, height))?;
+    leave_by_api(&a);
+    left_full_screen(&a, old).map_err(|e| format!("a leave during the reveal: {e}"))?;
+    move_to(middle_of(main.rect));
+    wait_shown(&main.device, "after the leave")?;
+    holds(OBSERVE, || {
+        ensure!(
+            bar_back(&main.device),
+            "{}'s taskbar is not back after the leave ({})",
+            main.device,
+            bars_text()
+        );
+        ensure!(near(a.frame(), old), "A moved to {:?}", a.frame());
+        Ok(())
+    })?;
     a.close();
     nothing_left()?;
     finish(&s)
