@@ -7,7 +7,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CLOAKED, EVENT_SYSTEM_FOREGROUND};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_CLOAKED, EVENT_SYSTEM_FOREGROUND, SW_SHOWNORMAL,
+};
 use wingspan::cloak::Shell;
 use wingspan::layout::{Entry, Hidden};
 use wingspan::look::CMD_ENABLED;
@@ -732,6 +734,53 @@ pub fn closed_hidden_window_leaves_the_journal(ctx: &Ctx) -> Result<(), String> 
     leave_by_api(&a);
     left_full_screen(&a, old)?;
     finish(&s)
+}
+
+/// A window its app hid on a hidden space, shown again once that space is back: not left cloaked.
+pub fn hidden_app_reopened_is_shown(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e reopen home");
+    let mut a = TestWindow::open("e2e reopen A");
+    let (device, home, _) = home_and_full(&h, &a)?;
+    move_to(centre(primary_screen().rect));
+    h.hide();
+    thread::sleep(OBSERVE);
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || shows(&device, home))?;
+    reopened(&h)?;
+    a.close();
+    finish(&s)
+}
+
+/// The same of a full-screen window, whose space goes as its app hides it.
+pub fn hidden_full_screen_reopened_is_shown(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e reopen home");
+    let mut a = TestWindow::open("e2e reopen A");
+    let (device, home, _) = home_and_full(&h, &a)?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || in_front(&h, &[&a]))?;
+    shows(&device, home)?;
+    a.hide();
+    thread::sleep(OBSERVE);
+    reopened(&a)?;
+    a.close();
+    finish(&s)
+}
+
+fn reopened(w: &TestWindow) -> Result<(), String> {
+    w.show(SW_SHOWNORMAL);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !is_cloaked(w.hwnd()),
+            "{} is still cloaked",
+            named(w.hwnd())
+        );
+        Ok(())
+    })
 }
 
 /// A log line `line` came after the first `since` lines.

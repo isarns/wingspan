@@ -836,11 +836,29 @@ fn uncloak(h: Hwnd) -> bool {
             true
         }
         Some(Err(e)) => {
-            log!("uncloak failed {}: {}", id(h), e.text);
+            with(|s| {
+                // Logged once, not at every try.
+                if !s.timers.contains(&RETRY_TIMER) {
+                    log!(
+                        "uncloak failed {}: {}; tried again if visible",
+                        id(h),
+                        e.text
+                    );
+                }
+                s.set_timer(RETRY_TIMER, RETRY_EVERY);
+            });
             false
         }
         None => false,
     }
+}
+
+/// Windows wingspan hid that are visible and on no hidden space: an uncloak failed (no view while its app had it hidden).
+fn left_hidden() -> Vec<Hwnd> {
+    let (_, show) = with(State::plan).unwrap_or_default();
+    // SAFETY: plain query; a stale handle just answers no.
+    let visible = |&h: &Hwnd| unsafe { IsWindowVisible(handle(h)) }.as_bool();
+    show.into_iter().filter(visible).collect()
 }
 
 /// A late view is tried again for a second; any other refusal leaves it shown, logged.
@@ -1420,6 +1438,10 @@ pub(crate) fn seen(hwnd: HWND) {
     if is_away() {
         return;
     }
+    // Shown again by its app, its uncloak refused while it was hidden: in a shown space, or in none.
+    if left_hidden().contains(&raw(hwnd)) {
+        with(|s| s.set_timer(RETRY_TIMER, RETRY_EVERY));
+    }
     match with(|s| s.layout.space_of(raw(hwnd))) {
         Some(Some((screen, _))) => follow_screen(hwnd, &screen),
         Some(None) => {
@@ -1967,13 +1989,16 @@ fn screens_changed() {
     }
 }
 
-/// Hides refused for a late view, tried every 250 ms for a second, then left shown.
+/// Failed uncloaks, then hides refused for a late view: those tried every 250 ms for a second, then left shown.
 fn retry_hides() {
+    let stuck = if is_away() { Vec::new() } else { left_hidden() };
+    // One still refused sets the timer again below.
+    let refused = stuck.into_iter().filter(|&h| !uncloak(h)).count() > 0;
     let Some(Some(due)) = with(|s| {
         let hidden = s.layout.hidden();
         s.retry
             .retain(|(h, _)| hidden.contains(h) && !s.cloaked.contains(h));
-        if s.retry.is_empty() {
+        if s.retry.is_empty() && !refused {
             s.kill_timer(RETRY_TIMER);
         }
         // Journal first, as in `apply`: no hide it does not list.
@@ -1993,7 +2018,7 @@ fn retry_hides() {
                 }
                 s.retry.retain(|(h, _)| !late.contains(h));
                 s.given_up.extend(late);
-                if s.retry.is_empty() {
+                if s.retry.is_empty() && !refused {
                     s.kill_timer(RETRY_TIMER);
                 }
                 None

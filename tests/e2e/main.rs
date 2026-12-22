@@ -268,6 +268,11 @@ mod driver {
         ),
         ("new_window_joins_shown_space", new_window_joins_shown_space),
         ("dialog_follows_owner", dialog_follows_owner),
+        ("hidden_app_reopened_is_shown", hidden_app_reopened_is_shown),
+        (
+            "hidden_full_screen_reopened_is_shown",
+            hidden_full_screen_reopened_is_shown,
+        ),
         (
             "closed_hidden_window_leaves_the_journal",
             closed_hidden_window_leaves_the_journal,
