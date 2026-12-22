@@ -32,7 +32,7 @@ use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
     Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_old_size, away_after,
-    may_request_focus, shell_gone, view_late,
+    covers, may_request_focus, shell_gone, view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -2130,11 +2130,20 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
         Place::Nowhere => return,
         // P19: an owned window follows its owner, with no `arrival`.
         Place::Owner(root) => {
+            // SAFETY: plain query.
+            if live && hwnd == unsafe { GetForegroundWindow() } {
+                show_asking(hwnd, root, &screen);
+            }
             match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
                 Ok((before, change)) => {
                     with(|s| s.owners.push((h, root)));
-                    if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
-                        log!("spaces: {} joins its owner: {e:?}", id(h));
+                    match apply(before, change, FocusRule::Keep, How::Instant) {
+                        // In front only since: the focus was taken off it, and its own event finds it behind.
+                        Ok(done) if live && done.focused.is_some() => {
+                            show_asking(hwnd, root, &screen);
+                        }
+                        Ok(_) => {}
+                        Err(e) => log!("spaces: {} joins its owner: {e:?}", id(h)),
                     }
                 }
                 Err(e) => log!("spaces: {} joins its owner: {e:?}", id(h)),
@@ -2158,6 +2167,41 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
     if let Err(e) = done {
         log!("spaces: {} on arrival: {e:?}", id(h));
     }
+}
+
+/// Ruling 4: a dialog that came in front shows its owner's space, not hidden with it; same screen only.
+fn show_asking(hwnd: HWND, root: Hwnd, on: &ScreenId) {
+    if holds_focus(HELD.get(), is_away()) || covers_screen(hwnd) {
+        return;
+    }
+    let Some((screen, space)) = space_of(root) else {
+        return;
+    };
+    if &screen != on || shown(&screen) == Some(space) {
+        return;
+    }
+    let h = raw(hwnd);
+    let say = |focused: &Option<Result<Focused, String>>| {
+        log!("follow {} by=dialog{}", id(h), note(focused));
+    };
+    let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
+        let rule = FocusRule::Window(h);
+        apply_then(before, change, rule, How::Slide, say, Slid::Here)
+    });
+    if let Err(e) = done {
+        log!("follow {} by=dialog: {e:?}", id(h));
+    }
+}
+
+/// Maximized, or its frame covers its monitor.
+fn covers_screen(hwnd: HWND) -> bool {
+    // SAFETY: plain query.
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    let covered = || {
+        let ((_, frame), (monitor, _)) = (fill::measure(hwnd)?, fill::screen_of(hwnd)?);
+        Some(covers(frame, monitor))
+    };
+    zoomed || covered().unwrap_or(false)
 }
 
 /// A window (not full screen) now on another screen joins that screen's shown space.

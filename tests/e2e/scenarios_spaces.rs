@@ -825,6 +825,8 @@ fn asking_dialog(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
         count("space shown ") == 1 && count("follow ") == 1,
         "not one switch: {lines:?}"
     );
+    // Whether it was in front before or after it joined its owner's hidden space.
+    note(lines.join(" | "));
     a.close();
     finish(&s)
 }
