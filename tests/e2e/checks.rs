@@ -878,6 +878,15 @@ pub fn full_screen_beside(
                 );
             }
         }
+        // The enter's line comes last: until then an earlier one names a space that is gone.
+        let lines = log_lines();
+        let last = lines.iter().rfind(|l| {
+            l.starts_with(&format!("enter {id} ")) || l.starts_with(&format!("leave {id} "))
+        });
+        ensure!(
+            last.is_none_or(|l| l.starts_with("enter ")),
+            "no `enter {id}` line since {last:?}"
+        );
         entered_space(&id)
     };
     let space = wait_for(TIMEOUT, check)?;
