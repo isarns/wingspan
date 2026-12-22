@@ -15,7 +15,7 @@ Maximize a window on Windows 11 and it goes full screen on a space of its own, r
 - Press the maximize button of a full-screen window again and it goes back to the space it came from, at its old size. Close it, or hide it to the tray, and you go back there if you were looking at it. Its space is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
 - Hidden windows are never lost: wingspan shows them all when it quits, crashes or Explorer restarts, and **Show all windows** in the tray menu does it at any time.
-- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): the windows on every screen's shown desktop, with each screen's desktops in a bar along its top. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
+- **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): the windows on the space every screen shows, with each screen's spaces in a bar along its top. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
 - Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
@@ -76,14 +76,14 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 
 `Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The swipe and the button show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows.
 
-- **Cards:** the windows on each screen's shown desktop, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of desktops.
-- **Drag a card** to a desktop in the bar, to **+** for a new desktop, or to the other screen. A window larger than that screen is cut to fit it, as on a Mac.
-- **×** on a desktop removes it. A full-screen desktop has an exit button instead, which takes its window out of full screen.
+- **Cards:** the windows on the space each screen shows, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of spaces. A normal space is called **Desktop** there, and a full-screen one has its app's name.
+- **Drag a card** to a desktop in the bar, to **+** for a new one, or to the other screen. On the same screen, a window that belongs to another window takes it along. A window larger than that screen is cut to fit it, as on a Mac.
+- **×** on a desktop removes it. A full-screen space has an exit button instead, which takes its window out of full screen.
 - **Quick Look:** `Space` on a card enlarges it.
 - **App Exposé:** minimized windows sit in a row along the bottom. `Tab` goes to the next app.
-- `Win+Ctrl+←` and `Win+Ctrl+→` switch the desktop of the screen under the pointer, with Mission Control open.
+- `Win+Ctrl+←` and `Win+Ctrl+→` switch the space of the screen under the pointer, with Mission Control open.
 - `Esc`, or `Win+Tab` again, closes it.
-- `Alt+Tab` closes it and hands over to Windows' app switcher. Picking a window on another desktop goes to that desktop.
+- `Alt+Tab` closes it and hands over to Windows' app switcher. Picking a window on another space goes to that space.
 - Most of Windows' own `Win` shortcuts, such as `Win+R` or `Win+Shift+S`, still work, as does `Ctrl+Shift+Esc`. `Win` with an arrow, `Tab`, `Esc`, `Enter` or `Space` stays Mission Control's. Narrator's `Win+Ctrl+Enter` still works.
 - While wingspan is paused, `Win+Tab`, the swipe and the Task View button open Windows' own Task View again.
 
@@ -197,7 +197,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 ## Known limits
 
 - The taskbar stays on top of a full-screen window's bottom edge, unless Windows hides it automatically.
-- Windows' touchpad swipe and Task View work with Windows desktops, not with spaces. Task View does list hidden windows, and picking one goes to it.
+- Windows' touchpad swipe left or right and its own Task View work with Windows desktops, not with spaces. Task View does list hidden windows, and picking one goes to it.
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator never go full screen and are never filled.

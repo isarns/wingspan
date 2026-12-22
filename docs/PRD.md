@@ -21,7 +21,7 @@ The owner uses a Mac daily and wants the same habit on their Windows PC. They tr
 | Drag a window to the menu bar: Fill | Drag it to the top edge of the screen: Fill | Match (M7) |
 | Windows open at their last size; nothing opens "maximized" | A window that opens maximized (the app remembered it) opens filled, and so does one that is maximized when wingspan starts | Match (M7). Replaces "by hand only" (owner, 2026-12-18) |
 | The new Space is right next to where you were | The new space is right of the one its screen shows | Match (M8) |
-| The Space is labelled with the app | A space has no name | Planned (M10): the overview shows it |
+| The Space is labelled with the app | Mission Control's bar names a full-screen space after its app | Match (M10) |
 | Leave full screen or close: back where you were, Space gone | The maximize button again, a title bar double-click, `Win+↓` or close: back on the space it came from, its own space gone | Match (M8) |
 | One motion: the window grows into its Space, and shrinks back out | Custom-drawn animation that does the same | Target: match. The owner judges (M4) |
 | `Ctrl+←/→`, Mission Control, trackpad swipe | `Win+Ctrl+←/→` switches the screen under the pointer; the owner remaps keys with PowerToys | Keys: match (M8). Mission Control: wingspan's own overview on every screen (M10): `Win+Tab`, `Win+Ctrl+↑`, the swipe up and the Task View button open it (the last two show Task View for a moment first); `Win+Ctrl+↓` opens App Exposé (README). Windows' own touchpad swipe left or right switches Windows desktops, not spaces |
