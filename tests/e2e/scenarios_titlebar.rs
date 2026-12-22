@@ -1092,35 +1092,38 @@ pub fn titlebar_busy_app_quit_does_not_wait(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let mut w = TestWindow::open("e2e titlebar maximized");
-    let id = log_id(&w);
-    let clicked = Instant::now();
-    w.click_maximize_button();
-    // At once and with no press: within FILL_SETTLE of the enter, M8 takes it for the app and stays.
-    wait_for(TIMEOUT, || any_line(&w, "conceal"))?;
-    let late = clicked.elapsed();
-    maximize_by_api(&w);
-    wait_for(TIMEOUT, || {
-        if !leave_lines(&id).is_empty() {
-            return Ok(());
+    let mut w = set_up_tries(&s, || {
+        let mut w = TestWindow::open("e2e titlebar maximized");
+        let id = log_id(&w);
+        let clicked = Instant::now();
+        w.click_maximize_button();
+        // At once and with no press: within FILL_SETTLE of the enter, M8 takes it for the app and stays.
+        wait_for(TIMEOUT, || any_line(&w, "conceal"))?;
+        let late = clicked.elapsed();
+        maximize_by_api(&w);
+        wait_for(TIMEOUT, || {
+            if !leave_lines(&id).is_empty() {
+                return Ok(());
+            }
+            ensure!(w.is_maximized(), "the window is not maximized");
+            caption_line(&w, "uncover", "reason=maximized")
+        })?;
+        let leaves = leave_lines(&id);
+        if leaves.is_empty() {
+            return Ok(Ok(w));
         }
-        ensure!(w.is_maximized(), "the window is not maximized");
-        caption_line(&w, "uncover", "reason=maximized")
-    })?;
-    let leaves = leave_lines(&id);
-    if !leaves.is_empty() {
         // A busy VM: the conceal came so late that the maximize fell past FILL_SETTLE, a leave by M8's rule.
         ensure!(
             late + Duration::from_millis(300) >= FILL_SETTLE,
             "M8 took the maximize {} ms after the click for a leave: {leaves:?}",
             late.as_millis()
         );
-        note(format!(
-            "inconclusive: the caption was hidden {} ms after the click, too late for FILL_SETTLE",
+        w.close();
+        Ok(Err(format!(
+            "the caption was hidden {} ms after the click, too late for FILL_SETTLE",
             late.as_millis()
-        ));
-        return finish(&s);
-    }
+        )))
+    })?;
     restore_by_api(&w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window did not restore");
@@ -1336,38 +1339,28 @@ pub fn titlebar_quick_touch_does_not_reveal(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let mut w = TestWindow::open("e2e titlebar quick touch");
-    let height = hide_caption(&w)?;
-    for tried in 1..=2 {
-        let before = caption_lines(&w, "reveal").len();
+    let (mut w, height) = set_up_tries(&s, || {
+        let mut w = TestWindow::open("e2e titlebar quick touch");
+        let height = hide_caption(&w)?;
         let touched = Instant::now();
         move_to(top_of(&w));
         thread::sleep(Duration::from_millis(100));
         move_to(middle_of(&w));
         let gap = touched.elapsed();
-        if gap < QUICK {
-            holds(Duration::from_secs(1), || {
-                hidden(&w, height)?;
-                let reveals = caption_lines(&w, "reveal");
-                ensure!(
-                    reveals.len() == before,
-                    "a touch of {} ms showed the bar: {reveals:?}",
-                    gap.as_millis()
-                );
-                Ok(())
-            })?;
-            break;
-        }
-        // Too slow to be a quick touch: the bar may show and hide again; tried once more.
-        thread::sleep(REVEAL_DWELL + SLIDE + HIDE_DELAY + SLIDE);
-        wait_for(HIDE_WITHIN, || hidden(&w, height))?;
-        if tried == 2 {
-            note(format!(
-                "inconclusive: the driver took {} ms (twice) for a touch of 100 ms",
+        if gap >= QUICK {
+            w.close();
+            return Ok(Err(format!(
+                "the driver took {} ms for a touch of 100 ms",
                 gap.as_millis()
-            ));
+            )));
         }
-    }
+        holds(Duration::from_secs(1), || {
+            hidden(&w, height)?;
+            none_of(&w, &["reveal"])
+        })
+        .map_err(|e| format!("a touch of {} ms showed the bar: {e}", gap.as_millis()))?;
+        Ok(Ok((w, height)))
+    })?;
     // The edge works in this run: the quick touch showing nothing means something.
     reveal(&w, height)?;
     w.close();
