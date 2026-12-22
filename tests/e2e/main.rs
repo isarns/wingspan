@@ -1875,13 +1875,24 @@ mod driver {
             }
         }
 
-        /// Panics if it says `idle:` instead, ends, or says neither in time; returns the log then.
+        /// Waits for `ready:` and the tray's line; panics if it says `idle:`, ends, or is late; returns the log then.
         pub fn ready(&mut self) -> Vec<String> {
             let lines = self.settled();
             if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
                 panic!("wingspan started idle: {idle}");
             }
-            lines
+            // It handles window events only after the tray's answer, and a busy Explorer takes seconds.
+            let tray = |l: &String| {
+                l.starts_with("tray: installed") || l.starts_with("tray: not installed")
+            };
+            if !wait_until(READY_TIMEOUT, || log_lines().iter().any(tray)) {
+                panic!(
+                    "ready, but no tray line within {:?}; log: {:?}",
+                    patient(READY_TIMEOUT),
+                    log_lines()
+                );
+            }
+            log_lines()
         }
 
         /// Waits for `ready:` or `idle:`; panics if it ended or logged neither in time.
