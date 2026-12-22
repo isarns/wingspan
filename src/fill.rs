@@ -1144,13 +1144,13 @@ fn workspace_offset(at: Bounds) -> (i32, i32) {
 }
 
 /// A `WINDOWPLACEMENT` rect on screen.
-fn to_screen(workspace: Bounds) -> Bounds {
+pub fn to_screen(workspace: Bounds) -> Bounds {
     let (dx, dy) = workspace_offset(workspace);
     shift(workspace, dx, dy)
 }
 
 /// A screen rect as `WINDOWPLACEMENT` wants it.
-fn to_workspace(screen: Bounds) -> Bounds {
+pub fn to_workspace(screen: Bounds) -> Bounds {
     let (dx, dy) = workspace_offset(screen);
     shift(screen, -dx, -dy)
 }
