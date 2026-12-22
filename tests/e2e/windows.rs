@@ -2967,9 +2967,9 @@ static AUTOHIDE_ON: AtomicBool = AtomicBool::new(false);
 /// Where Explorer keeps the taskbar across restarts: byte 8 of `Settings` is its `ABS_*` state.
 const STUCK_RECTS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
 
-/// `state` where a new Explorer reads it: a `--fresh-explorer` kill loses an unsaved `ABM_SETSTATE`.
-fn save_taskbar_state(state: u32) -> Result<(), String> {
-    let mut bytes = [0u8; 256];
+/// `StuckRects3`'s `Settings`, as many bytes as it has.
+fn stuck_rects() -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; 256];
     let mut size = bytes.len() as u32;
     // SAFETY: `bytes` holds `size` bytes; both outlive the call.
     unsafe {
@@ -2985,11 +2985,24 @@ fn save_taskbar_state(state: u32) -> Result<(), String> {
     }
     .ok()
     .map_err(|e| format!("read StuckRects3: {e}"))?;
-    let Some(byte) = bytes.get_mut(8).filter(|_| size > 8) else {
+    if size <= 8 {
         return Err(format!("StuckRects3 Settings is {size} bytes"));
-    };
-    *byte = state as u8;
-    // SAFETY: `bytes` holds `size` bytes and outlives the call.
+    }
+    bytes.truncate(size as usize);
+    Ok(bytes)
+}
+
+/// The taskbar's whole state: `ABM_GETSTATE` tells auto-hide only, the saved byte the other bits.
+fn full_taskbar_state() -> Result<u32, String> {
+    let live = taskbar_state(None)?;
+    Ok(live | (u32::from(stuck_rects()?[8]) & !ABS_AUTOHIDE))
+}
+
+/// `state` where a new Explorer reads it: a `--fresh-explorer` kill loses an unsaved `ABM_SETSTATE`.
+fn save_taskbar_state(state: u32) -> Result<(), String> {
+    let mut bytes = stuck_rects()?;
+    bytes[8] = state as u8;
+    // SAFETY: `bytes` outlives the call.
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -2997,7 +3010,7 @@ fn save_taskbar_state(state: u32) -> Result<(), String> {
             w!("Settings"),
             REG_BINARY.0,
             Some(bytes.as_ptr().cast()),
-            size,
+            bytes.len() as u32,
         )
     }
     .ok()
@@ -3036,7 +3049,7 @@ impl AutoHide {
     /// Returns once the primary's work area is its whole monitor; marked for a killed driver.
     pub fn primary() -> Result<AutoHide, String> {
         let monitor = primary_monitor().ok_or("set-up: auto-hide: no primary monitor")?;
-        let before = taskbar_state(None).map_err(|e| format!("set-up: auto-hide: {e}"))?;
+        let before = full_taskbar_state().map_err(|e| format!("set-up: auto-hide: {e}"))?;
         let work = monitor.rcWork;
         let marker = format!(
             "{before} {} {} {} {}",
