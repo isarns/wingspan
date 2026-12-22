@@ -329,31 +329,33 @@ pub fn keys_given_back_while_wingspan_hangs(ctx: &Ctx) -> Result<(), String> {
     let _w = TestWindow::open("e2e keys given back");
     let window = app_window().ok_or("wingspan's window is gone")?;
     let said = |line: &str| log_lines().iter().filter(|l| l.starts_with(line)).count();
-    let says = |line: &str, act: &mut dyn FnMut() -> Result<(), String>| {
-        let before = said(line);
-        act()?;
+    let (back, again) = ("keys: given back", "keys: taken again");
+    let hang = || {
+        set_up_tries(&s, || {
+            let before = said(back);
+            let held = HeldThread::hold(window)?;
+            if wait_until(HOOK_CHECK, || said(back) > before) {
+                return Ok(Ok(held));
+            }
+            // Paused with a lock (the heap's, say), it stops the keys thread at its next line too: that line comes now.
+            drop(held);
+            thread::sleep(triggers::SILENT_AFTER);
+            wait_until(HOOK_CHECK, || said(back) == said(again));
+            Ok(Err(format!(
+                "no new `{back}` line while it hung: {:?}",
+                log_lines()
+            )))
+        })
+    };
+    let answer = |held: HeldThread| {
+        let before = said(again);
+        drop(held);
         ensure!(
-            wait_until(HOOK_CHECK, || said(line) > before),
-            "no new `{line}` line: {:?}",
+            wait_until(HOOK_CHECK, || said(again) > before),
+            "no new `{again}` line: {:?}",
             log_lines()
         );
         Ok::<(), String>(())
-    };
-    let (back, again) = ("keys: given back", "keys: taken again");
-    let hang = || {
-        let mut held = None;
-        says(back, &mut || {
-            held = Some(HeldThread::hold(window)?);
-            Ok(())
-        })?;
-        held.ok_or_else(|| "set-up: nothing held".to_owned())
-    };
-    let answer = |held: HeldThread| {
-        let mut held = Some(held);
-        says(again, &mut || {
-            held.take();
-            Ok(())
-        })
     };
 
     // Busy for a moment: the chord waits for it.
