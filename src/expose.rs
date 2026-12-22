@@ -526,7 +526,7 @@ impl Overview {
         Some(BarLine {
             expanded: self.expanded(screen),
             shown: view.shown,
-            labels: arrange::space_labels(&view.spaces),
+            labels: arrange::logged_labels(&view.spaces),
             ids: view.spaces.iter().map(|s| s.id).collect(),
             previews: bar.previews.clone(),
             plus: bar.plus,
@@ -1348,9 +1348,9 @@ pub fn card_text(device: &str, hwnd: isize, at: Rect) -> String {
     format!("card screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
 }
 
-/// What the pointer coming onto a card logs: `hover hwnd=<0x…> title="<title>"`.
-pub fn hover_text(hwnd: isize, title: &str) -> String {
-    format!("hover hwnd={hwnd:#x} title=\"{title}\"")
+/// What the pointer coming onto a card logs: `hover hwnd=<0x…>`.
+pub fn hover_text(hwnd: isize) -> String {
+    format!("hover hwnd={hwnd:#x}")
 }
 
 /// What Quick Look logs: `enlarge hwnd=<0x…> at=<rect>`.
@@ -2627,6 +2627,16 @@ mod tests {
     }
 
     #[test]
+    fn the_log_never_holds_a_title() {
+        // A Store app's frame with no program in it yet goes by its title on screen.
+        let mut unnamed = full(8, 9, "Letter to Ann");
+        unnamed.windows[0].exe = String::new();
+        let o = Overview::open(Mode::Mission, with_spaces(two_screens(), 1, &[unnamed]));
+        assert_eq!(o.scene(1).labels[1].1, "Letter to Ann");
+        assert_eq!(o.bar_line(1).unwrap().labels, ["Desktop", "unnamed"]);
+    }
+
+    #[test]
     fn bar_line_and_scene_follow_the_bar() {
         let mut snap = with_spaces(two_screens(), 1, &[full(8, 9, "Notepad")]);
         snap.screens[1].shown = 1;
@@ -3270,10 +3280,7 @@ mod tests {
             cards_text(r"\\.\DISPLAY1", 0),
             r"cards screen=\\.\DISPLAY1 n=0"
         );
-        assert_eq!(
-            hover_text(0x2a, "e2e hover"),
-            r#"hover hwnd=0x2a title="e2e hover""#
-        );
+        assert_eq!(hover_text(0x2a), "hover hwnd=0x2a");
         assert_eq!(
             enlarge_text(0x2a, r(10, 20, 630, 500)),
             "enlarge hwnd=0x2a at=10,20,630,500"

@@ -1828,8 +1828,8 @@ fn mini_middle(w: &TestWindow, preview: RECT) -> POINT {
     centre(from_rect(mini))
 }
 
-fn hover_line(w: &TestWindow, title: &str) -> String {
-    format!("overview: hover hwnd={} title=\"{title}\"", hex(w.hwnd()))
+fn hover_line(w: &TestWindow) -> String {
+    format!("overview: hover hwnd={}", hex(w.hwnd()))
 }
 
 /// The screen's scale at `at` (DPI / 96).
@@ -1911,7 +1911,7 @@ pub fn card_hover_shows_title(ctx: &Ctx) -> Result<(), String> {
     let under = colour_at(pill);
     let dark = darkened(under, PILL_ALPHA);
     move_to(centre(card));
-    let want = [hover_line(&a, "e2e hover")];
+    let want = [hover_line(&a)];
     let once = || {
         let lines = since_open("overview: hover ");
         ensure!(lines == want, "hover lines {lines:?}, want {want:?}");
@@ -2257,7 +2257,7 @@ pub fn card_space_enlarges(ctx: &Ctx) -> Result<(), String> {
         "set-up: A's card {card:?} is not smaller than its frame {frame:?}"
     );
     move_to(centre(card));
-    let hovered = hover_line(&a, "e2e enlarge a");
+    let hovered = hover_line(&a);
     wait_for(TIMEOUT, || {
         let lines = since_open("overview: hover ");
         ensure!(lines.contains(&hovered), "no `{hovered}` line: {lines:?}");
@@ -4094,7 +4094,7 @@ pub fn app_windows_switch_with_mission(ctx: &Ctx) -> Result<(), String> {
     // The pointer on B's card: App windows shows B's app.
     let card = wait_for(TIMEOUT, both)?;
     move_to(centre(card));
-    let hovered = hover_line(&b, "e2e app switch b");
+    let hovered = hover_line(&b);
     wait_for(TIMEOUT, || {
         let lines = since_open("overview: hover ");
         ensure!(lines.contains(&hovered), "no `{hovered}` line: {lines:?}");

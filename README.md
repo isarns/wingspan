@@ -229,7 +229,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 ## Troubleshooting
 
-- **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did.
+- **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did. It names programs, screens and window positions, and file paths with your Windows user name in them, but never a window's title or what you type.
 - **The icon has an amber badge, and its tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach the part of Windows that hides and shows windows, or could not watch windows, when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
 - **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan usually undoes it and the window stays where it is, still maximized.
 - **A window is missing:** pick **Show all windows** in the tray menu. If wingspan is not running, start it; it shows every window an earlier run left hidden.

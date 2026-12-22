@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HSTRING, PWSTR};
 
+use crate::arrange::UNNAMED;
 use crate::decide;
 use crate::layout::{Hwnd, OldDesktop};
 use crate::settings;
@@ -171,8 +172,16 @@ pub fn api_ok() -> Result<u32, String> {
     winvd::get_desktop_count().map_err(|e| format!("{e:?}"))
 }
 
-/// A Store app's frame with no app in it yet goes by its title.
+/// The app's name for the log, which never holds a window's title.
 pub fn app_name(hwnd: HWND) -> String {
+    let Some(path) = exe_path(hwnd) else {
+        return UNNAMED.to_owned();
+    };
+    decide::app_label(file_description(&path).as_deref(), Some(&path))
+}
+
+/// The app's name on screen: a Store app's frame with no app in it yet goes by its title.
+pub fn shown_name(hwnd: HWND) -> String {
     let path = exe_path(hwnd);
     if path.is_none()
         && class_name(hwnd) == decide::STORE_FRAME_CLASS
@@ -184,9 +193,9 @@ pub fn app_name(hwnd: HWND) -> String {
     decide::app_label(description.as_deref(), path.as_deref())
 }
 
-/// As Start names a Store app, whose exe has a poor name or none ("Notepad.exe", "CalculatorApp"); else [`app_name`].
+/// As Start names a Store app, whose exe has a poor name or none ("Notepad.exe", "CalculatorApp"); else [`shown_name`].
 pub fn start_name(hwnd: HWND) -> String {
-    store_name(hwnd).unwrap_or_else(|| app_name(hwnd))
+    store_name(hwnd).unwrap_or_else(|| shown_name(hwnd))
 }
 
 fn store_name(hwnd: HWND) -> Option<String> {

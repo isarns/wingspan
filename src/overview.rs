@@ -1029,8 +1029,7 @@ impl Ui {
         if hovered != open.hovered
             && let Some(hwnd) = hovered
         {
-            let title = overview.window(hwnd).map_or("", |w| w.title.as_str());
-            log!("overview: {}", expose::hover_text(hwnd, title));
+            log!("overview: {}", expose::hover_text(hwnd));
         }
         open.hovered = hovered;
         let selected = overview.selected();
