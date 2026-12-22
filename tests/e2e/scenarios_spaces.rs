@@ -785,17 +785,27 @@ fn reopened(w: &TestWindow) -> Result<(), String> {
 
 /// Ruling 4: a dialog that takes the foreground from a hidden space shows its owner's space.
 pub fn activating_dialog_shows_its_owner(ctx: &Ctx) -> Result<(), String> {
+    asking_dialog(ctx, &[])
+}
+
+/// The same with `WS_POPUP`, whose owner `GA_ROOTOWNER` finds.
+pub fn activating_popup_dialog_shows_its_owner(ctx: &Ctx) -> Result<(), String> {
+    asking_dialog(ctx, &["--popup"])
+}
+
+fn asking_dialog(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let h = TestWindow::open("e2e asking owner");
     let mut a = TestWindow::open("e2e asking A");
     let (device, home, _) = home_and_full(&h, &a)?;
     let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let flags = [&["--owned-by", owner.as_str()], style].concat();
     let since = log_lines().len();
     let d = TestWindow::open_helper(
         "e2e asking dialog",
         &Helper {
-            flags: &["--owned-by", &owner],
+            flags: &flags,
             takes_foreground: true,
             ..Helper::default()
         },
@@ -816,6 +826,36 @@ pub fn activating_dialog_shows_its_owner(ctx: &Ctx) -> Result<(), String> {
         "not one switch: {lines:?}"
     );
     a.close();
+    finish(&s)
+}
+
+/// An owned window without `WS_POPUP` on the left screen goes full screen there, not on its owner's screen.
+pub fn owned_window_full_screen_on_its_own_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e owner right");
+    let device = primary_screen().device;
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e owned left",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            ..Helper::default()
+        },
+    );
+    let left = on_left_screen(&w)?;
+    maximize_by_api(&w);
+    let space = full_screen(&w)?;
+    shows(&left.device, space)?;
+    let right = strip_of(&device);
+    ensure!(
+        right
+            .as_ref()
+            .is_none_or(|strip| strip.spaces.iter().all(|&(_, full)| !full)),
+        "its owner's screen has a full-screen space: {right:?}"
+    );
+    ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
+    w.close();
     finish(&s)
 }
 

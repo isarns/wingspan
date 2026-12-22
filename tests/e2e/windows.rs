@@ -1534,12 +1534,16 @@ pub struct HelperFlags {
     pub resize_after: Option<Duration>,
     /// `--maximize-again-after-ms <n>`: maximizes again, once, `n` ms after its first restore from maximized.
     pub maximize_again_after: Option<Duration>,
+    /// `--popup`: with `WS_POPUP`, as most dialogs have.
+    pub popup: bool,
     /// `--no-activate`: shown without taking the foreground.
     pub no_activate: bool,
 }
 
 /// `--custom-frame`, in this helper process.
 static CUSTOM_FRAME: AtomicBool = AtomicBool::new(false);
+/// `--popup`, in this helper process.
+static POPUP: AtomicBool = AtomicBool::new(false);
 /// Where a `--custom-frame` helper says its window draws its own frame (non-zero: it does).
 const CUSTOM_FRAME_PROP: PCWSTR = w!("e2e-custom-frame");
 /// A `--custom-frame` window's caption band: its top this many pixels, below the resize edge.
@@ -1787,6 +1791,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
         SLOW_DOUBLE_CLICK_MS.store(busy.as_millis() as u64, Ordering::Relaxed);
     }
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
+    POPUP.store(flags.popup, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
     let captionless = flags.custom_frame && flags.captionless;
     CAPTIONLESS.store(captionless, Ordering::Relaxed);
@@ -2105,7 +2110,11 @@ fn create_window_of(
             WINDOW_EX_STYLE::default(),
             class,
             &HSTRING::from(title),
-            WS_OVERLAPPEDWINDOW,
+            if POPUP.load(Ordering::Relaxed) {
+                WS_OVERLAPPEDWINDOW | WS_POPUP
+            } else {
+                WS_OVERLAPPEDWINDOW
+            },
             FIRST_PLACE.left + 40 * step,
             FIRST_PLACE.top + 30 * step,
             FIRST_PLACE.right - FIRST_PLACE.left,

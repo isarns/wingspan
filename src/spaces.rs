@@ -15,12 +15,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GA_ROOT, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
-    GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -905,7 +905,7 @@ fn move_focus(rule: FocusRule, change: &Change, hide: &[Hwnd]) -> Option<Result<
     // SAFETY: plain queries.
     let (foreground, root) = unsafe {
         let foreground = GetForegroundWindow();
-        (foreground, root_owner(foreground))
+        (foreground, GetAncestor(foreground, GA_ROOTOWNER))
     };
     let hidden = hide.contains(&raw(foreground)) || hide.contains(&raw(root));
     let target = match rule {
@@ -1306,7 +1306,8 @@ impl State {
         if self.cloaked.contains(&raw(hwnd)) {
             return Some(raw(hwnd));
         }
-        let root = raw(root_owner(hwnd));
+        // SAFETY: plain query.
+        let root = raw(unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
         self.cloaked.contains(&root).then_some(root)
     }
 }
@@ -1353,6 +1354,11 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
         return;
     };
     let h = raw(hwnd);
+    // Ruling 4: the shell uncloaks the owner of a dialog that comes in front; the focus stays on the dialog.
+    // SAFETY: plain queries; a handle that is no window has no owner.
+    let front = unsafe { GetForegroundWindow() };
+    let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == hwnd);
+    let focus = if dialog { raw(front) } else { h };
     let say = |focused: &Option<Result<Focused, String>>| {
         log!("follow {} by={}{}", id(h), by.word(), note(focused));
     };
@@ -1360,7 +1366,7 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
         apply_then(
             before,
             change,
-            FocusRule::Window(h),
+            FocusRule::Window(focus),
             How::Slide,
             say,
             Slid::Here,
@@ -2043,18 +2049,6 @@ fn retry_hides() {
     });
 }
 
-/// The top of its owner chain, itself if it has none; `GA_ROOTOWNER` misses the owner of a window without `WS_POPUP`.
-fn root_owner(hwnd: HWND) -> HWND {
-    let mut top = hwnd;
-    // SAFETY: plain queries; an owner chain has an end.
-    while let Ok(owner) = unsafe { GetWindow(top, GW_OWNER) }
-        && !owner.is_invalid()
-    {
-        top = owner;
-    }
-    top
-}
-
 /// How a window counts (P6, Alt+Tab's rule): its traits read here, judged by [`classify`].
 fn member(hwnd: HWND) -> Member {
     member_of(hwnd, false)
@@ -2084,7 +2078,7 @@ fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        let root = root_owner(hwnd);
+        let root = GetAncestor(hwnd, GA_ROOTOWNER);
         let owner = (owned && root != hwnd).then_some(raw(root));
         classify(Traits {
             candidate,
@@ -2112,9 +2106,6 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
             match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
                 Ok((before, change)) => {
                     with(|s| s.owners.push((h, root)));
-                    if show_asking(hwnd, root) {
-                        return;
-                    }
                     if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
                         log!("spaces: {} joins its owner: {e:?}", id(h));
                     }
@@ -2140,38 +2131,6 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
     if let Err(e) = done {
         log!("spaces: {} on arrival: {e:?}", id(h));
     }
-}
-
-/// Ruling 4: a dialog in front whose owner's space is hidden shows that space, instead of being hidden with it.
-fn show_asking(hwnd: HWND, root: Hwnd) -> bool {
-    // SAFETY: plain query.
-    let in_front = hwnd == unsafe { GetForegroundWindow() };
-    if !in_front || holds_focus(HELD.get(), is_away()) {
-        return false;
-    }
-    let Some((screen, space)) = space_of(root) else {
-        return false;
-    };
-    if shown(&screen) == Some(space) {
-        return false;
-    }
-    let h = raw(hwnd);
-    let say = |focused: &Option<Result<Focused, String>>| {
-        log!("follow {} by=dialog{}", id(h), note(focused));
-    };
-    change(|l| l.show(&screen, space))
-        .and_then(|(before, change)| {
-            apply_then(
-                before,
-                change,
-                FocusRule::Window(h),
-                How::Slide,
-                say,
-                Slid::Here,
-            )
-        })
-        .inspect_err(|e| log!("follow {} by=dialog: {e:?}", id(h)))
-        .is_ok()
 }
 
 /// A window (not full screen) now on another screen joins that screen's shown space.
