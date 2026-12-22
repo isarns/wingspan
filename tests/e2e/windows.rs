@@ -1782,12 +1782,10 @@ pub fn overview_windows(class: PCWSTR) -> Vec<(HWND, RECT)> {
     found
 }
 
-/// Where the screen that is not primary sits in the VM: left of the primary one.
-pub const OTHER_SCREEN_AT: POINT = POINT { x: -1024, y: 0 };
-
-/// The screen that is not primary, moved above the primary one at (0,-768); back at [`OTHER_SCREEN_AT`] on drop.
+/// The screen that is not primary, moved above the primary one; back where it was on drop.
 pub struct ScreenAbove {
     device: String,
+    was: POINT,
     width: i32,
     height: i32,
 }
@@ -1807,15 +1805,17 @@ impl ScreenAbove {
         };
         let r = other.rect;
         ensure!(
-            r.left == OTHER_SCREEN_AT.x && r.top == OTHER_SCREEN_AT.y,
-            "set-up: the other screen {} is at {r:?}, want it at ({}, {})",
-            other.device,
-            OTHER_SCREEN_AT.x,
-            OTHER_SCREEN_AT.y
+            r.right <= primary.rect.left,
+            "set-up: the other screen {} is at {r:?}, want it left of the primary one",
+            other.device
         );
         let height = r.bottom - r.top;
         let above = ScreenAbove {
             device: other.device.clone(),
+            was: POINT {
+                x: r.left,
+                y: r.top,
+            },
             width: r.right - r.left,
             height,
         };
@@ -1846,8 +1846,8 @@ impl ScreenAbove {
 impl Drop for ScreenAbove {
     fn drop(&mut self) {
         // Never panics: this may run while unwinding.
-        let back = move_screen(&self.device, OTHER_SCREEN_AT.x, OTHER_SCREEN_AT.y)
-            .and_then(|()| wait_for(TIMEOUT, || self.shown_at(OTHER_SCREEN_AT)));
+        let back = move_screen(&self.device, self.was.x, self.was.y)
+            .and_then(|()| wait_for(TIMEOUT, || self.shown_at(self.was)));
         if let Err(e) = back {
             note(format!("put the screen back: {e}"));
         }

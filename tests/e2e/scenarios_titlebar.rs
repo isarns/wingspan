@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_F, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_UP,
+    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_F, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetMenuBarInfo, GetMenuState, GetSystemMetrics, GetWindowRect, IsWindowVisible,
@@ -26,13 +26,11 @@ use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_m
 use crate::scenarios_tray::{open_menu, shown_menu};
 use crate::windows::*;
 
-/// The screen left of the primary one, found by its position (its device name changes).
-const LEFT_SCREEN: RECT = RECT {
-    left: -1024,
-    top: 0,
-    right: 0,
-    bottom: 768,
-};
+/// The screen left of the primary one, and the primary one.
+fn both_screens() -> Result<(RECT, RECT), String> {
+    let left = left_screen().ok_or("set-up: no screen left of the primary")?;
+    Ok((left.rect, primary_screen().rect))
+}
 
 /// Full screen by its maximize button (M8), then hidden; the caption's height, measured before.
 fn hide_caption(w: &TestWindow) -> Result<i32, String> {
@@ -305,20 +303,21 @@ pub fn titlebar_fullscreen_chrome_keeps_strip(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_fullscreen_left_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let (left_screen, primary_screen) = both_screens()?;
     let primary = TestWindow::open("e2e titlebar left screen primary");
     let mut w = TestWindow::open("e2e titlebar left screen");
     w.place(-900, 100, 700, 500);
     let monitor = w.monitor();
     ensure!(
-        monitor == LEFT_SCREEN && primary.monitor() == PRIMARY_SCREEN,
-        "set-up: the windows are on {monitor:?} and {:?}, want {LEFT_SCREEN:?} and {PRIMARY_SCREEN:?}",
+        monitor == left_screen && primary.monitor() == primary_screen,
+        "set-up: the windows are on {monitor:?} and {:?}, want {left_screen:?} and {primary_screen:?}",
         primary.monitor()
     );
     hide_caption(&w)?;
     let client = w.client_on_screen();
     ensure!(
-        client == LEFT_SCREEN,
-        "the client is at {client:?}, want {LEFT_SCREEN:?}"
+        client == left_screen,
+        "the client is at {client:?}, want {left_screen:?}"
     );
     ensure!(
         !is_cloaked(primary.hwnd()),
@@ -506,26 +505,33 @@ pub fn titlebar_minimized_then_hidden_stays_hidden(ctx: &Ctx) -> Result<(), Stri
 pub fn titlebar_move_to_other_screen_lets_go(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let (left_screen, _) = both_screens()?;
     let w = TestWindow::open("e2e titlebar other screen");
-    hide_caption(&w)?;
+    shifted_to(&w, VK_LEFT, left_screen)?;
+    finish(&s)
+}
+
+/// Its caption hidden, then Win+Shift+`arrow`: let go once, on `screen` with its caption, never placed again.
+fn shifted_to(w: &TestWindow, arrow: VIRTUAL_KEY, screen: RECT) -> Result<(), String> {
+    hide_caption(w)?;
     ensure!(
         foreground() == w.hwnd(),
         "set-up: the window is not in front (foreground: {})",
         foreground_text()
     );
-    chord(&[VK_LWIN, VK_LSHIFT, VK_LEFT]);
-    wait_for(TIMEOUT, || caption_line(&w, "letgo", "reason=moved"))?;
+    chord(&[VK_LWIN, VK_LSHIFT, arrow]);
+    wait_for(TIMEOUT, || caption_line(w, "letgo", "reason=moved"))?;
     settles(|| {
         let monitor = w.monitor();
         ensure!(
-            monitor == LEFT_SCREEN,
-            "the window is on {monitor:?}, want the left screen at {LEFT_SCREEN:?}"
+            monitor == screen,
+            "the window is on {monitor:?}, want {screen:?}"
         );
-        caption_on_screen(&w)
+        caption_on_screen(w)
     })?;
-    let again = caption_lines(&w, "again");
+    let again = caption_lines(w, "again");
     ensure!(again.is_empty(), "wingspan placed it again: {again:?}");
-    finish(&s)
+    Ok(())
 }
 
 /// Finding 3: Win+Right gives back the rect from before the snap, the caption on screen.
@@ -591,21 +597,13 @@ pub fn titlebar_key_move_cancel_keeps_full_screen(ctx: &Ctx) -> Result<(), Strin
         .map_err(|e| format!("after Esc: {e}"))?;
     drop(menus);
     // Held again: with the pointer away, the bar goes back up.
-    move_to(NEUTRAL);
+    move_to(neutral());
     wait_for(HIDE_WITHIN, || hidden(&w, height)).map_err(|e| format!("after Esc: {e}"))?;
     let leaves = leave_lines(&id);
     ensure!(leaves.is_empty(), "wingspan left full screen: {leaves:?}");
     w.close();
     finish(&s)
 }
-
-/// The primary screen in the VM.
-const PRIMARY_SCREEN: RECT = RECT {
-    left: 0,
-    top: 0,
-    right: 1024,
-    bottom: 768,
-};
 
 /// How long [`titlebar_busy_app_quit_does_not_wait`]'s app stays busy.
 const BUSY_FOR: Duration = Duration::from_secs(4);
@@ -919,11 +917,12 @@ pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), S
 pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let (left_screen, primary_screen) = both_screens()?;
     let mut w = TestWindow::open("e2e titlebar screen above");
     let monitor = w.monitor();
     ensure!(
-        monitor == PRIMARY_SCREEN,
-        "set-up: the window's screen is {monitor:?}, want the primary one at {PRIMARY_SCREEN:?}"
+        monitor == primary_screen,
+        "set-up: the window's screen is {monitor:?}, want the primary one at {primary_screen:?}"
     );
     let old = w.frame();
     hide_caption(&w)?;
@@ -944,8 +943,8 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
     drop(above);
     let left = screens();
     ensure!(
-        left.iter().any(|s| s.rect == LEFT_SCREEN),
-        "the other screen is not back at {LEFT_SCREEN:?}: {left:?}"
+        left.iter().any(|s| s.rect == left_screen),
+        "the other screen is not back at {left_screen:?}: {left:?}"
     );
     w.close();
     finish(&s)
@@ -1051,17 +1050,20 @@ fn menus_of(pid: u32) -> Vec<RECT> {
 }
 
 /// The primary screen's middle, clear of every top edge.
-const NEUTRAL: POINT = POINT {
-    x: (PRIMARY_SCREEN.left + PRIMARY_SCREEN.right) / 2,
-    y: (PRIMARY_SCREEN.top + PRIMARY_SCREEN.bottom) / 2,
-};
+fn neutral() -> POINT {
+    let screen = primary_screen().rect;
+    POINT {
+        x: (screen.left + screen.right) / 2,
+        y: (screen.top + screen.bottom) / 2,
+    }
+}
 
-/// Parks the pointer at [`NEUTRAL`] when the scenario ends, however it ends.
+/// Parks the pointer at [`neutral`] when the scenario ends, however it ends.
 struct Park;
 
 impl Drop for Park {
     fn drop(&mut self) {
-        try_move_to(NEUTRAL);
+        try_move_to(neutral());
     }
 }
 
@@ -1261,12 +1263,13 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
+    let (left_screen, primary_screen) = both_screens()?;
     let mut primary = TestWindow::open("e2e titlebar screen primary");
     let mut left = TestWindow::open("e2e titlebar screen left");
     left.place(-900, 100, 700, 500);
     ensure!(
-        left.monitor() == LEFT_SCREEN && primary.monitor() == PRIMARY_SCREEN,
-        "set-up: the windows are on {:?} and {:?}, want {LEFT_SCREEN:?} and {PRIMARY_SCREEN:?}",
+        left.monitor() == left_screen && primary.monitor() == primary_screen,
+        "set-up: the windows are on {:?} and {:?}, want {left_screen:?} and {primary_screen:?}",
         left.monitor(),
         primary.monitor()
     );
@@ -1320,12 +1323,13 @@ pub fn titlebar_own_title_bar_ignores_top_edge(ctx: &Ctx) -> Result<(), String> 
     let _park = Park;
     let s = Start::now();
     // A system caption on the left screen shows the top edge works in this run.
+    let (left_screen, primary_screen) = both_screens()?;
     let mut system = TestWindow::open("e2e titlebar own control");
     system.place(-900, 100, 700, 500);
     let mut w = helper("e2e titlebar own edge", "--own-caption");
     ensure!(
-        system.monitor() == LEFT_SCREEN && w.monitor() == PRIMARY_SCREEN,
-        "set-up: the windows are on {:?} and {:?}, want {LEFT_SCREEN:?} and {PRIMARY_SCREEN:?}",
+        system.monitor() == left_screen && w.monitor() == primary_screen,
+        "set-up: the windows are on {:?} and {:?}, want {left_screen:?} and {primary_screen:?}",
         system.monitor(),
         w.monitor()
     );
@@ -1383,7 +1387,7 @@ pub fn titlebar_unseen_park_reveals(ctx: &Ctx) -> Result<(), String> {
     let mut w = TestWindow::open("e2e titlebar unseen park");
     let height = w.client_on_screen().top - w.frame().top;
     // The hook's last point: clear of every top edge.
-    move_to(NEUTRAL);
+    move_to(neutral());
     // Older than the hook's point is trusted (100 ms).
     thread::sleep(Duration::from_millis(200));
     let top = top_of(&w);
@@ -1420,7 +1424,7 @@ pub fn titlebar_fullscreen_space_switch_conceals(ctx: &Ctx) -> Result<(), String
     .map_err(|e| format!("A, after Win+Ctrl+Left: {e}"))?;
     let reveals = caption_lines(&a, "reveal").len();
     // Back with the pointer away from the top edge, on the same screen.
-    move_to(NEUTRAL);
+    move_to(neutral());
     win_ctrl(VK_RIGHT);
     wait_for(TIMEOUT, || {
         ensure!(!is_cloaked(a.hwnd()), "A is still cloaked");
@@ -1527,7 +1531,7 @@ pub fn titlebar_minimize_from_revealed_bar(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("minimized: {e}"))?;
-    move_to(NEUTRAL);
+    move_to(neutral());
     w.restore();
     settles(|| {
         ensure!(!w.is_minimized(), "the window did not restore");
