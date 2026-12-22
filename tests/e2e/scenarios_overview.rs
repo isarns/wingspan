@@ -42,6 +42,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::open_on_left_screen;
 use crate::scenarios_life::{ELEVATED_TITLE, run_elevated, show_all_line};
+use crate::scenarios_spaces::{self, home_and_full};
 use crate::scenarios_tray::{command, windows_light};
 use crate::windows::*;
 
@@ -767,6 +768,66 @@ pub fn overview_closes_every_way(ctx: &Ctx) -> Result<(), String> {
             .map_err(|e| format!("{what}: {e}; {} has the foreground", foreground_text()))?;
         unchanged(&all, &before).map_err(|e| format!("after {what}: {e}"))?;
     }
+    finish(&s)
+}
+
+/// A dialog that takes the foreground from the open overview closes it, and shows its owner's hidden space.
+pub fn dialog_over_overview_shows_its_owner(ctx: &Ctx) -> Result<(), String> {
+    dialog_over_overview(ctx, &[])
+}
+
+/// The same with `WS_POPUP`: hidden as it joins its owner's space.
+pub fn popup_dialog_over_overview_shows_its_owner(ctx: &Ctx) -> Result<(), String> {
+    dialog_over_overview(ctx, &["--popup"])
+}
+
+fn dialog_over_overview(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e over owner");
+    let mut a = TestWindow::open("e2e over A");
+    let work = a.work_area();
+    home_and_full(&h, &a)?;
+    open_overview()?;
+    let (closes, since) = (close_lines().len(), log_lines().len());
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let flags = [&["--owned-by", owner.as_str()], style].concat();
+    let done = AtomicBool::new(false);
+    let d = thread::scope(|scope| {
+        // Input up to the switch, as a user's comes.
+        scope.spawn(|| {
+            for i in 0..150 {
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                move_to(POINT {
+                    x: work.left + 12 + 8 * (i % 2),
+                    y: work.bottom - 12,
+                });
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let d = TestWindow::open_helper(
+            "e2e over dialog",
+            &Helper {
+                flags: &flags,
+                no_activate: true,
+                ..Helper::default()
+            },
+        );
+        d.take_foreground_itself();
+        thread::sleep(Duration::from_millis(400));
+        done.store(true, Ordering::SeqCst);
+        d
+    });
+    closed("lost", closes)?;
+    wait_for(TIMEOUT, || scenarios_spaces::in_front(&d, &[&a]))?;
+    // Whether it joined its owner's hidden space before or after the close.
+    note(log_lines().split_off(since).join(" | "));
+    ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
+    thread::sleep(OBSERVE);
+    scenarios_spaces::in_front(&d, &[&a])?;
+    a.close();
     finish(&s)
 }
 

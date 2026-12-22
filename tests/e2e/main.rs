@@ -387,6 +387,14 @@ mod driver {
             win_ctrl_arrow_inside_overview,
         ),
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
+        (
+            "dialog_over_overview_shows_its_owner",
+            dialog_over_overview_shows_its_owner,
+        ),
+        (
+            "popup_dialog_over_overview_shows_its_owner",
+            popup_dialog_over_overview_shows_its_owner,
+        ),
         ("card_drag_to_desktop_real", card_drag_to_desktop_real),
         (
             "alt_tab_inside_overview_goes_to_hidden_space",
