@@ -511,6 +511,22 @@ pub fn titlebar_move_to_other_screen_lets_go(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The same the other way: from the left screen to the primary one.
+pub fn titlebar_move_from_other_screen_lets_go(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (left_screen, primary_screen) = both_screens()?;
+    let w = TestWindow::open("e2e titlebar from other screen");
+    w.place(-900, 100, 700, 500);
+    ensure!(
+        w.monitor() == left_screen,
+        "set-up: the window is on {:?}, want {left_screen:?}",
+        w.monitor()
+    );
+    shifted_to(&w, VK_RIGHT, primary_screen)?;
+    finish(&s)
+}
+
 /// Its caption hidden, then Win+Shift+`arrow`: let go once, on `screen` with its caption, never placed again.
 fn shifted_to(w: &TestWindow, arrow: VIRTUAL_KEY, screen: RECT) -> Result<(), String> {
     hide_caption(w)?;

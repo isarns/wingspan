@@ -9,9 +9,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     BOOL, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, TRUE, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MapWindowPoints};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromRect,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUEND,
@@ -30,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::decide::{
     Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
-    alone_vertically, bar, bottom_short, caption_of, contains, covers, covers_most,
-    fullscreen_window, hover, journal_text, lowered, parse_journal, placed, recover_to,
-    slide_offset, top_edge, within_a_pixel,
+    alone_vertically, bar, bottom_short, caption_of, changing_screen, contains, covers,
+    covers_most, frame_in, fullscreen_window, hover, journal_text, lowered, parse_journal, placed,
+    recover_to, slide_offset, top_edge, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -75,6 +79,8 @@ struct Held {
     hwnd: isize,
     pid: u32,
     monitor: Bounds,
+    /// The window's scaling when it was last placed ([`changing_screen`]).
+    dpi: u32,
     caption: Caption,
     /// The window rect that puts the client on `monitor`.
     set: Bounds,
@@ -194,6 +200,7 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
         hwnd: key,
         pid: m.pid,
         monitor: m.monitor,
+        dpi: m.dpi,
         caption,
         set: fullscreen_window(m.monitor, m.window, m.client),
         plain: m.window,
@@ -291,7 +298,8 @@ pub fn uncover_bottom(key: Hwnd, on: bool) -> bool {
 
 /// The window's rect is wingspan's to set while its caption is held, unless the user moved it off or drags it (Ruling AC).
 pub fn owns_geometry(hwnd: Hwnd) -> bool {
-    find(hwnd).is_some_and(|held| moved_by_user(HWND(hwnd as *mut _), &held).is_none())
+    let window = HWND(hwnd as *mut _);
+    find(hwnd).is_some_and(|held| moved_by_user(window, &held, place_of(window)).is_none())
 }
 
 /// M8's leave: the hold ends where the window is, for M8 to put back; a user's move is let go as `check` would (Ruling AC).
@@ -303,8 +311,9 @@ pub fn forget(key: Hwnd) {
     let Some(held) = find(key) else {
         return;
     };
+    let hwnd = HWND(key as *mut _);
     // M8's hook saw the move first: let go and watched, the same in either order.
-    if let Some((reason, to)) = moved_by_user(HWND(key as *mut _), &held) {
+    if let Some((reason, to)) = moved_by_user(hwnd, &held, place_of(hwnd)) {
         let_go(key, reason, to, true);
         // M8 left: the loop's end is no longer the hold's to judge.
         STATE.with_borrow_mut(|s| {
@@ -314,7 +323,7 @@ pub fn forget(key: Hwnd) {
     }
     take(key);
     // SAFETY: plain query. Ruling B: M8 moves no hidden window (closed to it), so its caption comes back first.
-    if exists(key) && !unsafe { IsWindowVisible(HWND(key as *mut _)) }.as_bool() {
+    if exists(key) && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         uncover(key, held.plain, "letgo");
     }
     log!("caption letgo hwnd={key:#x} reason=forget");
@@ -661,17 +670,55 @@ struct Measured {
     /// `SM_CYCAPTION` at the window's DPI.
     min: i32,
     monitor: Bounds,
+    dpi: u32,
     pid: u32,
+}
+
+/// Where a window is, all read at one moment.
+#[derive(Clone, Copy)]
+struct Place {
+    window: Bounds,
+    client: Bounds,
+    frame: Bounds,
+    monitor: Bounds,
+}
+
+/// `None` if a rect can't be read or the window kept moving: that move's event comes later.
+fn place_of(hwnd: HWND) -> Option<Place> {
+    (0..3).find_map(|_| {
+        let window = window_rect(hwnd)?;
+        let client = client_on_screen(hwnd)?;
+        let frame = frame_in(window, anim::frame_bounds(hwnd).map(bounds));
+        let monitor = anim::monitor_of(hwnd).map(bounds)?;
+        (window_rect(hwnd)? == window).then_some(Place {
+            window,
+            client,
+            frame,
+            monitor,
+        })
+    })
+}
+
+/// The scaling of the screen at `monitor`; 0 if Windows does not say.
+fn dpi_of(monitor: Bounds) -> u32 {
+    let rect = to_win(monitor);
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: plain queries; the rect and both numbers outlive them.
+    let asked = unsafe {
+        let screen = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut x, &mut y)
+    };
+    if asked.is_ok() { x } else { 0 }
 }
 
 /// `None` if a rect can't be read, or the client is not inside the window.
 fn measure(hwnd: HWND) -> Option<Measured> {
-    // A move landing between the reads (M8's last correction, still in flight) skews the insets: read till it stayed put.
-    let (window, client) = (0..3).find_map(|_| {
-        let window = window_rect(hwnd)?;
-        let client = client_on_screen(hwnd)?;
-        (window_rect(hwnd)? == window).then_some((window, client))
-    })?;
+    let Place {
+        window,
+        client,
+        frame,
+        monitor,
+    } = place_of(hwnd)?;
     let inside = client.left >= window.left
         && client.top >= window.top
         && client.right <= window.right
@@ -679,8 +726,6 @@ fn measure(hwnd: HWND) -> Option<Measured> {
     if !inside {
         return None;
     }
-    let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
-    let monitor = anim::monitor_of(hwnd).map(bounds)?;
     let mut pid = 0;
     // SAFETY: plain queries; `pid` outlives them.
     let (style, dpi) = unsafe {
@@ -700,6 +745,7 @@ fn measure(hwnd: HWND) -> Option<Measured> {
         has_caption: style & WS_CAPTION.0 == WS_CAPTION.0,
         min,
         monitor,
+        dpi,
         pid,
     })
 }
@@ -1179,7 +1225,8 @@ fn check(key: isize) {
         return;
     };
     let hwnd = HWND(key as *mut _);
-    if let Some((reason, to)) = moved_by_user(hwnd, &held) {
+    let now = place_of(hwnd);
+    if let Some((reason, to)) = moved_by_user(hwnd, &held, now) {
         return let_go(key, reason, to, true);
     }
     // SAFETY: plain query.
@@ -1206,10 +1253,16 @@ fn check(key: isize) {
     if held.slide.is_some() {
         return;
     }
-    let Some(client) = client_on_screen(hwnd) else {
+    let Some(Place { client, .. }) = now else {
         return;
     };
     let matches = within_a_pixel(client, wanted_client(&held));
+    // SAFETY: plain query.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    // Judged at its next move: Windows rescales it on its way to another screen.
+    if !matches && changing_screen(held.dpi, dpi, dpi_of(held.monitor)) {
+        return update(key, |h| h.moved = false);
+    }
     if held.iconic {
         // Restored: its zone back; the user's restore, so placed again if needed, not counted (I2).
         update(key, |h| h.iconic = false);
@@ -1233,7 +1286,11 @@ fn check(key: isize) {
 }
 
 /// The user drags it (R8), or moved it off most of its screen (a snap, another screen): the let-go's reason and rect.
-fn moved_by_user(hwnd: HWND, held: &Held) -> Option<(&'static str, Option<Bounds>)> {
+fn moved_by_user(
+    hwnd: HWND,
+    held: &Held,
+    now: Option<Place>,
+) -> Option<(&'static str, Option<Bounds>)> {
     if in_move_size(hwnd) {
         return Some(("drag", None));
     }
@@ -1241,9 +1298,8 @@ fn moved_by_user(hwnd: HWND, held: &Held) -> Option<(&'static str, Option<Bounds
     if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
         return None;
     }
-    let window = window_rect(hwnd)?;
-    let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
-    (!covers_most(frame, held.monitor)).then(|| ("moved", back_on_screen(hwnd, window, frame)))
+    let now = now?;
+    (!covers_most(now.frame, held.monitor)).then(|| ("moved", back_on_screen(now)))
 }
 
 /// The move loop ended: a frame still over its screen (M8's `covers`, ±1 px) was no move, so it is held again; a watched one gets its `look`.
@@ -1251,11 +1307,7 @@ fn move_ended(hwnd: HWND) {
     let key = hwnd.0 as isize;
     let kept = STATE.with_borrow_mut(|s| s.moving.take_if(|m| m.hwnd == key));
     if let Some(held) = kept
-        && let Some(window) = window_rect(hwnd)
-        && covers(
-            anim::frame_bounds(hwnd).map_or(window, bounds),
-            held.monitor,
-        )
+        && place_of(hwnd).is_some_and(|now| covers(now.frame, held.monitor))
     {
         return hold_again(held);
     }
@@ -1285,9 +1337,9 @@ fn hold_again(held: Held) {
 }
 
 /// Ruling Z14 (K under M8): a caption moved with the window comes down onto its screen at the window's own size; M8 judges the move.
-fn back_on_screen(hwnd: HWND, window: Bounds, frame: Bounds) -> Option<Bounds> {
-    let screen = anim::monitor_of(hwnd).map(bounds)?;
-    (frame.top < screen.top).then(|| lowered(window, screen.top - frame.top))
+fn back_on_screen(now: Place) -> Option<Bounds> {
+    let above = now.monitor.top - now.frame.top;
+    (above > 0).then(|| lowered(now.window, above))
 }
 
 /// Ruling L: Windows gave a watched window its `set` back (an un-snap), so the caption comes back; only the top is matched (max-track clamps the height).
@@ -1297,14 +1349,10 @@ fn look(hwnd: HWND, watched: &Concealment) {
     {
         return;
     }
-    let Some(window) = window_rect(hwnd) else {
+    let Some(now) = place_of(hwnd) else {
         return;
     };
-    let frame = anim::frame_bounds(hwnd).map_or(window, bounds);
-    let Some(screen) = anim::monitor_of(hwnd).map(bounds) else {
-        return;
-    };
-    if frame.top >= screen.top || window.top.abs_diff(watched.set.top) > 1 {
+    if now.frame.top >= now.monitor.top || now.window.top.abs_diff(watched.set.top) > 1 {
         return;
     }
     unwatch(watched.hwnd);
@@ -1319,7 +1367,8 @@ fn in_move_size(hwnd: HWND) -> bool {
 
 /// The app undid the placement: measured and placed again, journaled first.
 fn again(hwnd: HWND, held: &Held) {
-    let Some(m) = measure(hwnd) else {
+    // Off its screen since `check` read it: that move's event judges it.
+    let Some(m) = measure(hwnd).filter(|m| covers_most(m.frame, held.monitor)) else {
         return;
     };
     // The insets are the same uncovered or lowered: `set` stays the covered, hidden rect.
@@ -1330,6 +1379,7 @@ fn again(hwnd: HWND, held: &Held) {
     update(held.hwnd, |h| {
         h.set = set;
         h.caption = caption;
+        h.dpi = m.dpi;
         h.tries = tries;
         h.moved = false;
     });

@@ -1122,6 +1122,10 @@ mod driver {
             titlebar_move_to_other_screen_lets_go,
         ),
         (
+            "titlebar_move_from_other_screen_lets_go",
+            titlebar_move_from_other_screen_lets_go,
+        ),
+        (
             "titlebar_snap_then_unsnap_shows_caption",
             titlebar_snap_then_unsnap_shows_caption,
         ),

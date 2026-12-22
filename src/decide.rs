@@ -1204,6 +1204,29 @@ pub fn covers_most(frame: Bounds, monitor: Bounds) -> bool {
     w * h * 10 >= area * 9
 }
 
+/// The widest invisible border a DWM frame leaves inside its window, at any scaling.
+const FRAME_INSET: i32 = 48;
+
+/// The visible frame of a window at `window`: DWM's, unless it is from before or after a move, then the window itself.
+pub fn frame_in(window: Bounds, frame: Option<Bounds>) -> Bounds {
+    let fits = |f: &Bounds| {
+        [
+            f.left - window.left,
+            f.top - window.top,
+            window.right - f.right,
+            window.bottom - f.bottom,
+        ]
+        .iter()
+        .all(|inset| (-1..=FRAME_INSET).contains(inset))
+    };
+    frame.filter(fits).unwrap_or(window)
+}
+
+/// A window got another scaling than it was held at, and not its held screen's: it is on its way to another screen.
+pub fn changing_screen(held_dpi: u32, dpi: u32, screen_dpi: u32) -> bool {
+    dpi != held_dpi && dpi != screen_dpi
+}
+
 /// How long the pointer rests at the top edge before the bar shows.
 pub const REVEAL_DWELL: Duration = Duration::from_millis(300);
 /// How long the pointer is away from the bar before it hides.
@@ -4056,6 +4079,32 @@ mod tests {
         assert!(covers_most(rect(0, 0, 1000, 740), SCREEN)); // an app resized itself a little
         assert!(!covers_most(rect(0, 0, 512, 768), SCREEN)); // Win+Left
         assert!(!covers_most(rect(-1024, 0, 0, 768), SCREEN));
+    }
+
+    #[test]
+    fn a_frame_from_another_moment_is_not_the_windows() {
+        let old = rect(-8, -31, 1520, 827);
+        let new = rect(-1928, -31, 8, 1096);
+        let old_frame = rect(-1, -31, 1513, 820);
+        let new_frame = rect(-1922, -31, 2, 1088);
+        assert_eq!(frame_in(old, Some(old_frame)), old_frame);
+        assert_eq!(frame_in(new, Some(new_frame)), new_frame);
+        // Moved between the two reads, either way round.
+        assert_eq!(frame_in(new, Some(old_frame)), new);
+        assert_eq!(frame_in(old, Some(new_frame)), old);
+        // The same place, another height: the slide's last step.
+        assert_eq!(frame_in(old, Some(rect(-1, 0, 1513, 851))), old);
+        assert_eq!(frame_in(old, None), old);
+        assert_eq!(frame_in(old, Some(old)), old);
+    }
+
+    #[test]
+    fn a_window_is_changing_screen_while_its_scaling_is_neither() {
+        assert!(!changing_screen(96, 96, 96));
+        assert!(changing_screen(96, 144, 96)); // rescaled first, still over the old screen
+        assert!(changing_screen(144, 96, 144)); // the way back
+        assert!(!changing_screen(96, 144, 144)); // the user changed this screen's scaling
+        assert!(!changing_screen(96, 96, 144)); // an app that is not scaled per screen
     }
 
     #[test]
