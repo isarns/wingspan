@@ -72,7 +72,7 @@ pub const PILL_ALPHA: f32 = 0.6;
 const PILL_PAD_DIP: f32 = 10.0;
 const WHITE: u32 = 0xFFFFFF;
 
-/// A layered window over a screen's work area, owned by its cards window so it stays above it.
+/// A layered window over what its screen's overview covers, owned by its cards window so it stays above it.
 pub struct Chrome {
     window: HWND,
     work: Rect,
@@ -134,6 +134,12 @@ impl Chrome {
 
     pub fn window(&self) -> HWND {
         self.window
+    }
+
+    /// Over `area` from its next [`Chrome::draw`] on.
+    pub fn cover(&mut self, area: Rect) {
+        self.work = area;
+        self.surface = None;
     }
 
     /// `dy` below its place, by moving the window: nothing is drawn again.

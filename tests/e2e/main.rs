@@ -404,6 +404,10 @@ mod driver {
             overview_real_fullscreen_space,
         ),
         (
+            "overview_covers_a_full_screen_space",
+            overview_covers_a_full_screen_space,
+        ),
+        (
             "bar_click_switches_real_space",
             bar_click_switches_real_space,
         ),

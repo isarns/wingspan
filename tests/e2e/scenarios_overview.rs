@@ -492,17 +492,18 @@ fn overview_opened(open: impl FnOnce() -> Result<(), String>, stays: bool) -> Re
             log_tail(8)
         );
         let windows = overview_windows(CARDS_CLASS);
-        let works: Vec<RECT> = screens().iter().map(|s| s.2).collect();
+        let all = screens();
         ensure!(
-            windows.len() == works.len(),
+            windows.len() == all.len(),
             "{} cards windows {windows:?} for {} screens",
             windows.len(),
-            works.len()
+            all.len()
         );
-        for work in works {
+        // The whole screen on a full-screen space (see `overview_covers_a_full_screen_space`).
+        for (device, monitor, work) in all {
             ensure!(
-                windows.iter().any(|w| w.1 == work),
-                "no cards window over the work area {work:?}: {windows:?}"
+                windows.iter().any(|w| w.1 == work || w.1 == monitor),
+                "no cards window over {device}'s work area {work:?} or the whole of it: {windows:?}"
             );
         }
         for &(hwnd, _) in &windows {
@@ -2593,6 +2594,68 @@ pub fn overview_real_fullscreen_space(ctx: &Ctx) -> Result<(), String> {
     cards_are(&d2, &[&b])?;
     shoot("real-full-screen");
     close_with_esc()?;
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// Over A's full-screen space the overview covers all of DISPLAY1, with no strip of A along the bottom; on Desktop it leaves the taskbar free, and it follows the space shown behind it.
+pub fn overview_covers_a_full_screen_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (_, work2)) = two_screens()?;
+    let monitor1 = screens()
+        .into_iter()
+        .find(|s| s.0 == d1)
+        .map(|s| s.1)
+        .ok_or("set-up: no DISPLAY1")?;
+    ensure!(
+        work1.bottom < monitor1.bottom,
+        "set-up: {d1} has no taskbar along its bottom ({work1:?} of {monitor1:?})"
+    );
+    let strip = POINT {
+        x: work1.left + 12,
+        y: (work1.bottom + monitor1.bottom) / 2,
+    };
+    let covers = |want: RECT, on_strip: &dyn Fn(&str) -> bool| {
+        wait_for(TIMEOUT, || {
+            for class in [CARDS_CLASS, BACKDROP_CLASS, CHROME_CLASS] {
+                let windows = overview_windows(class);
+                let rects: Vec<RECT> = windows.iter().map(|w| w.1).collect();
+                ensure!(
+                    rects.contains(&want) && rects.contains(&work2),
+                    "the overview's windows cover {rects:?}, want {want:?} and {work2:?}"
+                );
+            }
+            // SAFETY: plain queries.
+            let under = unsafe { GetAncestor(WindowFromPoint(strip), GA_ROOT) };
+            let class = class_name(under);
+            ensure!(
+                on_strip(&class),
+                "at {strip:?}, where the taskbar goes, is {class} {}",
+                hex(under)
+            );
+            Ok(())
+        })
+    };
+    let is_cards = |class: &str| class == "wingspan-overview";
+    let is_taskbar = |class: &str| class.ends_with("TrayWnd");
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (h, a, _b, old) = a_full_screen(work1)?;
+    park(work1);
+    open_overview()?;
+    covers(monitor1, &is_cards).map_err(|e| format!("over A's space: {e}"))?;
+    shoot("covers-full-screen");
+    let closes = close_lines().len();
+    chord(&[VK_LWIN, VK_CONTROL, VK_LEFT]);
+    cards_are(&d1, &[&h])?;
+    covers(work1, &is_taskbar).map_err(|e| format!("on Desktop: {e}"))?;
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    cards_are(&d1, &[&a])?;
+    covers(monitor1, &is_cards).map_err(|e| format!("back on A's space: {e}"))?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    click_at(strip);
+    closed("wallpaper", closes)?;
+    nothing_held()?;
     leave_full_screen(&a, old)?;
     finish(&s)
 }

@@ -56,6 +56,16 @@ pub struct ScreenView {
     pub shown: usize,
 }
 
+impl ScreenView {
+    /// What its overview covers: the work area, so the taskbar stays usable; the whole screen while it shows a full-screen space, whose window has the taskbar behind it.
+    pub fn covered(&self) -> Rect {
+        match self.spaces.get(self.shown).map(|s| s.kind) {
+            Some(Kind::FullScreen(_)) => self.monitor,
+            _ => self.work,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub generation: u64,
