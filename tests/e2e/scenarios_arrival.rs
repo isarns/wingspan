@@ -246,10 +246,10 @@ pub fn arrival_other_app_goes_to_normal(ctx: &Ctx) -> Result<(), String> {
             foreground_text()
         );
         ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
-        let frame = a.frame();
+        let client = a.client_on_screen();
         ensure!(
-            near(frame, main.rect),
-            "A's frame {frame:?} is not its screen {:?}",
+            near(client, main.rect),
+            "A's client {client:?} is not its screen {:?}",
             main.rect
         );
         Ok(())
@@ -401,10 +401,10 @@ pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
     let timeline = Timeline::start(&a);
     let a2 = later_window(&a, "e2e arrival same A 2")?;
     let placed = wait_for(TIMEOUT, || {
-        let frame = a2.frame();
+        let client = a2.client_on_screen();
         ensure!(
-            near(frame, main.rect),
-            "A2's frame {frame:?} is not its screen {:?}",
+            near(client, main.rect),
+            "A2's client {client:?} is not its screen {:?}",
             main.rect
         );
         ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
@@ -479,10 +479,10 @@ pub fn arrival_same_app_opened_maximized_gets_own_fullscreen(ctx: &Ctx) -> Resul
     };
     let placed = wait_for(TIMEOUT, || {
         no_fill()?;
-        let frame = a2.frame();
+        let client = a2.client_on_screen();
         ensure!(
-            near(frame, main.rect),
-            "A2's frame {frame:?} is not its screen {:?}",
+            near(client, main.rect),
+            "A2's client {client:?} is not its screen {:?}",
             main.rect
         );
         ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
