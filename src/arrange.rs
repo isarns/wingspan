@@ -414,6 +414,7 @@ pub struct WindowFacts {
     pub empty: bool,
     pub tool: bool,
     pub app_window: bool,
+    /// By a real owner: a hidden or empty one counts as none, as on a space.
     pub owned: bool,
     pub no_activate: bool,
     pub cloaked_by_other: bool,

@@ -2357,6 +2357,17 @@ pub(crate) fn empty(hwnd: HWND) -> bool {
     known && (rect.right <= rect.left || rect.bottom <= rect.top)
 }
 
+/// Visible and not empty: an owner to go by.
+fn real(h: &Hwnd) -> bool {
+    // SAFETY: plain query; a stale handle answers no.
+    unsafe { IsWindowVisible(handle(*h)) }.as_bool() && !empty(handle(*h))
+}
+
+/// Its owners to go by, nearest first; none: it stands alone, also behind a hidden or empty one. Any thread may ask.
+pub(crate) fn real_owners(hwnd: HWND) -> impl Iterator<Item = Hwnd> {
+    owner_chain(hwnd).filter(real)
+}
+
 /// [`member`]; `elsewhere`, a shell cloak is the other desktop's, not a reason to leave it out.
 fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
     let ours = |h: HWND| with(|s| s.cloaked.contains(&raw(h))).unwrap_or(false);
@@ -2379,9 +2390,8 @@ fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
         let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let root = GetAncestor(hwnd, GA_ROOTOWNER);
         // Behind an empty root (an old Delphi app's) a window's owner is the last real one.
-        let real = |h: &Hwnd| IsWindowVisible(handle(*h)).as_bool() && !empty(handle(*h));
         let owner = (owned && root != hwnd).then(|| match raw(root) {
-            root if empty(handle(root)) => owner_chain(hwnd).filter(real).last().unwrap_or(root),
+            root if empty(handle(root)) => real_owners(hwnd).last().unwrap_or(root),
             root => root,
         });
         classify(Traits {

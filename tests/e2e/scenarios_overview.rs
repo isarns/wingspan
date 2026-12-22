@@ -883,6 +883,79 @@ pub fn overview_keys_do_not_reach_the_app_behind(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
+/// A window behind a hidden or an empty owner stands alone, so it has a card; one of a visible owner has none.
+pub fn overview_shows_windows_of_unseen_owners(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let visible = TestWindow::open("e2e overview visible owner");
+    let hidden = TestWindow::open("e2e overview hidden owner");
+    hidden.hide();
+    let empty = TestWindow::open_helper(
+        "e2e overview empty owner",
+        &Helper {
+            flags: &["--empty"],
+            // Nothing there to click.
+            no_activate: true,
+            ..Helper::default()
+        },
+    );
+    ensure!(
+        wait_until(TIMEOUT, || !is_window_visible(hidden.hwnd())),
+        "set-up: the hidden owner is visible"
+    );
+    ensure!(
+        is_window_visible(empty.hwnd()) && is_empty(empty.hwnd()),
+        "set-up: the empty owner is not a visible empty window"
+    );
+    let owned_by = |owner: &TestWindow, title: &str| {
+        TestWindow::open_helper(
+            title,
+            &Helper {
+                flags: &["--owned-by", &hex(owner.hwnd())],
+                ..Helper::default()
+            },
+        )
+    };
+    let of_visible = owned_by(&visible, "e2e overview of a visible owner");
+    let of_hidden = owned_by(&hidden, "e2e overview of a hidden owner");
+    let of_empty = owned_by(&empty, "e2e overview of an empty owner");
+    // Its own owner is seen, whatever owns that one.
+    let below = owned_by(&of_hidden, "e2e overview owned below a hidden owner");
+    open_overview()?;
+    let all_cards = || {
+        let devices = screens().into_iter().map(|s| s.0);
+        devices.flat_map(|d| overview_cards(&d)).collect::<Vec<_>>()
+    };
+    wait_for(TIMEOUT, || {
+        let cards = all_cards();
+        for w in [&visible, &of_hidden, &of_empty] {
+            ensure!(
+                card_of(&cards, w).is_some(),
+                "no card for {:?} {}: {cards:?}",
+                w.title(),
+                hex(w.hwnd())
+            );
+        }
+        Ok(())
+    })?;
+    holds(OBSERVE, || {
+        let cards = all_cards();
+        for w in [&hidden, &empty, &of_visible, &below] {
+            ensure!(
+                card_of(&cards, w).is_none(),
+                "{:?} {} has a card: {cards:?}",
+                w.title(),
+                hex(w.hwnd())
+            );
+        }
+        Ok(())
+    })?;
+    let closes = close_lines().len();
+    chord(&[VK_ESCAPE]);
+    closed("esc", closes)?;
+    finish(&s)
+}
+
 /// A minimized window has no card (on a Mac it sits in the Dock).
 pub fn overview_skips_minimized(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

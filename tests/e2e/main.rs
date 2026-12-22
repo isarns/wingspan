@@ -310,6 +310,10 @@ mod driver {
         ),
         ("overview_skips_minimized", overview_skips_minimized),
         (
+            "overview_shows_windows_of_unseen_owners",
+            overview_shows_windows_of_unseen_owners,
+        ),
+        (
             "overview_hung_app_still_closes",
             overview_hung_app_still_closes,
         ),

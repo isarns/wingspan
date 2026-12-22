@@ -7,9 +7,9 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetShellWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText,
-    IsIconic, IsWindowVisible, SW_RESTORE, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    EnumWindows, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetShellWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic,
+    IsWindowVisible, SW_RESTORE, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 
@@ -284,7 +284,7 @@ fn facts(hwnd: HWND, shell: &HWND) -> WindowFacts {
             empty: r.right <= r.left || r.bottom <= r.top,
             tool: ex & WS_EX_TOOLWINDOW.0 != 0,
             app_window: ex & WS_EX_APPWINDOW.0 != 0,
-            owned: GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
+            owned: spaces::real_owners(hwnd).next().is_some(),
             no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
             cloaked_by_other: arrange::cloaked_by_other(
                 anim::cloaked(hwnd),
