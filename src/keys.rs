@@ -298,8 +298,7 @@ fn set_hook() -> Result<HHOOK, String> {
     .map_err(|e| format!("SetWindowsHookExW: {e}"))
 }
 
-/// A new hook first, so none is missing meanwhile; then the old one goes. What it missed is dropped.
-/// Whether it was set; a run of failures is logged once, and its end with how many tries it took.
+/// A new hook first, so none is missing meanwhile, then the old one goes, what it missed dropped; returns whether it was set, a run of failures logged once, its end with the tries.
 fn set_again(old: HHOOK, why: &str, tries: &mut u32) -> (HHOOK, bool) {
     let mut seen = SEEN.get();
     seen.still(is_down);

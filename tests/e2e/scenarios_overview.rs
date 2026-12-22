@@ -2827,7 +2827,44 @@ pub fn win_key_shortcuts_reach_windows_inside_overview(ctx: &Ctx) -> Result<(), 
     finish(&s)
 }
 
-/// Where `spaces` puts a window moved across screens: shifted by the work areas' offset, then clamped into `to` at its size.
+/// Where `spaces` puts a window moved across screens: shifted by the work areas' offset, clamped into `to` at its size, a larger one cut to it (R101).
+pub fn card_drag_cut_to_other_screen(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, work2)) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut a = TestWindow::open("e2e drag cut a");
+    a.paint(PINK);
+    let (wide, tall) = (work2.right - work2.left, work2.bottom - work2.top);
+    a.place(work1.left + 40, work1.top + 30, wide + 100, tall + 60);
+    let was = size_of_rect(a.frame());
+    ensure!(
+        was.0 > wide && was.1 > tall,
+        "set-up: A's frame is {was:?}, want it larger than {wide}x{tall}"
+    );
+    park(work1);
+    open_overview()?;
+    let card = card_now(&d1, &a)?;
+    let onto = centre(work2);
+    drag_holding(centre(card), onto, || {
+        shows(beside(onto), PINK, &format!("the dragged card on {d2}"))
+    })?;
+    wait_for(TIMEOUT, || {
+        let now = a.frame();
+        ensure!(
+            near_by(now, work2, 1),
+            "A's frame is {now:?}, want {d2}'s work area {work2:?}"
+        );
+        Ok(())
+    })?;
+    asked_ok(&format!(
+        "overview: ask move hwnd={} screen={d2} space=0",
+        hex(a.hwnd())
+    ))?;
+    close_with_esc()?;
+    a.close();
+    finish(&s)
+}
+
 fn moved_across(rect: RECT, from: RECT, to: RECT) -> RECT {
     let (wide, tall) = (rect.right - rect.left, rect.bottom - rect.top);
     let left = (rect.left + to.left - from.left)

@@ -330,8 +330,7 @@ impl Seen {
                 alt: self.mods.alt(),
             };
         }
-        // A repeat of a press that went on goes on, its up too, whatever the modifiers now.
-        // While the overview routes, a chord it does not allow is one more key for it (R96).
+        // A press that went on keeps going, its repeats and its up too, whatever the modifiers; while the overview routes, a chord it does not allow is one more key for it (R96).
         let chord_armed = !was_down
             && chord(held, vk)
                 .is_some_and(|c| armed & c.bit() != 0 && (!open || acts_while_routed(c)));

@@ -484,9 +484,7 @@ pub fn follow_alt_tab(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Win+Tab` opens Mission Control now, not Task View (R104). As on a Mac, the hidden home window
-/// has no card there, only its picture in its space's preview, so that preview is the pick: home is
-/// shown, the home window focused, the full screen cloaked.
+/// `Win+Tab` opens Mission Control, not Task View (R104); as on a Mac the hidden home window is only in its space's preview, so that is the pick: home shown, its window focused, the full screen cloaked.
 pub fn follow_mission_control(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();

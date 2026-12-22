@@ -206,6 +206,24 @@ pub fn at_old_size(old: Bounds, now: Bounds, work: Bounds) -> Bounds {
     }
 }
 
+/// `frame` taken from the work area `old` to `new` by their offset and kept inside; a resizable one is cut to `new`, as a Mac constrains a frame.
+pub fn carried(frame: Bounds, old: Bounds, new: Bounds, resizable: bool) -> Bounds {
+    let (mut width, mut height) = (frame.right - frame.left, frame.bottom - frame.top);
+    if resizable {
+        width = width.min(new.right - new.left);
+        height = height.min(new.bottom - new.top);
+    }
+    let left = frame.left + new.left - old.left;
+    let top = frame.top + new.top - old.top;
+    let moved = Bounds {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    at_old_size(moved, moved, new)
+}
+
 /// Moved at full size (`monitor`'s width ±2 px, its height −1 px or taller): the old size there; else `None`.
 pub fn after_moved_off(
     old: Bounds,
@@ -2942,6 +2960,24 @@ mod tests {
         right: 1024,
         bottom: 768,
     };
+
+    #[test]
+    fn a_window_carried_to_a_smaller_screen_is_cut_to_it() {
+        let old = rect(0, 0, 1920, 1040);
+        let new = rect(-1024, 40, 0, 720);
+        // Smaller: its size kept, moved by the offset, or in from the edge.
+        let small = rect(100, 50, 500, 350);
+        assert_eq!(carried(small, old, new, true), rect(-924, 90, -524, 390));
+        let far = rect(1500, 700, 1900, 1000);
+        assert_eq!(carried(far, old, new, true), rect(-400, 420, 0, 720));
+        // Larger in one direction, in both, or exactly the size.
+        let wide = rect(100, 50, 1300, 350);
+        assert_eq!(carried(wide, old, new, true), rect(-1024, 90, 0, 390));
+        assert_eq!(carried(old, old, new, true), new);
+        assert_eq!(carried(new, new, new, true), new);
+        // A window the user can't resize keeps its size, its top-left on the screen.
+        assert_eq!(carried(wide, old, new, false), rect(-1024, 90, 176, 390));
+    }
 
     #[test]
     fn workspace_offset_is_the_screens_own_bars() {

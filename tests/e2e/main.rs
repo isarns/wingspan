@@ -401,6 +401,10 @@ mod driver {
             "card_drag_to_other_screen_real",
             card_drag_to_other_screen_real,
         ),
+        (
+            "card_drag_cut_to_other_screen",
+            card_drag_cut_to_other_screen,
+        ),
         ("card_drag_to_plus_real", card_drag_to_plus_real),
         ("app_windows_other_space_real", app_windows_other_space_real),
         (
