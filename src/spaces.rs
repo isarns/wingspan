@@ -67,7 +67,7 @@ const EXPECTED_TIMER: usize = 32;
 const SHELL_TIMER: usize = 33;
 /// A look at the Windows desktop shortly after a cloak wingspan did not make (a desktop switch cloaks many).
 const DESKTOP_TIMER: usize = 35;
-const OWNER_TIMER: usize = 36;
+const OWNER_TIMER: usize = 37;
 /// The shortest a timer runs: out of the change that found it.
 const OWNER_IN: Duration = Duration::from_millis(10);
 
