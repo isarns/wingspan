@@ -1872,20 +1872,20 @@ fn set_windows_animation((effects, min_max): (bool, bool)) -> Result<(), String>
 }
 
 /// Put back when dropped; memory only, so even a killed driver's change ends at sign-out.
-struct WindowsAnimation {
+pub(crate) struct WindowsAnimation {
     found: (bool, bool),
 }
 
 impl WindowsAnimation {
     /// Notes what they are now; changes nothing yet.
-    fn hold() -> Result<WindowsAnimation, String> {
+    pub(crate) fn hold() -> Result<WindowsAnimation, String> {
         Ok(WindowsAnimation {
             found: windows_animation()?,
         })
     }
 
     /// Sets them to `want` (`(effects, min_max)`) and checks Windows says so.
-    fn set(&self, want: (bool, bool)) -> Result<(), String> {
+    pub(crate) fn set(&self, want: (bool, bool)) -> Result<(), String> {
         set_windows_animation(want)?;
         let now = windows_animation()?;
         ensure!(

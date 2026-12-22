@@ -1113,7 +1113,7 @@ fn begin(key: isize, motion: Bar, now: Instant) {
         Bar::Reveal => (held.set.top, held.set.top + height),
         Bar::Conceal => (held.set.top + height, held.set.top),
     };
-    let planned = if watch::animates() {
+    let planned = if watch::animates() && anim::windows_animates().effects {
         SLIDE
     } else {
         Duration::ZERO

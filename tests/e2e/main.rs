@@ -1209,6 +1209,10 @@ mod driver {
             titlebar_reveal_instant_when_animation_off,
         ),
         (
+            "titlebar_reveal_instant_when_windows_effects_off",
+            titlebar_reveal_instant_when_windows_effects_off,
+        ),
+        (
             "titlebar_own_title_bar_ignores_top_edge",
             titlebar_own_title_bar_ignores_top_edge,
         ),

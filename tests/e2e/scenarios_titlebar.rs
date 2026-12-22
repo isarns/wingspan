@@ -21,6 +21,7 @@ use wingspan::watch::RESTORE_SETTLE;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_anim::WindowsAnimation;
 use crate::scenarios_apps::{CHROME, CONSOLE, WPF, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
 use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_maximized};
@@ -1458,9 +1459,21 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
 /// R9: with animation off the bar shows at once, in one move.
 pub fn titlebar_reveal_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&instant_settings()));
+    reveals_at_once("e2e titlebar instant")
+}
+
+/// With Windows' animation effects off too, whatever wingspan's own setting.
+pub fn titlebar_reveal_instant_when_windows_effects_off(ctx: &Ctx) -> Result<(), String> {
+    let windows = WindowsAnimation::hold()?;
+    windows.set((false, true))?;
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
+    reveals_at_once("e2e titlebar effects off")
+}
+
+fn reveals_at_once(title: &str) -> Result<(), String> {
     let _park = Park;
     let s = Start::now();
-    let mut w = TestWindow::open("e2e titlebar instant");
+    let mut w = TestWindow::open(title);
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let lines = caption_lines(&w, "reveal");

@@ -136,7 +136,7 @@ If more than one applies, the amber badge shows first, then grey, then the green
 - **Slide:** the old space slides out and the new one slides in, only on the screen that switches. It is wingspan's own slide, made of live pictures of the windows.
 - **Mac-style:** the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) for Chromium-based browsers such as Edge and Chrome and for Electron apps, whose picture goes stale during the move. It is also skipped whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
 
-Both need **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, every switch is instant. A switch is also instant when the slide's picture is not ready within a second.
+Both need **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, every switch is instant, and a hidden title bar shows and hides at once. A switch is also instant when the slide's picture is not ready within a second.
 
 ## Settings file
 
