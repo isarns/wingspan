@@ -553,6 +553,10 @@ mod driver {
         ("mac_enter_slides_home_away", mac_enter_slides_home_away),
         ("mac_leave_slides_home_back", mac_leave_slides_home_back),
         (
+            "mac_leaves_keep_no_gdi_objects",
+            mac_leaves_keep_no_gdi_objects,
+        ),
+        (
             "opens_maximized_while_held_up",
             opens_maximized_while_held_up,
         ),

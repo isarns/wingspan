@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{
     BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+    GR_GDIOBJECTS, GetCurrentThreadId, GetGuiResources, OpenProcess, OpenThread,
+    PROCESS_QUERY_INFORMATION, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
@@ -752,6 +753,64 @@ fn enter_round(
     })
 }
 
+/// When (ms), mid-screen, at the left.
+type Pixels = (u128, [u8; 3], [u8; 3]);
+
+/// The screen's own pixels during a Mac-style leave: a stretched window shows its caption where its white client was.
+struct LeaveLook {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: JoinHandle<Vec<Pixels>>,
+}
+
+impl LeaveLook {
+    /// Just below a maximized caption: mid-screen, and at the left, where home shows from the slide's first frame.
+    fn start(monitor: RECT) -> LeaveLook {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopping = std::sync::Arc::clone(&stop);
+        let width = monitor.right - monitor.left;
+        let seen = thread::spawn(move || {
+            let started = Instant::now();
+            let mut seen = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                let at = |x| pixel(monitor.left + x, monitor.top + 42);
+                let now = (at(width / 2), at(width / 5));
+                if seen.last().is_none_or(|&(_, a, b)| (a, b) != now) {
+                    seen.push((started.elapsed().as_millis(), now.0, now.1));
+                }
+            }
+            seen
+        });
+        LeaveLook { stop, seen }
+    }
+
+    /// Before home comes: never the caption mid-screen, never black at the left.
+    fn stop(self) -> Result<(), String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = self.seen.join().unwrap_or_default();
+        let white = |c: [u8; 3]| c.iter().all(|&x| x >= 250);
+        ensure!(
+            seen.first().is_some_and(|&(_, a, b)| white(a) && white(b)),
+            "set-up: the full-screen window's client is not white: {seen:?}"
+        );
+        let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2];
+        let caption = |c: [u8; 3]| grey(c) && (200..250).contains(&c[0]);
+        // Home's wallpaper at the left ends it: its own windows pass mid-screen, and a slide the watchdog cuts shows black.
+        let before_home: Vec<_> = seen.iter().take_while(|&&(_, _, b)| grey(b)).collect();
+        ensure!(
+            !before_home.iter().any(|&&(_, a, _)| caption(a)),
+            "the window was stretched over the screen as it left: {seen:?}"
+        );
+        ensure!(
+            !before_home
+                .iter()
+                .any(|&&(_, _, b)| b.iter().all(|&x| x < 8)),
+            "black showed before home slid in: {seen:?}"
+        );
+        Ok(())
+    }
+}
+
 /// `w` taken full screen and left, with `mac` or not, the leave recorded.
 fn leave_round(
     w: &TestWindow,
@@ -784,6 +843,7 @@ fn leave_round(
     }
     let before = log_lines().len();
     let events = WindowEvents::start();
+    let look = mac.then(|| LeaveLook::start(w.monitor()));
     leave_by_api(w);
     left_full_screen(w, restored).map_err(|e| format!("after the leave: {e}"))?;
     let all = if mac {
@@ -792,6 +852,9 @@ fn leave_round(
         Vec::new()
     };
     let events = events.stop();
+    if let Some(look) = look {
+        look.stop()?;
+    }
     let lines = log_lines().split_off(before);
     let leave = lines
         .iter()
@@ -2920,6 +2983,51 @@ pub fn mac_enter_slides_home_away(ctx: &Ctx) -> Result<(), String> {
     note(ran);
     note(story);
     finish(&s)
+}
+
+/// The still picture under a leave keeps no GDI object, on either screen (the left one at negative coordinates).
+pub fn mac_leaves_keep_no_gdi_objects(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    overlay(&app)?;
+    let w = TestWindow::open("e2e mac leaves");
+    let id = log_id(&w);
+    let mut counts = Vec::new();
+    for left in [false, true] {
+        if left {
+            let left = on_left_screen(&w)?;
+            w.place(left.rect.left + 200, left.rect.top + 160, 600, 400);
+        }
+        let restored = w.frame();
+        for i in 0..10 {
+            let round = leave_round(&w, &s, &id, restored, true)
+                .map_err(|e| format!("left={left} leave {i}: {e}"))?;
+            note(format!(
+                "left={left} leave {i}: {:?}",
+                round.lines.iter().find_map(|l| field(l, "still_us"))
+            ));
+            counts.push(gdi_objects(app.pid())?);
+        }
+    }
+    note(format!("GDI objects: {counts:?}"));
+    // The first leave on each screen may make what is kept.
+    ensure!(
+        counts[19] <= counts[1] + 2,
+        "GDI objects grew over 20 leaves: {counts:?}"
+    );
+    finish(&s)
+}
+
+fn gdi_objects(pid: u32) -> Result<u32, String> {
+    // SAFETY: a query handle of ours, closed here.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid)
+            .map_err(|e| format!("open wingspan: {e}"))?;
+        let count = GetGuiResources(process, GR_GDIOBJECTS);
+        let _ = CloseHandle(process);
+        ensure!(count > 0, "no GDI count");
+        Ok(count)
+    }
 }
 
 /// `animation = mac`: the leave's freeze-frame hands over to the home space sliding back in, run to its end.

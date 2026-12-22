@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
-    EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, HBRUSH, HDC, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ReleaseDC,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -236,6 +237,18 @@ pub fn cloaked_by_shell(window: HWND) -> bool {
 /// The shell's cloak hides it, alone or with its owner (an owned window can read 2 | 4).
 pub fn hidden_by_shell(window: HWND) -> bool {
     cloak_flags(window) & DWM_CLOAKED_SHELL != 0
+}
+
+/// The screen's colour there as composed: red, green, blue.
+pub fn pixel(x: i32, y: i32) -> [u8; 3] {
+    // SAFETY: plain calls; the screen's DC is released.
+    let c = unsafe {
+        let screen = GetDC(None);
+        let c = GetPixel(screen, x, y).0;
+        ReleaseDC(None, screen);
+        c
+    };
+    [c as u8, (c >> 8) as u8, (c >> 16) as u8]
 }
 
 pub fn is_window_visible(window: HWND) -> bool {

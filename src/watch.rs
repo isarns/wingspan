@@ -1939,8 +1939,10 @@ fn start_leave(hwnd: HWND) -> Option<Asked> {
         return None;
     }
     let key = hwnd.0 as isize;
+    // No slide to show (its space is not the one shown): instant.
+    let slide = spaces::leave_slide(hwnd)?;
     let asked = match (anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
-        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor, spaces::leave_slide(hwnd)),
+        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor, Some(slide)),
         (None, _) => Err("no frame".to_owned()),
         (_, None) => Err("no monitor".to_owned()),
     };

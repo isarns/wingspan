@@ -19,8 +19,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    BLACK_BRUSH, BitBlt, GetDC, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    ReleaseDC, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -51,7 +52,7 @@ const FRAME_GUESS: Duration = Duration::from_micros(16_667);
 /// The end-to-end driver looks for this class.
 pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 
-/// The black under a slide's empty space: just under the overlay, as click-through as it.
+/// The black under a slide's empty space, or a leave's still picture: just under the overlay, as click-through as it.
 pub const BACKDROP_CLASS: PCWSTR = w!("wingspan-backdrop");
 
 /// PRD section 5: the overlay goes within about a second, by the engine's watchdog or the guard.
@@ -186,7 +187,7 @@ enum Command {
         /// Under the grow, from the overlay's first frame.
         slide: Option<SlidePlan>,
     },
-    /// `source`'s thumbnail exactly at `at` over `monitor`: a freeze-frame.
+    /// A still picture of `monitor`, `source` on its frame `at`: a freeze-frame.
     Leave {
         seq: u64,
         source: isize,
@@ -967,7 +968,7 @@ const GUARD_SLACK: Duration = Duration::from_millis(100);
 /// The overlay as the animation thread keeps it.
 struct Overlay {
     window: HWND,
-    /// Black, just under the overlay while a slide shows a black space.
+    /// Black or a leave's still picture, just under the overlay while a slide shows a black space.
     backdrop: HWND,
     /// wingspan's window: the thread's messages go there.
     engine: HWND,
@@ -1176,14 +1177,30 @@ impl Overlay {
         // SAFETY: the overlay, on its own thread.
         let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
         self.arm_guard(WATCHDOG);
+        let leaving = matches!(kind, Kind::Leave { .. });
+        let mut still = false;
         let slid = sliding.map(|mut sliding| {
-            self.show_backdrop(&sliding.plan);
+            still = self.show_backdrop(&sliding.plan, leaving);
             sliding.shown = shown;
             if matches!(kind, Kind::Enter { .. }) {
                 sliding.started = Some(shown);
             }
             sliding
         });
+        let still_us = shown.elapsed().as_micros();
+        if leaving {
+            // The live thumbnail would stretch the window as it goes back to its old size.
+            if !still {
+                self.hide();
+                log!(
+                    "anim: failed hwnd={source:#x} us={} seq={seq}: no picture of the screen; instant",
+                    log::micros()
+                );
+                self.tell(FAILED, seq);
+                return;
+            }
+            self.unshow();
+        }
         let slide_line = slid.as_ref().map(|s| slide_line(s, asked));
         self.slide = slid;
         let ended = matches!(&kind, Kind::Enter { grow, .. } if grow.ended());
@@ -1200,7 +1217,7 @@ impl Overlay {
                 drawn.as_millis(),
                 frame.as_micros()
             ),
-            Kind::Leave { .. } => " what=leave".to_owned(),
+            Kind::Leave { .. } => format!(" what=leave still_us={still_us}"),
         };
         self.running = Some(Running {
             seq,
@@ -1594,35 +1611,69 @@ impl Overlay {
         Ok(())
     }
 
-    /// Black just under the overlay, never activated, if either space is black; logged if it cannot.
-    fn show_backdrop(&self, plan: &SlidePlan) {
+    /// The window's thumbnail not drawn, but still in its slot (which says the leave is up).
+    fn unshow(&self) {
+        if let Some(thumbnail) = *lock(&self.shared.thumbnail) {
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_VISIBLE,
+                ..Default::default()
+            };
+            // SAFETY: a thumbnail of ours; `props` outlives the call; DWM refuses an unregistered one.
+            let _ = unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &props) };
+        }
+    }
+
+    /// If either space is black: black just under the overlay, or (`still`) the screen as it looks now; true if that picture is up.
+    fn show_backdrop(&self, plan: &SlidePlan, still: bool) -> bool {
         if !plan.from.black && !plan.to.black {
-            return;
+            return false;
         }
         let m = plan.screen;
-        // SAFETY: the backdrop, on its own thread, placed just under the overlay; then painted.
+        let (width, height) = (m.right - m.left, m.bottom - m.top);
+        // SAFETY: the backdrop, on its own thread, placed just under the overlay; unseen until it is painted.
         let shown = unsafe {
-            SetWindowPos(
-                self.backdrop,
-                self.window,
-                m.left,
-                m.top,
-                m.right - m.left,
-                m.bottom - m.top,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-            .map(|()| {
-                let _ = RedrawWindow(
-                    self.backdrop,
-                    None,
-                    None,
-                    RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
-                );
-            })
+            SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 0, LWA_ALPHA)
+                .and_then(|()| {
+                    SetWindowPos(
+                        self.backdrop,
+                        self.window,
+                        m.left,
+                        m.top,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                })
+                .and_then(|()| {
+                    self.blacken();
+                    // In this window's surface only; a window that blocks capture is black or missing in it.
+                    let pictured = still && {
+                        let (from, to) = (GetDC(None), GetDC(self.backdrop));
+                        let done = BitBlt(to, 0, 0, width, height, from, m.left, m.top, SRCCOPY);
+                        ReleaseDC(self.backdrop, to);
+                        ReleaseDC(None, from);
+                        done.is_ok()
+                    };
+                    SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 255, LWA_ALPHA)
+                        .map(|()| pictured)
+                })
         };
-        if let Err(e) = shown {
+        shown.unwrap_or_else(|e| {
             log!("anim: slide: no backdrop: {e}");
-        }
+            false
+        })
+    }
+
+    fn blacken(&self) {
+        // SAFETY: the backdrop, painted now by its class's black brush, on its own thread.
+        let _ = unsafe {
+            RedrawWindow(
+                self.backdrop,
+                None,
+                None,
+                RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
+            )
+        };
     }
 
     /// A slide of its own: up showing `from` at rest, then `reply`; it runs on [`Command::Run`].
@@ -1643,7 +1694,7 @@ impl Overlay {
         let up = self.prepare_slide(seq, plan).and_then(|sliding| {
             // SAFETY: the overlay, on its own thread.
             let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-            self.show_backdrop(&sliding.plan);
+            self.show_backdrop(&sliding.plan, false);
             let layers = sliding.parts.len();
             self.slide = Some(sliding);
             self.composed()
@@ -1722,6 +1773,9 @@ impl Overlay {
         );
         self.tell(DONE, running.seq);
         self.start_slide();
+        // Home's first frame over the picture, then black where it is not yet.
+        self.step_slide();
+        self.blacken();
     }
 
     /// Its last line, `anim: slide done|cut seq=…`; the thumbnails are left to [`Self::hide`].
