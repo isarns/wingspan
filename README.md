@@ -185,6 +185,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator never go full screen and are never filled.
 - On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
+- A window tool that fills the whole work area by keyboard within about a second after full screen starts or ends is overridden once (`undone hwnd=…` in the log). Use it again after that.
 - While a window running as administrator is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
 - If Windows refuses to hide a window, it stays visible (`cloak failed` in the log).
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.

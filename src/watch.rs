@@ -29,7 +29,8 @@ use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
     arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
     filled_after, is_fullscreen, just_filled, maximized_late, opening_at, seen_fullscreen,
-    spends_gesture, stale_gesture, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    spends_gesture, stale_gesture, still_landing, ticks_ago, trigger_for, unpack_frame,
+    was_maximized_after,
 };
 use crate::desktops;
 use crate::fill;
@@ -1684,8 +1685,9 @@ fn on_land_timer() {
 fn never_landed(hwnd: HWND) -> bool {
     spaces::full_view(hwnd).is_some_and(|full| {
         let undone = || at_maximized(hwnd, anim::frame_bounds(hwnd).map(bounds));
+        let at_once = || just_entered(hwnd, &full, Instant::now()) && undone();
         !pressed_since(hwnd, &full)
-            && (!full.settled || (just_entered(hwnd, &full, Instant::now()) && undone()))
+            && (still_landing(full.settled, full.done.elapsed()) || at_once())
     })
 }
 

@@ -173,6 +173,12 @@ pub fn at_maximized_rect(frame: Bounds, work: Bounds) -> bool {
         && frame.bottom - work.bottom <= PX
 }
 
+/// Never seen covering its monitor, `since` its cover was placed; a window without a caption never counts as `settled`, so
+/// not for long.
+pub fn still_landing(settled: bool, since: Duration) -> bool {
+    !settled && since < SETTLE_CAP
+}
+
 /// Corrected once after the cover: oversize (guessed borders too wide) or a near miss; a drag or resize is not.
 pub fn correctable(frame: Bounds, monitor: Bounds) -> bool {
     covers(frame, monitor) || near_miss(frame, monitor)
@@ -1368,6 +1374,18 @@ mod tests {
             }),
             Action::Leave
         );
+    }
+
+    #[test]
+    fn a_cover_lands_soon_or_never() {
+        // The last look comes 50 ms after the full screen's first second.
+        assert!(still_landing(
+            false,
+            FILL_SETTLE + Duration::from_millis(50)
+        ));
+        // Snapped minutes later: it stays where it was put.
+        assert!(!still_landing(false, SETTLE_CAP));
+        assert!(!still_landing(true, Duration::ZERO));
     }
 
     #[test]

@@ -1388,7 +1388,7 @@ pub(crate) fn placed_again(hwnd: HWND) {
     });
 }
 
-/// Once per enter: the frame covers its monitor and wingspan stopped placing it.
+/// Once per placing: the frame covers its monitor and wingspan stopped placing it.
 pub(crate) fn settled(hwnd: HWND) {
     let h = raw(hwnd);
     let found = with(|s| {
