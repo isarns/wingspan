@@ -1550,6 +1550,8 @@ pub struct HelperFlags {
     pub resize_after: Option<Duration>,
     /// `--maximize-again-after-ms <n>`: maximizes again, once, `n` ms after its first restore from maximized.
     pub maximize_again_after: Option<Duration>,
+    /// `--empty`: a visible 0x0 window, as old Delphi apps own their main window with.
+    pub empty: bool,
     /// `--popup`: with `WS_POPUP`, as most dialogs have.
     pub popup: bool,
     /// `--no-activate`: shown without taking the foreground.
@@ -1560,6 +1562,8 @@ pub struct HelperFlags {
 static CUSTOM_FRAME: AtomicBool = AtomicBool::new(false);
 /// `--popup`, in this helper process.
 static POPUP: AtomicBool = AtomicBool::new(false);
+/// `--empty`, in this helper process.
+static EMPTY: AtomicBool = AtomicBool::new(false);
 /// Where a `--custom-frame` helper says its window draws its own frame (non-zero: it does).
 const CUSTOM_FRAME_PROP: PCWSTR = w!("e2e-custom-frame");
 /// A `--custom-frame` window's caption band: its top this many pixels, below the resize edge.
@@ -1808,6 +1812,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     POPUP.store(flags.popup, Ordering::Relaxed);
+    EMPTY.store(flags.empty, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
     let captionless = flags.custom_frame && flags.captionless;
     CAPTIONLESS.store(captionless, Ordering::Relaxed);
@@ -2122,19 +2127,30 @@ fn create_window_of(
         };
         RegisterClassW(&registration);
         let step = OFFSET.fetch_add(1, Ordering::Relaxed) % 8;
+        let empty = EMPTY.load(Ordering::Relaxed);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
             &HSTRING::from(title),
-            if POPUP.load(Ordering::Relaxed) {
+            if empty {
+                WS_POPUP
+            } else if POPUP.load(Ordering::Relaxed) {
                 WS_OVERLAPPEDWINDOW | WS_POPUP
             } else {
                 WS_OVERLAPPEDWINDOW
             },
             FIRST_PLACE.left + 40 * step,
             FIRST_PLACE.top + 30 * step,
-            FIRST_PLACE.right - FIRST_PLACE.left,
-            FIRST_PLACE.bottom - FIRST_PLACE.top,
+            if empty {
+                0
+            } else {
+                FIRST_PLACE.right - FIRST_PLACE.left
+            },
+            if empty {
+                0
+            } else {
+                FIRST_PLACE.bottom - FIRST_PLACE.top
+            },
             owner,
             None,
             instance,

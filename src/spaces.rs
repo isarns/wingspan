@@ -2198,6 +2198,14 @@ pub(crate) fn counted(hwnd: HWND, elsewhere: bool) -> bool {
     member_of(hwnd, elsewhere) == Member::Alone
 }
 
+/// Zero-sized: nothing to see, so on no space; never cloaked, or the shell would hide what it owns with it.
+pub(crate) fn empty(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    let known = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    known && (rect.right <= rect.left || rect.bottom <= rect.top)
+}
+
 /// [`member`]; `elsewhere`, a shell cloak is the other desktop's, not a reason to leave it out.
 fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
     let ours = |h: HWND| with(|s| s.cloaked.contains(&raw(h))).unwrap_or(false);
@@ -2209,6 +2217,7 @@ fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
             && IsWindowVisible(hwnd).as_bool()
             && pid != 0
             && pid != GetCurrentProcessId()
+            && !empty(hwnd)
             // The desktop, and the shell's own surfaces (Start, search) hosted in top-level core windows.
             && hwnd != GetShellWindow()
             && anim::class_of(hwnd) != "Windows.UI.Core.CoreWindow";
@@ -2218,15 +2227,22 @@ fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let root = GetAncestor(hwnd, GA_ROOTOWNER);
-        let owner = (owned && root != hwnd).then_some(raw(root));
+        // Behind an empty root (an old Delphi app's) a window's owner is the last real one.
+        let real = |h: &Hwnd| IsWindowVisible(handle(*h)).as_bool() && !empty(handle(*h));
+        let owner = (owned && root != hwnd).then(|| match raw(root) {
+            root if empty(handle(root)) => owner_chain(hwnd).filter(real).last().unwrap_or(root),
+            root => root,
+        });
         classify(Traits {
             candidate,
-            cloaked_by_other: other_cloak(hwnd) && !ours(hwnd) && !(owned && ours(root)),
+            cloaked_by_other: other_cloak(hwnd)
+                && !ours(hwnd)
+                && !owner.is_some_and(|o| ours(handle(o))),
             app_window: ex & WS_EX_APPWINDOW.0 != 0,
             no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
             tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
             owner,
-            owner_visible: owner.is_some() && IsWindowVisible(root).as_bool(),
+            owner_visible: owner.as_ref().is_some_and(real),
         })
     }
 }

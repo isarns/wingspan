@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, PostMessageW, PostThreadMessageW, SW_MAXIMIZE, WINEVENT_OUTOFCONTEXT,
-    WM_CLOSE, WM_QUIT,
+    EVENT_SYSTEM_FOREGROUND, GetWindowRect, PostMessageW, PostThreadMessageW, SW_MAXIMIZE,
+    WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_QUIT,
 };
 use windows::core::GUID;
 use wingspan::cloak::Shell;
@@ -660,6 +660,14 @@ pub fn near_by(a: RECT, b: RECT, slack: u32) -> bool {
     .all(|(x, y)| x.abs_diff(*y) <= slack)
 }
 
+/// Zero-sized: on no space.
+pub fn is_empty(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    let known = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    known && (rect.right <= rect.left || rect.bottom <= rect.top)
+}
+
 /// Every edge of `frame` at or beyond `screen`'s, within a pixel (M11 may push it past).
 pub fn covers(frame: RECT, screen: RECT) -> bool {
     frame.left <= screen.left + 1
@@ -851,7 +859,7 @@ pub fn full_screen_beside(
         );
         one_desktop()?;
         for other in test_windows() {
-            if other == w.hwnd() || !is_window_visible(other) {
+            if other == w.hwnd() || !is_window_visible(other) || is_empty(other) {
                 continue;
             }
             if screen_of(other).is_some_and(|s| s.rect == screen) && owns(w.hwnd(), other) {

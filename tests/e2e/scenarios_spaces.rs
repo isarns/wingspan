@@ -1040,6 +1040,70 @@ pub fn second_window_goes_with_its_main_window(ctx: &Ctx) -> Result<(), String> 
     finish(&s)
 }
 
+/// Its owner is a visible 0x0 window: as good as none, on no space and never cloaked.
+pub fn empty_owner_is_no_owner(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut o = TestWindow::open_helper(
+        "e2e empty owner",
+        &Helper {
+            flags: &["--empty"],
+            // Nothing there to click.
+            no_activate: true,
+            ..Helper::default()
+        },
+    );
+    ensure!(is_empty(o.hwnd()), "set-up: the owner is not empty");
+    ensure!(
+        is_window_visible(o.hwnd()),
+        "set-up: the owner is not visible"
+    );
+    let owner = format!("{:#x}", o.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e of an empty owner",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    let device = primary_screen().device;
+    // The shell hides an owned window with its owner within 5 s.
+    let stays = |at: SpaceNo, what: &str| {
+        let visible = || {
+            shows(&device, at)?;
+            for x in [&w, &o] {
+                ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
+            }
+            Ok(())
+        };
+        wait_for(TIMEOUT, visible).map_err(|e| format!("{what}: {e}"))?;
+        thread::sleep(Duration::from_secs(8));
+        visible().map_err(|e| format!("{what}, later: {e}"))
+    };
+    maximize_by_api(&w);
+    let space = full_screen(&w)?;
+    let strip = strip_of(&device).ok_or("no strip")?;
+    let home = strip.spaces.iter().find(|x| !x.1).ok_or("no home")?.0;
+    stays(space, "full screen")?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        ensure!(is_cloaked(w.hwnd()), "the window is at home");
+        ensure!(!is_cloaked(o.hwnd()), "the empty owner is cloaked");
+        Ok(())
+    })?;
+    win_ctrl(VK_RIGHT);
+    stays(space, "back")?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    stays(home, "home")?;
+    w.close();
+    o.close();
+    finish(&s)
+}
+
 /// An owned window without `WS_POPUP` on the left screen goes full screen there, not on its owner's screen.
 pub fn owned_window_full_screen_on_its_own_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

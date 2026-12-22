@@ -1344,7 +1344,8 @@ fn belongs(hwnd: HWND, destroyed: bool) {
         let exists = !destroyed && IsWindow(hwnd).as_bool();
         (exists, exists && IsWindowVisible(hwnd).as_bool())
     };
-    if visible {
+    // Empty, on no space either: its next resize brings it back.
+    if visible && !spaces::empty(hwnd) {
         spaces::seen(hwnd);
     } else {
         spaces::gone(hwnd, !exists);
