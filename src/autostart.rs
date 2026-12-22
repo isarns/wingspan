@@ -7,7 +7,7 @@ use crate::update::Version;
 mod change;
 mod question;
 
-pub use self::change::{OneAtATime, Turn};
+pub use self::change::{OneAtATime, Turn, failed_text};
 #[cfg(windows)]
 pub use self::change::{WM_AUTOSTART_DONE, changing, follow_file, set_window, toggle};
 pub use self::question::{QUESTION, QUESTION_TITLE};

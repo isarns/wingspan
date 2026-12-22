@@ -36,12 +36,21 @@ impl Drop for Turn {
     }
 }
 
+/// The notification after a change asked for in the menu, the panel or the first-run question failed.
+pub fn failed_text(on: bool, why: &str) -> String {
+    format!(
+        "Could not turn {} start at login: {why}",
+        if on { "on" } else { "off" }
+    )
+}
+
 #[cfg(windows)]
 pub use self::windows_glue::*;
 
 #[cfg(windows)]
 mod windows_glue {
     use std::cell::Cell;
+    use std::sync::{Mutex, PoisonError};
     use std::thread;
     use std::time::Instant;
 
@@ -50,8 +59,8 @@ mod windows_glue {
 
     use super::super::question::quit_to_hand_over;
     use super::super::{disable, enable, file_differs, follow, is_enabled};
-    use super::OneAtATime;
-    use crate::{log, settings};
+    use super::{OneAtATime, failed_text};
+    use crate::{log, settings, tray};
 
     /// A background change of start at login is done; `wParam` is its [`Request`].
     pub const WM_AUTOSTART_DONE: u32 = WM_APP + 3;
@@ -86,6 +95,9 @@ mod windows_glue {
     }
 
     static CHANGE: OneAtATime = OneAtATime::new();
+
+    /// What to tell the user about the change just made, if it failed; [`on_done`] takes it.
+    static FAILED: Mutex<Option<String>> = Mutex::new(None);
 
     /// Call once wingspan's window exists, on its thread.
     pub fn set_window(window: HWND) {
@@ -130,7 +142,11 @@ mod windows_glue {
                             word(on),
                             began.elapsed().as_millis()
                         ),
-                        Err(e) => log!("start at login: cannot turn it {}: {e}", word(on)),
+                        Err(e) => {
+                            log!("start at login: cannot turn it {}: {e}", word(on));
+                            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(failed_text(on, &e));
+                        }
                     }
                 }
                 // Done: the answer below may ask for the next change.
@@ -147,12 +163,19 @@ mod windows_glue {
             });
         if let Err(e) = spawned {
             log!("start at login: no thread to change it: {e}");
+            if request != Request::File {
+                tray::notify(&failed_text(on, &e.to_string()));
+            }
         }
     }
 
     /// After a yes to the first-run question, quits to hand over (`question::quit_to_hand_over`).
     pub(in crate::autostart) fn on_done(window: HWND, code: usize) {
         let now = is_enabled();
+        let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(text) = failed {
+            tray::notify(&text);
+        }
         match Request::decode(code) {
             Some(Request::Menu) => settings::change(|s| {
                 s.start_at_login = now;
@@ -190,6 +213,18 @@ mod tests {
         assert!(!CHANGE.taken(), "its turn ended");
         let next = CHANGE.take();
         assert!(next.is_some(), "the one before is done");
+    }
+
+    #[test]
+    fn a_failed_change_says_what_and_why() {
+        assert_eq!(
+            failed_text(true, "write the Run value: Access is denied."),
+            "Could not turn on start at login: write the Run value: Access is denied."
+        );
+        assert_eq!(
+            failed_text(false, "delete the Run value: Access is denied."),
+            "Could not turn off start at login: delete the Run value: Access is denied."
+        );
     }
 
     #[test]

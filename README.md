@@ -32,7 +32,7 @@ You need Windows 11 24H2 (build 26100.2605) or later. wingspan is tested on 25H2
    - **Yes:** it copies itself to `%LOCALAPPDATA%\wingspan\wingspan.exe`, adds a value `wingspan` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, and from then on runs from that copy. You can delete the download.
    - **No:** it runs from where it is. Start it yourself next time.
 
-   Either way it writes its settings file, so the question does not come again. **Start at login** in the tray menu changes it later.
+   Either way it writes its settings file, so the question does not come again. **Start at login** in the tray menu changes it later. If Windows refuses the change, a notification gives the reason.
 4. Maximize a window to try it.
 
 The wingspan icon starts among the hidden icons: click the **^** arrow at the right end of the taskbar to find it. To keep it on the taskbar, turn **wingspan** on under Settings → Personalization → Taskbar → Other system tray icons.

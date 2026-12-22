@@ -762,6 +762,14 @@ mod driver {
         ("first_run_quit_while_asking", first_run_quit_while_asking),
         ("menu_toggles_start_at_login", menu_toggles_start_at_login),
         (
+            "menu_start_at_login_failure_is_told",
+            menu_start_at_login_failure_is_told,
+        ),
+        (
+            "first_run_yes_failure_is_told",
+            first_run_yes_failure_is_told,
+        ),
+        (
             "hand_edit_of_start_at_login_moves_run_value",
             hand_edit_of_start_at_login_moves_run_value,
         ),

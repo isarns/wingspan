@@ -603,6 +603,56 @@ pub fn menu_toggles_start_at_login(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A folder where the installed copy goes: no copy can take its place.
+fn block_installed_copy() -> Result<PathBuf, String> {
+    let installed = installed()?;
+    fs::create_dir_all(installed.join("in the way"))
+        .map_err(|e| format!("set-up: block {}: {e}", installed.display()))?;
+    Ok(installed)
+}
+
+/// One notification that start at login could not be turned on, with a reason; nothing registered, wingspan running.
+fn told_not_turned_on(app: &mut App) -> Result<(), String> {
+    let start = "tray: notify \"Could not turn on start at login: ";
+    wait_for(HANDOVER_TIMEOUT, || {
+        let told = lines_starting(start);
+        ensure!(
+            told.len() == 1 && told[0].len() > start.len() + 1,
+            "want one `{start}…` line: {told:?}; {:?}",
+            lines_starting("start at login: ")
+        );
+        Ok(())
+    })?;
+    run_value_is(None)?;
+    ensure!(app.is_running(), "wingspan ended");
+    Ok(())
+}
+
+/// The menu's start at login, refused by Windows, says so with the reason; so does the first-run yes below.
+pub fn menu_start_at_login_failure_is_told(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    block_installed_copy()?;
+    command(&app, CMD_START_AT_LOGIN)?;
+    told_not_turned_on(&mut app)?;
+    tick_shows(&app, &with(|x| x.start_at_login = false))?;
+    app.quit();
+    finish(&s)
+}
+
+pub fn first_run_yes_failure_is_told(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let s = Start::now();
+    let mut app = App::start_with(&ctx.app, None);
+    block_installed_copy()?;
+    answer(question_shows(&app)?, true)?;
+    told_not_turned_on(&mut app)?;
+    file_says(&app, &at_login(false))?;
+    app.quit();
+    finish(&s)
+}
+
 /// The menu's command comes right after the edit, well within the reload's 2 to 4 s settle.
 pub fn hand_edit_of_start_at_login_moves_run_value(ctx: &Ctx) -> Result<(), String> {
     let _cleanup = RunValueCleanup;
