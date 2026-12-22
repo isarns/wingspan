@@ -502,11 +502,18 @@ pub fn fill_drag_away_then_top_fills_again(ctx: &Ctx) -> Result<(), String> {
         x: monitor.left + (monitor.right - monitor.left) / 5,
         y: monitor.top,
     };
+    // Down and then up: along the edge, Snap may take it for a move to the left half.
+    let below = POINT {
+        x: top.x,
+        y: (monitor.top + monitor.bottom) / 2,
+    };
+    let mut path = steps(press, below, STEPS);
+    path.extend(steps(below, top, STEPS));
     let d = Drag::new(&w, press, size(before));
     drag_path(
         press,
         STILL,
-        &steps(press, top, STEPS),
+        &path,
         STEP,
         || Ok(()),
         || {

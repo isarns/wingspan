@@ -443,21 +443,29 @@ pub fn fill_by_drag_borderless_toggles_back(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The stepped window's steps: 1024 × 720 (the VM's work area) is no multiple of them.
+/// The smallest step of the stepped window.
 const SIZE_STEP: i32 = 7;
+
+/// The first step from [`SIZE_STEP`] up that leaves the window visibly short of `work`.
+fn step_off(work: RECT) -> i32 {
+    let (wide, tall) = (work.right - work.left, work.bottom - work.top);
+    (SIZE_STEP..)
+        .find(|step| wide % step > 2 || tall % step > 2)
+        .unwrap_or(SIZE_STEP)
+}
 
 /// In steps (a terminal's cells) its Fill lands a few pixels short of the work area: still filled.
 pub fn fill_by_drag_borderless_stepped_toggles_back(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let step = SIZE_STEP.to_string();
+    let step = step_off(primary_screen().work);
     let w = open_custom_frame(
         "e2e fill drag stepped",
-        &["--custom-frame", "--size-step", &step],
+        &["--custom-frame", "--size-step", &step.to_string()],
     )?;
     let (before, work) = (w.frame(), w.work_area());
     w.drag_to_top();
-    filled_short(Some(&s), &w, work, SIZE_STEP - 1)
+    filled_short(Some(&s), &w, work, step - 1)
         .map_err(|e| format!("after the drag: {e}{}", fill_story(&w, work)))?;
     // What the flag is for: DWM measures the filled window off the work area.
     let frame = w.frame();
