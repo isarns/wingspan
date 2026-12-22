@@ -611,14 +611,14 @@ fn block_installed_copy() -> Result<PathBuf, String> {
     Ok(installed)
 }
 
-/// One notification that start at login could not be turned on, with a reason; nothing registered, wingspan running.
+/// One notification that start at login could not be turned on, the reason first; nothing registered, wingspan running.
 fn told_not_turned_on(app: &mut App) -> Result<(), String> {
     let start = "tray: notify \"Could not turn on start at login: ";
     wait_for(HANDOVER_TIMEOUT, || {
         let told = lines_starting(start);
         ensure!(
-            told.len() == 1 && told[0].len() > start.len() + 1,
-            "want one `{start}…` line: {told:?}; {:?}",
+            told.len() == 1 && told[0].find(" (replace ") > Some(start.len()),
+            "want one `{start}<reason> (replace …` line: {told:?}; {:?}",
             lines_starting("start at login: ")
         );
         Ok(())

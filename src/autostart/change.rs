@@ -44,6 +44,11 @@ pub fn failed_text(on: bool, why: &str) -> String {
     )
 }
 
+/// A failed step for [`failed_text`]: Windows' reason, then the step, as its paths can be longer than a notification.
+pub fn reason_first(why: impl std::fmt::Display, step: &str) -> String {
+    format!("{why} ({step})")
+}
+
 #[cfg(windows)]
 pub use self::windows_glue::*;
 
@@ -225,6 +230,21 @@ mod tests {
             failed_text(false, "delete the Run value: Access is denied."),
             "Could not turn off start at login: delete the Run value: Access is denied."
         );
+    }
+
+    #[test]
+    fn long_paths_cut_no_reason_off_the_notification() {
+        let path = format!(
+            r"C:\Users\Ann Lee\{}wingspan.exe",
+            r"a long folder\".repeat(20)
+        );
+        let step = format!("copy {path} to {path}.new");
+        let text = failed_text(true, &reason_first("Access is denied. (os error 5)", &step));
+        // What `tray::notify` keeps: `szInfo` without its NUL.
+        let shown: Vec<u16> = text.encode_utf16().take(255).collect();
+        let shown = String::from_utf16_lossy(&shown);
+        assert!(shown.contains("Access is denied. (os error 5)"), "{shown}");
+        assert!(text.contains(&step), "the log keeps the paths: {text}");
     }
 
     #[test]
