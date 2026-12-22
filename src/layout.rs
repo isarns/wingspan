@@ -234,6 +234,14 @@ impl Layout {
         Some(change)
     }
 
+    /// About to go full screen: on the screen it really is on. An owned window is listed with its owner, wherever that is.
+    pub fn list_on(&mut self, hwnd: Hwnd, screen: &ScreenId) {
+        if self.space_of(hwnd).is_none_or(|x| &x.0 != screen) {
+            self.remove_window(hwnd);
+            self.add_window(hwnd, screen);
+        }
+    }
+
     pub fn remove_window(&mut self, hwnd: Hwnd) -> Option<(ScreenId, SpaceId)> {
         let (i, j) = self.find(hwnd)?;
         let strip = &mut self.strips[i];
@@ -499,6 +507,22 @@ impl Layout {
             push_once(&mut change.changed, &strip.screen);
         }
         (change, ended)
+    }
+
+    /// Of `(full-screen window, an owner, the screen that owner really is on)`: the windows to end. On one screen in two
+    /// spaces, the shell hides the window whenever the owner's space is not shown.
+    pub fn beside_owner(&self, owned: &[(Hwnd, Hwnd, Option<ScreenId>)]) -> Vec<Hwnd> {
+        let mut end = Vec::new();
+        for (full, owner, at) in owned {
+            let (Some(own), Some(its)) = (self.space_of(*full), self.space_of(*owner)) else {
+                continue;
+            };
+            let same_screen = own.0 == its.0 || at.as_ref() == Some(&own.0);
+            if same_screen && own != its && !end.contains(full) {
+                end.push(*full);
+            }
+        }
+        end
     }
 
     /// Everything shown, one normal space per screen; returns the full screens that ended.
@@ -1240,6 +1264,44 @@ mod tests {
             KeyDo::Pass,
             "not a spaces chord"
         );
+    }
+
+    #[test]
+    fn an_owned_window_goes_full_screen_on_the_screen_it_is_on() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_owned(2, 1).unwrap();
+        l.list_on(2, &s(2));
+        l.enter_full_screen(2).unwrap();
+        assert_eq!(l.space_of(2).unwrap().0, s(2));
+        assert_eq!(ids(&l, &s(1)).len(), 1, "none on its owner's screen");
+        assert!(l.hidden().is_empty(), "its owner still shows");
+        let before = l.clone();
+        l.list_on(1, &s(1));
+        assert_eq!(l.space_of(1), before.space_of(1), "listed right: left so");
+    }
+
+    #[test]
+    fn a_full_screen_beside_its_owner_in_another_space_is_to_end() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(2));
+        l.enter_full_screen(2).unwrap();
+        let ends = |l: &Layout, at: u8| l.beside_owner(&[(2, 1, Some(s(at)))]);
+        assert!(ends(&l, 1).is_empty(), "its owner on the other screen");
+        assert_eq!(ends(&l, 2), vec![2], "moved there, not yet listed there");
+        // Come later, while the full screen shows: in its space, hidden and shown with it.
+        l.add_window(3, &s(2));
+        assert!(l.beside_owner(&[(2, 3, Some(s(2)))]).is_empty());
+        // Come later or moved over, while home shows.
+        let home = l.strip(&s(2)).unwrap().spaces[0].id;
+        l.show(&s(2), home).unwrap();
+        l.move_window(1, &s(2), home).unwrap();
+        assert_eq!(ends(&l, 2), vec![2]);
+        let twice = [(2, 1, Some(s(2))), (2, 1, None), (2, 9, Some(s(2)))];
+        assert_eq!(l.beside_owner(&twice), vec![2], "once; 9 is not listed");
+        l.end_full_screen(2, false).unwrap();
+        assert!(ends(&l, 2).is_empty());
     }
 
     #[test]

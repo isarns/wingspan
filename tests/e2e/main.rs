@@ -280,6 +280,22 @@ mod driver {
             "owned_window_full_screen_on_its_own_screen",
             owned_window_full_screen_on_its_own_screen,
         ),
+        (
+            "maximized_owned_window_is_put_back",
+            maximized_owned_window_is_put_back,
+        ),
+        (
+            "maximized_owned_popup_is_put_back",
+            maximized_owned_popup_is_put_back,
+        ),
+        (
+            "owner_moved_beside_its_full_screen_ends_it",
+            owner_moved_beside_its_full_screen_ends_it,
+        ),
+        (
+            "owner_moved_beside_its_full_screen_popup_ends_it",
+            owner_moved_beside_its_full_screen_popup_ends_it,
+        ),
         ("hidden_app_reopened_is_shown", hidden_app_reopened_is_shown),
         (
             "hidden_full_screen_reopened_is_shown",

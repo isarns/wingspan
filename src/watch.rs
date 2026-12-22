@@ -19,9 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GWL_EXSTYLE,
     GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, OBJID_WINDOW, PostMessageW, SetTimer, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW,
-    WS_MAXIMIZEBOX,
+    KillTimer, OBJID_WINDOW, PostMessageW, SW_RESTORE, SetTimer, ShowWindowAsync, WINDOWPLACEMENT,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 use crate::anim::{self, Animator, WATCHDOG};
@@ -1503,6 +1503,15 @@ fn handle(hwnd: HWND, seen: Seen) {
                 "skip hwnd={key:#x} app={} reason=away",
                 desktops::app_name(hwnd)
             );
+        }
+        Action::Enter if !tracked && counts(hwnd) && spaces::owner_beside(hwnd) => {
+            log!(
+                "skip hwnd={key:#x} app={} reason=owner",
+                desktops::app_name(hwnd)
+            );
+            // Back where it was.
+            // SAFETY: plain call, posted to the window's own thread.
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
         }
         Action::Enter if !tracked && counts(hwnd) => {
             if let Some(flight) = start_enter(hwnd, &pending.known, seen.first) {

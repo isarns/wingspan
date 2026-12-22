@@ -67,6 +67,9 @@ const EXPECTED_TIMER: usize = 32;
 const SHELL_TIMER: usize = 33;
 /// A look at the Windows desktop shortly after a cloak wingspan did not make (a desktop switch cloaks many).
 const DESKTOP_TIMER: usize = 35;
+const OWNER_TIMER: usize = 36;
+/// The shortest a timer runs: out of the change that found it.
+const OWNER_IN: Duration = Duration::from_millis(10);
 
 const DISPLAY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Measured on the VM: a new window's view comes up to ~350 ms late (m8-gates G1).
@@ -341,6 +344,7 @@ pub fn move_space(screen: &ScreenId, space: SpaceId, to_index: usize) -> Result<
 }
 
 /// Full screen on its own space right of the one shown; maximized or not (old place = its restore rect, else its rect).
+/// With an owner on its screen it ends again at once (`reason=owner`): check `owner_beside` first.
 pub fn enter_full_screen(hwnd: Hwnd, how: How) -> Result<SpaceId, SpacesError> {
     enter(handle(hwnd), how, Instant::now())
 }
@@ -563,6 +567,7 @@ fn apply_then(
     first(&focused);
     report(&change, how);
     arm_keys();
+    check_owners();
     Ok(Applied { focused, shown })
 }
 
@@ -683,10 +688,8 @@ pub(crate) fn enter_slide(hwnd: HWND) -> Option<anim::Slide> {
     let h = raw(hwnd);
     let screen = screen_of(hwnd);
     let planned = preview(|l| {
-        if l.space_of(h).is_none()
-            && let Some(screen) = &screen
-        {
-            l.add_window(h, screen);
+        if let Some(screen) = &screen {
+            l.list_on(h, screen);
         }
         l.enter_full_screen(h).map(|(_, change)| change)
     })?;
@@ -1036,6 +1039,8 @@ pub(crate) enum Why {
     Moved(Option<Bounds>),
     /// On another screen now.
     Screen,
+    /// Its owner has come to its screen.
+    Owner,
 }
 
 impl Why {
@@ -1046,6 +1051,7 @@ impl Why {
             Why::Closed => "closed",
             Why::Moved(_) => "moved",
             Why::Screen => "screen",
+            Why::Owner => "owner",
         }
     }
 }
@@ -1060,10 +1066,8 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     if is_full(h) {
         return Err(SpacesError::FullScreenSpace);
     }
-    if space_of(h).is_none()
-        && let Some(screen) = screen_of(hwnd)
-    {
-        with(|s| s.layout.add_window(h, &screen));
+    if let Some(screen) = screen_of(hwnd) {
+        with(|s| s.layout.list_on(h, &screen));
     }
     // Up before the cover: the window grows to its monitor under it.
     let slide = (how == How::Slide && anim::slides())
@@ -1156,7 +1160,7 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
         .flatten();
     let mut refused = None;
     match why {
-        Why::Toggle | Why::WinDown => {
+        Why::Toggle | Why::WinDown | Why::Owner => {
             refused = fill::put_back(hwnd, full.back).err();
             // Landed before a queued look reads it: still maximized, it would enter again.
             if refused.is_none() {
@@ -1197,7 +1201,7 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
     let rule = match why {
         Why::Toggle | Why::WinDown => FocusRule::Window(raw(hwnd)),
         Why::Closed => FocusRule::Top,
-        Why::Moved(_) | Why::Screen => FocusRule::Keep,
+        Why::Moved(_) | Why::Screen | Why::Owner => FocusRule::Keep,
     };
     let refused = refused.map_or_else(String::new, |e| format!(" failed: {e}"));
     let say = |focused: &Option<Result<Focused, String>>| {
@@ -1319,6 +1323,83 @@ impl State {
         // SAFETY: plain query.
         let root = raw(unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
         self.cloaked.contains(&root).then_some(root)
+    }
+}
+
+/// Its owner, that one's owner and so on, if on a space; the root alone misses the owner of a window without `WS_POPUP`.
+fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
+    // SAFETY: plain query; a stale handle has no owner.
+    let up = |h: &HWND| unsafe { GetWindow(*h, GW_OWNER) }.ok();
+    // Capped: the chain may change while it is walked.
+    std::iter::successors(up(&hwnd), up)
+        .take_while(|h| !h.is_invalid())
+        .take(16)
+        .map(raw)
+        .filter(|&h| space_of(h).is_some())
+        .collect()
+}
+
+/// An owner on its own screen: hidden with that space on the enter, and the shell hides an owned window with its owner.
+pub(crate) fn owner_beside(hwnd: HWND) -> bool {
+    let on = screen_of(hwnd);
+    let here = |h: &Hwnd| space_of(*h).map(|x| x.0) == on || screen_of(handle(*h)) == on;
+    on.is_some() && listed_owners(hwnd).iter().any(here)
+}
+
+/// The full screens to end now: an owner has come to their screen, in another space.
+fn beside_owner() -> Vec<Hwnd> {
+    let full = with(|s| s.layout.full_screens()).unwrap_or_default();
+    let mut owned = Vec::new();
+    for f in full {
+        for owner in listed_owners(handle(f)) {
+            owned.push((f, owner, screen_of(handle(owner))));
+        }
+    }
+    with(|s| s.layout.beside_owner(&owned)).unwrap_or_default()
+}
+
+/// Whatever brought an owner to its full screen's screen (a move, a screen gone, one listed late): ended soon, in its own turn.
+fn check_owners() {
+    if !is_away() && !beside_owner().is_empty() {
+        with(|s| s.set_timer(OWNER_TIMER, OWNER_IN));
+    }
+}
+
+/// Each such window at its old place, in its owner's space, that space shown if the window was.
+fn end_beside_owner() {
+    with(|s| s.kill_timer(OWNER_TIMER));
+    if is_away() {
+        return;
+    }
+    for h in beside_owner() {
+        let was_shown = space_of(h).is_some_and(|(screen, space)| shown(&screen) == Some(space));
+        if let Err(e) = end_full_screen(handle(h), Why::Owner, How::Instant) {
+            log!("leave {} reason=owner: {e:?}", id(h));
+            continue;
+        }
+        join_owner(h, was_shown);
+    }
+}
+
+/// A window whose full screen ended for its owner: into the owner's space.
+fn join_owner(h: Hwnd, show_it: bool) {
+    for owner in listed_owners(handle(h)) {
+        // Dragged onto the full screen, it could not join there.
+        if let Some((known, _)) = space_of(owner) {
+            follow_screen(handle(owner), &known);
+        }
+    }
+    let on = space_of(h).map(|x| x.0);
+    let mut spaces = listed_owners(handle(h)).into_iter().filter_map(space_of);
+    let Some((screen, space)) = spaces.find(|x| Some(&x.0) == on.as_ref()) else {
+        return;
+    };
+    let mut done = move_window(h, &screen, space);
+    if done.is_ok() && show_it {
+        done = show(&screen, space, How::Instant);
+    }
+    if let Err(e) = done {
+        log!("spaces: {} joins its owner: {e:?}", id(h));
     }
 }
 
@@ -1687,7 +1768,7 @@ pub(crate) fn migrate() -> usize {
     let mut fell = Vec::new();
     for &h in &folded.full_screen {
         // SAFETY: plain query.
-        let maximized = unsafe { IsZoomed(handle(h)) }.as_bool();
+        let maximized = unsafe { IsZoomed(handle(h)) }.as_bool() && !owner_beside(handle(h));
         match maximized.then(|| fill::cover_monitor(handle(h))) {
             Some(Ok(covered)) => full.push(Full {
                 hwnd: h,
@@ -1718,6 +1799,8 @@ pub(crate) fn migrate() -> usize {
         if let Err(e) = done {
             log!("migrate: {}: {e:?}", id(h));
         }
+        // Hidden with its owner anywhere else.
+        join_owner(h, false);
         landed.push((had, space_of(h)));
     }
     // Landed before rule 7 reads them: a cover seen as a restore would be a leave.
@@ -1962,6 +2045,7 @@ pub(crate) fn on_timer(timer: usize) -> bool {
     match timer {
         DISPLAY_TIMER => screens_changed(),
         RETRY_TIMER => retry_hides(),
+        OWNER_TIMER => end_beside_owner(),
         SHELL_TIMER => retry_shell(true),
         DESKTOP_TIMER => {
             with(|s| s.kill_timer(DESKTOP_TIMER));
@@ -2167,6 +2251,7 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
     if let Err(e) = done {
         log!("spaces: {} on arrival: {e:?}", id(h));
     }
+    check_owners();
 }
 
 /// Ruling 4: a dialog that came in front shows its owner's space, not hidden with it; same screen only.
@@ -2221,6 +2306,8 @@ fn follow_screen(hwnd: HWND, known: &ScreenId) {
     {
         log!("spaces: {} to {}: {e:?}", id(h), now.0);
     }
+    // Not onto a full screen: there it stays listed where it was.
+    check_owners();
 }
 
 /// By the work areas' offset, clamped into the new one; posted, never waits.

@@ -831,6 +831,138 @@ fn asking_dialog(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     finish(&s)
 }
 
+/// A window with an owner on its screen is put back where it was: on a space of its own the shell would hide it.
+pub fn maximized_owned_window_is_put_back(ctx: &Ctx) -> Result<(), String> {
+    owned_put_back(ctx, &[])
+}
+
+/// The same with `WS_POPUP`.
+pub fn maximized_owned_popup_is_put_back(ctx: &Ctx) -> Result<(), String> {
+    owned_put_back(ctx, &["--popup"])
+}
+
+fn owned_put_back(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e owner");
+    let device = primary_screen().device;
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let flags = [&["--owned-by", owner.as_str()], style].concat();
+    let mut w = TestWindow::open_helper(
+        "e2e owned",
+        &Helper {
+            flags: &flags,
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    // The second time as well.
+    for round in 1..=2 {
+        w.activate();
+        maximize_by_api(&w);
+        let back = || {
+            let skips = logged("skip", &log_id(&w));
+            let ours = skips.iter().filter(|l| l.ends_with("reason=owner")).count();
+            ensure!(ours == round, "not {round} `reason=owner`: {skips:?}");
+            ensure!(
+                !w.is_maximized() && w.frame() == old,
+                "not back at {old:?}: {:?}",
+                w.frame()
+            );
+            in_front(&w, &[])?;
+            ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
+            let strip = strip_of(&device);
+            ensure!(
+                strip
+                    .as_ref()
+                    .is_none_or(|strip| strip.spaces.iter().all(|&(_, full)| !full)),
+                "a full-screen space: {strip:?}"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, back).map_err(|e| format!("round {round}: {e}"))?;
+        // The shell hides an owned window with its owner within 5 s.
+        thread::sleep(Duration::from_secs(8));
+        back().map_err(|e| format!("round {round}, later: {e}"))?;
+    }
+    w.close();
+    finish(&s)
+}
+
+/// The owner of a full screen on the left screen is moved there: the full screen ends, both visible, both at their sizes.
+pub fn owner_moved_beside_its_full_screen_ends_it(ctx: &Ctx) -> Result<(), String> {
+    owner_moved_beside(ctx, &[])
+}
+
+/// The same with `WS_POPUP`.
+pub fn owner_moved_beside_its_full_screen_popup_ends_it(ctx: &Ctx) -> Result<(), String> {
+    owner_moved_beside(ctx, &["--popup"])
+}
+
+fn owner_moved_beside(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e moved owner");
+    let at = h.rect();
+    let size = (at.right - at.left, at.bottom - at.top);
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let flags = [&["--owned-by", owner.as_str()], style].concat();
+    let mut w = TestWindow::open_helper(
+        "e2e owned left",
+        &Helper {
+            flags: &flags,
+            ..Helper::default()
+        },
+    );
+    let left = on_left_screen(&w)?;
+    let old = w.frame();
+    // Its full screen hidden behind home, then showing.
+    for (round, home_shown) in [true, false].into_iter().enumerate() {
+        let case = format!("home shown {home_shown}");
+        w.activate();
+        maximize_by_api(&w);
+        let space = full_screen(&w).map_err(|e| format!("{case}: {e}"))?;
+        shows(&left.device, space)?;
+        if home_shown {
+            move_to(centre(left.rect));
+            win_ctrl(VK_LEFT);
+            wait_for(TIMEOUT, || {
+                ensure!(is_cloaked(w.hwnd()), "the full screen still shows");
+                Ok(())
+            })
+            .map_err(|e| format!("{case}: {e}"))?;
+        }
+        h.place(left.rect.left + 40, left.rect.top + 40, size.0, size.1);
+        let ended = || {
+            let leaves = logged("leave", &log_id(&w));
+            let ours = leaves.iter().filter(|l| l.contains("reason=owner")).count();
+            ensure!(
+                ours == round + 1,
+                "not {} `reason=owner`: {leaves:?}",
+                round + 1
+            );
+            ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
+            for x in [&w, &h] {
+                ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
+            }
+            let strip = strip_of(&left.device);
+            ensure!(
+                strip.as_ref().is_some_and(|strip| strip.spaces.len() == 1),
+                "not one space there: {strip:?}"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, ended).map_err(|e| format!("{case}: {e}"))?;
+        // The shell hides an owned window with its owner within 5 s.
+        thread::sleep(Duration::from_secs(8));
+        ended().map_err(|e| format!("{case}, later: {e}"))?;
+        h.place(at.left, at.top, size.0, size.1);
+        thread::sleep(OBSERVE);
+    }
+    w.close();
+    finish(&s)
+}
+
 /// An owned window without `WS_POPUP` on the left screen goes full screen there, not on its owner's screen.
 pub fn owned_window_full_screen_on_its_own_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

@@ -65,6 +65,7 @@ What does not take a window full screen:
 - Windows of programs running as administrator. They are not filled either. They hide and show with their space like any other window.
 - Apps on the exclusion list, and every window while wingspan is paused. They are not filled either. Windows that are already full screen still go back, and switching spaces keeps working.
 - A maximize while Explorer is restarting.
+- A window that belongs to another window on the same screen, such as a dialog with a maximize button. It goes back to where it was.
 
 **Quit** in the tray shows every hidden window. Windows that were full screen come back maximized; restore one for its old size. An update, signing out and shutting down do the same, so you can see the save prompts of hidden apps.
 
@@ -183,7 +184,8 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator never go full screen and are never filled.
-- While such a window is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
+- On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
+- While a window running as administrator is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
 - If Windows refuses to hide a window, it stays visible (`cloak failed` in the log).
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
 - `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
@@ -201,7 +203,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - **A window is missing:** pick **Show all windows** in the tray menu. If wingspan is not running, start it; it shows every window an earlier run left hidden.
 - **A filled window did not get its old size back when dragged:** `fill: dragged away hwnd=… to=left,top,right,bottom` in the log says it did, and where it put the window. No line means wingspan did not see a title-bar drag (see the held press and separate title bars under Known limits), or the window had no size to give back, or its remembered size is the work area's, within a pixel.
 - **A Fill:** `fill hwnd=… app=… to=…` says wingspan filled a window and where it put it. `fill failed hwnd=…` says it could not, and the window stays as it was.
-- **A window does not go full screen:** see [what does not take a window full screen](#how-it-behaves). The log names a window wingspan filled (`fill`), one that maximized itself while opening (`opened maximized`, with `unnamed` if wingspan could not tell its program yet), one that was maximized when wingspan started (`maximized at start`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). It also names a maximize left alone while Explorer restarts (`reason=shell-down`) or while you are on another Windows desktop (`reason=away`). The other cases leave no line.
+- **A window does not go full screen:** see [what does not take a window full screen](#how-it-behaves). The log names a window wingspan filled (`fill`), one that maximized itself while opening (`opened maximized`, with `unnamed` if wingspan could not tell its program yet), one that was maximized when wingspan started (`maximized at start`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). It also names a window put back because it belongs to another one on its screen (`reason=owner`), and a maximize left alone while Explorer restarts (`reason=shell-down`) or while you are on another Windows desktop (`reason=away`). The other cases leave no line.
 - **A double-click or a drag to the top goes full screen instead of filling:** wingspan could not tell it from the maximize button.
   - `fill: hook unavailable` or `fill: hook stopped` in the log: wingspan could not watch the mouse, and both go full screen until wingspan starts again.
   - `fill: hook lost; set again`: Windows had stopped passing the mouse to wingspan, as it does to a program that answers too slowly. wingspan noticed when the pointer moved and fills again from then on; a double-click in the few seconds before that went full screen. `fill: hook set again after unlock` and `after resume` are the same repair after the session is unlocked or the PC wakes.
