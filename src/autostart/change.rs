@@ -36,8 +36,11 @@ impl Drop for Turn {
     }
 }
 
-/// The notification after a change asked for in the menu, the panel or the first-run question failed.
-pub fn failed_text(on: bool, why: &str) -> String {
+/// The notification after turning start at login `on` or off, as the menu, the panel or the first-run question asked, failed; `now`: it is on all the same, from before.
+pub fn failed_text(on: bool, now: bool, why: &str) -> String {
+    if on && now {
+        return format!("Start at login stays on from before, but could not be renewed: {why}");
+    }
     format!(
         "Could not turn {} start at login: {why}",
         if on { "on" } else { "off" }
@@ -101,8 +104,8 @@ mod windows_glue {
 
     static CHANGE: OneAtATime = OneAtATime::new();
 
-    /// What to tell the user about the change just made, if it failed; [`on_done`] takes it.
-    static FAILED: Mutex<Option<String>> = Mutex::new(None);
+    /// Whether the change just made was to turn it on, and why it failed; [`on_done`] takes it.
+    static FAILED: Mutex<Option<(bool, String)>> = Mutex::new(None);
 
     /// Call once wingspan's window exists, on its thread.
     pub fn set_window(window: HWND) {
@@ -149,8 +152,7 @@ mod windows_glue {
                         ),
                         Err(e) => {
                             log!("start at login: cannot turn it {}: {e}", word(on));
-                            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) =
-                                Some(failed_text(on, &e));
+                            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((on, e));
                         }
                     }
                 }
@@ -169,17 +171,17 @@ mod windows_glue {
         if let Err(e) = spawned {
             log!("start at login: no thread to change it: {e}");
             if request != Request::File {
-                tray::notify(&failed_text(on, &e.to_string()));
+                tray::notify(&failed_text(on, is_enabled(), &e.to_string()));
             }
         }
     }
 
-    /// After a yes to the first-run question, quits to hand over (`question::quit_to_hand_over`).
+    /// After a yes to the first-run question that worked, quits to hand over (`question::quit_to_hand_over`).
     pub(in crate::autostart) fn on_done(window: HWND, code: usize) {
         let now = is_enabled();
         let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(text) = failed {
-            tray::notify(&text);
+        if let Some((on, why)) = &failed {
+            tray::notify(&failed_text(*on, now, why));
         }
         match Request::decode(code) {
             Some(Request::Menu) => settings::change(|s| {
@@ -190,7 +192,8 @@ mod windows_glue {
                 if !now {
                     settings::change(|s| s.start_at_login = now);
                 }
-                quit_to_hand_over(window, now);
+                // Failed: no copy to hand over to, so this one goes on.
+                quit_to_hand_over(window, now && failed.is_none());
             }
             Some(Request::FirstRunNo) if now => settings::change(|s| s.start_at_login = now),
             _ => {}
@@ -223,12 +226,20 @@ mod tests {
     #[test]
     fn a_failed_change_says_what_and_why() {
         assert_eq!(
-            failed_text(true, "write the Run value: Access is denied."),
+            failed_text(true, false, "write the Run value: Access is denied."),
             "Could not turn on start at login: write the Run value: Access is denied."
         );
         assert_eq!(
-            failed_text(false, "delete the Run value: Access is denied."),
+            failed_text(false, true, "delete the Run value: Access is denied."),
             "Could not turn off start at login: delete the Run value: Access is denied."
+        );
+    }
+
+    #[test]
+    fn a_failed_yes_over_an_older_one_says_it_stays_on() {
+        assert_eq!(
+            failed_text(true, true, "Access is denied. (replace wingspan.exe)"),
+            "Start at login stays on from before, but could not be renewed: Access is denied. (replace wingspan.exe)"
         );
     }
 
@@ -239,7 +250,11 @@ mod tests {
             r"a long folder\".repeat(20)
         );
         let step = format!("copy {path} to {path}.new");
-        let text = failed_text(true, &reason_first("Access is denied. (os error 5)", &step));
+        let text = failed_text(
+            true,
+            false,
+            &reason_first("Access is denied. (os error 5)", &step),
+        );
         // What `tray::notify` keeps: `szInfo` without its NUL.
         let shown: Vec<u16> = text.encode_utf16().take(255).collect();
         let shown = String::from_utf16_lossy(&shown);

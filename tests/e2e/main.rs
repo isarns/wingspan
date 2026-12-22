@@ -770,6 +770,10 @@ mod driver {
             first_run_yes_failure_is_told,
         ),
         (
+            "first_run_yes_failure_over_an_older_one_is_told",
+            first_run_yes_failure_over_an_older_one_is_told,
+        ),
+        (
             "hand_edit_of_start_at_login_moves_run_value",
             hand_edit_of_start_at_login_moves_run_value,
         ),

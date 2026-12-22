@@ -611,9 +611,9 @@ fn block_installed_copy() -> Result<PathBuf, String> {
     Ok(installed)
 }
 
-/// One notification that start at login could not be turned on, the reason first; nothing registered, wingspan running.
-fn told_not_turned_on(app: &mut App) -> Result<(), String> {
-    let start = "tray: notify \"Could not turn on start at login: ";
+/// One notification that starts with `text`, then the reason, then the step; the `Run` value stays `registered`, and wingspan goes on.
+fn told_it_failed(app: &mut App, text: &str, registered: Option<&str>) -> Result<(), String> {
+    let start = &format!("tray: notify \"{text}: ");
     wait_for(HANDOVER_TIMEOUT, || {
         let told = lines_starting(start);
         ensure!(
@@ -623,10 +623,16 @@ fn told_not_turned_on(app: &mut App) -> Result<(), String> {
         );
         Ok(())
     })?;
-    run_value_is(None)?;
-    ensure!(app.is_running(), "wingspan ended");
-    Ok(())
+    run_value_is(registered)?;
+    holds(OBSERVE, || {
+        ensure!(app.is_running(), "wingspan ended");
+        let quits = lines_starting("hand-over: ");
+        ensure!(quits.is_empty(), "it hands over: {quits:?}");
+        Ok(())
+    })
 }
+
+const NOT_TURNED_ON: &str = "Could not turn on start at login";
 
 /// The menu's start at login, refused by Windows, says so with the reason; so does the first-run yes below.
 pub fn menu_start_at_login_failure_is_told(ctx: &Ctx) -> Result<(), String> {
@@ -635,7 +641,7 @@ pub fn menu_start_at_login_failure_is_told(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     block_installed_copy()?;
     command(&app, CMD_START_AT_LOGIN)?;
-    told_not_turned_on(&mut app)?;
+    told_it_failed(&mut app, NOT_TURNED_ON, None)?;
     tick_shows(&app, &with(|x| x.start_at_login = false))?;
     app.quit();
     finish(&s)
@@ -647,8 +653,27 @@ pub fn first_run_yes_failure_is_told(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start_with(&ctx.app, None);
     block_installed_copy()?;
     answer(question_shows(&app)?, true)?;
-    told_not_turned_on(&mut app)?;
+    told_it_failed(&mut app, NOT_TURNED_ON, None)?;
     file_says(&app, &at_login(false))?;
+    app.quit();
+    finish(&s)
+}
+
+/// With a start at login from before, a yes that cannot renew it says that it stays on.
+pub fn first_run_yes_failure_over_an_older_one_is_told(ctx: &Ctx) -> Result<(), String> {
+    let _cleanup = RunValueCleanup;
+    let s = Start::now();
+    let mut app = App::start_with(&ctx.app, None);
+    let dialog = question_shows(&app)?;
+    let value = wanted(&block_installed_copy()?);
+    set_run_value(&value)?;
+    answer(dialog, true)?;
+    told_it_failed(
+        &mut app,
+        "Start at login stays on from before, but could not be renewed",
+        Some(&value),
+    )?;
+    file_says(&app, &at_login(true))?;
     app.quit();
     finish(&s)
 }
