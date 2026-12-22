@@ -98,7 +98,7 @@ Click the wingspan icon for its settings panel. Right-click it, or pick it with 
 - **On** is the menu's **Enabled**. **Animation** picks **Mac-style**, **Slide** or **Off**. **Excluded apps** shows how many apps are excluded; click it for the list.
 - Switches and **Animation** apply at once and the panel stays open. **Check now**, **Open log** and **Quit** do what the menu items do, and close it.
 - When a newer version is out, an **Update to X.Y.Z** button shows next to the version.
-- `Esc` or a click elsewhere closes it. `Tab` moves between its parts, `Space` or `Enter` acts, and `←` and `→` change the animation when it has the focus.
+- `Esc` or a click elsewhere closes it. The first key shows which part has the focus. After that, `Tab` moves between the parts, `Space` or `Enter` acts, and `←` and `→` change the animation when it has the focus.
 - With High Contrast on, a click opens the menu instead.
 
 <img src="docs/media/tray-menu.png" width="448" alt="The wingspan tray menu over a dark taskbar, with Open log, Show all windows and Quit wingspan at the bottom, and its Updates submenu open: Check automatically, which is ticked, and Check now.">

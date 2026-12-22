@@ -1237,8 +1237,16 @@ pub fn flyout_keys_reach_commands(ctx: &Ctx) -> Result<(), String> {
     let pid = app.pid();
     wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     let flyout = open_flyout(&app)?;
+    // Opened by mouse, no part shows the focus: the first key only shows it.
     chord(&[VK_SPACE]);
-    logs("menu: enabled=false").map_err(|e| format!("Space: {e}"))?;
+    let acted = || log_lines().into_iter().find(|l| l.starts_with("menu: "));
+    ensure!(
+        !wait_until(Duration::from_millis(700), || acted().is_some()),
+        "the first Space acted with no focus shown: {:?}",
+        acted()
+    );
+    chord(&[VK_SPACE]);
+    logs("menu: enabled=false").map_err(|e| format!("the second Space: {e}"))?;
     chord(&[VK_TAB]);
     chord(&[VK_LEFT]);
     logs("menu: animation=slide").map_err(|e| format!("Tab, Left: {e}"))?;
@@ -1375,8 +1383,8 @@ pub fn flyout_keys_reach_updates_and_log(ctx: &Ctx) -> Result<(), String> {
     close_editors("wingspan.log");
     wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     let flyout = open_flyout(&app)?;
-    // On, the picker, Excluded apps, Start at login: Check for updates is the fifth stop.
-    for _ in 0..4 {
+    // On, the picker, Excluded apps, Start at login: Check for updates is the fifth stop, as the first key only shows the focus.
+    for _ in 0..5 {
         chord(&[VK_TAB]);
     }
     chord(&[VK_SPACE]);
@@ -1603,6 +1611,8 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     open_flyout(&app)?;
     let pid = app.pid();
+    // The first shows the focus, the second goes back round to Quit.
+    chord(&[VK_SHIFT, VK_TAB]);
     chord(&[VK_SHIFT, VK_TAB]);
     chord(&[VK_RETURN]);
     let took = app

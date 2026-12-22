@@ -399,13 +399,14 @@ pub enum Step {
     Nothing,
 }
 
-pub fn on_key(stops: &[Target], focus: usize, key: Key, animation: Animation) -> Step {
+/// `ring`: the focus is already shown; until then a key only shows it.
+pub fn on_key(stops: &[Target], focus: usize, ring: bool, key: Key, animation: Animation) -> Step {
     let n = stops.len();
     let focus = focus.min(n.saturating_sub(1));
     let target = stops.get(focus).copied();
     match key {
         Key::Escape => Step::Close,
-        _ if n == 0 => Step::Nothing,
+        _ if n == 0 || !ring => Step::Nothing,
         Key::Tab => Step::Focus((focus + 1) % n),
         Key::BackTab => Step::Focus((focus + n - 1) % n),
         Key::Activate => match target {
@@ -563,16 +564,19 @@ mod tests {
             OpenLog,
             Quit,
         ];
-        assert_eq!(on_key(&stops, 0, Key::Activate, Off), Step::Act(Enabled));
-        assert_eq!(on_key(&stops, 0, Key::Tab, Off), Step::Focus(1));
-        assert_eq!(on_key(&stops, 7, Key::Tab, Off), Step::Focus(0));
-        assert_eq!(on_key(&stops, 0, Key::BackTab, Off), Step::Focus(7));
         assert_eq!(
-            on_key(&stops, 1, Key::Left, Off),
+            on_key(&stops, 0, true, Key::Activate, Off),
+            Step::Act(Enabled)
+        );
+        assert_eq!(on_key(&stops, 0, true, Key::Tab, Off), Step::Focus(1));
+        assert_eq!(on_key(&stops, 7, true, Key::Tab, Off), Step::Focus(0));
+        assert_eq!(on_key(&stops, 0, true, Key::BackTab, Off), Step::Focus(7));
+        assert_eq!(
+            on_key(&stops, 1, true, Key::Left, Off),
             Step::Act(Animation(Slide))
         );
-        assert_eq!(on_key(&stops, 1, Key::Right, Off), Step::Nothing);
-        assert_eq!(on_key(&stops, 3, Key::Escape, Off), Step::Close);
+        assert_eq!(on_key(&stops, 1, true, Key::Right, Off), Step::Nothing);
+        assert_eq!(on_key(&stops, 3, true, Key::Escape, Off), Step::Close);
     }
 
     #[test]
@@ -699,24 +703,42 @@ mod tests {
     }
 
     #[test]
+    fn the_first_key_only_shows_the_focus() {
+        let stops = [Update, Enabled, Animation(Mac), Quit];
+        for key in [Key::Activate, Key::Tab, Key::BackTab, Key::Left, Key::Right] {
+            for focus in 0..stops.len() {
+                assert_eq!(on_key(&stops, focus, false, key, Mac), Step::Nothing);
+            }
+        }
+        assert_eq!(
+            on_key(&stops, 0, true, Key::Activate, Mac),
+            Step::Act(Update)
+        );
+        assert_eq!(on_key(&stops, 0, false, Key::Escape, Mac), Step::Close);
+    }
+
+    #[test]
     fn keys_stop_at_the_picker_ends_and_survive_odd_input() {
         let stops = [Enabled, Animation(Mac), Quit];
         assert_eq!(
-            on_key(&stops, 1, Key::Right, Mac),
+            on_key(&stops, 1, true, Key::Right, Mac),
             Step::Act(Animation(Slide))
         );
-        assert_eq!(on_key(&stops, 1, Key::Left, Mac), Step::Nothing);
+        assert_eq!(on_key(&stops, 1, true, Key::Left, Mac), Step::Nothing);
         assert_eq!(
-            on_key(&stops, 1, Key::Right, Slide),
+            on_key(&stops, 1, true, Key::Right, Slide),
             Step::Act(Animation(Off))
         );
-        assert_eq!(on_key(&stops, 1, Key::Activate, Mac), Step::Nothing);
-        assert_eq!(on_key(&stops, 0, Key::Left, Mac), Step::Nothing);
-        assert_eq!(on_key(&stops, 99, Key::Tab, Mac), Step::Focus(0));
-        assert_eq!(on_key(&stops, 99, Key::Activate, Mac), Step::Act(Quit));
-        assert_eq!(on_key(&[], 0, Key::Tab, Mac), Step::Nothing);
-        assert_eq!(on_key(&[], 0, Key::Activate, Mac), Step::Nothing);
-        assert_eq!(on_key(&[], 0, Key::Escape, Mac), Step::Close);
+        assert_eq!(on_key(&stops, 1, true, Key::Activate, Mac), Step::Nothing);
+        assert_eq!(on_key(&stops, 0, true, Key::Left, Mac), Step::Nothing);
+        assert_eq!(on_key(&stops, 99, true, Key::Tab, Mac), Step::Focus(0));
+        assert_eq!(
+            on_key(&stops, 99, true, Key::Activate, Mac),
+            Step::Act(Quit)
+        );
+        assert_eq!(on_key(&[], 0, true, Key::Tab, Mac), Step::Nothing);
+        assert_eq!(on_key(&[], 0, true, Key::Activate, Mac), Step::Nothing);
+        assert_eq!(on_key(&[], 0, true, Key::Escape, Mac), Step::Close);
     }
 
     #[test]
