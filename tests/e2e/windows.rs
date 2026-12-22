@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, NotifyWinEvent, TreeScope_Descendants,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
 };
@@ -47,25 +47,25 @@ use windows::Win32::UI::Shell::{
     ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetPropW,
-    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-    ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW, SetCursorPos,
-    SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
-    WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
+    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
@@ -1310,6 +1310,18 @@ impl TestWindow {
         !unsafe { GetPropW(self.hwnd, RESIZED_PROP) }.0.is_null()
     }
 
+    /// How many times a `--undo-cover` helper put its window back at its maximized rect.
+    pub fn undone(&self) -> usize {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, UNDONE_PROP) }.0 as usize
+    }
+
+    /// A `--busy-in` helper says it was busy there.
+    pub fn was_busy(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, BUSY_PROP) }.0.is_null()
+    }
+
     /// A `--maximize-again-after-ms` helper says it maximized its window again.
     pub fn maximized_again(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -1556,6 +1568,12 @@ pub struct HelperFlags {
     pub popup: bool,
     /// `--no-activate`: shown without taking the foreground.
     pub no_activate: bool,
+    /// `--busy-in <point>`: busy for [`BUSY_FOR`], once, there.
+    pub busy_in: Option<BusyIn>,
+    /// `--undo-cover <n>`: covering its monitor for 200 ms, back at its maximized rect (not maximized), `n` times.
+    pub undo_cover: i32,
+    /// `--max-size <px>`: never wider or higher than that.
+    pub max_size: Option<i32>,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1592,6 +1610,31 @@ static RESTORED_ONCE: AtomicBool = AtomicBool::new(false);
 const RESIZED_PROP: PCWSTR = w!("e2e-resized");
 /// Where a `--maximize-again-after-ms` helper says it maximized again (non-zero: it did).
 const MAXIMIZED_AGAIN_PROP: PCWSTR = w!("e2e-maximized-again");
+
+/// Where a `--busy-in` helper is busy, other threads' calls let in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyIn {
+    /// In its first restore: no longer maximized, its rect not changed yet.
+    Restore = 1,
+    /// In the maximize that ends its full screen: maximized already, still at its monitor's rect.
+    Leave,
+}
+
+/// Longer than wingspan's two looks at a full screen take.
+const BUSY_FOR: Duration = Duration::from_millis(400);
+/// `--busy-in`, in this helper process (0: not given, or done).
+static BUSY_IN: AtomicI32 = AtomicI32::new(0);
+/// Where a `--busy-in` helper says it was busy at that very point (non-zero: it was).
+const BUSY_PROP: PCWSTR = w!("e2e-busy-in");
+/// `--undo-cover`, in this helper process: how many times it still does.
+static UNDO_COVER: AtomicI32 = AtomicI32::new(0);
+/// Where a `--undo-cover` helper says how many times it did.
+const UNDONE_PROP: PCWSTR = w!("e2e-undone");
+const UNDO_TIMER: usize = 8;
+/// Once wingspan's own correcting move has landed.
+const UNDO_AFTER_MS: u32 = 200;
+/// `--max-size`, in this helper process (0: not given).
+static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
 
 /// `--slow-double-click-ms`, in this helper process (0: not given).
 static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1801,6 +1844,82 @@ fn say_maximized(hwnd: HWND) {
     }
 }
 
+/// The rect a maximize gives it, if it covers its monitor without being maximized.
+fn uncovering(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries of this thread's own window; `rect` outlives the call.
+    let normal = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        !IsZoomed(hwnd).as_bool()
+    };
+    let screen = screen_of(hwnd)?;
+    (normal && crate::checks::covers(rect, screen.rect)).then_some(RECT {
+        left: screen.work.left - 8,
+        top: screen.work.top - 8,
+        right: screen.work.right + 8,
+        bottom: screen.work.bottom + 8,
+    })
+}
+
+fn undo_cover(hwnd: HWND) {
+    let Some(to) = uncovering(hwnd).filter(|_| UNDO_COVER.load(Ordering::Relaxed) > 0) else {
+        return;
+    };
+    UNDO_COVER.fetch_sub(1, Ordering::Relaxed);
+    let (width, height) = (to.right - to.left, to.bottom - to.top);
+    // SAFETY: calls on this thread's own window; the property is a count, no handle.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            to.left,
+            to.top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let times = GetPropW(hwnd, UNDONE_PROP).0 as usize + 1;
+        let _ = SetPropW(hwnd, UNDONE_PROP, HANDLE(times as *mut _));
+    }
+}
+
+/// `--busy-in`: what a busy app does by chance. The event is one Windows sends too, so that wingspan looks now.
+fn busy_in(hwnd: HWND) {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries of this thread's own window; `rect` outlives the call.
+    let zoomed = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        IsZoomed(hwnd).as_bool()
+    };
+    let Some(on) = screen_of(hwnd) else { return };
+    let at = if zoomed && crate::checks::covers(rect, on.rect) {
+        BusyIn::Leave
+    } else if !zoomed && crate::checks::covers(rect, on.work) {
+        BusyIn::Restore
+    } else {
+        return;
+    };
+    let point = at as i32;
+    if BUSY_IN
+        .compare_exchange(point, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: a property of this thread's own window; an event about it.
+    unsafe {
+        let _ = SetPropW(hwnd, BUSY_PROP, HANDLE(std::ptr::dangling_mut()));
+        NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_WINDOW.0, 0);
+    }
+    let began = Instant::now();
+    let mut msg = MSG::default();
+    while began.elapsed() < BUSY_FOR {
+        // SAFETY: only looks, removing nothing: other threads' calls run meanwhile, as in any app that peeks.
+        let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
@@ -1810,6 +1929,9 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     if let Some(busy) = flags.slow_double_click {
         SLOW_DOUBLE_CLICK_MS.store(busy.as_millis() as u64, Ordering::Relaxed);
     }
+    BUSY_IN.store(flags.busy_in.map_or(0, |b| b as i32), Ordering::Relaxed);
+    UNDO_COVER.store(flags.undo_cover, Ordering::Relaxed);
+    MAX_SIZE.store(flags.max_size.unwrap_or(0), Ordering::Relaxed);
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     POPUP.store(flags.popup, Ordering::Relaxed);
     EMPTY.store(flags.empty, Ordering::Relaxed);
@@ -2217,6 +2339,8 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, CLICKS_PROP);
             let _ = RemovePropW(hwnd, RESIZED_PROP);
             let _ = RemovePropW(hwnd, MAXIMIZED_AGAIN_PROP);
+            let _ = RemovePropW(hwnd, BUSY_PROP);
+            let _ = RemovePropW(hwnd, UNDONE_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -2224,6 +2348,16 @@ extern "system" fn test_window_proc(
     }
     if msg == WM_WINDOWPOSCHANGED {
         note_move(hwnd);
+        if UNDO_COVER.load(Ordering::Relaxed) > 0 && uncovering(hwnd).is_some() {
+            // SAFETY: a timer of this thread's own window, started again by each move.
+            let _ = unsafe { SetTimer(hwnd, UNDO_TIMER, UNDO_AFTER_MS, None) };
+        }
+    }
+    if msg == WM_TIMER && wparam.0 == UNDO_TIMER {
+        // SAFETY: a timer of this thread's own window.
+        let _ = unsafe { KillTimer(hwnd, UNDO_TIMER) };
+        undo_cover(hwnd);
+        return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
         answer_late(hwnd);
@@ -2255,6 +2389,15 @@ extern "system" fn test_window_proc(
         if step > 0 {
             in_steps(hwnd, lparam, step);
         }
+        busy_in(hwnd);
+    }
+    let max = MAX_SIZE.load(Ordering::Relaxed);
+    if msg == WM_GETMINMAXINFO && max > 0 {
+        // SAFETY: its lParam is the MINMAXINFO to fill in, ours to change.
+        let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+        info.ptMaxSize = POINT { x: max, y: max };
+        info.ptMaxTrackSize = info.ptMaxSize;
+        return LRESULT(0);
     }
     if msg == WM_KEYDOWN
         && wparam.0 == usize::from(VK_F11.0)

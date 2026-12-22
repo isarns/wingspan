@@ -95,7 +95,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--empty] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -276,7 +276,32 @@ mod driver {
             "activating_popup_dialog_shows_its_owner",
             activating_popup_dialog_shows_its_owner,
         ),
+        (
+            "busy_in_restore_stays_full_screen",
+            busy_in_restore_stays_full_screen,
+        ),
+        (
+            "owned_busy_window_stays_full_screen",
+            owned_busy_window_stays_full_screen,
+        ),
+        (
+            "busy_in_leave_goes_to_its_old_place",
+            busy_in_leave_goes_to_its_old_place,
+        ),
         ("empty_owner_is_no_owner", empty_owner_is_no_owner),
+        ("undone_cover_is_placed_again", undone_cover_is_placed_again),
+        (
+            "undone_cover_of_an_owned_window_is_placed_again",
+            undone_cover_of_an_owned_window_is_placed_again,
+        ),
+        (
+            "cover_undone_twice_ends_full_screen",
+            cover_undone_twice_ends_full_screen,
+        ),
+        (
+            "window_that_never_covers_is_let_go",
+            window_that_never_covers_is_let_go,
+        ),
         (
             "owned_window_full_screen_on_its_own_screen",
             owned_window_full_screen_on_its_own_screen,
@@ -855,6 +880,27 @@ mod driver {
                     } else {
                         options.helper.maximize_again_after = Some(ms);
                     }
+                }
+                "--busy-in" => {
+                    let at = value(&mut args, "--busy-in", "restore or leave")?;
+                    options.helper.busy_in = match at.as_str() {
+                        "restore" => Some(BusyIn::Restore),
+                        "leave" => Some(BusyIn::Leave),
+                        _ => return Err(format!("--busy-in: not {at:?}")),
+                    };
+                }
+                "--undo-cover" => {
+                    let times = value(&mut args, "--undo-cover", "a number")?;
+                    options.helper.undo_cover = times
+                        .parse()
+                        .map_err(|_| format!("--undo-cover needs a number, not {times:?}"))?;
+                }
+                "--max-size" => {
+                    let px = value(&mut args, "--max-size", "pixels")?;
+                    let px = px
+                        .parse()
+                        .map_err(|_| format!("--max-size needs pixels, not {px:?}"))?;
+                    options.helper.max_size = Some(px);
                 }
                 "--no-activate" => options.helper.no_activate = true,
                 "--popup" => options.helper.popup = true,

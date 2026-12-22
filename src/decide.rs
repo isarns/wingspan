@@ -18,6 +18,8 @@ pub struct Facts {
     pub moved_screen: bool,
     /// Tracked: entered less than [`FILL_SETTLE`] ago, with no press on it since ([`just_filled`]).
     pub just_entered: bool,
+    /// Tracked, just entered and not yet seen covering its monitor: its app may still be busy.
+    pub landing: bool,
     /// Last maximized state ([`was_maximized_after`]), so a re-shown window is no maximize by hand.
     pub was_maximized: bool,
     pub maximized: bool,
@@ -63,6 +65,7 @@ pub fn decide(facts: Facts) -> Action {
         covering,
         moved_screen,
         just_entered,
+        landing,
         was_maximized,
         maximized,
         minimized,
@@ -106,7 +109,7 @@ pub fn decide(facts: Facts) -> Action {
         } else {
             Action::Leave
         }
-    } else if moved_screen || !covering {
+    } else if moved_screen || (!covering && !landing) {
         Action::Forget
     } else {
         Action::Nothing
@@ -158,6 +161,16 @@ pub fn near_miss(frame: Bounds, monitor: Bounds) -> bool {
         && (frame.top - monitor.top).abs() <= PX
         && (frame.right - monitor.right).abs() <= PX
         && (frame.bottom - monitor.bottom).abs() <= PX
+}
+
+/// The rect Windows gives a maximized window: the work area, with borders of at most 32 px around it.
+pub fn at_maximized_rect(frame: Bounds, work: Bounds) -> bool {
+    const PX: i32 = 32;
+    covers(frame, work)
+        && work.left - frame.left <= PX
+        && work.top - frame.top <= PX
+        && frame.right - work.right <= PX
+        && frame.bottom - work.bottom <= PX
 }
 
 /// Corrected once after the cover: oversize (guessed borders too wide) or a near miss; a drag or resize is not.
@@ -1248,6 +1261,7 @@ mod tests {
         covering: false,
         moved_screen: false,
         just_entered: false,
+        landing: false,
         was_maximized: false,
         maximized: true,
         minimized: false,
@@ -1354,6 +1368,28 @@ mod tests {
             }),
             Action::Leave
         );
+    }
+
+    #[test]
+    fn maximized_rect_is_the_work_area_with_borders() {
+        let b = |left, top, right, bottom| Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let work = b(-1024, 0, 0, 720);
+        for at in [work, b(-1032, -8, 8, 728), b(-1024, -8, 0, 720)] {
+            assert!(at_maximized_rect(at, work), "{at:?}");
+        }
+        // Snapped to a half, dragged, or an old size.
+        for at in [
+            b(-1024, 0, -512, 720),
+            b(-1004, 20, 20, 740),
+            b(-900, 100, -260, 520),
+        ] {
+            assert!(!at_maximized_rect(at, work), "{at:?}");
+        }
     }
 
     #[test]
@@ -2498,6 +2534,12 @@ mod tests {
                 was_maximized: true,
                 ..TRACKED
             }, // seen maximized already: the app's own maximize after the enter, still there
+            Facts {
+                covering: false,
+                just_entered: true,
+                landing: true,
+                ..TRACKED
+            }, // the cover has not landed yet
         ] {
             assert_eq!(decide(f), Action::Nothing, "{f:?}");
         }
@@ -2570,8 +2612,14 @@ mod tests {
                 moved_screen: true,
                 covering: false,
                 just_entered: true,
+                landing: true,
                 ..TRACKED
             },
+            Facts {
+                covering: false,
+                just_entered: true,
+                ..TRACKED
+            }, // it covered, then its app moved it
             Facts {
                 covering: false,
                 enabled: false,
@@ -2929,7 +2977,7 @@ mod tests {
 
     #[test]
     fn invariants_hold_for_every_input() {
-        for bits in 0u32..(1 << 15) {
+        for bits in 0u32..(1 << 16) {
             let b = |i: u32| bits & (1 << i) != 0;
             let f = Facts {
                 enabled: b(0),
@@ -2951,6 +2999,7 @@ mod tests {
                 just_filled: b(12),
                 moved_screen: b(13),
                 just_entered: b(14),
+                landing: b(15),
             };
             let maximize = !f.tracked
                 && f.enabled
@@ -2991,7 +3040,7 @@ mod tests {
                         && !f.maximized
                         && !f.minimized
                         && !f.fullscreen
-                        && (f.moved_screen || !f.covering),
+                        && (f.moved_screen || (!f.covering && !f.landing)),
                     "{f:?}"
                 ),
                 Action::Nothing => {}

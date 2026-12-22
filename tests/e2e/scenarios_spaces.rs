@@ -1040,6 +1040,115 @@ pub fn second_window_goes_with_its_main_window(ctx: &Ctx) -> Result<(), String> 
     finish(&s)
 }
 
+/// What wingspan logged of covers and put-backs the window's app undid.
+fn undone_lines(w: &TestWindow) -> Vec<String> {
+    let lines = logged("undone", &log_id(w));
+    lines.iter().for_each(|l| note(l.clone()));
+    lines
+}
+
+/// One such line, of an enter or a leave (`at`), ending in `did`.
+fn undone_line(w: &TestWindow, at: &str, did: &str) -> Result<(), String> {
+    let lines = undone_lines(w);
+    ensure!(
+        lines.len() == 1 && lines[0].contains(&format!(" at={at} ")) && lines[0].ends_with(did),
+        "undone lines: {lines:?}, want one at={at}: {did}"
+    );
+    Ok(())
+}
+
+/// Its app is busy just as wingspan covers the screen with it: the cover lands late, once, and full screen stays.
+fn busy_stays(w: &TestWindow) -> Result<SpaceNo, String> {
+    maximize_by_api(w);
+    wait_for(TIMEOUT, || {
+        ensure!(w.was_busy(), "set-up: it was not busy at that point");
+        Ok(())
+    })?;
+    // Past the time in which a full screen may still land.
+    thread::sleep(Duration::from_secs(4));
+    let space = full_screen(w).map_err(|e| {
+        format!(
+            "{e}; maximized {}, frame {:?}, leaves {:?}",
+            w.is_maximized(),
+            w.frame(),
+            logged("leave", &log_id(w))
+        )
+    })?;
+    let leaves = logged("leave", &log_id(w));
+    ensure!(leaves.is_empty(), "the full screen ended: {leaves:?}");
+    let again = undone_lines(w);
+    ensure!(again.is_empty(), "placed a second time: {again:?}");
+    Ok(space)
+}
+
+pub fn busy_in_restore_stays_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e busy",
+        &Helper {
+            flags: &["--busy-in", "restore"],
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    let space = busy_stays(&w)?;
+    shows(&primary_screen().device, space)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    w.close();
+    finish(&s)
+}
+
+/// The same for an owned window on the other screen.
+pub fn owned_busy_window_stays_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e busy owner");
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e busy owned",
+        &Helper {
+            flags: &["--owned-by", &owner, "--busy-in", "restore"],
+            ..Helper::default()
+        },
+    );
+    let left = on_left_screen(&w)?;
+    let space = busy_stays(&w)?;
+    shows(&left.device, space)?;
+    ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
+    w.close();
+    finish(&s)
+}
+
+/// Its app is busy in the maximize that ends its full screen: at its old place all the same.
+pub fn busy_in_leave_goes_to_its_old_place(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e busy leave",
+        &Helper {
+            flags: &["--busy-in", "leave"],
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    leave_by_api(&w);
+    wait_for(TIMEOUT, || {
+        ensure!(w.was_busy(), "set-up: it was not busy at that point");
+        Ok(())
+    })?;
+    // Past the second look.
+    thread::sleep(Duration::from_secs(4));
+    ensure!(!w.is_maximized(), "the window is maximized");
+    left_full_screen(&w, old)?;
+    undone_line(&w, "leave", "put back again")?;
+    w.close();
+    finish(&s)
+}
+
 /// Its owner is a visible 0x0 window: as good as none, on no space and never cloaked.
 pub fn empty_owner_is_no_owner(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -1101,6 +1210,128 @@ pub fn empty_owner_is_no_owner(ctx: &Ctx) -> Result<(), String> {
     stays(home, "home")?;
     w.close();
     o.close();
+    finish(&s)
+}
+
+/// Its app puts it back at its maximized rect once, right after the cover: covered again, still full screen.
+fn undone_once(w: &TestWindow) -> Result<SpaceNo, String> {
+    maximize_by_api(w);
+    wait_for(TIMEOUT, || {
+        ensure!(w.undone() == 1, "set-up: its app undid no cover");
+        Ok(())
+    })?;
+    thread::sleep(Duration::from_secs(4));
+    let leaves = logged("leave", &log_id(w));
+    ensure!(leaves.is_empty(), "the full screen ended: {leaves:?}");
+    let space = full_screen(w)?;
+    undone_line(w, "enter", "placed again")?;
+    Ok(space)
+}
+
+pub fn undone_cover_is_placed_again(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e undone",
+        &Helper {
+            flags: &["--undo-cover", "1"],
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    let space = undone_once(&w)?;
+    shows(&primary_screen().device, space)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    w.close();
+    finish(&s)
+}
+
+pub fn undone_cover_of_an_owned_window_is_placed_again(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e undone owner");
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e undone owned",
+        &Helper {
+            flags: &["--owned-by", &owner, "--undo-cover", "1"],
+            ..Helper::default()
+        },
+    );
+    let left = on_left_screen(&w)?;
+    let space = undone_once(&w)?;
+    shows(&left.device, space)?;
+    ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
+    w.close();
+    finish(&s)
+}
+
+/// An app that undoes the second cover too wins: full screen ends, and it goes back to its old place.
+pub fn cover_undone_twice_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e undone twice",
+        &Helper {
+            flags: &["--undo-cover", "2"],
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    maximize_by_api(&w);
+    wait_for(TIMEOUT, || {
+        ensure!(w.undone() == 2, "covers undone: {}, want 2", w.undone());
+        let leaves = logged("leave", &log_id(&w));
+        ensure!(
+            leaves.len() == 1 && leaves[0].contains("reason=moved"),
+            "leaves: {leaves:?}"
+        );
+        ensure!(
+            near(w.frame(), old),
+            "the window's frame is {:?}, want its old one {old:?}",
+            w.frame()
+        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        Ok(())
+    })?;
+    let lines = undone_lines(&w);
+    ensure!(
+        lines.len() == 2 && lines[0].ends_with("placed again") && lines[1].ends_with("ended"),
+        "undone lines: {lines:?}"
+    );
+    w.close();
+    finish(&s)
+}
+
+/// A window with a maximum size cannot cover its screen: no full screen for long, and it stays visible.
+pub fn window_that_never_covers_is_let_go(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e small",
+        &Helper {
+            flags: &["--max-size", "700"],
+            ..Helper::default()
+        },
+    );
+    maximize_by_api(&w);
+    wait_for(TIMEOUT, || {
+        let (enters, leaves) = (logged("enter", &log_id(&w)), logged("leave", &log_id(&w)));
+        ensure!(enters.len() == 1, "enters: {enters:?}");
+        ensure!(
+            leaves.len() == 1 && leaves[0].contains("reason=moved"),
+            "leaves: {leaves:?}"
+        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        let strip = strip_of(&primary_screen().device).ok_or("no strip")?;
+        ensure!(
+            strip.spaces.len() == 1,
+            "a full-screen space is left: {strip:?}"
+        );
+        Ok(())
+    })?;
+    w.close();
     finish(&s)
 }
 

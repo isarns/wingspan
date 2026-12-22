@@ -27,9 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
-    arm_with, correct_wanted, correctable, covers, decide, earliest, filled_after, is_fullscreen,
-    just_filled, maximized_late, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
-    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
+    filled_after, is_fullscreen, just_filled, maximized_late, opening_at, seen_fullscreen,
+    spends_gesture, stale_gesture, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::fill;
@@ -266,6 +266,15 @@ const PROBE_TIMER: usize = 3;
 const WATCHDOG_TIMER: usize = 5;
 /// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
 const HIT_TIMER: usize = 7;
+/// A full screen not landed is looked at again ([`look_later`]); in M8's range, 30 to 49.
+const LAND_TIMER: usize = 38;
+/// Past [`FILL_SETTLE`] for certain.
+const LAND_END: Duration = FILL_SETTLE.saturating_add(Duration::from_millis(50));
+/// A cover never seen to land may still wait in the app's queue: it is placed again only after this.
+const LAND_WAIT: Duration = Duration::from_millis(700);
+
+/// While something is under way, or one window is due later than another.
+const LAND_RETRY: Duration = Duration::from_millis(100);
 
 /// How often wingspan looks at the shell again while idle, or while waiting for Explorer.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
@@ -642,6 +651,7 @@ pub fn on_timer(id: usize) {
         PROBE_TIMER => on_probe_timer(),
         WATCHDOG_TIMER => on_watchdog_timer(),
         HIT_TIMER => on_hit_timer(),
+        LAND_TIMER => on_land_timer(),
         // In its turn; busy, the timer just comes again (each repeats till `spaces` kills it).
         _ => {
             exclusive(|| {
@@ -1541,7 +1551,12 @@ fn handle(hwnd: HWND, seen: Seen) {
             let why = if found_moved_screen(hwnd) {
                 Why::Screen
             } else {
-                Why::Moved(spaces::after_move(hwnd))
+                let never = never_landed(hwnd);
+                if let Some(full) = spaces::full_view(hwnd).filter(|_| never) {
+                    let frame = anim::frame_bounds(hwnd).map(bounds);
+                    spaces::log_undone(hwnd, "enter", full.done, frame, "ended");
+                }
+                Why::Moved(spaces::after_move(hwnd, never))
             };
             let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
@@ -1554,19 +1569,30 @@ fn handle(hwnd: HWND, seen: Seen) {
 }
 
 /// Right after an enter, a frame off its monitor moves there once (true: nothing else this turn); covering, settled.
+/// The cover may have been undone: not maximized then, but at its maximized rect. Placed again, once.
 fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
     let Some(full) = spaces::full_view(hwnd) else {
         return false;
     };
-    if full.settled || now.gone || now.minimized || now.maximized || now.fullscreen {
+    if now.gone || now.minimized || now.maximized || now.fullscreen {
         return false;
     }
     let frame = anim::frame_bounds(hwnd).map(bounds);
     let covering = frame.is_some_and(|f| covers(f, full.monitor));
-    let fresh = happened.saturating_duration_since(full.entered) < FILL_SETTLE;
-    let can_correct = !full.corrected
-        && fresh
-        && frame.is_some_and(|f| correctable(f, full.monitor))
+    let undone = !covering && at_maximized(hwnd, frame);
+    if full.settled && !undone {
+        return false;
+    }
+    let fresh = just_entered(hwnd, &full, happened);
+    let waiting = undone && !full.settled && full.done.elapsed() < LAND_WAIT;
+    let can_correct = fresh
+        && !waiting
+        && if undone {
+            !full.again
+        } else {
+            !full.corrected && frame.is_some_and(|f| correctable(f, full.monitor))
+        }
+        && !fill::in_move_size(hwnd)
         && spaces::screen_of(hwnd).as_ref() == Some(&full.screen);
     // A cover placed with guessed borders is off (a pixel, or oversize): corrected once to the exact monitor.
     if spaces::geometry_owned(hwnd.0 as isize)
@@ -1576,12 +1602,91 @@ fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
         spaces::settled(hwnd);
         return false;
     }
+    if fresh {
+        look_later(
+            full.done
+                + if waiting && !full.again {
+                    LAND_WAIT
+                } else {
+                    LAND_END
+                },
+        );
+    }
     if !can_correct {
         return false;
     }
     fill::move_frame(hwnd, full.monitor);
-    spaces::corrected(hwnd);
+    if undone {
+        spaces::log_undone(hwnd, "enter", full.done, frame, "placed again");
+        spaces::placed_again(hwnd);
+        look_later(Instant::now() + LAND_END);
+    } else {
+        spaces::corrected(hwnd);
+    }
     true
+}
+
+/// Its enter was done less than [`FILL_SETTLE`] ago, and no press on it came since it began.
+fn just_entered(hwnd: HWND, full: &spaces::FullView, happened: Instant) -> bool {
+    happened.saturating_duration_since(full.done) < FILL_SETTLE && !pressed_since(hwnd, full)
+}
+
+fn pressed_since(hwnd: HWND, full: &spaces::FullView) -> bool {
+    fill::last_press(hwnd.0 as isize).is_some_and(|at| at > full.entered)
+}
+
+fn at_maximized(hwnd: HWND, frame: Option<Bounds>) -> bool {
+    frame
+        .zip(fill::screen_of(hwnd))
+        .is_some_and(|(frame, (_, work))| at_maximized_rect(frame, work))
+}
+
+/// One more look at the full screens that have not landed.
+fn look_later(at: Instant) {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let left = at.saturating_duration_since(Instant::now());
+    // Rounded up: never early.
+    let ms = u32::try_from(left.as_millis()).map_or(u32::MAX, |ms| ms + 1);
+    // SAFETY: a window of this thread; a timer with this id is replaced.
+    if unsafe { SetTimer(window, LAND_TIMER, ms, None) } == 0 {
+        log!(
+            "no timer to look at a full screen again: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+}
+
+/// A window just put back at a leave: its app may be busy with the maximize that ended it.
+pub fn look_at_leave() {
+    look_later(Instant::now() + LAND_WAIT);
+}
+
+fn on_land_timer() {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    // SAFETY: a timer this thread set on its own window.
+    let _ = unsafe { KillTimer(window, LAND_TIMER) };
+    let mut early = false;
+    if !exclusive(|| early = spaces::put_back_again(LAND_WAIT)) || early {
+        look_later(Instant::now() + LAND_RETRY);
+    }
+    for h in spaces::unsettled() {
+        observe(
+            HWND(h as *mut _),
+            false,
+            None,
+            Instant::now(),
+            Causes::default(),
+        );
+    }
+}
+
+/// It never covered its monitor, or its app undid that at once, and no press moved it: back to its old place.
+fn never_landed(hwnd: HWND) -> bool {
+    spaces::full_view(hwnd).is_some_and(|full| {
+        let undone = || at_maximized(hwnd, anim::frame_bounds(hwnd).map(bounds));
+        !pressed_since(hwnd, &full)
+            && (!full.settled || (just_entered(hwnd, &full, Instant::now()) && undone()))
+    })
 }
 
 fn found_moved_screen(hwnd: HWND) -> bool {
@@ -1865,7 +1970,10 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: In
                 .is_some_and(|f| spaces::screen_of(hwnd).is_some_and(|screen| screen != f.screen)),
         just_entered: full
             .as_ref()
-            .is_some_and(|f| just_filled(Some(f.entered), fill::last_press(key), happened)),
+            .is_some_and(|f| just_entered(hwnd, f, happened)),
+        landing: full
+            .as_ref()
+            .is_some_and(|f| !f.settled && just_entered(hwnd, f, happened)),
         // A maximize wingspan made (show-all, the start's replay) is no maximize by hand.
         was_maximized: known.was_maximized || spaces::maximized_by_wingspan(hwnd),
         maximized: now.maximized,

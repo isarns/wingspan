@@ -31,8 +31,8 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_old_size, away_after,
-    covers, may_request_focus, shell_gone, view_late,
+    Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_maximized_rect,
+    at_old_size, away_after, covers, may_request_focus, shell_gone, view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -97,8 +97,12 @@ struct Full {
     /// Its old place (`rcNormalPosition`, workspace coordinates).
     back: Bounds,
     entered: Instant,
+    /// When the enter was done, or its cover placed again: what may still land counts from here.
+    done: Instant,
     /// Its frame was seen covering its monitor and wingspan stopped placing it.
     settled: bool,
+    /// Placed once more after its app undid the cover ([`placed_again`]).
+    again: bool,
     /// The one correcting move after the cover was made.
     corrected: bool,
 }
@@ -121,6 +125,8 @@ struct State {
     expected: Vec<(Hwnd, Instant)>,
     /// Owned windows and their root owners: they go where the owner goes.
     owners: Vec<(Hwnd, Hwnd)>,
+    /// Put back at a leave, with its old place and when: looked at once more ([`put_back_again`]).
+    left: Vec<(Hwnd, Bounds, Instant)>,
     /// When wingspan maximized each window back ([`maximized_by_wingspan`]).
     maximized: Vec<(Hwnd, Instant)>,
     hides: u32,
@@ -196,6 +202,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         cloaked: Vec::new(),
         retry: Vec::new(),
         given_up: Vec::new(),
+        left: Vec::new(),
         expected: Vec::new(),
         owners: Vec::new(),
         maximized: Vec::new(),
@@ -1124,8 +1131,10 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
             hwnd: h,
             back: covered.back,
             entered: asked,
+            done: Instant::now(),
             settled: false,
             corrected: false,
+            again: false,
         })
     });
     let screen = change
@@ -1136,6 +1145,11 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     let rule = FocusRule::Window(raw(hwnd));
     match apply_then(before, change, rule, how, |_| {}, Slid::Made(slide)) {
         Ok(applied) => {
+            with(|s| {
+                if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == h) {
+                    f.done = Instant::now();
+                }
+            });
             let waited = covered.waited.map_or_else(String::new, |(spent, landed)| {
                 let landed = if landed { "yes" } else { "no" };
                 format!(" waited_ms={} landed={landed}", spent.as_millis())
@@ -1188,6 +1202,8 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
             // Landed before a queued look reads it: still maximized, it would enter again.
             if refused.is_none() {
                 wait_restored(hwnd);
+                with(|s| s.left.push((h, full.back, Instant::now())));
+                crate::watch::look_at_leave();
             }
         }
         Why::Moved(Some(frame)) => fill::move_frame(hwnd, frame),
@@ -1241,10 +1257,76 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
     }
 }
 
-/// Where a full-screen window that stopped covering its monitor goes: a move at full size takes its old size.
-pub(crate) fn after_move(hwnd: HWND) -> Option<Bounds> {
+/// The full screens not seen covering their monitor yet.
+pub(crate) fn unsettled() -> Vec<Hwnd> {
+    with(|s| {
+        let open = s.full.iter().filter(|f| !f.settled);
+        open.map(|f| f.hwnd).collect()
+    })
+    .unwrap_or_default()
+}
+
+/// `undone <id> at=enter|leave ms=<since it was done> frame=<found>: <what wingspan did>`.
+pub(crate) fn log_undone(hwnd: HWND, at: &str, done: Instant, frame: Option<Bounds>, did: &str) {
+    let frame = frame.map_or_else(
+        || "?".to_owned(),
+        |f| format!("{},{},{},{}", f.left, f.top, f.right, f.bottom),
+    );
+    let ms = done.elapsed().as_millis();
+    log!(
+        "undone {} at={at} ms={ms} frame={frame}: {did}",
+        id(raw(hwnd))
+    );
+}
+
+/// Once, `after` a leave: its app finished its own maximize over the put-back (not maximized, but at that rect), and no
+/// press came since. True: one left too short ago.
+pub(crate) fn put_back_again(after: Duration) -> bool {
+    let (due, early) = with(|s| {
+        let left = std::mem::take(&mut s.left).into_iter();
+        let (due, early): (Vec<_>, _) = left.partition(|x| x.2.elapsed() >= after);
+        s.left = early;
+        (due, !s.left.is_empty())
+    })
+    .unwrap_or_default();
+    for (h, back, at) in due {
+        let hwnd = handle(h);
+        let frame = fill::measure(hwnd).map(|(_, frame)| frame);
+        let screen = fill::screen_of(hwnd);
+        let undone = || {
+            // SAFETY: plain queries; a stale handle just answers no.
+            let normal = unsafe {
+                IsWindowVisible(hwnd).as_bool()
+                    && !IsZoomed(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+            };
+            normal
+                && frame.zip(screen).is_some_and(|(f, (monitor, work))| {
+                    // Maximized with the taskbar still away: the whole monitor's rect; exactly the monitor is a real full screen.
+                    at_maximized_rect(f, work) || (f != monitor && at_maximized_rect(f, monitor))
+                })
+                && fill::frame_of(hwnd, back) != frame
+        };
+        if !is_full(h)
+            && undone()
+            && fill::last_press(h).is_none_or(|pressed| pressed <= at)
+            && !fill::in_move_size(hwnd)
+        {
+            log_undone(hwnd, "leave", at, frame, "put back again");
+            let _ = fill::put_back(hwnd, back);
+        }
+    }
+    early
+}
+
+/// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`), a move at
+/// full size takes its old size.
+pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
     let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd)).map(|f| f.back)).flatten()?;
     let old = fill::frame_of(hwnd, back)?;
+    if never {
+        return Some(old);
+    }
     let (_, now) = fill::measure(hwnd)?;
     let (monitor, work) = fill::screen_of(hwnd)?;
     after_moved_off(old, now, monitor, work)
@@ -1257,8 +1339,10 @@ pub(crate) struct FullView {
     /// Its screen's `rcMonitor`.
     pub monitor: Bounds,
     pub entered: Instant,
+    pub done: Instant,
     pub settled: bool,
     pub corrected: bool,
+    pub again: bool,
 }
 
 pub(crate) fn is_full(h: Hwnd) -> bool {
@@ -1275,8 +1359,10 @@ pub(crate) fn full_view(hwnd: HWND) -> Option<FullView> {
             screen,
             monitor,
             entered: f.entered,
+            done: f.done,
             settled: f.settled,
             corrected: f.corrected,
+            again: f.again,
         })
     })
     .flatten()
@@ -1287,6 +1373,17 @@ pub(crate) fn corrected(hwnd: HWND) {
     with(|s| {
         if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
             f.corrected = true;
+        }
+    });
+}
+
+/// The cover placed again after its app undid it (once per enter): it gets its time to land once more.
+pub(crate) fn placed_again(hwnd: HWND) {
+    with(|s| {
+        if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
+            f.again = true;
+            f.settled = false;
+            f.done = Instant::now();
         }
     });
 }
@@ -1802,8 +1899,10 @@ pub(crate) fn migrate() -> usize {
                 hwnd: h,
                 back: covered.back,
                 entered: Instant::now(),
+                done: Instant::now(),
                 settled: false,
                 corrected: false,
+                again: false,
             }),
             other => {
                 if let Some(Err(e)) = other {
