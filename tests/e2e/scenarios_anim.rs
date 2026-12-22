@@ -18,11 +18,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, OBJID_WINDOW, PostThreadMessageW,
-    SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WindowFromPoint,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW,
+    PostThreadMessageW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SPI_SETANIMATION,
+    SPI_SETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_QUIT, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::PCWSTR;
 use wingspan::anim::{BACKDROP_CLASS, GUARD_SLACK, OVERLAY_CLASS, WATCHDOG};
@@ -1140,6 +1140,40 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     );
     note(ran);
     note(tally(&mac.all));
+    finish(&s)
+}
+
+/// A plain `taskkill` closes every top-level window: the overlay and its backdrop stay, and the next enter is animated.
+pub fn overlay_survives_a_close_message(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let w = TestWindow::open("e2e overlay close");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let overlay = overlay(&app)?;
+    let backdrop = backdrop_of(app.pid()).ok_or("set-up: wingspan has no backdrop")?;
+    for window in [overlay, backdrop] {
+        // SAFETY: a message to wingspan's own window, as `taskkill` posts it.
+        unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| format!("set-up: post WM_CLOSE to {}: {e}", describe(window)))?;
+    }
+    holds(Duration::from_secs(1), || {
+        for (window, name) in [(overlay, "overlay"), (backdrop, "backdrop")] {
+            // SAFETY: plain query.
+            let there = unsafe { IsWindow(window) }.as_bool();
+            ensure!(there, "WM_CLOSE destroyed the {name}");
+        }
+        Ok(())
+    })?;
+    let ran = set_up_tries(&s, || {
+        let mac = enter_round(&w, &s, &id, restored, true)?;
+        let t = mac.only("enter")?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        ran_its_course(t, &mac.lines, "full", &mac.events, overlay, w.hwnd()).map(Ok)
+    })?;
+    note(ran);
     finish(&s)
 }
 

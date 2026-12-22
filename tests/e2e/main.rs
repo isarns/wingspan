@@ -798,6 +798,10 @@ mod driver {
             animated_leave_matches_instant,
         ),
         (
+            "overlay_survives_a_close_message",
+            overlay_survives_a_close_message,
+        ),
+        (
             "overlay_is_click_through_and_not_in_alt_tab",
             overlay_is_click_through_and_not_in_alt_tab,
         ),
