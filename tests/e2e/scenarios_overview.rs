@@ -322,7 +322,7 @@ fn f24(up: bool, want: bool, when: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// wingspan's main thread hangs: for a moment its keys wait for it; past two seconds new presses are Windows' till it answers, and each key's up goes where its press went.
+/// wingspan's main thread hangs: for a moment its keys wait for it; past two seconds new presses are Windows' till it answers, each key's up goes where its press went, and a chord that waited that long does nothing.
 pub fn keys_given_back_while_wingspan_hangs(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -400,6 +400,30 @@ pub fn keys_given_back_while_wingspan_hangs(ctx: &Ctx) -> Result<(), String> {
     taken(|| chord(&[VK_LWIN, VK_TAB]), &["mission", "mission"])
         .map_err(|e| format!("once it answers again: {e}"))?;
     close_with_esc()?;
+
+    // A chord taken early in the hang does nothing once wingspan is back.
+    let asked = asked_lines();
+    let held = HeldThread::hold(window)?;
+    chord(&[VK_LWIN, VK_TAB]);
+    let pressed_within = held.since.elapsed();
+    ensure!(
+        pressed_within < triggers::SILENT_AFTER,
+        "set-up: Win+Tab came {pressed_within:?} into the hang, not early"
+    );
+    thread::sleep(triggers::SILENT_AFTER + Duration::from_millis(500));
+    drop(held);
+    ensure!(
+        wait_until(TIMEOUT, || said("keys: mission dropped") > 0),
+        "no `keys: mission dropped` line: {:?}",
+        log_lines()
+    );
+    holds(OBSERVE, || {
+        let lines = asked_lines();
+        ensure!(lines == asked, "the late chord acted: {lines:?}");
+        ensure!(!task_view_open(), "Task View opened");
+        ensure!(!start_menu_open(), "the Start menu opened");
+        Ok(())
+    })?;
     nothing_held()?;
     finish(&s)
 }

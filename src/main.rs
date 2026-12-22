@@ -503,9 +503,12 @@ mod window {
             }
             // A chord the keyboard hook took.
             wingspan::keys::WM_KEYS => {
-                use wingspan::triggers::Chord;
+                use wingspan::triggers::{Chord, word};
                 wingspan::keys::read_one();
                 match Chord::from_wparam(wparam.0) {
+                    Some(chord) if wingspan::keys::came_too_late(false) => {
+                        wingspan::log!("keys: {} dropped: it waited too long", word(chord));
+                    }
                     Some(chord @ (Chord::Mission | Chord::AppWindows)) => {
                         wingspan::overview::toggle(chord, "keys");
                     }
@@ -526,7 +529,9 @@ mod window {
             }
             wingspan::keys::WM_ROUTED => {
                 let key = wingspan::triggers::Routed::from_wparam(wparam.0);
-                wingspan::overview::on_key(key);
+                if !wingspan::keys::came_too_late(key.up) {
+                    wingspan::overview::on_key(key);
+                }
                 LRESULT(0)
             }
             // Alt+Tab went to Windows' switcher: the overview closes, and the pick decides the foreground.

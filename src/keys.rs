@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
@@ -20,19 +20,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
-    PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
-    RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_UNLOCK,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageTime, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_UP, MSG, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_POWERBROADCAST, WM_QUIT,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::decide::{forget_eaten, hook_lost, missed_key_lost, raw_key_missed, rearm};
 use crate::log;
 use crate::triggers::{
-    Chord, MARK, MASK_VK, ROUTED, Routed, SILENT, Seen, Verdict, passed_shortcut, silent,
+    Chord, MARK, MASK_VK, ROUTED, Routed, SILENT, Seen, Verdict, passed_shortcut, silent, too_late,
 };
 
 /// Posted to wingspan's window for a taken chord; `wParam` is the [`Chord`].
@@ -184,6 +184,13 @@ pub fn shortcut_at() -> Option<u32> {
 /// On [`WM_ASKED`]: wingspan's window handles its messages, so the hook may take its keys.
 pub fn answered() {
     ASKED_AT.store(0, Ordering::SeqCst);
+}
+
+/// On [`WM_KEYS`] or [`WM_ROUTED`], on wingspan's main thread: that message is [`too_late`].
+pub fn came_too_late(up: bool) -> bool {
+    // SAFETY: plain queries; the first is about the message being handled.
+    let (posted, now) = unsafe { (GetMessageTime() as u32, GetTickCount()) };
+    too_late(up, posted, now)
 }
 
 /// Asks wingspan's window unless a question is open. Never waited for: a hook that answers later than a second at most (`LowLevelHooksTimeout`) is removed by Windows.

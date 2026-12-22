@@ -74,6 +74,13 @@ pub fn silent(waited: Option<Duration>) -> bool {
     waited.is_some_and(|waited| waited >= SILENT_AFTER)
 }
 
+/// A press that reached the main thread's queue at `posted` waited out a hang by `now`, so it does nothing; an `up` always counts. Both times are on Windows' 32-bit millisecond clock, which wraps.
+pub fn too_late(up: bool, posted: u32, now: u32) -> bool {
+    // Signed: a time just after `now` is no wait.
+    let waited = now.wrapping_sub(posted) as i32;
+    !up && u128::try_from(waited).is_ok_and(|ms| ms >= SILENT_AFTER.as_millis())
+}
+
 const WIN: Held = Held {
     win: true,
     ctrl: false,
@@ -861,6 +868,26 @@ mod tests {
         for ms in [2000, 2001, 60_000] {
             assert!(silent(Some(Duration::from_millis(ms))), "{ms} ms");
         }
+    }
+
+    #[test]
+    fn a_press_that_waited_out_a_hang_is_too_late() {
+        for posted in [0, 1_000_000, u32::MAX - 1000, i32::MAX as u32 - 1000] {
+            let after = |ms: u32| posted.wrapping_add(ms);
+            for ms in [0, 15, 1900, 1999] {
+                assert!(!too_late(false, posted, after(ms)), "{ms} after {posted}");
+            }
+            for ms in [2000, 2001, 20_000, 3_600_000] {
+                assert!(too_late(false, posted, after(ms)), "{ms} after {posted}");
+                assert!(!too_late(true, posted, after(ms)), "an up always counts");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_stamped_just_after_now_is_not_too_late() {
+        assert!(!too_late(false, 1016, 1000));
+        assert!(!too_late(false, 5, u32::MAX - 10), "across the wrap");
     }
 
     #[test]
