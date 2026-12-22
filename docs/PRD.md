@@ -4,7 +4,7 @@
 
 ## 1. What and why
 
-**wingspan brings the Mac green-button habit to Windows 11.** Maximize a window with its maximize button (or `Win+↑`) and it gets its own virtual desktop, growing into it the way a Mac window grows into its own Space; a double-click on its title bar or a drag to the top of the screen fills the screen instead, as on a Mac. Un-maximize or close it and everything goes back: the window returns to where it came from and the extra desktop disappears.
+**wingspan brings the Mac green-button habit to Windows 11.** Maximize a window with its maximize button (or `Win+↑`) and it goes full screen on its own space, growing into it the way a Mac window grows into its own Space; a double-click on its title bar or a drag to the top of the screen fills the screen instead, as on a Mac. Leave full screen or close it and everything goes back: the window returns to where it came from and its space disappears. Each screen has its own spaces and switches on its own.
 
 The owner uses a Mac daily and wants the same habit on their Windows PC. They tried Scott Hanselman's MaximizeToVirtualDesktop and rejected it: it needs a special key combination to trigger and did not feel intuitive. wingspan is the version with **nothing to learn**: it works the moment it runs, with no hotkey and no setup. Settings exist, but nobody should need them.
 
@@ -14,42 +14,43 @@ The owner uses a Mac daily and wants the same habit on their Windows PC. They tr
 
 | On the Mac | wingspan on Windows | Status |
 |---|---|---|
-| Green button, `Fn+F` or `Ctrl+Cmd+F`: the window goes full screen in its own Space | The maximize button, `Win+↑`, the window menu's Maximize or the app's own maximize: the window goes full screen on its own virtual desktop | Match |
-| Double-click the title bar: Fill. The window fills the screen, edge to edge, and stays on its desktop | Double-click the title bar: Fill. The window stays a normal window sized to its screen's work area, so its maximize button still goes full screen | Match (M7) |
+| Green button, `Fn+F` or `Ctrl+Cmd+F`: the window goes full screen in its own Space | The maximize button, `Win+↑`, the window menu's Maximize or the app's own maximize: the window goes full screen on its own space, covering its whole screen | Match (M8) |
+| Double-click the title bar: Fill. The window fills the screen, edge to edge, and stays on its space | Double-click the title bar: Fill. The window stays a normal window sized to its screen's work area, so its maximize button still goes full screen | Match (M7) |
 | Double-click a filled window: back to its previous size | Same | Match (M7) |
 | Drag a filled window by its title bar: old size back around the pointer | Same | Match (M7.1) |
 | Drag a window to the menu bar: Fill | Drag it to the top edge of the screen: Fill | Match (M7) |
 | Windows open at their last size; nothing opens "maximized" | A window that opens maximized (the app remembered it) opens filled, and so does one that is maximized when wingspan starts | Match (M7). Replaces "by hand only" (owner, 2026-12-18) |
-| The new Space is right next to where you were | Own desktop is created right next to the one you were on | Match |
-| The Space is labelled with the app | The desktop is named after the app | Match |
-| Leave full screen or close: back where you were, Space gone | Restore or close: back home, desktop removed | Match |
+| The new Space is right next to where you were | The new space is right of the one its screen shows | Match (M8) |
+| The Space is labelled with the app | A space has no name | Planned (M10): the overview shows it |
+| Leave full screen or close: back where you were, Space gone | The maximize button again, a title bar double-click, `Win+↓` or close: back on the space it came from, its own space gone | Match (M8) |
 | One motion: the window grows into its Space, and shrinks back out | Custom-drawn animation that does the same | Target: match. The owner judges (M4) |
-| `Ctrl+←/→`, Mission Control, trackpad swipe | `Win+Ctrl+←/→`, Task View, touchpad swipe; the owner remaps keys with PowerToys | Match, through Windows and PowerToys (README tips). Per screen: planned (M8 keys, M10 an overview of wingspan's own) |
-| Dock and `Cmd+Tab` span all Spaces | Taskbar and `Alt+Tab` set to "On all desktops" | Match, through two Windows settings (README tips) |
-| Full screen hides the menu bar and Dock | Full screen keeps the title bar and taskbar | Planned: the taskbar hides on a full-screen desktop (M9), the title bar slides away (M11). Until then, taskbar auto-hide is the nearest thing (README tip) |
-| Each display has its own Spaces | All monitors switch together | Planned (M8): each screen switches on its own. Until then, a Windows limitation |
-| A full-screen Space holds only that app; opening another app takes you back to a desktop | A new window opens on top of the full-screen one | Planned (M9): a new window of another app moves to its screen's normal desktop, and you go with it |
-| Split View: two apps share one full-screen Space | Nothing like it | Planned (M12), from Snap on the maximize button |
+| `Ctrl+←/→`, Mission Control, trackpad swipe | `Win+Ctrl+←/→` switches the screen under the pointer; the owner remaps keys with PowerToys | Keys: match (M8). M10 adds the overview. Windows' own touchpad swipe switches Windows desktops, not spaces |
+| Dock and `Cmd+Tab` span all Spaces | The taskbar and `Alt+Tab` list every window. Picking a hidden one switches its screen to its space. No Windows setting is needed | Match (M8) |
+| Full screen hides the menu bar and Dock | Full screen keeps its title bar, and the taskbar stays on top of its bottom edge | Planned: the taskbar hides on a full-screen space (M9), the title bar slides away (M11). Until then, taskbar auto-hide is the nearest thing (README tip) |
+| Each display has its own Spaces | Each screen has its own spaces and switches on its own | Done (M8) |
+| A full-screen Space holds only that app; opening another app takes you back to a desktop | A new window opens on top of the full-screen one | Planned (M9): a new window of another app moves to its screen's normal space, and you go with it |
+| Split View: two apps share one full-screen Space | Nothing like it | Dropped by the owner (2026-12-19) |
 
 ## 3. Scope
 
 **In, all required before the first public version**
 
-- Every normal way to maximize is handled: the maximize button and `Win+↑` go full screen on the window's own desktop; a double-click on the title bar and a drag to the top edge fill the screen (rule 9).
-- Restore or close undoes it completely.
+- Every normal way to maximize is handled: the maximize button and `Win+↑` go full screen on the window's own space; a double-click on the title bar and a drag to the top edge fill the screen (rule 9).
+- Leaving full screen or closing undoes it completely.
+- Each screen has its own spaces and switches on its own. Nothing is ever lost: a journal, a keeper process and **Show all windows** bring every hidden window back.
 - A custom-drawn, Mac-style animation in and out.
 - Tray icon.
 - Settings.
-- Exclusion list: apps that never get their own desktop.
+- Exclusion list: apps that never get their own space.
 - Start at login.
 - Update from inside the app, installed only when the user says OK.
 - README and a GitHub Pages site.
 
 **Out**
 
-- Hotkeys for moving between desktops (PowerToys or built-in `Win+Ctrl+←/→`).
+- New hotkeys. wingspan only answers Windows' own `Win+Ctrl+←/→`, and `Win+↓` and `Win+↑` on a full-screen window.
 - Windows 10, and Windows 11 older than 24H2 build 26100.2605.
-- Giving a window its own desktop because it went true fullscreen (F11, games, video).
+- Giving a window its own space because it went true fullscreen (F11, games, video).
 - Changing the user's Windows settings.
 - Telemetry of any kind.
 
@@ -57,30 +58,35 @@ The owner uses a Mac daily and wants the same habit on their Windows PC. They tr
 
 - A trigger the user has to learn.
 - A lost or stranded window. On any failure the window stays where it is, simply maximized.
-- Leftover empty desktops piling up day after day.
+- A window hidden by wingspan after it quits, crashes, or Explorer restarts.
+- Leftover empty spaces or desktops piling up day after day.
 - An update installed without the user's click, or without its signature being verified.
 - The animation, tray, settings or updater breaking the core behaviour. Each of them fails quietly and the core carries on.
 
 ## 4. Core behaviour
 
-Terms: **home** is the desktop a window was on when it was maximized. **Own desktop** is the temporary one made for it. A window is **tracked** from rule 1 until rule 2, 3 or 6 ends it. **Full screen** is rule 1: maximized, on its own desktop. **Filled** is rule 9: a normal window that wingspan filled, known by a flag wingspan sets then and clears when the window is moved or resized off that frame, or dragged away. A **Fill gesture** is a double-click on a window's title bar, or a drag of it let go at the top edge of a monitor. It applies to that window's next maximize within `GESTURE_WINDOW` (3 s), however slow the app, and the first change of the window's maximized state after it spends it. A window is **opening** for `OPEN_GRACE` (1 s) after wingspan first sees it.
+Terms: a **space** is a set of windows on one screen. Each screen has an ordered list of spaces, a normal one first, and shows one of them; wingspan hides the windows of the others. All of it happens on one Windows desktop. **Home** is the space a window was on when it went full screen. A **full-screen space** is the temporary one made for it. **Full screen** is rule 1: a normal window, not maximized, whose visible frame covers its whole monitor, on its own full-screen space right of the one shown. A window is **tracked** while it is full screen, until rule 2, 3 or 6 ends it. **Filled** is rule 9: a normal window that wingspan filled, known by a flag wingspan sets then and clears when the window is moved or resized off that frame, or dragged away. A **Fill gesture** is a double-click on a window's title bar, or a drag of it let go at the top edge of a monitor. It applies to that window's next maximize within `GESTURE_WINDOW` (3 s), however slow the app, and the first change of the window's maximized state after it spends it. A window is **opening** for `OPEN_GRACE` (1 s) after wingspan first sees it.
 
 1. **Maximize: full screen.** wingspan is enabled, and a window that is the foreground window, top-level, not tracked and not excluded changes from not-maximized to maximized, and rule 9 does not take it (the maximize button, `Win+↑`, the window menu's Maximize, the app's own maximize, any maximize wingspan cannot tie to a Fill gesture):
-   - create its own desktop, immediately to the right of home, named after the app plus a recognisable wingspan marker
-   - move the window there
-   - go to it, with the chosen animation
-   - start tracking: window → (home, own desktop)
-2. **Restore.** A tracked window stops being maximized, is not minimized, and is not fullscreen: put it back on home, go to home with the chosen animation, remove its own desktop, stop tracking.
-3. **Close.** A tracked window is destroyed or hidden (hide-to-tray apps hide instead of closing): go to home if we were looking at its own desktop, remove that desktop, stop tracking.
+   - make it a normal window that covers its whole monitor (`rcMonitor`), remembering its old place
+   - make its full-screen space, immediately to the right of the one its screen shows, and move the window there
+   - show that space on that screen, with the chosen animation. No other screen changes
+   - start tracking: window → (home, full-screen space, old place)
+2. **Leave.** A tracked window is maximized again (its maximize button, a title bar double-click, the app itself) or gets `Win+↓` while in front: put it back at exactly its old place on home, show home with the chosen animation if its own space was shown, remove its space, stop tracking. Other windows on its space go home with it. A maximize less than `FILL_SETTLE` (1 s) after the enter that follows no press on the window is the app fighting it: do nothing. `Win+↑` on a full-screen window does nothing.
+3. **Close.** A tracked window is destroyed or hidden (hide-to-tray apps hide instead of closing): show home if its own space was shown, remove that space, stop tracking.
 4. **Minimize.** A tracked window is minimized: do nothing.
 5. **Fullscreen.** A tracked window that covers its whole monitor counts as still maximized: do nothing. This stops a browser being thrown home when a video goes fullscreen.
-6. **Reality disagrees.** Home was deleted: use the desktop to the left instead. Own desktop was deleted, or the window was moved off it by hand: just stop tracking.
-7. **Startup.** First remove every leftover desktop carrying the wingspan marker; Windows moves any windows on them to the neighbouring desktop. Then record the current state of existing windows, and fill every one that is maximized as if it had just opened (rule 9). This happens at every start, after an update or a crash too. A window stays maximized while wingspan is paused or if it is excluded. No window is tracked.
+6. **Reality disagrees.** The window no longer covers its monitor, or is on another one: full screen ends and nothing is put back. Resized, it stays as it is. Moved at full size, or to another screen, it takes its old size where it now is, and on another screen it joins the space shown there. Home is gone: the normal space to the left stands in.
+7. **Startup.** In this order, at every start, after an update or a crash too:
+   - **Journal.** Show every window an earlier wingspan left hidden.
+   - **Fold in old Windows desktops.** In Task View order, each other Windows desktop becomes a normal space on every screen. One that carries the wingspan marker (made before M8) and holds one maximized window becomes that window's full-screen space. The windows move to the current desktop and the other desktops are removed.
+   - **Windows open now** join the space shown on their screen, and every one that is maximized is filled as if it had just opened (rule 9). Full screens folded in stay full screen, and a window the journal maximized back stays maximized. A window stays maximized while wingspan is paused or if it is excluded.
 8. **Leaving.**
-   - **Quit from the tray:** send every tracked window home and remove every own desktop, then exit.
-   - **Crash, shutdown, sign-out:** nothing is cleaned up. Windows keeps virtual desktops across reboots, so rule 7 handles leftovers at the next start.
+   - **Every window shown.** Quit, an update, sign-out, shutdown, an Explorer restart and **Show all windows** all do the same: show every hidden window, make each full-screen window maximized with its old place as its restore size, and leave one space per screen. At sign-out wingspan asks to go first, so the save prompts of hidden apps can be seen.
+   - **Crash or kill:** the keeper, a second wingspan process that waits for the first to end, does the same from the journal. If the keeper is gone too, rule 7 does it at the next start.
+   - **Explorer restart:** the new Explorer needs a few seconds before it shows windows again. wingspan tries each second for 30 s, then every 30 s. Until it is done, or the 30 s are over, a maximize stays a maximize.
 9. **Fill.** wingspan is enabled, and a window that is top-level, not tracked and not excluded opens maximized, maximizes while opening (in front or not), or maximizes after a Fill gesture as the foreground window:
-   - make it a normal window, not maximized, whose visible frame is its monitor's work area: edge to edge, no margins, as on the owner's Mac. It stays on its desktop, nothing switches, and it is not tracked. Its maximize button then goes full screen (rule 1).
+   - make it a normal window, not maximized, whose visible frame is its monitor's work area: edge to edge, no margins, as on the owner's Mac. It stays on its space, nothing switches, and it is not tracked. Its maximize button then goes full screen (rule 1).
    - remember where it was: the frame it had before; for a window that opened maximized or was dragged to the top, its normal place exactly as Windows holds it (after a drag, where the drag began). A Fill gesture on a filled window (or one whose frame is still the work area) puts that back.
    - never wait on the app: the new placement is posted to the window, so a busy or hung app holds up nothing else
    - **Drag away (M7.1-R1).** The first title-bar drag of a filled window gives back the size it remembered, around the pointer: the pointer keeps its fraction along the title bar and its distance from the top edge, and the window is placed inside its monitor, cut to the work area if larger. A remembered size within a pixel of the work area is not resized. A filled window with no remembered size moves at full size: that is a window whose own normal size is the work area, so there is nothing to give back. A press that does not move past the drag distance changes nothing. The window is then dragged as normal and is no longer filled; dragging it to the top edge fills it again. Known limits: a press held still about half a second before the drag moves the window at full size, because Windows' own move has started by then and would undo a resize; and only a title bar the window draws itself gives the size back, so an app whose title bar is a separate window (File Explorer) moves at full size.
@@ -89,20 +95,25 @@ Terms: **home** is the desktop a window was on when it was maximized. **Own desk
 
 Notes:
 
-- **Opens filled.** A window that opens already maximized (the app remembered its state) is filled (rule 9), never given its own desktop: on the Mac, windows open at their last size. The owner decided this on 2026-12-18, replacing "by hand only".
-- **Foreground only.** A maximize the user performs always happens on the foreground window, so background windows that maximize themselves can never drag the user to another desktop. An opening window is filled in front or not, since a Fill switches nothing.
-- **Paused** (Enabled unticked): rules 1 and 9 never fire. Windows already tracked still follow rules 2 to 6.
+- **Opens filled.** A window that opens already maximized (the app remembered its state) is filled (rule 9), never given its own space: on the Mac, windows open at their last size. The owner decided this on 2026-12-18, replacing "by hand only".
+- **Foreground only.** A maximize the user performs always happens on the foreground window, so background windows that maximize themselves can never drag the user to another space. An opening window is filled in front or not, since a Fill switches nothing.
+- **Paused** (Enabled unticked): rules 1 and 9 never fire. Windows already tracked still follow rules 2 to 6, and switching by key or by picking a window keeps working.
+- **Which windows.** A space holds the windows `Alt+Tab` lists, and the dialogs of each go where it goes. A new window joins the space its screen shows, a full-screen one too (M9 changes that). Excluded apps never go full screen, but hide and show with their space like any other.
+- **Switching.** `Win+Ctrl+←/→` shows the next space on the screen under the pointer. A hidden window that comes in front or is shown by someone else (the taskbar, `Alt+Tab`, Task View, the app itself) is followed: its screen shows its space. The focus moves to the space being shown before anything is hidden.
+- **Hiding.** Before wingspan hides a window it writes it to the journal. No journal written: nothing is hidden and the switch does not happen. Every kind of window tested can be hidden this way (Store, WinUI and administrator ones too), so there is no second way to hide. A window Windows refuses to hide stays visible, and the log says `cloak failed`.
+- **Away.** While the user is on a Windows desktop they made themselves, wingspan stands aside: no full screen, no following, and `Win+Ctrl+←/→` goes to Windows. It carries on when they come back. A window moved to such a desktop leaves its space. The next start folds that desktop in.
+- **Screens.** A screen that is plugged in gets one normal space. The windows of one that is unplugged join the space shown on the primary screen, and its full screens end.
 - **Windows refuses a step** (for example the window belongs to a program running as administrator): undo what was done so far, stop, leave the window maximized where it is. A Fill that fails is logged, and the window stays maximized too.
-- **Hidden API unreachable** (typically after a Windows feature update): write one line to the log, show it in the tray tooltip, and sit idle. Maximize then behaves as stock Windows. No crash loop, no dialogs.
+- **Hidden API unreachable** (the shell's cloak does not answer, typically after a Windows feature update): write one line to the log, show it in the tray tooltip, and sit idle. Maximize then behaves as stock Windows. No crash loop, no dialogs.
 
 ## 5. Animation
 
-**Goal:** entering looks like the Mac. In one continuous motion the window grows from where it was until it fills the screen, and the user ends up on its own desktop. Leaving is the reverse: it shrinks back into its old place on home. No flash, no double image, no stutter. Duration and easing are copied from a screen recording of the Mac, which the owner supplies.
+**Goal:** entering looks like the Mac. In one continuous motion the window grows from where it was until it fills the screen, and the user ends up on its own space. Leaving is the reverse: it shrinks back into its old place on home. No flash, no double image, no stutter. Duration and easing are copied from a screen recording of the Mac, which the owner supplies.
 
 **Three modes, chosen in settings:**
 
 - **Mac-style** (custom-drawn). The default once the owner approves it.
-- **Windows slide.** Windows' own desktop slide. Kept only if it proves reliable in M1.
+- **Slide.** wingspan's own slide of the one screen that switches (M8), made of live window thumbnails. It replaced Windows' desktop slide.
 - **Off.** Instant.
 
 **Mac-style, starting point for the builder.** This is a candidate to evaluate, not a mandate:
@@ -117,10 +128,10 @@ Notes:
 **Hard rules:**
 
 - A failure anywhere in the animation skips it and does the instant path. The overlay is always removed within about a second, whatever happens.
-- Only the window's monitor is animated. Other monitors just switch.
+- Only the monitor that switches is animated. The others do not switch.
 - **The owner judges, from the PC.** They send screen recordings of each test build; compare them with the Mac recording frame by frame.
 
-**Windows slide, how:** `winvd` only switches instantly. Put the two desktops next to each other, send a synthetic `Win+Ctrl+→` or `Win+Ctrl+←`, and let Windows switch. Risks: it passes through key remappers such as PowerToys and depends on which keys are physically held (for example `Win` after `Win+↑`). If the target desktop is not reached within about a second, switch instantly.
+**Slide, how (M8):** the overlay comes up showing the old space, the windows are hidden and shown beneath it, then the old space slides out and the new one in on the Mac's measured curve (417 ms; 500 ms on a Mac-style leave). `Slide` uses it for every switch. `Mac-style` uses it for the keys (`Win+↓` too), for following a window and for a close, runs the grow over it on enter, and slides home back in on leave. If the overlay is not up within a second, the switch is instant. With Windows' animation effects off, every switch is instant.
 
 ## 6. Tray, settings, exclusions, start at login
 
@@ -132,12 +143,13 @@ The menu, on right click or when the icon is picked with the keyboard:
 |---|---|
 | wingspan vX.Y.Z | Label only |
 | Enabled | Tick to run, untick to pause |
-| Animation ▸ | Mac-style / Windows slide / Off |
+| Animation ▸ | Mac-style / Slide / Off |
 | Excluded apps ▸ | Apps wingspan has seen recently, tick to exclude. Plus "Edit list…" |
 | Start at login | Tick or untick |
 | Updates ▸ | Check automatically (tick or untick) / Check now |
 | Update to vX.Y.Z… | Shown only when a newer version exists. Bold; greyed while it installs |
 | Open log | |
+| Show all windows | Rule 8, and wingspan runs on |
 | Quit wingspan | Rule 8 |
 
 The flyout, on left click, runs the same commands:
@@ -152,12 +164,12 @@ The flyout, on left click, runs the same commands:
 | Check now · Open log · Quit | As in the menu |
 
 - Switches and the animation choice apply at once and the flyout stays open. The buttons close it, and so do `Esc` and a click elsewhere. Keyboard: `Tab` and `Shift+Tab` move, `Space` or `Enter` acts, `←` and `→` pick the animation.
-- While desktops are unavailable, a line under the header says so.
+- While wingspan sits idle (section 4, hidden API unreachable), a line under the header says so.
 - The flyout and the menu follow Windows mode (the taskbar's light or dark). The dark menu needs an undocumented uxtheme call; without it the menu stays light.
 - With High Contrast on, or if the flyout cannot be made, a left click opens the menu.
 - **Tray icon:** the logo, in four pictures. The first that applies wins: **problem** (an amber badge) while wingspan sits idle (section 4, hidden API unreachable), **paused** (greys) while Enabled is unticked, **update** (a green dot) while a newer version is offered, else **working** (the logo).
 - **Storage:** one small, human-readable file under `%APPDATA%\wingspan\`. Changes from the tray apply at once. Hand edits are picked up without a restart.
-- **Exclusions** match the program's file name (for example `game.exe`), ignoring case. An excluded app's windows are never given their own desktop, nor filled.
+- **Exclusions** match the program's file name (for example `game.exe`), ignoring case. An excluded app's windows are never given their own space, nor filled.
 - **Start at login:** asked once, on first run, with a plain yes/no. After that it is set from the tray. When it is on, wingspan runs from a stable per-user folder (it copies itself there first) and is registered under the current user's `Run` registry key. No administrator rights.
 - **One copy only:** named mutex; a second launch exits quietly.
 - **Log:** `%TEMP%\wingspan.log`, cleared on each start.
@@ -176,14 +188,15 @@ A downloaded program that runs itself is the most dangerous thing wingspan does.
 ## 8. Fixed decisions (do not reopen)
 
 - **Rust, one program, no console window.**
-- **`winvd` crate** (v0.0.49 today) for everything virtual-desktop: create, name, move window, switch, reorder, remove, pin. It wraps the undocumented Windows interface and already retries when Explorer restarts. The released 0.0.49 has no reorder call (it exists only on upstream's unreleased branch); M1 decides how to get it.
+- **One Windows desktop.** Spaces hide windows with the shell's cloak (`IApplicationView::SetCloak`, called through the raw vtable in `src/cloak.rs`). A cloaked window stays in the taskbar and `Alt+Tab`.
+- **`winvd` crate**, pinned to an upstream commit, only to fold old Windows desktops in at start and to notice that the user is on another one. If it does not answer, those two are skipped and spaces work.
 - **`windows` crate** for Win32, including the tray and the overlay. Its version must match the one `winvd` depends on (0.58 today), so both use the same window-handle type.
 - **Static C runtime** (`+crt-static`), so the exe runs on a clean Windows install with nothing else to download.
 - **Few dependencies.** Each one beyond those two needs a reason written next to it in `Cargo.toml`.
-- **As small as this feature list allows.** A handful of files, each with one job: core decisions, desktops, tray and settings, animation, updates.
+- **As small as this feature list allows.** A handful of files, each with one job, such as core decisions, spaces, the cloak, the keeper, tray and settings, animation, updates.
 - **Detection by state, not by click:** a global `SetWinEventHook` for window location-change, hide and destroy events, plus a plain message loop. Keep the last known state of each top-level window and react to changes. A low-level mouse hook (`WH_MOUSE_LL`, on its own thread) notes Fill gestures, so a maximize can be told apart (rule 9). It also starts a drag-away's resize itself, asynchronously: it never waits for an app, and it does nothing else by itself.
-- **A pure decision function** takes (enabled?, excluded?, tracked?, gone?, displaced?, was maximized?, maximized?, minimized?, fullscreen?, foreground?, opening?, Fill gesture?, just filled?) and returns one of: enter, fill, leave, forget, nothing. "Gone" means destroyed or hidden; "displaced" means its own desktop no longer exists or the window is no longer on it; "just filled" means wingspan filled it less than `FILL_SETTLE` ago, with no mouse press on it since. It has unit tests and no Windows imports.
-- **Tracking state in memory only.** The marker in the desktop name is the one thing about tracking that outlives the process, and Windows stores it.
+- **A pure decision function** takes (enabled?, excluded?, tracked?, gone?, covering?, moved screen?, just entered?, was maximized?, maximized?, minimized?, fullscreen?, foreground?, opening?, Fill gesture?, just filled?) and returns one of: enter, fill, leave, forget, nothing. "Gone" means destroyed or hidden; "covering" means its frame still covers its monitor; "just entered" means it went full screen less than `FILL_SETTLE` ago, with no mouse press on it since; "just filled" means wingspan filled it less than `FILL_SETTLE` ago, with no mouse press on it since. It has unit tests and no Windows imports.
+- **Tracking state in memory, plus the journal.** `%LOCALAPPDATA%\wingspan\cloaked.txt` lists every hidden window and every full-screen window's old place. It is replaced whole before each change that hides something, and removed when there is nothing to list. The marker in a desktop's name is kept only to recognise desktops made before M8.
 - **MIT licence.**
 
 Rejected, with reasons: an AutoHotkey script (needs AutoHotkey or two files, antivirus flags, no tests); C#/.NET with our own copies of the hidden interface tables (we would fix every Windows-update break ourselves, far larger exe); forking MaximizeToVirtualDesktop (about 122 KB of C# built around a different trigger).
@@ -264,21 +277,24 @@ Then, on the owner's word: the repo goes public and the first public version is 
 
 On the owner's PC, with their PowerToys remaps active:
 
-- [ ] Maximize by button, by `Win+↑`: each gives the window its own desktop right next to home.
-- [ ] Double-click on the title bar, drag to top, on either screen: the window fills its screen's work area, edge to edge, and stays on home. A second double-click puts back its old size. The maximize button on a filled window gives it its own desktop.
-- [ ] Restore: window back on home at its old size, own desktop gone.
-- [ ] Close while maximized: back on home, own desktop gone.
-- [ ] Hide-to-tray app while maximized: same as close.
-- [ ] Two maximized windows at once, restored in either order: both return correctly.
+- [ ] Maximize by button, by `Win+↑`: each takes the window full screen on its own space right of the one shown, on that screen only.
+- [ ] Double-click on the title bar, drag to top, on either screen: the window fills its screen's work area, edge to edge, and stays on its space. A second double-click puts back its old size. The maximize button on a filled window takes it full screen.
+- [ ] Leave by the maximize button, a title bar double-click, `Win+↓`: window back on home at its old size, its space gone.
+- [ ] Close while full screen: back on home, its space gone.
+- [ ] Hide-to-tray app while full screen: same as close.
+- [ ] Two full-screen windows at once, left in either order: both return correctly.
 - [ ] Minimize a tracked window: nothing changes.
-- [ ] Fullscreen video in a tracked browser: browser stays on its own desktop.
+- [ ] Fullscreen video in a tracked browser: browser stays on its own space.
+- [ ] `Win+Ctrl+←/→` switches the screen under the pointer; the other screen does not change.
+- [ ] A hidden window picked in the taskbar or `Alt+Tab`: its screen goes to its space.
 - [ ] App that opens already maximized, and a window maximized when wingspan starts: filled where it is.
 - [ ] Excluded app: maximizes like stock Windows.
-- [ ] Paused: maximizes like stock Windows; windows tracked earlier still return home.
-- [ ] Explorer restart: wingspan keeps working.
-- [ ] Reboot with tracked windows: no leftover desktops after the next login.
-- [ ] Quit from the tray: every tracked window is home, no own desktops remain.
-- [ ] Window running as administrator: left alone, no errors.
+- [ ] Paused: maximizes like stock Windows; full-screen windows still return home.
+- [ ] Explorer restart: every window is shown and wingspan keeps working.
+- [ ] Kill wingspan with windows hidden: every window is shown.
+- [ ] Sign out with windows hidden: every window is shown first; one Windows desktop after the next login.
+- [ ] Quit from the tray: every window is shown, full-screen ones maximized.
+- [ ] Window running as administrator: never full screen or filled, no errors.
 - [ ] Mac-style animation in and out: the owner says it feels right. Killing wingspan mid-animation leaves no overlay stuck on screen after restart.
 - [ ] Every setting survives a restart.
 - [ ] Start at login: on, sign out, sign in, wingspan is running. Off: it is not.
@@ -294,9 +310,9 @@ In the repo:
 
 ## 14. README must tell the user
 
-- **Mac-like setup** (optional): taskbar and `Alt+Tab` set to "On all desktops" under Settings → System → Multitasking → Desktops; taskbar auto-hide; PowerToys Keyboard Manager remaps for the desktop keys; touchpad gesture for switching desktops.
-- **The Windows slide mode needs** Settings → Accessibility → Visual effects → Animation effects turned on.
-- **Known limits:** all monitors switch together; it stops working when Microsoft changes the hidden interface (a few times a year) until an update is installed; the exe is not code-signed for Windows, so SmartScreen warns on first run; administrator windows are skipped; restarting wingspan after a crash sends tracked windows to a neighbouring desktop.
+- **Mac-like setup** (optional): taskbar auto-hide; PowerToys Keyboard Manager remaps for `Win+Ctrl+←/→`.
+- **Slide and Mac-style need** Settings → Accessibility → Visual effects → Animation effects turned on.
+- **Known limits:** the taskbar stays on top of a full-screen window; it stops working when Microsoft changes the hidden interface (a few times a year) until an update is installed; the exe is not code-signed for Windows, so SmartScreen warns on first run; administrator windows never go full screen; an Explorer restart shows every window and the spaces start over; `taskkill /im wingspan.exe` ends the keeper too.
 - **Credits:** `winvd` / VirtualDesktopAccessor, MaximizeToVirtualDesktop, MScholtes/VirtualDesktop.
 
 ## 15. Left to the builder
