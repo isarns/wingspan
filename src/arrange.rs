@@ -445,7 +445,7 @@ pub fn listed(f: WindowFacts) -> bool {
         && f.root
         && !f.own
         && !f.empty
-        && !f.no_activate
+        && (!f.no_activate || f.app_window)
         && !f.cloaked_by_other
         && !f.shell
         && (f.app_window || (!f.tool && !f.owned))
@@ -742,6 +742,11 @@ pub(crate) mod tests {
         }));
         assert!(listed(WindowFacts {
             owned: true,
+            app_window: true,
+            ..base
+        }));
+        assert!(listed(WindowFacts {
+            no_activate: true,
             app_window: true,
             ..base
         }));
