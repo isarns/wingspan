@@ -1204,6 +1204,12 @@ pub fn covers_most(frame: Bounds, monitor: Bounds) -> bool {
     w * h * 10 >= area * 9
 }
 
+/// Someone snapped or moved it off `held`; its app's own undo, at the maximized rect there, is no such move. `now`: the monitor and work area it is on.
+pub fn moved_off(frame: Bounds, held: Bounds, now: Option<(Bounds, Bounds)>) -> bool {
+    let undone = now.is_some_and(|(on, work)| on == held && at_maximized_rect(frame, work));
+    !undone && !covers_most(frame, held)
+}
+
 /// The widest invisible border a DWM frame leaves inside its window, at any scaling.
 const FRAME_INSET: i32 = 48;
 
@@ -4079,6 +4085,42 @@ mod tests {
         assert!(covers_most(rect(0, 0, 1000, 740), SCREEN)); // an app resized itself a little
         assert!(!covers_most(rect(0, 0, 512, 768), SCREEN)); // Win+Left
         assert!(!covers_most(rect(-1024, 0, 0, 768), SCREEN));
+    }
+
+    #[test]
+    fn the_maximized_rect_is_no_move_by_the_user() {
+        let work = rect(0, 0, 1024, 720);
+        let on = Some((SCREEN, work));
+        assert!(!moved_off(work, SCREEN, on));
+        assert!(!moved_off(rect(-8, -8, 1032, 728), SCREEN, on));
+        // 768 px at 175%: the taskbar takes 84 px, so the work area is under 9/10 of the screen.
+        let small = rect(0, 0, 1366, 768);
+        let work = rect(0, 0, 1366, 684);
+        assert!(!covers_most(work, small));
+        assert!(!moved_off(work, small, Some((small, work))));
+        assert!(!moved_off(
+            rect(-14, -14, 1380, 698),
+            small,
+            Some((small, work))
+        ));
+    }
+
+    #[test]
+    fn a_move_by_the_user_lets_go() {
+        let small = rect(0, 0, 1366, 768);
+        let work = rect(0, 0, 1366, 684);
+        for at in [
+            rect(0, 0, 683, 684),      // Win+Left
+            rect(0, 0, 1366, 342),     // the top half
+            rect(200, 100, 1000, 600), // an old size
+            rect(60, 40, 1426, 724),   // dragged at that size
+        ] {
+            assert!(moved_off(at, small, Some((small, work))), "{at:?}");
+        }
+        // The maximized rect of another screen.
+        let (left, left_work) = (rect(-1366, 0, 0, 768), rect(-1366, 0, 0, 684));
+        assert!(moved_off(left_work, small, Some((left, left_work))));
+        assert!(moved_off(work, small, None));
     }
 
     #[test]

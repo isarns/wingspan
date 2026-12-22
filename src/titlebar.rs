@@ -34,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::decide::{
     Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
-    alone_vertically, bar, bottom_short, caption_of, changing_screen, contains, covers,
-    covers_most, frame_in, fullscreen_window, hover, journal_text, lowered, parse_journal, placed,
-    recover_to, slide_offset, top_edge, within_a_pixel,
+    alone_vertically, bar, bottom_short, caption_of, changing_screen, contains, covers, frame_in,
+    fullscreen_window, hover, journal_text, lowered, moved_off, parse_journal, placed, recover_to,
+    slide_offset, top_edge, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -1285,7 +1285,7 @@ fn check(key: isize) {
     }
 }
 
-/// The user drags it (R8), or moved it off most of its screen (a snap, another screen): the let-go's reason and rect.
+/// The user drags it (R8), or moved it off its screen (a snap, another screen): the let-go's reason and rect.
 fn moved_by_user(
     hwnd: HWND,
     held: &Held,
@@ -1299,7 +1299,8 @@ fn moved_by_user(
         return None;
     }
     let now = now?;
-    (!covers_most(now.frame, held.monitor)).then(|| ("moved", back_on_screen(now)))
+    moved_off(now.frame, held.monitor, fill::screen_of(hwnd))
+        .then(|| ("moved", back_on_screen(now)))
 }
 
 /// The move loop ended: a frame still over its screen (M8's `covers`, ±1 px) was no move, so it is held again; a watched one gets its `look`.
@@ -1368,7 +1369,9 @@ fn in_move_size(hwnd: HWND) -> bool {
 /// The app undid the placement: measured and placed again, journaled first.
 fn again(hwnd: HWND, held: &Held) {
     // Off its screen since `check` read it: that move's event judges it.
-    let Some(m) = measure(hwnd).filter(|m| covers_most(m.frame, held.monitor)) else {
+    let Some(m) =
+        measure(hwnd).filter(|m| !moved_off(m.frame, held.monitor, fill::screen_of(hwnd)))
+    else {
         return;
     };
     // The insets are the same uncovered or lowered: `set` stays the covered, hidden rect.
