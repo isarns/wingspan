@@ -638,10 +638,11 @@ pub fn titlebar_quit_uncovers_captions(ctx: &Ctx) -> Result<(), String> {
     let journal = journal_of(&app);
     let w = TestWindow::open("e2e titlebar quit open");
     let before = w.rect();
-    hide_caption(&w)?;
-    // On w's space, then full screen beside it.
+    let height = hide_caption(&w)?;
+    // The same app's, over w's full screen: it opens full screen on its own space (M9).
     let mut closed = TestWindow::open("e2e titlebar quit closed");
-    hide_caption(&closed).map_err(|e| format!("the second window: {e}"))?;
+    full_screen(&closed).map_err(|e| format!("the second window: {e}"))?;
+    wait_for(TIMEOUT, || hidden(&closed, height)).map_err(|e| format!("the second window: {e}"))?;
     ensure!(
         journal.is_file(),
         "set-up: no journal at {} with two captions hidden",
