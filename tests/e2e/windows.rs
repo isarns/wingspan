@@ -2183,7 +2183,7 @@ const RESIZED_PAUSE: Duration = Duration::from_millis(30);
 /// Posted by a `--keep-on-screen` helper to itself: its top back at its screen's top.
 const PUT_ON_SCREEN: u32 = WM_APP + 6;
 /// Posted: the window's thread sleeps `wParam` ms ([`TestWindow::freeze`]).
-const FREEZE: u32 = WM_APP + 5;
+const FREEZE: u32 = WM_APP + 7;
 
 /// What [`TestWindow::shrink_and_cover`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]
