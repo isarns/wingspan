@@ -2091,7 +2091,6 @@ const BUSY_PROP: PCWSTR = w!("e2e-busy-in");
 static UNDO_COVER: AtomicI32 = AtomicI32::new(0);
 /// Where a `--undo-cover` helper says how many times it did.
 const UNDONE_PROP: PCWSTR = w!("e2e-undone");
-const UNDO_TIMER: usize = 8;
 /// Once wingspan's own correcting move has landed.
 const UNDO_AFTER_MS: u32 = 200;
 /// `--max-size`, in this helper process (0: not given).
@@ -2128,6 +2127,45 @@ const KEYS_PROP: PCWSTR = w!("e2e-keys");
 /// Long enough for wingspan to pass over a hidden window's creation.
 const HIDDEN_FOR: Duration = Duration::from_millis(300);
 
+/// Constants that share a window: one used twice does not compile.
+macro_rules! distinct {
+    ($($(#[$doc:meta])* const $name:ident: $type:ty = $id:expr;)+) => {
+        $($(#[$doc])* const $name: $type = $id;)+
+        const _: () = assert!(wingspan::ids::distinct(&[$($name as usize),+]));
+    };
+}
+
+distinct! {
+    /// The helper's timers: foreground then maximize; with `--self-activate`, foreground then close.
+    const FOREGROUND_TIMER: usize = 1;
+    const MAXIMIZE_TIMER: usize = 2;
+    const SELF_ACTIVATE_TIMER: usize = 3;
+    const SELF_CLOSE_TIMER: usize = 4;
+    /// With `--borderless-after-ms`: drop the caption.
+    const BORDERLESS_TIMER: usize = 5;
+    const RESIZE_TIMER: usize = 6;
+    const MAXIMIZE_AGAIN_TIMER: usize = 7;
+    const UNDO_TIMER: usize = 8;
+    const OWNED_TIMER: usize = 9;
+    const SECOND_TIMER: usize = 10;
+    const HANG_TIMER: usize = 11;
+}
+
+distinct! {
+    /// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
+    const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
+    /// Posted by a `--remaximize-ms` helper to itself: maximize again.
+    const REMAXIMIZE: u32 = WM_APP + 3;
+    /// Result: both steps' µs in the high 32 bits, the small µs in the low 32 bits.
+    const SHRINK_AND_COVER: u32 = WM_APP + 4;
+    /// Posted to a test window: it takes the foreground itself, as a program activating itself would.
+    const TAKE_FOREGROUND: u32 = WM_APP + 5;
+    /// Posted by a `--keep-on-screen` helper to itself: its top back at its screen's top.
+    const PUT_ON_SCREEN: u32 = WM_APP + 6;
+    /// Posted: the window's thread sleeps `wParam` ms ([`TestWindow::freeze`]).
+    const FREEZE: u32 = WM_APP + 7;
+}
+
 /// `--maximize-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
 /// With `--maximize-after-ms`: when the helper began to show its window (see [`SHOWING`]).
@@ -2140,19 +2178,8 @@ const MOVED_UNTIL_PROP: PCWSTR = w!("e2e-moved-until-us");
 const NUDGE_EVERY: Duration = Duration::from_millis(100);
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
-/// The helper's timers: foreground then maximize; with `--self-activate`, foreground then close.
-const FOREGROUND_TIMER: usize = 1;
-const MAXIMIZE_TIMER: usize = 2;
-const SELF_ACTIVATE_TIMER: usize = 3;
-const SELF_CLOSE_TIMER: usize = 4;
-/// With `--borderless-after-ms`: drop the caption.
-const BORDERLESS_TIMER: usize = 5;
 /// Where a `--borderless-after-ms` helper says when it dropped its caption ([`say_since`]).
 const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
-const RESIZE_TIMER: usize = 6;
-const MAXIMIZE_AGAIN_TIMER: usize = 7;
-const OWNED_TIMER: usize = 9;
-const SECOND_TIMER: usize = 10;
 /// `--no-activate`, in this helper process: it never asks for the foreground.
 static NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
 /// `--second-maximized`, in this helper process.
@@ -2169,21 +2196,8 @@ const COLOUR_PROP: PCWSTR = w!("e2e-colour");
 const PAINTED: u32 = 1 << 24;
 /// A `--hang-after-ms` helper's thread sleeps this long: a hung app.
 pub const HANG_FOR: Duration = Duration::from_secs(60);
-const HANG_TIMER: usize = 11;
-/// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
-const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
-/// Posted by a `--remaximize-ms` helper to itself: maximize again.
-const REMAXIMIZE: u32 = WM_APP + 3;
-/// Result: both steps' µs in the high 32 bits, the small µs in the low 32 bits.
-const SHRINK_AND_COVER: u32 = WM_APP + 4;
-/// Posted to a test window: it takes the foreground itself, as a program activating itself would.
-const TAKE_FOREGROUND: u32 = WM_APP + 5;
 /// How long [`TestWindow::shrink_and_cover`] keeps the window small: well short of `RESTORE_SETTLE`.
 const RESIZED_PAUSE: Duration = Duration::from_millis(30);
-/// Posted by a `--keep-on-screen` helper to itself: its top back at its screen's top.
-const PUT_ON_SCREEN: u32 = WM_APP + 6;
-/// Posted: the window's thread sleeps `wParam` ms ([`TestWindow::freeze`]).
-const FREEZE: u32 = WM_APP + 7;
 
 /// What [`TestWindow::shrink_and_cover`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]

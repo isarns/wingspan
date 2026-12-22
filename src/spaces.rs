@@ -59,16 +59,16 @@ fn copy() -> Registry {
 }
 
 /// Debounce of `WM_DISPLAYCHANGE` (timer ids: orchestration/ids.md, M8's range).
-const DISPLAY_TIMER: usize = 30;
+pub(crate) const DISPLAY_TIMER: usize = 30;
 /// Hides the shell refused because a new window's view came late, tried again.
-const RETRY_TIMER: usize = 31;
+pub(crate) const RETRY_TIMER: usize = 31;
 /// Uncloaks wingspan made, forgotten when their event never came.
-const EXPECTED_TIMER: usize = 32;
+pub(crate) const EXPECTED_TIMER: usize = 32;
 /// The show-all after Explorer restarted, tried again till the new shell answers.
-const SHELL_TIMER: usize = 33;
+pub(crate) const SHELL_TIMER: usize = 33;
 /// A look at the Windows desktop shortly after a cloak wingspan did not make (a desktop switch cloaks many).
-const DESKTOP_TIMER: usize = 35;
-const OWNER_TIMER: usize = 37;
+pub(crate) const DESKTOP_TIMER: usize = 35;
+pub(crate) const OWNER_TIMER: usize = 37;
 /// The shortest a timer runs: out of the change that found it.
 const OWNER_IN: Duration = Duration::from_millis(10);
 

@@ -19,6 +19,7 @@ pub mod flyout;
 pub mod hooks;
 #[cfg(windows)]
 pub mod http;
+pub mod ids;
 #[cfg(windows)]
 pub mod keeper;
 #[cfg(windows)]
