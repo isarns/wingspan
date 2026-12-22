@@ -963,6 +963,82 @@ fn owner_moved_beside(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     finish(&s)
 }
 
+/// An app's second window (owned, no `WS_POPUP`) goes to its main window's full screen and home with it, always visible.
+pub fn second_window_goes_with_its_main_window(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e main window");
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut x = TestWindow::open_helper(
+        "e2e second window",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            ..Helper::default()
+        },
+    );
+    x.place(500, 300, 360, 260);
+    let old = (h.frame(), x.frame());
+    let device = primary_screen().device;
+    let visible = |at: SpaceNo| -> Result<(), String> {
+        shows(&device, at)?;
+        for w in [&h, &x] {
+            ensure!(!is_cloaked(w.hwnd()), "{} is cloaked", named(w.hwnd()));
+        }
+        ensure!(
+            x.frame() == old.1,
+            "the second window moved: {:?}",
+            x.frame()
+        );
+        // Mid-window, over the full screen.
+        let at = centre(old.1);
+        ensure!(
+            window_at(at) == x.hwnd(),
+            "the second window is not on top at {at:?}"
+        );
+        Ok(())
+    };
+    // The shell hides an owned window with its owner within 5 s.
+    let stays = |at: SpaceNo, what: &str| {
+        wait_for(TIMEOUT, || visible(at)).map_err(|e| format!("{what}: {e}"))?;
+        thread::sleep(Duration::from_secs(8));
+        visible(at).map_err(|e| format!("{what}, later: {e}"))
+    };
+    h.activate();
+    maximize_by_api(&h);
+    let space = full_screen(&h)?;
+    let strip = strip_of(&device).ok_or("no strip")?;
+    let home = strip.spaces.iter().find(|x| !x.1).ok_or("no home")?.0;
+    stays(space, "full screen")?;
+    ensure!(foreground() == h.hwnd(), "focus: {}", foreground_text());
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    // Win+Ctrl+Right is wingspan's only once home is shown.
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        for w in [&h, &x] {
+            ensure!(is_cloaked(w.hwnd()), "{} is at home", named(w.hwnd()));
+        }
+        Ok(())
+    })?;
+    win_ctrl(VK_RIGHT);
+    stays(space, "back")?;
+    leave_by_api(&h);
+    let line = left_full_screen(&h, old.0)?;
+    note(line);
+    stays(home, "home")?;
+    // Closed while its main window is full screen: that one stays so.
+    h.activate();
+    maximize_by_api(&h);
+    let space = full_screen(&h)?;
+    x.close();
+    thread::sleep(OBSERVE);
+    shows(&device, space)?;
+    in_front(&h, &[])?;
+    leave_by_api(&h);
+    left_full_screen(&h, old.0)?;
+    finish(&s)
+}
+
 /// An owned window without `WS_POPUP` on the left screen goes full screen there, not on its owner's screen.
 pub fn owned_window_full_screen_on_its_own_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

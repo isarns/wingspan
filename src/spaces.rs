@@ -728,6 +728,29 @@ impl State {
                 self.layout.add_owned(owned, root);
             }
         }
+        // An app's second window is no dialog: it goes with its owner only while both are on one screen.
+        let mut beside = Vec::new();
+        for strip in self.layout.strips() {
+            for &h in strip.spaces.iter().flat_map(|x| &x.windows) {
+                let on = self.stands_on(h);
+                let mut owners: Vec<Hwnd> = owner_chain(handle(h)).collect();
+                owners.retain(|&o| self.layout.space_of(o).is_some() && self.stands_on(o) == on);
+                // The last one: an owner in between goes to that one's space too.
+                beside.extend(owners.last().map(|&o| (h, o)));
+            }
+        }
+        self.layout.join_owners(&beside);
+    }
+
+    /// The screen the window really is on, wherever it is listed.
+    fn stands_on(&self, h: Hwnd) -> Option<ScreenId> {
+        // SAFETY: plain query.
+        let monitor = unsafe { MonitorFromWindow(handle(h), MONITOR_DEFAULTTONEAREST) };
+        let device = screen_info(monitor)?.0.id;
+        self.screens
+            .iter()
+            .any(|x| x.id == device)
+            .then_some(device)
     }
 
     /// What to hide (on a hidden space, not hidden yet) and to show (hidden by wingspan, shown now).
@@ -1326,8 +1349,8 @@ impl State {
     }
 }
 
-/// Its owner, that one's owner and so on, if on a space; the root alone misses the owner of a window without `WS_POPUP`.
-fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
+/// Its owner, that one's owner and so on; the root alone misses the owner of a window without `WS_POPUP`.
+fn owner_chain(hwnd: HWND) -> impl Iterator<Item = Hwnd> {
     // SAFETY: plain query; a stale handle has no owner.
     let up = |h: &HWND| unsafe { GetWindow(*h, GW_OWNER) }.ok();
     // Capped: the chain may change while it is walked.
@@ -1335,6 +1358,11 @@ fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
         .take_while(|h| !h.is_invalid())
         .take(16)
         .map(raw)
+}
+
+/// Those on a space.
+fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
+    owner_chain(hwnd)
         .filter(|&h| space_of(h).is_some())
         .collect()
 }

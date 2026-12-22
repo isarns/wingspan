@@ -296,6 +296,10 @@ mod driver {
             "owner_moved_beside_its_full_screen_popup_ends_it",
             owner_moved_beside_its_full_screen_popup_ends_it,
         ),
+        (
+            "second_window_goes_with_its_main_window",
+            second_window_goes_with_its_main_window,
+        ),
         ("hidden_app_reopened_is_shown", hidden_app_reopened_is_shown),
         (
             "hidden_full_screen_reopened_is_shown",

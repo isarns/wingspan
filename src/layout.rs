@@ -509,8 +509,20 @@ impl Layout {
         (change, ended)
     }
 
-    /// Of `(full-screen window, an owner, the screen that owner really is on)`: the windows to end. On one screen in two
-    /// spaces, the shell hides the window whenever the owner's space is not shown.
+    /// `(owned, owner)` listed on one screen in two spaces: the owned one, unless full screen, joins its owner's space.
+    pub fn join_owners(&mut self, owned: &[(Hwnd, Hwnd)]) {
+        for &(h, owner) in owned {
+            let (Some(own), Some(its)) = (self.space_of(h), self.space_of(owner)) else {
+                continue;
+            };
+            if own.0 == its.0 && own.1 != its.1 && !self.full_screens().contains(&h) {
+                self.remove_window(h);
+                self.add_owned(h, owner);
+            }
+        }
+    }
+
+    /// The full screens to end, of `(full-screen window, an owner, the screen that owner is on)`: one screen, two spaces.
     pub fn beside_owner(&self, owned: &[(Hwnd, Hwnd, Option<ScreenId>)]) -> Vec<Hwnd> {
         let mut end = Vec::new();
         for (full, owner, at) in owned {
@@ -1264,6 +1276,40 @@ mod tests {
             KeyDo::Pass,
             "not a spaces chord"
         );
+    }
+
+    #[test]
+    fn owned_windows_go_full_screen_with_their_owner_and_home_again() {
+        let mut l = two();
+        // 2 and 3 are owned by 1, 4 by 3; 5, also 1's, is on the other screen.
+        for h in [1, 2, 3, 4, 9] {
+            l.add_window(h, &s(1));
+        }
+        l.add_window(5, &s(2));
+        let owned = [(2, 1), (3, 1), (4, 1), (5, 1)];
+        l.join_owners(&owned);
+        let (own, _) = l.enter_full_screen(1).unwrap();
+        assert_eq!(l.hidden(), vec![2, 3, 4, 9]);
+        l.join_owners(&owned);
+        assert_eq!(l.hidden(), vec![9]);
+        for h in [2, 3, 4] {
+            assert_eq!(l.space_of(h), Some((s(1), own)));
+        }
+        assert_eq!(l.space_of(5).unwrap().0, s(2), "left on its screen");
+        // The main window closes: what survives is home.
+        let mut closed = l.clone();
+        closed.end_full_screen(1, true).unwrap();
+        assert_eq!(closed.hidden(), Vec::<Hwnd>::new());
+        assert_eq!(closed.space_of(2), closed.space_of(9));
+        l.end_full_screen(1, false).unwrap();
+        l.join_owners(&owned);
+        assert_eq!(l.hidden(), Vec::<Hwnd>::new());
+        assert_eq!(l.space_of(2), l.space_of(9));
+        // An owned window that is full screen itself stays in its space.
+        l.enter_full_screen(2).unwrap();
+        let before = l.space_of(2);
+        l.join_owners(&owned);
+        assert_eq!(l.space_of(2), before);
     }
 
     #[test]
