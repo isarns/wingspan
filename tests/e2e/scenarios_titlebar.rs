@@ -68,7 +68,7 @@ pub(crate) fn hidden(w: &TestWindow, height: i32) -> Result<(), String> {
 }
 
 /// The window's `caption <what> …` lines.
-fn caption_lines(w: &TestWindow, what: &str) -> Vec<String> {
+pub fn caption_lines(w: &TestWindow, what: &str) -> Vec<String> {
     logged("caption", &log_id(w))
         .into_iter()
         .filter(|l| l.split(' ').nth(1) == Some(what))

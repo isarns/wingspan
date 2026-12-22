@@ -494,8 +494,12 @@ mod driver {
             undone_cover_of_an_owned_window_is_placed_again,
         ),
         (
-            "cover_undone_twice_ends_full_screen",
-            cover_undone_twice_ends_full_screen,
+            "cover_undone_twice_stays_full_screen",
+            cover_undone_twice_stays_full_screen,
+        ),
+        (
+            "cover_undone_every_time_ends_full_screen",
+            cover_undone_every_time_ends_full_screen,
         ),
         (
             "scaled_windows_beside_another_scaling",

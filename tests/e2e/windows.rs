@@ -30,6 +30,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY, RegGetValueW, RegSetKeyValueW,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     QueryFullProcessImageNameW,
@@ -1515,6 +1516,12 @@ impl TestWindow {
         unsafe { GetPropW(self.hwnd, UNDONE_PROP) }.0 as usize
     }
 
+    /// `GetTickCount` when it last did.
+    pub fn undone_at(&self) -> u32 {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, UNDONE_AT_PROP) }.0 as usize as u32
+    }
+
     /// A `--busy-in` helper says it was busy there.
     pub fn was_busy(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -2091,6 +2098,8 @@ const BUSY_PROP: PCWSTR = w!("e2e-busy-in");
 static UNDO_COVER: AtomicI32 = AtomicI32::new(0);
 /// Where a `--undo-cover` helper says how many times it did.
 const UNDONE_PROP: PCWSTR = w!("e2e-undone");
+/// Where it says when it last did ([`TestWindow::undone_at`]).
+const UNDONE_AT_PROP: PCWSTR = w!("e2e-undone-at");
 /// Once wingspan's own correcting move has landed.
 const UNDO_AFTER_MS: u32 = 200;
 /// `--max-size`, in this helper process (0: not given).
@@ -2548,8 +2557,10 @@ fn undo_cover(hwnd: HWND) {
         return;
     };
     UNDO_COVER.fetch_sub(1, Ordering::Relaxed);
+    // SAFETY: plain query.
+    let at = unsafe { GetTickCount() };
     let (width, height) = (to.right - to.left, to.bottom - to.top);
-    // SAFETY: calls on this thread's own window; the property is a count, no handle.
+    // SAFETY: calls on this thread's own window; the properties are numbers, no handles.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -2560,6 +2571,8 @@ fn undo_cover(hwnd: HWND) {
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        // Before the count: whoever sees that has this one's time.
+        let _ = SetPropW(hwnd, UNDONE_AT_PROP, HANDLE(at as usize as *mut _));
         let times = GetPropW(hwnd, UNDONE_PROP).0 as usize + 1;
         let _ = SetPropW(hwnd, UNDONE_PROP, HANDLE(times as *mut _));
     }
@@ -3251,6 +3264,7 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, MAXIMIZED_AGAIN_PROP);
             let _ = RemovePropW(hwnd, BUSY_PROP);
             let _ = RemovePropW(hwnd, UNDONE_PROP);
+            let _ = RemovePropW(hwnd, UNDONE_AT_PROP);
             let _ = RemovePropW(hwnd, KEYS_PROP);
             let _ = RemovePropW(hwnd, COLOUR_PROP);
             let _ = RemovePropW(hwnd, FROZEN_PROP);
