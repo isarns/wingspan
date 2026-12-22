@@ -27,7 +27,9 @@ use crate::scenarios_life::{
     keeper_started, lines_starting, maximized_back, restart_shell, show_all_line, sign_out_asked,
     sign_out_called_off,
 };
-use crate::scenarios_overview::{close_with_esc, open_overview};
+use crate::scenarios_overview::{
+    close_lines, close_with_esc, closed, open_expanded, open_overview,
+};
 use crate::scenarios_titlebar::hidden;
 use crate::taskbar::{on_top, shown, taskbar_on, topmost};
 use crate::windows::*;
@@ -926,6 +928,43 @@ pub fn taskbar_edge_quiet_under_mission_control(ctx: &Ctx) -> Result<(), String>
     ensure!(reveals() > before, "no `taskbar: reveal` line after it");
     move_to(middle_of(main.rect));
     wait_lowered(&main.device, "with the pointer away")?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
+/// From A's full-screen space a click on Mission Control's Desktop preview closes it while it covers the whole screen: the taskbar is back on top, and A keeps its space.
+pub fn taskbar_back_after_desktop_click_in_mission_control(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let mut a = full_screen_app("e2e taskbar desktop click A", None)?;
+    hidden_first(&main.device)?;
+    let bar = open_expanded(&main.device, main.work)?;
+    ensure!(
+        bar.previews.len() == 2 && bar.shown == 1 && bar.holds(1, a.hwnd()),
+        "set-up: {}'s bar {bar:?}",
+        main.device
+    );
+    let closes = close_lines().len();
+    click_at(middle_of(bar.previews[0]));
+    closed("preview", closes)?;
+    settles(|| {
+        ensure!(
+            bar_back(&main.device),
+            "{}'s taskbar is not back on top after the click on Desktop ({})",
+            main.device,
+            bars_text()
+        );
+        ensure!(hidden_by_shell(a.hwnd()), "A is still on screen");
+        Ok(())
+    })?;
+    let bar = open_expanded(&main.device, main.work)?;
+    ensure!(
+        bar.previews.len() == 2 && bar.shown == 0 && bar.holds(1, a.hwnd()),
+        "A's space is not kept: {bar:?}"
+    );
+    close_with_esc()?;
     a.close();
     nothing_left()?;
     finish(&s)

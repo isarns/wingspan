@@ -1018,6 +1018,10 @@ mod driver {
             "taskbar_edge_quiet_under_mission_control",
             taskbar_edge_quiet_under_mission_control,
         ),
+        (
+            "taskbar_back_after_desktop_click_in_mission_control",
+            taskbar_back_after_desktop_click_in_mission_control,
+        ),
         ("taskbar_reveal_needs_dwell", taskbar_reveal_needs_dwell),
         (
             "taskbar_reveal_keeps_for_start",
