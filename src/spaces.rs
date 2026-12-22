@@ -1367,7 +1367,8 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
     // Ruling 4: the shell uncloaks the owner of a dialog that comes in front; the focus stays on the dialog.
     // SAFETY: plain queries; a handle that is no window has no owner.
     let front = unsafe { GetForegroundWindow() };
-    let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == hwnd);
+    let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == hwnd)
+        && crate::layout::stays(space_of(raw(front)).as_ref(), &screen, space);
     let focus = if dialog { raw(front) } else { h };
     let say = |focused: &Option<Result<Focused, String>>| {
         log!("follow {} by={}{}", id(h), by.word(), note(focused));
@@ -1455,7 +1456,10 @@ pub(crate) fn seen(hwnd: HWND) {
     }
     // Shown again by its app, its uncloak refused while it was hidden: in a shown space, or in none.
     if left_hidden().contains(&raw(hwnd)) {
-        with(|s| s.set_timer(RETRY_TIMER, RETRY_EVERY));
+        with(|s| {
+            s.refused = None;
+            s.set_timer(RETRY_TIMER, RETRY_EVERY);
+        });
     }
     match with(|s| s.layout.space_of(raw(hwnd))) {
         Some(Some((screen, _))) => follow_screen(hwnd, &screen),
@@ -2007,7 +2011,7 @@ fn screens_changed() {
 /// Failed uncloaks, then hides refused for a late view: those tried every 250 ms for a second, then left shown.
 fn retry_hides() {
     // After a shell restart its show-all shows them.
-    let skip = is_away() || with(|s| s.restart.is_some()).unwrap_or(true);
+    let skip = is_away() || with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(true);
     let stuck = if skip { Vec::new() } else { left_hidden() };
     let tried = stuck.len();
     let refused = stuck.into_iter().filter(|&h| !uncloak(h)).count();

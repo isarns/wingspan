@@ -584,6 +584,11 @@ pub fn follow(layout: &Layout, hwnd: Hwnd, expected: &[Hwnd]) -> Option<(ScreenI
     (layout.strip(&screen)?.shown != space).then_some((screen, space))
 }
 
+/// A window listed `at` is not hidden as `screen` shows `space`: not listed, there already, or on another screen.
+pub fn stays(at: Option<&(ScreenId, SpaceId)>, screen: &ScreenId, space: SpaceId) -> bool {
+    at.is_none_or(|(on, its)| on != screen || *its == space)
+}
+
 /// Where a change puts the focus (P5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusRule {
@@ -1235,6 +1240,17 @@ mod tests {
             KeyDo::Pass,
             "not a spaces chord"
         );
+    }
+
+    #[test]
+    fn a_dialog_the_switch_would_hide_does_not_stay() {
+        let on = |name: &str| ScreenId(name.to_owned());
+        let (home, full) = (SpaceId(1), SpaceId(2));
+        let stays = |at: Option<(ScreenId, SpaceId)>| stays(at.as_ref(), &on("A"), home);
+        assert!(stays(None), "not listed yet");
+        assert!(stays(Some((on("A"), home))), "on the space shown");
+        assert!(stays(Some((on("B"), full))), "on another screen");
+        assert!(!stays(Some((on("A"), full))), "hidden by the switch");
     }
 
     #[test]
