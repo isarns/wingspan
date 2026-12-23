@@ -4,15 +4,16 @@ use std::time::{Duration, Instant};
 
 /// How long a call may take. A new Explorer's first answers take up to a second or two.
 const WAIT: Duration = Duration::from_secs(2);
-/// While Explorer does not answer: wingspan's thread is held up a third of the time at most.
+/// How long the next one may take after one that ran late; twice as long each time, [`WAIT`] at most.
 const WAIT_AGAIN: Duration = Duration::from_millis(500);
-const PAUSE: Duration = Duration::from_secs(1);
+/// No call for this many times what the next one may take: wingspan's thread is held up a third of the time at most.
+const PAUSE: u32 = 2;
 
 /// Whether Explorer answers, by the calls made.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Patience {
-    /// When the last call ran out of time.
-    late: Option<Instant>,
+    /// When the last call ran out of time, and how long the next one may take.
+    late: Option<(Instant, Duration)>,
 }
 
 impl Patience {
@@ -24,12 +25,15 @@ impl Patience {
     pub fn wait(&self, now: Instant) -> Option<Duration> {
         match self.late {
             None => Some(WAIT),
-            Some(late) => (now.saturating_duration_since(late) >= PAUSE).then_some(WAIT_AGAIN),
+            Some((late, next)) => {
+                (now.saturating_duration_since(late) >= next * PAUSE).then_some(next)
+            }
         }
     }
 
     pub fn ended(&mut self, late: bool, now: Instant) {
-        self.late = late.then_some(now);
+        let next = self.late.map_or(WAIT_AGAIN, |(_, was)| (was * 2).min(WAIT));
+        self.late = late.then_some((now, next));
     }
 }
 
@@ -174,18 +178,18 @@ mod tests {
         assert_eq!(patience.wait(now), Some(WAIT));
         patience.ended(false, now);
         assert_eq!(patience.wait(now), Some(WAIT));
-        patience.ended(true, now);
-        // The other windows of the same change do not wait too.
-        assert_eq!(patience.wait(now), None);
-        assert_eq!(patience.wait(now + PAUSE / 2), None);
-        assert_eq!(patience.wait(now + PAUSE), Some(WAIT_AGAIN));
-        patience.ended(true, now + PAUSE + WAIT_AGAIN);
-        assert_eq!(patience.wait(now + PAUSE + WAIT_AGAIN), None);
-        assert_eq!(
-            patience.wait(now + 2 * PAUSE + WAIT_AGAIN),
-            Some(WAIT_AGAIN)
-        );
-        assert!(WAIT_AGAIN * 3 <= PAUSE + WAIT_AGAIN);
+        let mut late = now;
+        patience.ended(true, late);
+        // A slow Explorer gets longer each time, and so does the pause.
+        for ms in [500, 1000, 2000, 2000] {
+            let next = Duration::from_millis(ms);
+            // The other windows of the same change do not wait too.
+            assert_eq!(patience.wait(late), None);
+            assert_eq!(patience.wait(late + next), None);
+            assert_eq!(patience.wait(late + 2 * next), Some(next));
+            late += 3 * next;
+            patience.ended(true, late);
+        }
     }
 
     #[test]
@@ -193,7 +197,11 @@ mod tests {
         let now = Instant::now();
         let mut patience = Patience::new();
         patience.ended(true, now);
-        patience.ended(false, now + PAUSE);
-        assert_eq!(patience.wait(now + PAUSE), Some(WAIT));
+        patience.ended(true, now);
+        patience.ended(false, now);
+        assert_eq!(patience.wait(now), Some(WAIT));
+        // And the next one that runs late is the first again.
+        patience.ended(true, now);
+        assert_eq!(patience.wait(now + 2 * WAIT_AGAIN), Some(WAIT_AGAIN));
     }
 }
