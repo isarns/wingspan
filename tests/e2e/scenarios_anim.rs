@@ -2075,6 +2075,68 @@ pub fn animation_up_too_late_is_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Its overlay's thread held as the backdrop comes up, till the engine gave up on it: going on, it shows no black.
+pub fn given_up_on_as_it_comes_up_shows_nothing(ctx: &Ctx) -> Result<(), String> {
+    const FRAME: Duration = Duration::from_millis(17);
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e animation given up on");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let backdrop = backdrop_of(app.pid()).ok_or("set-up: wingspan has no backdrop")?;
+    let story = set_up_tries_n(&s, SET_UP_TRIES, || {
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        let asked = Instant::now();
+        while !visible(backdrop) && asked.elapsed() < WATCHDOG {
+            thread::yield_now();
+        }
+        let held = HeldOverlay::hold(overlay)?;
+        let caught = visible(backdrop) && alpha(backdrop) == Some(0);
+        let over = said_since(&format!("anim: over {id} "), since);
+        drop(held);
+        let went_on = Instant::now();
+        let (mut first, mut opaque) = (None, Duration::ZERO);
+        while went_on.elapsed() < WATCHDOG {
+            if visible(backdrop) && alpha(backdrop) == Some(u8::MAX) {
+                opaque = first.get_or_insert_with(Instant::now).elapsed();
+            }
+            thread::yield_now();
+        }
+        ensure!(
+            over,
+            "the engine did not give up on it: {:?}",
+            anim_about(&id)
+        );
+        full_screen(&w)?;
+        slides_over(app.pid())?;
+        leave_by_api(&w);
+        left_full_screen(&w, restored)?;
+        slides_over(app.pid())?;
+        if !caught {
+            return Ok(Err(
+                "not held between the backdrop's show and its black".to_owned()
+            ));
+        }
+        ensure!(
+            opaque < FRAME,
+            "the backdrop was opaque again for {} ms after the engine cleared it: {:?}",
+            opaque.as_millis(),
+            anim_about(&id)
+        );
+        Ok(Ok(format!(
+            "held as it came up, then opaque for {} us",
+            opaque.as_micros()
+        )))
+    })?;
+    note(story);
+    finish(&s)
+}
+
 /// A hung animation is down this soon after its time is over; later is the guest's stall, tried again.
 const HANG_SLACK: Duration = Duration::from_millis(500);
 

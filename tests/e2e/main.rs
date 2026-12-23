@@ -603,6 +603,10 @@ mod driver {
             animation_up_too_late_is_instant,
         ),
         (
+            "given_up_on_as_it_comes_up_shows_nothing",
+            given_up_on_as_it_comes_up_shows_nothing,
+        ),
+        (
             "hung_animation_comes_down_by_itself",
             hung_animation_comes_down_by_itself,
         ),
