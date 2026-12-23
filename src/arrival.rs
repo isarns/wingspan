@@ -187,8 +187,7 @@ mod glue {
         if enter || !front {
             return layout::Arrival::To(screen.clone(), normal);
         }
-        // Shown before it joins: it keeps the focus, so A never takes it.
-        // ponytail: an in-front arrival switches Instantly; Slide through M8's `spaces::hold_focus` (on the base now) is the upgrade.
+        // Shown before it joins, it keeps the focus, so A never takes it. ponytail: an in-front arrival switches instantly; M8's `spaces::hold_focus` is the upgrade to a slide.
         if let Err(e) = spaces::show(screen, normal, How::Instant) {
             log!("arrival failed {}: show: {e:?}; it stays", id(h));
         }

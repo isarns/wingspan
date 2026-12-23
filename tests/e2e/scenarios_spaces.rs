@@ -459,8 +459,7 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A taskbar click that brought another program's window to the front (a pin beside the button)
-/// leaves it over every later scenario: fail with its title, and the run stops.
+/// A taskbar click that brought another program's window to the front (a pin beside the button) leaves it over every later scenario: fail with its title, and the run stops.
 fn no_stray_front(click: &str) -> Result<(), String> {
     let front = foreground();
     let shell = Some(window_pid(front)) == shell_pid() && class_name(front) != "CabinetWClass";

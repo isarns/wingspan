@@ -168,8 +168,7 @@ fn run() -> u32 {
 /// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
 #[cfg(windows)]
 fn register_hooks() {
-    // The taskbar follows `spaces` (the keeper's `after_replay` unmarks a dead wingspan's marks); new windows too.
-    // Hooks only: the taskbar's worker and timers start with wingspan's window, which the keeper never makes.
+    // The taskbar and new windows follow `spaces`, by hooks only: worker and timers start with wingspan's window, which the keeper never makes; its `after_replay` unmarks a dead wingspan's marks.
     wingspan::taskbar::wire();
     wingspan::arrival::wire();
 }
