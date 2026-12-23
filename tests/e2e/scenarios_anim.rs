@@ -18,8 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GWL_EXSTYLE, GetAncestor, GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostThreadMessageW, SPI_GETANIMATION,
-    SPI_GETCLIENTAREAANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, OBJID_WINDOW, PostThreadMessageW,
+    SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WindowFromPoint,
@@ -31,7 +31,9 @@ use wingspan::motion::{DURATION_MS, LEAVE_MS, SLIDE_MS};
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::frames::Frames;
 use crate::input::{move_to, win_ctrl};
+use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
 use crate::scenarios_life::*;
@@ -878,6 +880,169 @@ impl LeaveLook {
         );
         Ok(())
     }
+}
+
+/// One frame of a screen during an enter.
+struct FrameSeen {
+    at: Instant,
+    /// The overlay is still up.
+    up: bool,
+    /// The app has done the cover: its window was maximized and no longer is.
+    landed: bool,
+    row: Vec<u32>,
+}
+
+/// The frames of `w`'s screen while it enters, one row of each through the window's empty middle.
+struct EnterLook {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: JoinHandle<Result<Vec<FrameSeen>, String>>,
+}
+
+impl EnterLook {
+    /// Returns once it is looking.
+    fn start(w: &TestWindow, overlay: HWND) -> EnterLook {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopping = std::sync::Arc::clone(&stop);
+        let monitor = w.monitor();
+        // An `HWND` is not Send.
+        let (w, overlay) = (w.hwnd().0 as isize, overlay.0 as isize);
+        let (ready, looking) = mpsc::channel();
+        let seen = thread::spawn(move || {
+            let (w, overlay) = (HWND(w as *mut _), HWND(overlay as *mut _));
+            let y = monitor.top + (monitor.bottom - monitor.top) * 2 / 5;
+            let frames = Frames::of(monitor, y).map_err(|e| format!("set-up: no frames: {e}"))?;
+            let mut seen = Vec::new();
+            let (mut maximized, mut landed) = (false, false);
+            let _ = ready.send(());
+            while !stopping.load(Ordering::Relaxed) {
+                // SAFETY: plain query.
+                let now = unsafe { IsZoomed(w) }.as_bool();
+                landed |= maximized && !now;
+                maximized |= now;
+                let up = visible(overlay);
+                let row = frames.next(4).map_err(|e| format!("frames: {e}"))?;
+                seen.extend(row.map(|row| FrameSeen {
+                    at: Instant::now(),
+                    up,
+                    landed,
+                    row,
+                }));
+            }
+            Ok(seen)
+        });
+        // An error: it could not start, and says why at the stop.
+        let _ = looking.recv();
+        EnterLook { stop, seen }
+    }
+
+    fn stop(self) -> Result<Vec<FrameSeen>, String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.seen
+            .join()
+            .unwrap_or_else(|_| Err("the frame reader panicked".to_owned()))
+    }
+}
+
+/// How much of `row`, in percent, is not as in `end`, the full-screen window at rest.
+fn other_than(row: &[u32], end: &[u32]) -> usize {
+    let far = |(a, b): (&u32, &u32)| {
+        [0, 8, 16]
+            .iter()
+            .any(|s| ((a >> s) & 0xFF).abs_diff((b >> s) & 0xFF) > 8)
+    };
+    row.iter().zip(end).filter(|&p| far(p)).count() * 100 / end.len().max(1)
+}
+
+/// Enters looked at by one scenario: without the hold the desktop shows in about every second one.
+const LOOKED_AT: usize = 8;
+
+/// Once the cover has landed, every frame shows `w` alone, also as the overlay goes and after.
+fn enters_show_no_desktop(app: &App, s: &Start, w: &TestWindow) -> Result<(), String> {
+    let overlay = overlay(app)?;
+    let id = log_id(w);
+    let restored = w.frame();
+    let (mut shown, mut looks) = (Vec::new(), Vec::new());
+    for round in 1..=LOOKED_AT {
+        let looked = set_up_tries(s, || {
+            slides_over(app.pid())?;
+            if foreground() != w.hwnd() {
+                w.activate();
+            }
+            let before = log_lines().len();
+            let look = EnterLook::start(w, overlay);
+            maximize_by_api(w);
+            let entered = full_screen(w).and_then(|_| all_over(&id, before));
+            thread::sleep(Duration::from_millis(500));
+            let seen = look.stop();
+            leave_by_api(w);
+            left_full_screen(w, restored).map_err(|e| format!("after the leave: {e}"))?;
+            let (entered, seen) = (entered?, seen?);
+            match entered.iter().find(|t| t.gave_up()) {
+                Some(t) => Ok(Err(gave_up_miss(t))),
+                None => Ok(Ok(seen)),
+            }
+        })
+        .map_err(|e| format!("enter {round}: {e}"))?;
+        let (Some(first), Some(end)) = (looked.first(), looked.last()) else {
+            return Err(format!("enter {round}: set-up: no frames"));
+        };
+        ensure!(
+            other_than(&first.row, &end.row) >= 5,
+            "enter {round}: set-up: the row looks the same before and after"
+        );
+        // None: the picture is the same without the overlay, so Windows made no new one.
+        let gone = looked
+            .iter()
+            .find(|f| f.landed && !f.up)
+            .map_or(end.at, |f| f.at);
+        let landed: Vec<&FrameSeen> = looked.iter().filter(|f| f.landed).collect();
+        looks.push(landed.len());
+        let others: Vec<String> = landed
+            .iter()
+            .map(|f| (f, other_than(&f.row, &end.row)))
+            .filter(|(_, other)| *other >= 5)
+            .map(|(f, other)| {
+                let (early, late) = (
+                    gone.saturating_duration_since(f.at).as_millis(),
+                    f.at.saturating_duration_since(gone).as_millis(),
+                );
+                format!("{other} % at {} ms", late as i128 - early as i128)
+            })
+            .collect();
+        if !others.is_empty() {
+            shown.push(format!("enter {round}: {}", others.join(", ")));
+        }
+    }
+    ensure!(
+        shown.is_empty(),
+        "something else than the window shows in {} of {LOOKED_AT} enters (from the first frame without the overlay): {}",
+        shown.len(),
+        shown.join("; ")
+    );
+    note(format!(
+        "{LOOKED_AT} enters, frames after the cover {looks:?}"
+    ));
+    Ok(())
+}
+
+/// Windows fades a window it takes from maximized to normal: not to be seen as the overlay goes.
+pub fn enter_shows_no_desktop(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let w = TestWindow::open("e2e no desktop");
+    enters_show_no_desktop(&app, &s, &w)?;
+    finish(&s)
+}
+
+/// [`enter_shows_no_desktop`] with an app that draws itself anew at each size.
+pub fn notepad_enter_shows_no_desktop(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let (w, closes) = open_notepad()?;
+    enters_show_no_desktop(&app, &s, &w)?;
+    drop(closes);
+    finish(&s)
 }
 
 /// `w` taken full screen and left, with `mac` or not, the leave recorded.

@@ -60,6 +60,13 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The driver only: reads the frames Windows puts on a screen (tests/e2e/frames.rs).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+] }
+
 [build-dependencies]
 # Compiles assets/wingspan.rc (icon, version info, manifest) into the exe; see build.rs.
 embed-resource = "3.0.12"

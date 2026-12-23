@@ -55,8 +55,16 @@ const CHROME: RealApp = RealApp {
     exe: "chrome.exe",
 };
 
+const NOTEPAD: RealApp = RealApp {
+    name: "Notepad",
+    program: "notepad.exe",
+    args: &[],
+    class: "Notepad",
+    exe: "Notepad.exe",
+};
+
 /// Closes a real app's window however the scenario ends.
-struct Closes(HWND);
+pub struct Closes(HWND);
 
 impl Drop for Closes {
     fn drop(&mut self) {
@@ -128,6 +136,11 @@ fn open(app: &RealApp) -> Result<(TestWindow, Closes), String> {
     settle(app.name, &w)?;
     w.activate();
     Ok((w, closes))
+}
+
+/// A new window of Notepad (see [`open`]).
+pub fn open_notepad() -> Result<(TestWindow, Closes), String> {
+    open(&NOTEPAD)
 }
 
 /// Its app answering (within half a second) and its frame still, for a second.

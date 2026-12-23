@@ -32,6 +32,8 @@ fn main() {
 #[cfg(windows)]
 mod checks;
 #[cfg(windows)]
+mod frames;
+#[cfg(windows)]
 mod input;
 #[cfg(windows)]
 mod scenarios_anim;
@@ -635,6 +637,11 @@ mod driver {
         ),
         ("mac_enter_slides_home_away", mac_enter_slides_home_away),
         ("mac_leave_slides_home_back", mac_leave_slides_home_back),
+        ("enter_shows_no_desktop", enter_shows_no_desktop),
+        (
+            "notepad_enter_shows_no_desktop",
+            notepad_enter_shows_no_desktop,
+        ),
         (
             "mac_leaves_keep_no_gdi_objects",
             mac_leaves_keep_no_gdi_objects,
