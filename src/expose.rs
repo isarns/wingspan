@@ -1555,8 +1555,7 @@ pub fn calls(ask: &Ask, of: &Snapshot) -> Result<Vec<Call>, String> {
     Ok(vec![call])
 }
 
-/// The window a drop of `hwnd`'s card moves: to another space of its own screen an owned one goes with its last owner there, as on a Mac.
-/// `owners`: nearest first, with their screens; the rest of the family follows that owner.
+/// The window a drop of `hwnd`'s card moves: on its own screen an owned one goes with its last owner there, as on a Mac, the rest of the family after it; `owners`: nearest first, with their screens.
 pub fn drop_moves(hwnd: Hwnd, on: &ScreenId, to: &ScreenId, owners: &[(Hwnd, ScreenId)]) -> Hwnd {
     let last = owners.iter().rfind(|(_, screen)| screen == on);
     last.filter(|_| on == to).map_or(hwnd, |&(h, _)| h)
