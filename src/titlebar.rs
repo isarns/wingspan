@@ -39,8 +39,8 @@ use crate::anim;
 use crate::decide::{
     Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
     alone_vertically, bar, bottom_short, caption_of, changing_screen, contains, covers, frame_in,
-    fullscreen_window, hover, journal_text, lowered, moved_off, parse_journal, placed, recover_to,
-    slide_offset, top_edge, with_scroll_bars, within_a_pixel,
+    fullscreen_window, hover, journal_text, lowered, meets, moved_off, parse_journal, placed,
+    recover_to, slide_offset, top_edge, with_scroll_bars, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -709,9 +709,9 @@ struct Place {
     monitor: Bounds,
 }
 
-/// `None` if a rect can't be read or the window kept moving: that move's event comes later.
+/// `None` if a rect can't be read, the window kept moving, or it stands on no screen, as a minimized one does till its restore is through: that move's event comes later.
 fn place_of(hwnd: HWND) -> Option<Place> {
-    (0..3).find_map(|_| {
+    let place = (0..3).find_map(|_| {
         let window = window_rect(hwnd)?;
         let client = with_scroll_bars(
             window,
@@ -727,7 +727,8 @@ fn place_of(hwnd: HWND) -> Option<Place> {
             frame,
             monitor,
         })
-    })
+    });
+    place.filter(|p| meets(p.frame, p.monitor))
 }
 
 /// The scaling of the screen at `monitor`; 0 if Windows does not say.

@@ -1299,7 +1299,7 @@ pub fn fullscreen_window(monitor: Bounds, window: Bounds, client: Bounds) -> Bou
     frame_to_window(monitor, window, client)
 }
 
-fn meets(a: Bounds, b: Bounds) -> bool {
+pub fn meets(a: Bounds, b: Bounds) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
