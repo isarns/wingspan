@@ -1981,8 +1981,9 @@ fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant
     if step.here {
         known.fill_settled = Some(frame);
     }
-    if step.correct {
-        fill::correct(hwnd, target, frame);
+    if step.correct && !fill::correct(hwnd, target, frame) {
+        // The event of that move is still to come: corrected then.
+        known.settle = Settle::Landing;
     }
 }
 

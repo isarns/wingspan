@@ -886,18 +886,22 @@ pub fn apply(
     })
 }
 
-/// The Fill seen done at `frame`: borders guessed wrong leave it off; one posted move fixes it.
-pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
-    let (target, frame) = (bounds(target), bounds(frame));
+/// The Fill seen done at `frame`: borders guessed wrong leave it off; one posted move fixes it. False: it has moved since.
+pub fn correct(hwnd: HWND, target: Rect, frame: Rect) -> bool {
     let mut window = RECT::default();
     // SAFETY: plain queries; `window` outlives them. An app that maximized again keeps that.
     let movable = unsafe { !IsZoomed(hwnd).as_bool() && GetWindowRect(hwnd, &mut window).is_ok() };
     if !movable {
-        return;
+        return true;
     }
-    let to = frame_to_window(target, from_win(window), frame);
+    // The same frame before and after its rect was read: the two belong together.
+    if anim::frame_bounds(hwnd) != Some(frame) {
+        return false;
+    }
+    let to = frame_to_window(bounds(target), from_win(window), bounds(frame));
     // A failure leaves the window filled within its borders' error.
     let _ = move_window(hwnd, to);
+    true
 }
 
 /// What [`cover_monitor`] asked for: the visible frame, the old place (workspace coordinates), the monitor.
