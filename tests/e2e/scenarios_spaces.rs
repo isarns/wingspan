@@ -1091,6 +1091,48 @@ fn owned_put_back(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     finish(&s)
 }
 
+/// Its app maximizes it after every put-back: put back [`FIGHT_TRIES`] times, then left maximized and shown.
+pub fn owned_window_that_insists_stays_maximized(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e insists owner");
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e insists",
+        &Helper {
+            flags: &[
+                "--owned-by",
+                &owner,
+                "--maximize-again-after-ms",
+                "400",
+                "--insist",
+            ],
+            ..Helper::default()
+        },
+    );
+    w.activate();
+    maximize_by_api(&w);
+    let left = || {
+        let skips = logged("skip", &log_id(&w));
+        let (last, before) = skips.split_last().ok_or("no `skip` line")?;
+        ensure!(
+            last.ends_with("left maximized")
+                && before.len() == FIGHT_TRIES as usize
+                && before.iter().all(|l| l.ends_with("reason=owner")),
+            "want {FIGHT_TRIES} put-backs, then left maximized: {skips:?}"
+        );
+        ensure!(w.is_maximized(), "it is not maximized");
+        for x in [&w, &h] {
+            ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
+        }
+        Ok(())
+    };
+    wait_for(TIMEOUT, left)?;
+    holds(OBSERVE, left).map_err(|e| format!("later: {e}"))?;
+    w.close();
+    finish(&s)
+}
+
 /// The owner of a full screen on the left screen is moved there: the full screen ends, both visible, both at their sizes.
 pub fn owner_moved_beside_its_full_screen_ends_it(ctx: &Ctx) -> Result<(), String> {
     owner_moved_beside(ctx, &[])

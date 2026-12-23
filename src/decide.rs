@@ -1353,6 +1353,28 @@ pub const PLACE_SETTLE: Duration = Duration::from_millis(500);
 /// How many times an app that undoes a placement is asked again.
 pub const FIGHT_TRIES: u32 = 3;
 
+/// Put-backs of one window closer together than this are one fight with its app.
+const FIGHT_GAP: Duration = Duration::from_secs(30);
+
+/// A window's put-backs beside its owner: how many in a row, and when the last was.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PutBacks {
+    times: u32,
+    last: Option<Instant>,
+}
+
+impl PutBacks {
+    /// Maximized once more: put it back, or (false) leave it so, as its app insists. The user's press starts anew.
+    pub fn again(&mut self, now: Instant, pressed: Option<Instant>) -> bool {
+        let in_a_row = self.last.is_some_and(|last| {
+            now.saturating_duration_since(last) < FIGHT_GAP && pressed.is_none_or(|p| p <= last)
+        });
+        self.times = if in_a_row { self.times + 1 } else { 1 };
+        self.last = Some(now);
+        self.times <= FIGHT_TRIES
+    }
+}
+
 /// Whether a placement was asked for (and when) or has been seen to hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placing {
@@ -3096,6 +3118,27 @@ mod tests {
         };
         assert_eq!(standard_frame(window, 8), frame);
         assert_eq!(window_for(frame, None, 8), window);
+    }
+
+    #[test]
+    fn an_app_that_insists_beside_its_owner_is_put_back_three_times() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut backs = PutBacks::default();
+        let mut tries = |s, pressed: Option<u64>| backs.again(at(s), pressed.map(at));
+        // The press that began it is before the first put-back.
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|s| tries(s, Some(0))),
+            [true, true, true, false, false]
+        );
+        // The user maximizes it: that is a new start.
+        assert_eq!(
+            [7, 8, 9, 10].map(|s| tries(s, Some(6))),
+            [true, true, true, false]
+        );
+        // So is a maximize long after the last.
+        assert!(!tries(39, None));
+        assert!(tries(69, None));
     }
 
     #[test]

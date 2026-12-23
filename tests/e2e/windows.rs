@@ -2056,6 +2056,8 @@ pub struct HelperFlags {
     pub resize_after: Option<Duration>,
     /// `--maximize-again-after-ms <n>`: maximizes again, once, `n` ms after its first restore from maximized.
     pub maximize_again_after: Option<Duration>,
+    /// `--insist`: that after every restore, not once.
+    pub insist: bool,
     /// `--empty`: a visible 0x0 window, as old Delphi apps own their main window with.
     pub empty: bool,
     /// `--popup`: with `WS_POPUP`, as most dialogs have.
@@ -2191,6 +2193,8 @@ const SENT_HIT_TESTS_PROP: PCWSTR = w!("e2e-sent-hit-tests");
 static RESIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
 /// `--maximize-again-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AGAIN_MS: AtomicU64 = AtomicU64::new(0);
+/// `--insist`, in this helper process.
+static INSIST: AtomicBool = AtomicBool::new(false);
 /// The first restore from maximized started the helper's timers already.
 static RESTORED_ONCE: AtomicBool = AtomicBool::new(false);
 /// Where a `--resize-after-ms` helper says it shrank its window (non-zero: it did).
@@ -2752,6 +2756,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     POPUP.store(flags.popup, Ordering::Relaxed);
     EMPTY.store(flags.empty, Ordering::Relaxed);
+    INSIST.store(flags.insist, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
     let captionless = flags.custom_frame && flags.captionless;
     CAPTIONLESS.store(captionless, Ordering::Relaxed);
@@ -3347,7 +3352,7 @@ fn fight_restore(hwnd: HWND, maximized: Option<Instant>, restored: Instant) {
     }
 }
 
-/// `--resize-after-ms` and `--maximize-again-after-ms`: their timers start at the first restore.
+/// `--resize-after-ms` and `--maximize-again-after-ms`: their timers start at the first restore (`--insist`: at each).
 fn after_first_restore(hwnd: HWND) {
     for (ms, timer) in [
         (&RESIZE_AFTER_MS, RESIZE_TIMER),
@@ -3563,7 +3568,8 @@ extern "system" fn test_window_proc(
                 SIZE_RESTORED => {
                     sized.set((Some(now), maximized));
                     fight_restore(hwnd, maximized, now);
-                    if maximized.is_some() && !RESTORED_ONCE.swap(true, Ordering::Relaxed) {
+                    let first = || !RESTORED_ONCE.swap(true, Ordering::Relaxed);
+                    if maximized.is_some() && (INSIST.load(Ordering::Relaxed) || first()) {
                         after_first_restore(hwnd);
                     }
                 }

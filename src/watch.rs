@@ -27,11 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
-    Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, SETTLE_CAP,
-    Trigger, arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
-    filled_after, is_fullscreen, just_filled, maximized_late, opening_at, seen_fullscreen,
-    spends_gesture, stale_gesture, still_landing, ticks_ago, trigger_for, unpack_frame,
-    was_maximized_after,
+    Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, PutBacks,
+    SETTLE_CAP, Trigger, arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide,
+    earliest, filled_after, is_fullscreen, just_filled, maximized_late, opening_at,
+    seen_fullscreen, spends_gesture, stale_gesture, still_landing, ticks_ago, trigger_for,
+    unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
@@ -73,6 +73,8 @@ struct WindowState {
     fill_settled: Option<Rect>,
     /// When a turn last saw its maximized state change: Fill gestures before are spent.
     gesture_spent: Option<Instant>,
+    /// Maximized beside its owner and put back.
+    put_backs: PutBacks,
 }
 
 /// A Fill on its way: [`settle_fill`] corrects it once, then notes the frame it settled at.
@@ -109,6 +111,7 @@ impl WindowState {
             filled_now: false,
             fill_settled: None,
             gesture_spent: None,
+            put_backs: PutBacks::default(),
         }
     }
 }
@@ -1607,13 +1610,22 @@ fn handle(hwnd: HWND, seen: Seen) {
             );
         }
         Action::Enter if !tracked && counts(hwnd) && spaces::owner_beside(hwnd) => {
+            let backs = &mut pending.known.put_backs;
+            let back = backs.again(Instant::now(), fill::last_press(key));
             log!(
-                "skip hwnd={key:#x} app={} reason=owner",
-                desktops::app_name(hwnd)
+                "skip hwnd={key:#x} app={} reason=owner{}",
+                desktops::app_name(hwnd),
+                if back {
+                    ""
+                } else {
+                    "; its app insists, left maximized"
+                }
             );
-            // Back where it was.
-            // SAFETY: plain call, posted to the window's own thread.
-            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            if back {
+                // Back where it was.
+                // SAFETY: plain call, posted to the window's own thread.
+                let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            }
         }
         Action::Enter if !tracked && counts(hwnd) => {
             if let Some(flight) = start_enter(hwnd, &pending.known, seen.first) {
@@ -2017,6 +2029,7 @@ fn record(pending: Pending) {
                 filled_now,
                 fill_settled: known.fill_settled,
                 gesture_spent: known.gesture_spent,
+                put_backs: known.put_backs,
             },
         );
     });
