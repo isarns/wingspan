@@ -130,6 +130,8 @@ struct State {
     screens: Vec<Screen>,
     /// [`places`] of `screens`.
     places: Vec<(ScreenId, Bounds, u32)>,
+    /// The screens changed since they were last read, even if they are now as they were.
+    refit: bool,
     primary: ScreenId,
     full: Vec<Full>,
     /// Hidden by wingspan and not shown since: the only windows it ever uncloaks.
@@ -230,6 +232,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         layout: Layout::new(&ids),
         shell: Some(shell),
         places: places(&screens),
+        refit: false,
         screens,
         primary,
         full: Vec::new(),
@@ -2510,9 +2513,12 @@ pub(crate) fn shell_down() -> bool {
     with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(false) || taskbar().is_none()
 }
 
-/// The screens are read again 500 ms after the last call.
-pub(crate) fn display_changed() {
-    with(|s| s.set_timer(DISPLAY_TIMER, DISPLAY_DEBOUNCE));
+/// The screens are read again 500 ms after the last call; `refit`: not just a work area, so every full screen is fitted then.
+pub(crate) fn display_changed(refit: bool) {
+    with(|s| {
+        s.refit |= refit;
+        s.set_timer(DISPLAY_TIMER, DISPLAY_DEBOUNCE);
+    });
 }
 
 /// True if the timer is one of `spaces`'.
@@ -2569,6 +2575,8 @@ fn screens_changed() {
         }
         let now = places(&screens);
         let moved = std::mem::replace(&mut s.places, now) != s.places;
+        // Back as they were by now: the title bars that came back meanwhile go again.
+        let refit = std::mem::take(&mut s.refit) || moved;
         let same = std::mem::replace(&mut s.screens, screens) == s.screens;
         let (mut change, ended) = s.layout.set_screens(&ids, &s.primary.clone());
         change
@@ -2587,9 +2595,9 @@ fn screens_changed() {
             .partition(|f| ended.contains(&f.hwnd));
         s.full = kept;
         let count = (!same).then_some(ids.len());
-        Some((before, change, ended, renamed, count, moved))
+        Some((before, change, ended, renamed, count, refit))
     });
-    let Some(Some((before, change, ended, renamed, count, moved))) = found else {
+    let Some(Some((before, change, ended, renamed, count, refit))) = found else {
         return;
     };
     for f in &ended {
@@ -2610,7 +2618,7 @@ fn screens_changed() {
         to_old_size(handle(f.hwnd), f.back);
     }
     // Another work area alone leaves them as they are.
-    if moved {
+    if refit {
         fit_full_screens();
     }
     look_around();
@@ -2717,7 +2725,7 @@ pub(crate) fn screens_stale() -> bool {
         && !disconnected(&screens)
         && with(|s| s.timers.contains(&DISPLAY_TIMER)) == Some(false)
     {
-        display_changed();
+        display_changed(true);
     }
     stale
 }

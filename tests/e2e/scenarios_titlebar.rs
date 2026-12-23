@@ -1173,6 +1173,45 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A smaller mode for a moment, over before wingspan reads the screens: the title bar it brought back is hidden again.
+pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    set_up_tries(&s, || {
+        let w = TestWindow::open("e2e titlebar mode flicker");
+        let old = w.frame();
+        let height = hide_caption(&w)?;
+        let read = || lines_starting("spaces: screens changed").len();
+        let (before, asked) = (read(), Instant::now());
+        drop(Smaller::set(&main.device)?);
+        let took = asked.elapsed().as_millis();
+        ensure!(
+            primary_screen().rect == main.rect,
+            "set-up: the resolution is not back: {:?}",
+            screens()
+        );
+        let back = wait_for(TIMEOUT, || caption_line(&w, "uncover", "reason=display"));
+        // Wrong only if it lasts: hidden again 500 ms after the last change, once placed.
+        let again = wait_for(TIMEOUT, || hidden(&w, height))
+            .and_then(|()| holds(OBSERVE, || hidden(&w, height)));
+        let read = read() - before;
+        leave_by_api(&w);
+        left_full_screen(&w, old)?;
+        if let Err(e) = back {
+            return Ok(Err(format!("the title bar never came back: {e}")));
+        }
+        if read > 0 {
+            return Ok(Err(format!(
+                "wingspan read the smaller screen, {took} ms for both changes"
+            )));
+        }
+        note(format!("both changes took {took} ms"));
+        again.map(Ok)
+    })?;
+    finish(&s)
+}
+
 /// The top row of the window's screen, in its middle: where the pointer rests to show the bar.
 fn top_of(w: &TestWindow) -> POINT {
     let monitor = w.monitor();

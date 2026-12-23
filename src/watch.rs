@@ -800,9 +800,9 @@ fn on_hit_timer() {
 }
 
 /// Screens, their scaling or work areas changed: they are read again once they settle (ruling 15).
-pub fn display_changed() {
+pub fn display_changed(refit: bool) {
     if STATE.with_borrow(|s| s.phase == Phase::Ready) {
-        spaces::display_changed();
+        spaces::display_changed(refit);
     }
 }
 

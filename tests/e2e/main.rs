@@ -1335,6 +1335,10 @@ mod driver {
             "titlebar_screen_above_uncovers",
             titlebar_screen_above_uncovers,
         ),
+        (
+            "titlebar_mode_flicker_hides_it_again",
+            titlebar_mode_flicker_hides_it_again,
+        ),
         ("titlebar_reveals_at_top_edge", titlebar_reveals_at_top_edge),
         (
             "titlebar_quick_touch_does_not_reveal",
