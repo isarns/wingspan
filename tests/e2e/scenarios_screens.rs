@@ -61,6 +61,7 @@ pub fn minimized(w: &TestWindow) -> Result<(), String> {
 
 /// Another resolution and back, one full screen shown and one hidden: both fit the screen each time and keep their old place.
 pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
+    let _one = one_screen()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let main = primary_screen();
@@ -99,6 +100,7 @@ pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
 
 /// Another resolution and back while wingspan is held up, its window moved meanwhile: no move by hand, so it is still full screen after.
 pub fn resolution_there_and_back_while_held_up(ctx: &Ctx) -> Result<(), String> {
+    let _one = one_screen()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let main = primary_screen();
@@ -163,6 +165,7 @@ pub fn window_sent_beside_a_full_screen_is_listed_there(ctx: &Ctx) -> Result<(),
 
 /// Minimized while its screen goes to another resolution and back: restored, it fits that screen each time and keeps its old place.
 pub fn minimized_full_screen_fits_a_changed_screen(ctx: &Ctx) -> Result<(), String> {
+    let _one = one_screen()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let main = primary_screen();

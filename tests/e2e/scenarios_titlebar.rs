@@ -1200,6 +1200,7 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
 
 /// Another resolution for a moment, over before wingspan reads the screens: the title bar it brought back is hidden again.
 pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
+    let _one = one_screen()?;
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let main = primary_screen();

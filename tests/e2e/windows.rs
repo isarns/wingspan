@@ -2021,6 +2021,12 @@ impl Unplugged {
     }
 }
 
+/// Only the main screen, till dropped: at a change of its resolution Windows may take the second one off, which is a change of its own. Before wingspan starts.
+pub fn one_screen() -> Result<Option<Unplugged>, String> {
+    let left = left_screen();
+    left.map(|left| Unplugged::take(&left.device)).transpose()
+}
+
 /// A screen at another resolution, back as it was on drop. Saved: a VM's guest agent undoes one that is not.
 pub struct Resized {
     pub rect: RECT,
