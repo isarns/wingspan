@@ -1,5 +1,4 @@
-//! M8 gates: what Windows does with the shell's cloak. They test Windows, not wingspan (none
-//! starts it), so the driver runs them only when `--only` names them; each notes its numbers.
+//! M8 gates: what Windows does with the shell's cloak, wingspan not started; run only when `--only` names them, each notes its numbers.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -56,8 +55,7 @@ const PW_RENDERFULLCONTENT: u32 = 2;
 const ELEVATED: &str = "Elevated";
 /// How long G1 retries a hide that finds no view.
 const VIEW_WAIT: Duration = Duration::from_secs(4);
-/// How long G1's Elevated window lives: past the gate's worst case on a loaded machine (about 25 s
-/// at patience 1); the gate's guard closes it sooner.
+/// How long G1's Elevated window lives: past the gate's worst case (about 25 s on a loaded machine at patience 1); the gate's guard closes it sooner.
 const ELEVATED_LIFE: Duration = Duration::from_secs(90);
 
 pub fn is_gate(name: &str) -> bool {
@@ -576,8 +574,7 @@ fn shell_age() -> Option<Duration> {
     ))
 }
 
-/// When dropped: has the Elevated window killed as administrator, and waits till it is gone
-/// (at worst till it closes itself at the end of [`ELEVATED_LIFE`]).
+/// When dropped: has the Elevated window killed as administrator and waits till it is gone, at worst at the end of [`ELEVATED_LIFE`].
 struct ElevatedGone;
 
 impl Drop for ElevatedGone {
@@ -789,8 +786,7 @@ fn winui_windows() -> Vec<HWND> {
     found
 }
 
-/// Closes the WinUI windows that were not there before, and any app picker, when dropped.
-/// The WinUI windows there before, and whether Photos ran before (it stays after its window closes).
+/// Closes new WinUI windows and any app picker when dropped; holds those there before, and whether Photos ran before (it stays after its window closes).
 struct WinUiClosed(Vec<HWND>, bool);
 
 impl Drop for WinUiClosed {
@@ -969,11 +965,7 @@ fn bottom_alike(a: &Picture, b: &Picture, rows: i32) -> Option<usize> {
     Some(alike * 100 / a.len().max(1))
 }
 
-/// Resized by 100 px while hidden, then shown: is the bottom left blank (research #1782)?
-///
-/// The brief's rule: 1 s after show, the bottom 50 px all one colour = half blank. A capture after a
-/// visible re-layout at the same size rules out a window whose own bottom is one colour; a capture
-/// 3 s after show is only reported.
+/// Resized by 100 px while hidden, then shown: blank if the bottom 50 px are one colour 1 s later (research #1782), unless they are after a visible re-layout too; 3 s later is only reported.
 fn repaints_after_hidden_resize(cloaks: &mut Cloaks, hwnd: HWND) -> Result<String, String> {
     let before = print_client(hwnd).map_err(|e| format!("before: {e}"))?;
     let rect = window_rect(hwnd);
@@ -1213,10 +1205,7 @@ fn list_items() -> Vec<String> {
         .collect()
 }
 
-/// Alt held, Tab once: Alt still held, and Alt+Tab's list once it names `title`.
-///
-/// UI Automation reads the list only the first time Alt+Tab opens in an Explorer: later its
-/// host window shows with nothing named in it, so the list is then empty, with why.
+/// Alt held, Tab once: Alt still held, and Alt+Tab's list once it names `title`; UI Automation reads it only the first time in an Explorer, later it is empty, with why.
 pub fn alt_tab_to(title: &str) -> (AltHeld, String) {
     let alt = AltHeld::down();
     send(&[key(VK_TAB, false), key(VK_TAB, true)], "Tab");

@@ -1588,8 +1588,7 @@ fn handle(hwnd: HWND, seen: Seen) {
     record(pending);
 }
 
-/// Right after an enter, a frame off its monitor moves there once (true: nothing else this turn); covering, settled.
-/// The cover may have been undone: not maximized then, but at its maximized rect. Placed again, once.
+/// Right after an enter, a frame off its monitor, or a cover undone (not maximized, but at its maximized rect), is placed again once (true: nothing else this turn); covering, settled.
 fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
     let Some(full) = spaces::full_view(hwnd) else {
         return false;

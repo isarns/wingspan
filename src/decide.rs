@@ -173,8 +173,7 @@ pub fn at_maximized_rect(frame: Bounds, work: Bounds) -> bool {
         && frame.bottom - work.bottom <= PX
 }
 
-/// Never seen covering its monitor, `since` its cover was placed; a window without a caption never counts as `settled`, so
-/// not for long.
+/// Never seen covering its monitor, `since` its cover was placed. Not for long: a window without a caption never counts as `settled`.
 pub fn still_landing(settled: bool, since: Duration) -> bool {
     !settled && since < SETTLE_CAP
 }

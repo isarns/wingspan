@@ -24,8 +24,7 @@ pub struct Shell {
     collection: IUnknown,
 }
 
-/// # Safety
-/// `this` is a live COM object whose vtable has more than `index` entries.
+/// `this` must be a live COM object whose vtable has more than `index` entries.
 unsafe fn slot(this: *mut c_void, index: usize) -> *const c_void {
     unsafe { *(*(this as *const *const *const c_void)).add(index) }
 }

@@ -47,9 +47,7 @@ pub fn lines_starting(start: &str) -> Vec<String> {
         .collect()
 }
 
-/// How many windows the next start's replay must show: the journal's hidden entries, by their own
-/// pid, still hidden (a `Cloak` entry the cloak no longer hides is skipped). A full-screen entry is
-/// maximized back, not shown, so it does not count (as in `show all: <why>: <n> shown, <m> maximized`).
+/// How many windows the next start's replay must show: the journal's hidden entries, by their own pid, still hidden; a full-screen entry is maximized back, so it does not count.
 pub fn to_show(listed: &[Entry]) -> usize {
     listed
         .iter()

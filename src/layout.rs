@@ -25,8 +25,7 @@ pub enum Kind {
 pub struct Space {
     pub id: SpaceId,
     pub kind: Kind,
-    /// In the order they joined; a full-screen space's own window first.
-    /// Every window Alt+Tab lists on that space, plus owned windows after their root owner.
+    /// In the order they joined, a full-screen space's own window first: every window Alt+Tab lists there, owned ones after their root owner.
     pub windows: Vec<Hwnd>,
 }
 

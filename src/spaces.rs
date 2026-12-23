@@ -300,8 +300,7 @@ pub fn focus_shown(screen: &ScreenId) {
     }
 }
 
-/// Shows a space on its screen; `How::Instant` leaves the foreground alone unless the foreground
-/// window would be hidden; `How::Slide` focuses the target space's top window.
+/// Shows a space on its screen; `How::Instant` moves the foreground only if its window would be hidden, `How::Slide` focuses the space's top window.
 pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesError> {
     if is_away() {
         return Err(SpacesError::Away);
@@ -350,8 +349,7 @@ pub fn move_space(screen: &ScreenId, space: SpaceId, to_index: usize) -> Result<
     apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
 }
 
-/// Full screen on its own space right of the one shown; maximized or not (old place = its restore rect, else its rect).
-/// With an owner on its screen it ends again at once (`reason=owner`): check `owner_beside` first.
+/// Full screen on its own space right of the one shown, maximized or not (old place: its restore rect, else its rect); beside its owner it ends again at once (`reason=owner`), so check `owner_beside` first.
 pub fn enter_full_screen(hwnd: Hwnd, how: How) -> Result<SpaceId, SpacesError> {
     enter(handle(hwnd), how, Instant::now())
 }
@@ -361,8 +359,7 @@ pub fn leave_full_screen(hwnd: Hwnd, how: How) -> Result<(), SpacesError> {
     end_full_screen(handle(hwnd), Why::Toggle, how).map(|_| ())
 }
 
-/// Uncloak everything, full-screen windows maximized with their old place, one space per screen;
-/// `why` is one of `"quit"`, `"menu"`, `"session end"`, `"shell restart"`, `"update"`.
+/// Uncloaks everything, full-screen windows maximized with their old place, one space per screen; `why`: `"quit"`, `"menu"`, `"session end"`, `"shell restart"` or `"update"`.
 pub fn show_all(why: &str) {
     // Before the hooks and the focus given back.
     hold_focus(false);
@@ -1282,8 +1279,7 @@ pub(crate) fn log_undone(hwnd: HWND, at: &str, done: Instant, frame: Option<Boun
     );
 }
 
-/// Once, `after` a leave: its app finished its own maximize over the put-back (not maximized, but at that rect), and no
-/// press came since. True: one left too short ago.
+/// Once, `after` a leave: its app finished its own maximize over the put-back (not maximized, but at that rect), with no press since. True: one left too short ago.
 pub(crate) fn put_back_again(after: Duration) -> bool {
     let (due, early) = with(|s| {
         let left = std::mem::take(&mut s.left).into_iter();
@@ -1322,8 +1318,7 @@ pub(crate) fn put_back_again(after: Duration) -> bool {
     early
 }
 
-/// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`), a move at
-/// full size takes its old size.
+/// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`), its old size after a move at full size.
 pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
     let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd)).map(|f| f.back)).flatten()?;
     let old = fill::frame_of(hwnd, back)?;
