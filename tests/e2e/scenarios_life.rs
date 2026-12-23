@@ -1283,6 +1283,27 @@ pub fn late_hide_after_a_quit_is_undone(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The same with wingspan killed without a keeper: the next start shows the window, and sees the hide land.
+pub fn late_hide_after_a_new_start_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    set_no_keeper(true);
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let h = TestWindow::open("e2e late hide start home");
+    let a = TestWindow::open("e2e late hide start A");
+    let since = hide_unanswered(&h, &a)?;
+    app.terminate();
+    set_no_answer(None);
+    let _again = App::start_again(&ctx.app);
+    lands_late(&h, since, &format!("hidden late {}", log_id(&h)))?;
+    wait_for(LET_GO, || {
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        Ok(())
+    })?;
+    finish(&s)
+}
+
 /// Killed right after its second cloak, every cloaked window is in the journal; the next start shows them.
 pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
@@ -1391,7 +1412,7 @@ pub fn keeper_showed(
 }
 
 /// The keeper has let go of the journal and ended.
-fn keeper_done(keeper: u32) -> Result<(), String> {
+pub fn keeper_done(keeper: u32) -> Result<(), String> {
     wait_for(LET_GO, || {
         let listed = journal();
         ensure!(listed.is_empty(), "the journal still lists {listed:?}");

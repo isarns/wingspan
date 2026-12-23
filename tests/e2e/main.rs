@@ -724,6 +724,10 @@ mod driver {
             store_app_opens_maximized_excluded_stays,
         ),
         (
+            "keeper_leaves_a_closed_store_app_closed",
+            keeper_leaves_a_closed_store_app_closed,
+        ),
+        (
             "exclusion_applies_without_restart",
             exclusion_applies_without_restart,
         ),
@@ -807,6 +811,10 @@ mod driver {
         (
             "late_hide_after_a_quit_is_undone",
             late_hide_after_a_quit_is_undone,
+        ),
+        (
+            "late_hide_after_a_new_start_is_undone",
+            late_hide_after_a_new_start_is_undone,
         ),
         ("tray_icon_is_registered", tray_icon_is_registered),
         ("keyboard_select_opens_menu", keyboard_select_opens_menu),

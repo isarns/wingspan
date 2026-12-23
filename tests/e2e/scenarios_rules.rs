@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 use windows::core::{GUID, w};
-use wingspan::decide::{OPEN_GRACE, STORE_FRAME_CLASS, app_label};
+use wingspan::decide::{LATE_FOR, OPEN_GRACE, STORE_FRAME_CLASS, app_label};
 use wingspan::settings::RELOAD_EVERY;
 use wingspan::watch::RESTORE_SETTLE;
 
@@ -20,6 +20,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_anim::anim_lines;
 use crate::scenarios_core::*;
+use crate::scenarios_life::{keeper_done, keeper_started};
 use crate::windows::*;
 
 /// The file name the exclusion scenarios give a copy of the driver; listed with a lower-case ë.
@@ -751,6 +752,49 @@ fn settings_frame() -> Option<HWND> {
     let frame = unsafe { FindWindowW(w!("ApplicationFrameWindow"), w!("Settings")) }.ok()?;
     // SAFETY: plain query.
     unsafe { IsWindowVisible(frame) }.as_bool().then_some(frame)
+}
+
+/// A Store app hidden at a kill, then closed as soon as the keeper has shown it: a frame Windows keeps does not come back empty.
+pub fn keeper_leaves_a_closed_store_app_closed(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let s = Start::now();
+    drop(SettingsClosed);
+    let _closed = SettingsClosed;
+    let frame = open_settings()?;
+    settings_app(frame)?;
+    let a = TestWindow::open("e2e store frame A");
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    wait_for(TIMEOUT, || {
+        ensure!(is_cloaked(frame), "set-up: Settings is not hidden");
+        Ok(())
+    })?;
+    app.terminate();
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(frame), "Settings is not shown after the kill");
+        Ok(())
+    })?;
+    // SAFETY: plain query; a stale handle just answers no.
+    let in_view = || unsafe { IsWindowVisible(frame) }.as_bool() && !is_cloaked(frame);
+    // SAFETY: posting to a window that exists; no pointers.
+    let _ = unsafe { PostMessageW(frame, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    ensure!(
+        wait_until(TIMEOUT, || !in_view()),
+        "set-up: Settings did not close"
+    );
+    // SAFETY: plain query.
+    let kept = unsafe { IsWindow(frame) }.as_bool();
+    note(format!(
+        "closed: its frame is {}",
+        if kept { "kept" } else { "gone" }
+    ));
+    holds(LATE_FOR + OBSERVE, || {
+        ensure!(!in_view(), "the closed app's frame came back");
+        Ok(())
+    })?;
+    keeper_done(keeper)?;
+    finish(&s)
 }
 
 /// Closes the Settings app when dropped, whatever the scenario's outcome.
