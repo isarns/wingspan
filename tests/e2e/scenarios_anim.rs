@@ -3722,6 +3722,42 @@ fn hand_maximize_after_pause(
     Ok(Ok(c))
 }
 
+/// wingspan's main thread paused from before a window shows till after its maximize: by hand it is entered, opening it is filled.
+pub fn hand_maximize_while_held_up(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = app_window().ok_or("wingspan's window is gone")?;
+    let a = TestWindow::open("e2e A in front");
+    let opened = |title: &str, after: Duration| -> Result<Result<TestWindow, String>, String> {
+        // Its maximize takes the foreground only while the driver has it.
+        if foreground() != a.hwnd() {
+            a.activate();
+        }
+        let held = HeldThread::hold(main)?;
+        let w = TestWindow::open_maximizing_after(title, after, Duration::ZERO);
+        let done = wait_until(TIMEOUT, || w.awake());
+        // Both are past the grace by the time wingspan goes on.
+        thread::sleep(BY_HAND_AFTER.saturating_sub(w.appeared().elapsed()));
+        drop(held);
+        let took = w.maximized_after();
+        if !done || took.is_none_or(|took| took > after + GRACE_MARGIN) {
+            return Ok(Err(format!("{title}: maximized {took:?} after it showed")));
+        }
+        Ok(Ok(w))
+    };
+    let by_hand = set_up_tries(&s, || {
+        opened("e2e maximized by hand while held up", BY_HAND_AFTER)
+    })?;
+    full_screen(&by_hand).map_err(|e| format!("maximized by hand: {e}"))?;
+    leave_by_api(&by_hand);
+    left_full_screen_anywhere(&by_hand).map_err(|e| format!("it left: {e}"))?;
+    let opening = set_up_tries(&s, || {
+        opened("e2e opened maximized while held up", OPENS_MAXIMIZED_AFTER)
+    })?;
+    filled(&s, &opening, opening.work_area()).map_err(|e| format!("opened maximized: {e}"))?;
+    finish(&s)
+}
+
 /// Out of wherever it is: restored if maximized, left if full screen; again if its enter covered it after that.
 fn undo(w: &TestWindow) -> Result<(), String> {
     const TRIES: u32 = 3;

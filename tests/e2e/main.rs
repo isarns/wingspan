@@ -941,6 +941,7 @@ mod driver {
             "opens_maximized_while_held_up",
             opens_maximized_while_held_up,
         ),
+        ("hand_maximize_while_held_up", hand_maximize_while_held_up),
         ("check_finds_newer", check_finds_newer),
         ("check_up_to_date", check_up_to_date),
         ("check_no_releases", check_no_releases),

@@ -738,6 +738,16 @@ pub fn maximized_late(maximized: bool, first: Instant, moved_first: Option<Insta
     maximized && moved_first.is_some_and(|moved| opening_at(first, moved).is_none())
 }
 
+/// First seen maximized `now`, past its grace, with no move heard of: when it was maximized is still to come.
+pub fn maximize_unheard(
+    maximized: bool,
+    first: Instant,
+    moved_first: Option<Instant>,
+    now: Instant,
+) -> bool {
+    maximized && moved_first.is_none() && opening_at(first, now).is_none()
+}
+
 /// The earlier of two moves; unlike `Option::min`, a move wins over none.
 pub fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
@@ -2706,6 +2716,21 @@ mod tests {
         assert!(maximized_late(true, t, Some(t + ms(1000))));
         assert!(maximized_late(true, t, Some(t + ms(1500))));
         assert!(!maximized_late(false, t, Some(t + ms(1500))));
+    }
+
+    #[test]
+    fn a_maximize_found_late_waits_for_its_move() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // Paused from t: its show comes alone at 2 s, the move that maximized it is still queued.
+        assert!(maximize_unheard(true, t, None, t + ms(2000)));
+        assert!(maximize_unheard(true, t, None, t + ms(1000)));
+        // In time: it opened maximized, whatever comes after.
+        assert!(!maximize_unheard(true, t, None, t + ms(999)));
+        // Its move is in, early or late: that decides.
+        assert!(!maximize_unheard(true, t, Some(t + ms(1300)), t + ms(2000)));
+        assert!(!maximize_unheard(true, t, Some(t), t + ms(2000)));
+        assert!(!maximize_unheard(false, t, None, t + ms(2000)));
     }
 
     /// A held-up turn's location changes, merged as the watcher merges them: (first, last).

@@ -29,9 +29,9 @@ use crate::arrival;
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, PutBacks,
     SETTLE_CAP, Settle, Trigger, arm_with, at_maximized_rect, correctable, covers, decide,
-    earliest, filled_after, is_fullscreen, just_filled, maximized_late, opening_at,
-    seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing, ticks_ago,
-    trigger_for, unpack_frame, was_maximized_after,
+    earliest, filled_after, is_fullscreen, just_filled, maximize_unheard, maximized_late,
+    opening_at, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing,
+    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
@@ -154,7 +154,7 @@ struct State {
     busy: bool,
     /// Windows whose events arrived while busy (see [`Seen`]).
     queue: VecDeque<(isize, Seen)>,
-    /// Maximizes waiting for a double-click's hit-test ([`wait_for_hit`]), with when they are due.
+    /// Turns put off once ([`decide_later`]), with when they are due.
     waiting: Vec<(isize, Seen, Instant)>,
     hit_timer_set: bool,
     /// Spaces chords that arrived while busy, in order, each with its post time: done in its turn, unless too late.
@@ -201,7 +201,7 @@ struct Seen {
     moved_first: Option<Instant>,
     /// The last location change: a maximize the turn finds happened by then (cloaks come later).
     moved: Option<Instant>,
-    /// It waited once for a double-click's hit-test already ([`wait_for_hit`]).
+    /// It was put off once already ([`decide_later`]).
     waited: bool,
     /// A window wingspan hid came up ([`spaces::wants_follow`]): its space is shown first.
     follow: Causes,
@@ -286,7 +286,7 @@ thread_local! {
 /// The probe's timer; ids share our window (settings reload 2, updater 6).
 pub(crate) const PROBE_TIMER: usize = 3;
 pub(crate) const WATCHDOG_TIMER: usize = 5;
-/// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
+/// Turns put off once ([`decide_later`]); M7.1's range is 7 to 19.
 pub(crate) const HIT_TIMER: usize = 7;
 /// A full screen not landed is looked at again ([`look_later`]); in M8's range, 30 to 49.
 pub(crate) const LAND_TIMER: usize = 38;
@@ -708,8 +708,8 @@ pub fn on_timer(id: usize) {
     }
 }
 
-/// Its turn again [`HIT_WAIT`] from now; false (decide now) if no timer can be set.
-fn wait_for_hit(key: isize, seen: Seen) -> bool {
+/// Its turn again [`HIT_WAIT`] from now, `why` logged; false (decide now) if no timer can be set.
+fn decide_later(key: isize, seen: Seen, why: &str) -> bool {
     let set = STATE.with_borrow(|s| s.hit_timer_set) || set_hit_timer(HIT_WAIT);
     if !set {
         return false;
@@ -725,10 +725,7 @@ fn wait_for_hit(key: isize, seen: Seen) -> bool {
         }
     });
     if first {
-        log!(
-            "fill: hit-test on hwnd={key:#x} pending; decided again in {} ms",
-            HIT_WAIT.as_millis()
-        );
+        log!("{why}; decided again in {} ms", HIT_WAIT.as_millis());
     }
     true
 }
@@ -1460,13 +1457,35 @@ fn handle(hwnd: HWND, seen: Seen) {
     forget_dragged(key);
     let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
-            let mut first = WindowState::first_sight(hwnd, Some(seen.first));
-            let maximized_at = seen.moved.unwrap_or(seen.first);
+            let maximized = read(hwnd, false).maximized;
             // M9's own full screen is on its way: no open-big fill, no late maximize.
             let entering = arrival::entering(hwnd);
+            let put_off = STATE.with_borrow(|s| s.waiting.iter().any(|(k, ..)| *k == key));
+            // Held up, Windows delivers its events one by one: decided once the waiting ones are in.
+            if !seen.waited
+                && (put_off
+                    || !entering
+                        && maximize_unheard(
+                            maximized,
+                            seen.first,
+                            seen.moved_first,
+                            Instant::now(),
+                        ))
+                && decide_later(
+                    key,
+                    Seen {
+                        follow: Causes::default(),
+                        ..seen
+                    },
+                    &format!("opened hwnd={key:#x} while held up"),
+                )
+            {
+                return;
+            }
+            let mut first = WindowState::first_sight(hwnd, Some(seen.first));
+            let maximized_at = seen.moved.unwrap_or(seen.first);
             // Shown, then first moved past its grace while wingspan was held up: that maximize.
-            let late = !entering
-                && maximized_late(read(hwnd, false).maximized, seen.first, seen.moved_first);
+            let late = !entering && maximized_late(maximized, seen.first, seen.moved_first);
             first.was_maximized &= !late;
             STATE.with_borrow_mut(|s| s.windows.insert(key, first.clone()));
             if late {
@@ -1562,12 +1581,13 @@ fn handle(hwnd: HWND, seen: Seen) {
     if action == Action::Enter
         && !seen.waited
         && hit_pending
-        && wait_for_hit(
+        && decide_later(
             key,
             Seen {
                 follow: Causes::default(),
                 ..seen
             },
+            &format!("fill: hit-test on hwnd={key:#x} pending"),
         )
     {
         // Nothing recorded: decided again once the double-click's hit-test has had its time.
