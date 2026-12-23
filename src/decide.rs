@@ -364,9 +364,62 @@ pub fn filled_after(f: FilledFacts) -> bool {
 /// A Fill settles this long at most, by the clock: a held-up wingspan sees only old event times.
 pub const SETTLE_CAP: Duration = FILL_SETTLE.saturating_mul(2);
 
-/// The one correction after a Fill: any frame off its target, `age` (by the clock) under the cap.
-pub fn correct_wanted(frame: Bounds, target: Bounds, age: Duration) -> bool {
-    age < SETTLE_CAP && frame != target
+/// A Fill on its way: corrected once, then the frame it settled at is noted ([`settle_step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Settle {
+    /// Settled, or no Fill: nothing more to do.
+    #[default]
+    Done,
+    /// Asked for, not yet seen normal.
+    Landing,
+    /// Seen normal once: the next other frame DWM reports is where it settled.
+    Corrected,
+}
+
+/// What one look at a Fill on its way comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleStep {
+    pub settle: Settle,
+    /// This frame is noted as where it settled.
+    pub here: bool,
+    /// The one correction is to be made now.
+    pub correct: bool,
+}
+
+/// Seen normal at `frame`, `settled` noted before; `over`: its time to settle is up.
+pub fn settle_step(
+    settle: Settle,
+    settled: Option<Bounds>,
+    frame: Bounds,
+    target: Bounds,
+    over: bool,
+) -> SettleStep {
+    let step = |settle, here, correct| SettleStep {
+        settle,
+        here,
+        correct,
+    };
+    // Never corrected: only a frame its own steps explain is where it settled, not one it was moved to.
+    let uncorrected = settled.is_none_or(|at| at == target);
+    let stepped = frame != target && steps_short(frame, target);
+    match settle {
+        Settle::Done => step(Settle::Done, false, false),
+        _ if over => step(Settle::Done, uncorrected && stepped, false),
+        Settle::Landing => step(Settle::Corrected, true, frame != target),
+        Settle::Corrected if settled == Some(frame) => step(Settle::Corrected, false, false),
+        Settle::Corrected => step(Settle::Done, !uncorrected || stepped, false),
+    }
+}
+
+/// Inside `target` and at most an eighth of it short: a window that sizes itself in steps (a terminal's cells).
+fn steps_short(frame: Bounds, target: Bounds) -> bool {
+    let (wide, tall) = (target.right - target.left, target.bottom - target.top);
+    frame.left >= target.left
+        && frame.top >= target.top
+        && frame.right <= target.right
+        && frame.bottom <= target.bottom
+        && wide - (frame.right - frame.left) <= wide / 8
+        && tall - (frame.bottom - frame.top) <= tall / 8
 }
 
 /// The frame it was last seen at, unless Windows' normal place for it (`seen` then, `held` now) changed since: moved unseen.
@@ -2805,32 +2858,73 @@ mod tests {
         assert!(!filled_still(false, None, work, None));
     }
 
+    fn settle_to(settle: Settle, here: bool, correct: bool) -> SettleStep {
+        SettleStep {
+            settle,
+            here,
+            correct,
+        }
+    }
+
     #[test]
-    fn correct_wanted_off_target_and_before_the_cap() {
+    fn settle_step_corrects_any_frame_off_target_once_and_in_time() {
         let target = rect(0, 0, 1024, 720);
-        let soon = Duration::from_millis(50);
-        // Off target, soon after the Fill: corrected.
-        assert!(correct_wanted(rect(-8, 0, 1032, 728), target, soon));
-        assert!(correct_wanted(rect(0, 0, 1024, 722), target, soon));
+        let landing = |frame, over| settle_step(Settle::Landing, None, frame, target, over);
         // A pixel off (border guess 8, real 7) is corrected too: exact, as the owner's Mac.
-        assert!(correct_wanted(rect(-1, 0, 1025, 721), target, soon));
-        assert!(correct_wanted(rect(1, -1, 1023, 721), target, soon));
-        // On target: nothing to correct.
-        assert!(!correct_wanted(target, target, soon));
-        // By the clock, not event times: past 2 × FILL_SETTLE, never.
-        let cap = FILL_SETTLE * 2;
-        assert_eq!(SETTLE_CAP, cap);
-        assert!(correct_wanted(
+        for off in [
             rect(-8, 0, 1032, 728),
-            target,
-            cap - Duration::from_millis(1)
-        ));
-        assert!(!correct_wanted(rect(-8, 0, 1032, 728), target, cap));
-        assert!(!correct_wanted(
-            rect(-8, 0, 1032, 728),
-            target,
-            Duration::from_secs(30)
-        ));
+            rect(0, 0, 1024, 722),
+            rect(-1, 0, 1025, 721),
+            rect(1, -1, 1023, 721),
+        ] {
+            assert_eq!(
+                landing(off, false),
+                settle_to(Settle::Corrected, true, true)
+            );
+            assert!(!landing(off, true).correct, "too late for {off:?}");
+            // The same frame: the correction is still on its way. The next other one is where it settled.
+            let corrected = |frame| settle_step(Settle::Corrected, Some(off), frame, target, false);
+            assert_eq!(corrected(off), settle_to(Settle::Corrected, false, false));
+            assert_eq!(corrected(target), settle_to(Settle::Done, true, false));
+        }
+        assert_eq!(SETTLE_CAP, FILL_SETTLE * 2);
+    }
+
+    #[test]
+    fn settle_step_takes_a_stepped_window_that_lands_short_after_its_target() {
+        let target = rect(0, 0, 1024, 720);
+        let stepped = rect(0, 0, 1022, 714);
+        // Seen in the middle of its restore, at the maximized frame: not where it settled yet.
+        let first = settle_step(Settle::Landing, None, target, target, false);
+        assert_eq!(first, settle_to(Settle::Corrected, true, false));
+        let next = |frame, over| settle_step(Settle::Corrected, Some(target), frame, target, over);
+        assert_eq!(
+            next(target, false),
+            settle_to(Settle::Corrected, false, false)
+        );
+        assert_eq!(next(stepped, false), settle_to(Settle::Done, true, false));
+        assert_eq!(next(stepped, true), settle_to(Settle::Done, true, false));
+        assert_eq!(next(target, true), settle_to(Settle::Done, false, false));
+        // First seen normal once its time is up.
+        assert_eq!(
+            settle_step(Settle::Landing, None, stepped, target, true),
+            settle_to(Settle::Done, true, false)
+        );
+        // Snapped, moved or sized since it landed: that is no longer its Fill.
+        for elsewhere in [
+            rect(0, 0, 512, 720),
+            rect(100, 60, 1124, 780),
+            rect(0, 0, 800, 600),
+        ] {
+            for over in [false, true] {
+                assert_eq!(
+                    next(elsewhere, over),
+                    settle_to(Settle::Done, false, false),
+                    "{elsewhere:?} over={over}"
+                );
+            }
+            assert!(!settle_step(Settle::Landing, None, elsewhere, target, true).here);
+        }
     }
 
     #[test]

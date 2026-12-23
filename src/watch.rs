@@ -28,10 +28,10 @@ use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, PutBacks,
-    SETTLE_CAP, Trigger, arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide,
+    SETTLE_CAP, Settle, Trigger, arm_with, at_maximized_rect, correctable, covers, decide,
     earliest, filled_after, is_fullscreen, just_filled, maximized_late, opening_at,
-    seen_fullscreen, spends_gesture, stale_gesture, still_landing, ticks_ago, trigger_for,
-    unpack_frame, was_maximized_after,
+    seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing, ticks_ago,
+    trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
@@ -77,18 +77,6 @@ struct WindowState {
     gesture_spent: Option<Instant>,
     /// Maximized beside its owner and put back.
     put_backs: PutBacks,
-}
-
-/// A Fill on its way: [`settle_fill`] corrects it once, then notes the frame it settled at.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Settle {
-    /// Settled, or no Fill: nothing more to do.
-    #[default]
-    Done,
-    /// Asked for, not yet seen normal.
-    Landing,
-    /// Corrected once: the next other frame DWM reports is where it settled.
-    Corrected,
 }
 
 impl WindowState {
@@ -1936,37 +1924,37 @@ fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant
     }
     let age = filled_at.elapsed();
     let over = happened.saturating_duration_since(filled_at) >= FILL_SETTLE || age >= SETTLE_CAP;
-    if over || full || now.gone || now.minimized || now.fullscreen {
+    if full || now.gone || now.minimized || now.fullscreen {
         known.settle = Settle::Done;
         return;
     }
     if now.maximized {
         // Not yet seen normal, it is still on its way; else it is maximized again (the fight).
         let landing = known.settle == Settle::Landing && known.was_maximized;
-        if !landing {
+        if over || !landing {
             known.settle = Settle::Done;
         }
         return;
     }
     let Some(frame) = anim::frame_bounds(hwnd) else {
-        return;
-    };
-    match known.settle {
-        Settle::Landing => {
-            known.fill_settled = Some(frame);
-            known.settle = if correct_wanted(fill::bounds(frame), fill::bounds(target), age) {
-                fill::correct(hwnd, target, frame);
-                Settle::Corrected
-            } else {
-                Settle::Done
-            };
-        }
-        Settle::Corrected if known.fill_settled != Some(frame) => {
-            known.fill_settled = Some(frame);
+        if over {
             known.settle = Settle::Done;
         }
-        // The same frame: the correction is still on its way.
-        Settle::Corrected | Settle::Done => {}
+        return;
+    };
+    let step = settle_step(
+        known.settle,
+        known.fill_settled.map(bounds),
+        bounds(frame),
+        bounds(target),
+        over,
+    );
+    known.settle = step.settle;
+    if step.here {
+        known.fill_settled = Some(frame);
+    }
+    if step.correct {
+        fill::correct(hwnd, target, frame);
     }
 }
 
