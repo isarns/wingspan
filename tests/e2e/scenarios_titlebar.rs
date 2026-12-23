@@ -591,10 +591,14 @@ pub fn titlebar_minimized_and_back_at_once_stays_hidden(ctx: &Ctx) -> Result<(),
     let old = w.frame();
     let height = hide_caption(&w)?;
     w.minimize();
+    // wingspan is through with it, so that it looks while the app is busy.
+    let id = log_id(&w);
     wait_for(TIMEOUT, || {
-        ensure!(w.is_minimized(), "the window did not minimize");
+        let seen = !logged("minimized", &id).is_empty();
+        ensure!(w.is_minimized() && seen, "the window did not minimize");
         Ok(())
     })?;
+    thread::sleep(OPEN_WAIT);
     w.restore();
     wait_for(TIMEOUT, || {
         ensure!(w.was_busy(), "set-up: it was not busy at that point");
