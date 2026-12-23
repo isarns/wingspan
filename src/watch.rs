@@ -17,11 +17,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, OBJID_WINDOW, PostMessageW, SW_RESTORE, SetTimer, ShowWindowAsync, WINDOWPLACEMENT,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    GWL_STYLE, GetAncestor, GetForegroundWindow, GetMessageTime, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW, SW_RESTORE, SetTimer,
+    ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
 
 use crate::anim::{self, Animator, WATCHDOG};
@@ -43,7 +43,7 @@ use crate::overview;
 use crate::settings::{self, Animation, Settings};
 use crate::spaces::{self, How, Why};
 use crate::tray::{self, TrayState};
-use crate::triggers::Chord;
+use crate::triggers::{self, Chord, word};
 
 #[derive(Debug, Clone)]
 struct WindowState {
@@ -157,8 +157,8 @@ struct State {
     /// Maximizes waiting for a double-click's hit-test ([`wait_for_hit`]), with when they are due.
     waiting: Vec<(isize, Seen, Instant)>,
     hit_timer_set: bool,
-    /// Spaces chords that arrived while busy, in order: each is done in its turn.
-    chords: VecDeque<Chord>,
+    /// Spaces chords that arrived while busy, in order, each with its post time: done in its turn, unless too late.
+    chords: VecDeque<(Chord, u32)>,
     /// Doing an action's work now, not waiting in the message loop for an animation's next message.
     working: bool,
     /// The animated enter or leave under way; it holds the turn (`busy`) until it is over.
@@ -969,6 +969,13 @@ fn flying() -> bool {
     STATE.with_borrow(|s| s.flight.is_some())
 }
 
+fn next_chord(queued: &mut VecDeque<(Chord, u32)>) -> Option<Chord> {
+    // SAFETY: plain query.
+    triggers::next_chord(queued, unsafe { GetTickCount() }, |chord| {
+        log!("keys: {} dropped: it waited too long", word(chord));
+    })
+}
+
 /// Unless animating: queued events (until one animates), a queued quit, then the turn is free.
 fn carry_on() {
     loop {
@@ -982,7 +989,7 @@ fn carry_on() {
                 s.errands.clear();
             }
             let next = s.queue.pop_front();
-            let chord = next.is_none().then(|| s.chords.pop_front()).flatten();
+            let chord = next.is_none().then(|| next_chord(&mut s.chords)).flatten();
             let errand = (next.is_none() && chord.is_none())
                 .then(|| s.errands.pop_front())
                 .flatten();
@@ -1060,14 +1067,16 @@ fn run_errand(what: Errand) {
     }
 }
 
-/// A spaces chord the keyboard hook took: done in its turn, after a flight under way, none lost.
+/// A spaces chord the keyboard hook took, on its message: done in its turn, after a flight under way.
 pub fn on_chord(chord: Chord) {
     if STATE.with_borrow(|s| s.phase != Phase::Ready) {
         log!("keys: pass");
         return;
     }
     if !exclusive(|| spaces::on_chord(chord)) {
-        STATE.with_borrow_mut(|s| s.chords.push_back(chord));
+        // SAFETY: plain query about the message being handled.
+        let posted = unsafe { GetMessageTime() } as u32;
+        STATE.with_borrow_mut(|s| s.chords.push_back((chord, posted)));
     }
 }
 

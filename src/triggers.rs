@@ -1,5 +1,6 @@
 //! The keyboard chords wingspan takes (`CHORDS`), what its hook does with each key event, and native Task View; pure.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// What a taken chord asks for; its value is `keys::WM_KEYS`'s `wParam`.
@@ -79,6 +80,21 @@ pub fn too_late(up: bool, posted: u32, now: u32) -> bool {
     // Signed: a time just after `now` is no wait.
     let waited = now.wrapping_sub(posted) as i32;
     !up && u128::try_from(waited).is_ok_and(|ms| ms >= SILENT_AFTER.as_millis())
+}
+
+/// The next queued chord, each with its post time; one that waited [`too_late`] goes to `dropped`.
+pub fn next_chord(
+    queued: &mut VecDeque<(Chord, u32)>,
+    now: u32,
+    mut dropped: impl FnMut(Chord),
+) -> Option<Chord> {
+    while let Some((chord, posted)) = queued.pop_front() {
+        if !too_late(false, posted, now) {
+            return Some(chord);
+        }
+        dropped(chord);
+    }
+    None
 }
 
 const WIN: Held = Held {
@@ -882,6 +898,20 @@ mod tests {
                 assert!(!too_late(true, posted, after(ms)), "an up always counts");
             }
         }
+    }
+
+    #[test]
+    fn a_chord_that_waited_too_long_for_its_turn_is_dropped() {
+        let mut queued = VecDeque::from([
+            (Chord::SpaceLeft, 1000),
+            (Chord::SpaceLeft, 1100),
+            (Chord::SpaceRight, 2900),
+        ]);
+        let mut dropped = Vec::new();
+        let next = next_chord(&mut queued, 3150, |chord| dropped.push(chord));
+        assert_eq!(next, Some(Chord::SpaceRight));
+        assert_eq!(dropped, [Chord::SpaceLeft, Chord::SpaceLeft]);
+        assert_eq!(next_chord(&mut queued, 3150, |_| unreachable!()), None);
     }
 
     #[test]
