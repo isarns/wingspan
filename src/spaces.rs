@@ -847,7 +847,7 @@ impl State {
             .then_some(device)
     }
 
-    /// What to hide (on a hidden space, not hidden yet) and to show (hidden by wingspan, shown now).
+    /// What to hide (on a hidden space, not hidden yet) and to show (hidden by wingspan or perhaps still to be, shown now).
     fn plan(&mut self) -> (Vec<Hwnd>, Vec<Hwnd>) {
         let hidden = self.layout.hidden();
         self.given_up.retain(|h| hidden.contains(h));
@@ -857,10 +857,12 @@ impl State {
             .copied()
             .filter(|h| !self.cloaked.contains(h) && !self.given_up.contains(h))
             .collect();
+        let late = self.late.unshown().filter(|h| !self.cloaked.contains(h));
         let show = self
             .cloaked
             .iter()
             .copied()
+            .chain(late)
             .filter(|h| !hidden.contains(h))
             .collect();
         (hide, show)

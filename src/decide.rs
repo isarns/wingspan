@@ -1171,6 +1171,11 @@ impl LateCloaks {
         self.0.iter().map(|x| x.0)
     }
 
+    /// Those with no show answered since: on a space that shows, each is to be shown, hidden or not, for its time to start.
+    pub fn unshown(&self) -> impl Iterator<Item = isize> {
+        self.0.iter().filter(|x| x.1.is_none()).map(|x| x.0)
+    }
+
     /// One is shown and still to be looked at.
     pub fn waits(&self) -> bool {
         self.0.iter().any(|x| x.1.is_some())
@@ -3122,8 +3127,10 @@ mod tests {
         assert!(!late.waits());
         assert!(late.look(now + 2 * LATE_FOR, |_| true).is_empty());
         assert_eq!(late.windows().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(late.unshown().collect::<Vec<_>>(), [1, 2]);
         let shown = now + 2 * LATE_FOR;
         assert!(late.shown(1, shown) && late.waits());
+        assert_eq!(late.unshown().collect::<Vec<_>>(), [2]);
         assert!(late.look(shown + LATE_FOR / 2, |_| false).is_empty());
         // The old cloak lands: shown again, which does not start its time anew.
         assert_eq!(late.look(shown + LATE_FOR / 2, |_| true), [1]);
