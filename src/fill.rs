@@ -33,9 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageCallbackW,
-    SendMessageTimeoutW, SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER,
+    SendMessageCallbackW, SendMessageTimeoutW, SetTimer, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP,
     WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
     WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
     WTS_SESSION_UNLOCK, WindowFromPoint,
@@ -45,9 +45,9 @@ use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
     drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
-    hook_lost, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale, pack_frame,
-    past_drag_rect, press_caption, rearm, remembered_size_framed, resolve, standard_frame,
-    told_twice, window_for, within_a_pixel,
+    hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
+    pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
+    standard_frame, told_twice, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -708,9 +708,9 @@ fn released(at: POINT) {
     if !at_top {
         return;
     }
-    // SAFETY: plain queries.
-    let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
-    if let Some(window) = move_loop(thread).flatten()
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() };
+    if let Some(window) = move_loop(front).flatten()
         && !window.is_invalid()
         && !ours(window)
     {
@@ -718,19 +718,26 @@ fn released(at: POINT) {
     }
 }
 
-/// The root window `thread`'s move or size loop is on: `Some(None)` no loop; `None` not known.
-fn move_loop(thread: u32) -> Option<Option<HWND>> {
+/// The root window that the move or size loop of `hwnd`'s thread is on: `Some(None)` no loop; `None` not known.
+fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain query; `gui` outlives it.
-    if thread == 0 || unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_err() {
-        return None;
-    }
+    // SAFETY: plain queries; `gui` outlives them.
+    let known = unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        // Not the thread that runs a console window: 0, the foreground's, is asked instead.
+        let asked = if is_console(&anim::class_of(hwnd)) {
+            0
+        } else {
+            thread
+        };
+        thread != 0 && GetGUIThreadInfo(asked, &mut gui).is_ok()
+    };
     let moving = gui.flags.0 & GUI_INMOVESIZE.0 != 0;
     // SAFETY: plain query.
-    Some(moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
+    known.then(|| moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
 }
 
 /// The armed press's hit-test answered; a later press has its own ticket, so this one is ignored.
@@ -760,14 +767,13 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     }
     let window = press.window;
     // SAFETY: plain queries.
-    let (zoomed, enabled, thread) = unsafe {
+    let (zoomed, enabled) = unsafe {
         (
             IsZoomed(window).as_bool(),
             IsWindowEnabled(window).as_bool(),
-            GetWindowThreadProcessId(window, None),
         )
     };
-    let looping = move_loop(thread).map(|on| on == Some(window));
+    let looping = move_loop(window).map(|on| on == Some(window));
     // Not taken: still filled, it stays armed (a modal dialog's owner, a held press).
     if !may_drag_away(press.caption, zoomed, enabled, looping) {
         return;
@@ -996,7 +1002,8 @@ fn set_place(hwnd: HWND, was: WINDOWPLACEMENT, at: Bounds, show: u32) -> Result<
         .unwrap_or_else(|| put(was, at))?;
     let was_normal =
         was.showCmd != SW_SHOWMAXIMIZED.0 as u32 && was.showCmd != SW_SHOWMINIMIZED.0 as u32;
-    if told_twice(was_normal, show == SW_SHOWNOACTIVATE.0 as u32) {
+    let to_normal = show == SW_SHOWNOACTIVATE.0 as u32;
+    if told_twice(was_normal, to_normal) || (to_normal && is_console(&anim::class_of(hwnd))) {
         // Right behind the placement; a window already there stays as it is.
         let _ = move_window(hwnd, to);
     }
@@ -1005,6 +1012,11 @@ fn set_place(hwnd: HWND, was: WINDOWPLACEMENT, at: Bounds, show: u32) -> Result<
 
 /// Its window rect becomes `to`, posted to its thread (never waits).
 fn move_window(hwnd: HWND, to: Bounds) -> windows::core::Result<()> {
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if is_console(&anim::class_of(hwnd)) {
+        // Told, not asked: it would refuse.
+        flags |= SWP_NOSENDCHANGING;
+    }
     let place = |to: Bounds| {
         // SAFETY: plain call.
         unsafe {
@@ -1015,7 +1027,7 @@ fn move_window(hwnd: HWND, to: Bounds) -> windows::core::Result<()> {
                 to.top,
                 to.right - to.left,
                 to.bottom - to.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                flags,
             )
         }
     };
@@ -1090,24 +1102,7 @@ pub fn frame_of(hwnd: HWND, place: Bounds) -> Option<Bounds> {
 
 /// A title drag or border resize of it is under way (its thread is in the move/size loop).
 pub fn in_move_size(hwnd: HWND) -> bool {
-    let gui = gui_of(hwnd);
-    // SAFETY: plain query.
-    gui.is_some_and(|g| {
-        g.flags.0 & GUI_INMOVESIZE.0 != 0 && unsafe { GetAncestor(g.hwndMoveSize, GA_ROOT) } == hwnd
-    })
-}
-
-fn gui_of(hwnd: HWND) -> Option<GUITHREADINFO> {
-    let mut gui = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries; `gui` outlives them.
-    let ok = unsafe {
-        let thread = GetWindowThreadProcessId(hwnd, None);
-        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
-    };
-    ok.then_some(gui)
+    move_loop(hwnd).flatten() == Some(hwnd)
 }
 
 /// Its monitor's `rcMonitor` and `rcWork`.

@@ -183,6 +183,11 @@ pub fn told_twice(was_normal: bool, to_normal: bool) -> bool {
     !was_normal && to_normal
 }
 
+/// The classic console: it cuts every size it is asked about down to the work area, and Windows names its program's thread as its own.
+pub fn is_console(class: &str) -> bool {
+    class == "ConsoleWindowClass"
+}
+
 /// Corrected once after the cover: oversize (guessed borders too wide) or a near miss; a drag or resize is not.
 pub fn correctable(frame: Bounds, monitor: Bounds) -> bool {
     covers(frame, monitor) || near_miss(frame, monitor)
@@ -2422,6 +2427,14 @@ mod tests {
         };
         assert_eq!(window_for(target, Some((window, dragged)), 8), standard);
         assert_eq!(window_for(target, None, 8), standard);
+    }
+
+    #[test]
+    fn only_the_classic_console_is_one() {
+        assert!(is_console("ConsoleWindowClass"));
+        // Windows Terminal is a window like any other.
+        assert!(!is_console("CASCADIA_HOSTING_WINDOW_CLASS"));
+        assert!(!is_console("Notepad"));
     }
 
     #[test]
