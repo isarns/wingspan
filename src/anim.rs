@@ -33,10 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
     RegisterClassW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, WM_APP, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_QUIT, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP,
+    WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -452,10 +452,8 @@ impl Animator {
         };
         if !slid.is_empty() {
             let backdrop = HWND(self.shared.backdrop.load(Ordering::SeqCst) as *mut _);
-            // SAFETY: the animation thread's window: clear at once, as its hide waits for that thread; `show_backdrop` undoes it.
+            // SAFETY: the animation thread's window. That thread hides it (`Abort`); a hide queued from here could hit the next one's.
             let _ = unsafe { SetLayeredWindowAttributes(backdrop, COLORREF(0), 0, LWA_ALPHA) };
-            // SAFETY: asks the animation thread's window to hide, without waiting for that thread.
-            let _ = unsafe { ShowWindowAsync(backdrop, SW_HIDE) };
         }
         let taken = self.take_down_window(seq);
         for thumbnail in &slid {
