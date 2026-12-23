@@ -715,8 +715,8 @@ fn released(at: POINT) {
     }
 }
 
-/// The root window that the move or size loop of `hwnd`'s thread is on: `Some(None)` no loop; `None` not known.
-fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
+/// The menus, move loop and focus of `hwnd`'s thread; `None` if unread. Nothing is sent to the app.
+pub fn gui_info(hwnd: HWND) -> Option<GUITHREADINFO> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -732,9 +732,15 @@ fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
         };
         thread != 0 && GetGUIThreadInfo(asked, &mut gui).is_ok()
     };
+    known.then_some(gui)
+}
+
+/// The root window that the move or size loop of `hwnd`'s thread is on: `Some(None)` no loop; `None` not known.
+fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
+    let gui = gui_info(hwnd)?;
     let moving = gui.flags.0 & GUI_INMOVESIZE.0 != 0;
     // SAFETY: plain query.
-    known.then(|| moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
+    Some(moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
 }
 
 /// The armed press's hit-test answered; a later press has its own ticket, so this one is ignored.

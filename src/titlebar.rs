@@ -22,15 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUEND,
     EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
-    GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetGUIThreadInfo,
-    GetScrollBarInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
-    OBJECT_IDENTIFIER, OBJID_HSCROLL, OBJID_MENU, OBJID_SYSMENU, OBJID_VSCROLL, OBJID_WINDOW,
-    SCROLLBARINFO, SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED,
-    SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos,
-    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
+    GUI_SYSTEMMENUMODE, GWL_STYLE, GetClientRect, GetScrollBarInfo, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, OBJECT_IDENTIFIER, OBJID_HSCROLL, OBJID_MENU,
+    OBJID_SYSMENU, OBJID_VSCROLL, OBJID_WINDOW, SCROLLBARINFO, SET_WINDOW_POS_FLAGS, SM_CYCAPTION,
+    SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement,
+    SetWindowPos, USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
 use crate::anim;
@@ -448,7 +447,7 @@ pub fn on_timer() {
             continue;
         };
         let hwnd = HWND(key as *mut _);
-        let gui = gui_info(hwnd);
+        let gui = fill::gui_info(hwnd);
         let flags = gui.map_or(0, |g| g.flags.0);
         let any_menu = flags & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0) != 0;
         if held.own_menu && !any_menu {
@@ -1241,20 +1240,6 @@ fn keep_ticking() {
     }
 }
 
-/// The window's thread's menus, move loop and focus; `None` if unread. Nothing is sent to the app.
-fn gui_info(hwnd: HWND) -> Option<GUITHREADINFO> {
-    let mut gui = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries; `gui` outlives them.
-    let read = unsafe {
-        let thread = GetWindowThreadProcessId(hwnd, None);
-        thread != 0 && GetGUIThreadInfo(thread, &mut gui).is_ok()
-    };
-    read.then_some(gui)
-}
-
 /// A held window moved: the user's move lets go (R8); an app's undo is placed again (R7).
 fn check(key: isize) {
     let Some(held) = find(key) else {
@@ -1334,7 +1319,7 @@ fn moved_by_user(
     held: &Held,
     now: Option<Place>,
 ) -> Option<(&'static str, Option<Bounds>)> {
-    if in_move_size(hwnd) {
+    if fill::in_move_size(hwnd) {
         return Some(("drag", None));
     }
     // SAFETY: plain queries. A minimized or maximized window is judged by `check`, not here.
@@ -1389,7 +1374,8 @@ fn back_on_screen(now: Place) -> Option<Bounds> {
 /// Ruling L: Windows gave a watched window its `set` back (an un-snap), so the caption comes back; only the top is matched (max-track clamps the height).
 fn look(hwnd: HWND, watched: &Concealment) {
     // Ruling N: never mid-drag; nor while its move loop's end is still to be judged (Ruling AF).
-    if in_move_size(hwnd) || STATE.with_borrow(|s| s.moving.is_some_and(|m| m.hwnd == watched.hwnd))
+    if fill::in_move_size(hwnd)
+        || STATE.with_borrow(|s| s.moving.is_some_and(|m| m.hwnd == watched.hwnd))
     {
         return;
     }
@@ -1402,11 +1388,6 @@ fn look(hwnd: HWND, watched: &Concealment) {
     unwatch(watched.hwnd);
     uncover(watched.hwnd, watched.plain, "letgo");
     after_change();
-}
-
-/// The user drags it: Windows' move loop runs on its thread for this window.
-fn in_move_size(hwnd: HWND) -> bool {
-    gui_info(hwnd).is_some_and(|g| g.flags.0 & GUI_INMOVESIZE.0 != 0 && g.hwndMoveSize == hwnd)
 }
 
 /// The app undid the placement: measured and placed again, journaled first.
