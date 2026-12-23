@@ -1960,13 +1960,62 @@ fn back_at(s: &Start, w: &TestWindow, old: RECT) -> Result<(), String> {
     })
 }
 
+/// The overlay's thread paused before the maximize, the enter waits for it: a click in it undoes it, nothing entered.
+fn click_in_held_enter(s: &Start, overlay: HWND) -> Result<(), String> {
+    let landed = set_up_tries(s, || {
+        let w = TestWindow::open("e2e leave during a held animation");
+        let id = log_id(&w);
+        let old = w.frame();
+        let since = log_lines().len();
+        let said = |what: &str| {
+            let prefix = format!("{what} {id} ");
+            log_lines()
+                .get(since..)
+                .is_some_and(|new| new.iter().any(|l| l.starts_with(&prefix)))
+        };
+        let held = HeldThread::hold(overlay)?;
+        maximize_by_api(&w);
+        if !wait_until(TIMEOUT, || said("anim: asked")) {
+            drop(held);
+            undo(&w)?;
+            return Ok(Err("its enter was not animated".to_owned()));
+        }
+        click_at(w.maximize_button_now());
+        wait_until(TIMEOUT, || said("anim: over"));
+        drop(held);
+        let all = all_over(&id, since)?;
+        // The watchdog ends an enter after a second: the click came too late for this try.
+        if all.iter().any(Told::gave_up) {
+            undo(&w)?;
+            return Ok(Err(format!("the watchdog came before the click: {all:?}")));
+        }
+        ensure!(
+            matches!(&all[..], [one] if one.what == "enter" && one.aborted()),
+            "clicked in the held enter, want that one animation aborted: {all:?}"
+        );
+        back_at(s, &w, old)?;
+        ensure!(!said("enter"), "the undone enter was made all the same");
+        ensure!(
+            leave_lines(&id).is_empty(),
+            "nothing was entered, yet it left: {:?}",
+            leave_lines(&id)
+        );
+        ensure!(!visible(overlay), "the undone enter's overlay came up");
+        Ok(Ok(all[0].abort.clone().unwrap_or_default()))
+    })
+    .map_err(|e| format!("a click in a held enter: {e}"))?;
+    note(landed);
+    Ok(())
+}
+
 /// The maximize button during the enter: a press always leaves, whatever the enter had done.
 pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
+    click_in_held_enter(&s, overlay)?;
+    // How far the enter is by each click is up to the machine: on a slow one its grow starts at its end.
     let mut outcomes = Vec::new();
-    let mut aborted = 0;
     for delay in [0, 25, 50, 100, 200, 300] {
         let w = TestWindow::open(&format!("e2e leave during animation {delay}"));
         let id = log_id(&w);
@@ -2001,9 +2050,6 @@ pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
             wait_until(TIMEOUT, || overlay_down(overlay, &id, since)),
             "clicked {delay} ms after: the overlay is still up"
         );
-        if all.iter().any(|t| t.what == "enter" && t.aborted()) {
-            aborted += 1;
-        }
         let how: Vec<String> = all
             .iter()
             .map(|t| format!("{} {}", t.what, t.outcome()))
@@ -2011,11 +2057,6 @@ pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
         outcomes.push(format!("{delay} ms (shown seen {seen}): {how:?}"));
     }
     note(outcomes.join("; "));
-    ensure!(
-        aborted > 0,
-        "no click landed while an enter was under way: {:?}",
-        anim_lines()
-    );
     finish(&s)
 }
 
