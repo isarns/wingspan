@@ -1739,7 +1739,14 @@ pub(crate) fn on_chord(chord: Chord) {
             with(|s| s.layout.neighbour(&screen, step))
                 .flatten()
                 .ok_or(SpacesError::NoSpace)
-                .and_then(|space| show(&screen, space, How::Slide))
+                .and_then(|space| {
+                    let held = fill::in_move_size(foreground)
+                        && show_held(raw(foreground), &screen, space).is_ok();
+                    if held {
+                        return Ok(());
+                    }
+                    show(&screen, space, How::Slide)
+                })
         }
         (KeyDo::Leave, _) => {
             log!("keys: {} leave", screen_word(foreground));
@@ -1759,6 +1766,14 @@ pub(crate) fn on_chord(chord: Chord) {
     }
     // The hook opened the way back ([`keys`]); no switch, no way back.
     arm_keys();
+}
+
+/// The window under the pointer all the while, so nothing slides over it; not to a full-screen space.
+fn show_held(h: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), SpacesError> {
+    let (before, change) = change(|l| l.show_with(h, screen, space))?;
+    apply(before, change, FocusRule::Keep, How::Instant)?;
+    log!("keys: {} taken along to space={}", id(h), space.0);
+    Ok(())
 }
 
 /// A window's screen as the log names it.

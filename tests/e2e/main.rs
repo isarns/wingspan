@@ -412,6 +412,10 @@ mod driver {
         ("app_windows_tab_next_app", app_windows_tab_next_app),
         ("app_windows_minimized_row", app_windows_minimized_row),
         (
+            "keys_take_a_held_window_along",
+            keys_take_a_held_window_along,
+        ),
+        (
             "app_windows_switch_with_mission",
             app_windows_switch_with_mission,
         ),

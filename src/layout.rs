@@ -363,6 +363,23 @@ impl Layout {
         })
     }
 
+    /// As [`Layout::show`], from the space that goes to a normal one, with a window held by its title bar taken along.
+    pub fn show_with(
+        &mut self,
+        held: Hwnd,
+        screen: &ScreenId,
+        space: SpaceId,
+    ) -> Result<Change, SpacesError> {
+        let shown = self.strip(screen).ok_or(SpacesError::NoScreen)?.shown;
+        if self.space_of(held) != Some((screen.clone(), shown)) {
+            return Err(SpacesError::NoWindow);
+        }
+        let moved = self.move_window(held, screen, space)?;
+        let mut change = self.show(screen, space)?;
+        change.changed = moved.changed;
+        Ok(change)
+    }
+
     /// Its full screen, if shown, has nothing left to see: the space a leave would show is shown, its own kept.
     pub fn minimized(&mut self, hwnd: Hwnd) -> Result<Change, SpacesError> {
         match self.full_screen_of(hwnd) {
@@ -1761,6 +1778,34 @@ mod tests {
             "its old space is shown: it appears there"
         );
         assert_eq!(l.strip(&s(1)).unwrap().shown, home);
+    }
+
+    #[test]
+    fn a_window_held_by_its_title_bar_goes_along_to_a_normal_space() {
+        let mut l = two();
+        for h in [1, 2] {
+            l.add_window(h, &s(1));
+        }
+        l.add_window(9, &s(2));
+        let home = l.strip(&s(1)).unwrap().shown;
+        let next = l.new_space(&s(1)).unwrap();
+        l.move_window(2, &s(1), next).unwrap();
+        l.add_window(3, &s(1));
+        let change = l.show_with(1, &s(1), next).unwrap();
+        assert_eq!(l.space_of(1), Some((s(1), next)));
+        assert_eq!(change.shown, vec![(s(1), next)]);
+        assert_eq!(l.hidden(), vec![3]);
+        assert_eq!(change.changed, vec![s(1)]);
+        // Not on the space that goes, or to a full-screen space: not taken, nothing changed.
+        assert!(l.show_with(9, &s(1), home).is_err());
+        assert!(l.show_with(3, &s(1), home).is_err());
+        let (full, _) = l.enter_full_screen(2).unwrap();
+        l.show(&s(1), next).unwrap();
+        assert_eq!(
+            l.show_with(1, &s(1), full),
+            Err(SpacesError::FullScreenSpace)
+        );
+        assert_eq!(l.strip(&s(1)).unwrap().shown, next);
     }
 
     #[test]

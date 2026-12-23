@@ -2962,6 +2962,58 @@ fn drag_to_new_desktop(device: &str, work: RECT, w: &TestWindow) -> Result<HWND,
     Ok(front)
 }
 
+/// `Win+Ctrl+→` while a window is dragged by its title bar: it stays under the pointer and is on the next space.
+pub fn keys_take_a_held_window_along(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, b) = a_and_b(work1, "held")?;
+    let stays = TestWindow::open("e2e held stays");
+    drag_to_new_desktop(&d1, work1, &b)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(b.hwnd()), "set-up: B is not cloaked");
+        ensure!(!is_cloaked(a.hwnd()), "set-up: A is cloaked");
+        Ok(())
+    })?;
+    let from = a.caption_point();
+    let at = |dx: i32, dy: i32| POINT {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let along = || {
+        ensure!(!is_cloaked(a.hwnd()), "A, held, is cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B's space is not shown");
+        ensure!(
+            hidden_by_shell(stays.hwnd()),
+            "the window left behind is still shown"
+        );
+        Ok(())
+    };
+    let before = a.rect();
+    drag_via(
+        from,
+        at(40, 40),
+        || {
+            ensure!(a.in_move_loop(), "set-up: A is not being dragged");
+            chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+            wait_for(TIMEOUT, along)
+        },
+        at(80, 60),
+        along,
+    )?;
+    wait_for(TIMEOUT, || {
+        let (now, want) = (a.rect(), (before.left + 80, before.top + 60));
+        ensure!(
+            now.left.abs_diff(want.0) <= 2 && now.top.abs_diff(want.1) <= 2,
+            "A did not go on with the pointer: it is at {now:?}, want its corner at {want:?}"
+        );
+        Ok(())
+    })?;
+    holds(OBSERVE, along).map_err(|e| format!("let go: {e}"))?;
+    finish(&s)
+}
+
 /// For `OBSERVE`: the overview stays open, the foreground stays `front`, and `spaces` keeps holding it (S18).
 fn front_kept(front: HWND, closes: usize) -> Result<(), String> {
     holds(OBSERVE, || {
