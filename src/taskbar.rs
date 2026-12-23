@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::decide::{Bounds, bottom_edge_counts};
+use crate::decide::{Bounds, STORE_FRAME_CLASS, bottom_edge_counts};
 use crate::dock::{self, Change, Marked, Reveal};
 use crate::layout::{Entry, Hwnd, ScreenId, SpacesEvent};
 use crate::{desktops, log, overview, spaces, tray};
@@ -52,6 +53,9 @@ const EXES_KEPT: usize = 64;
 
 /// An app's "never full screen" on its window (Notepad, File Explorer): Explorer then ignores a mark, so it comes off while marked.
 const NON_RUDE: PCWSTR = w!("NonRudeHWND");
+
+/// Explorer ignores the mark of a Store app's frame window without this property.
+const TREAT_AS_FULL: PCWSTR = w!("TreatAsDesktopFullscreen");
 
 /// The worker thread could not start: every call does nothing (today's taskbar).
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -697,6 +701,13 @@ impl Worker {
                 Some(i) => self.marked[i] = new,
             }
         }
+        if store_frame(hwnd) {
+            // SAFETY: as below.
+            match unsafe { SetPropW(handle_of(hwnd), TREAT_AS_FULL, HANDLE(ptr::dangling_mut())) } {
+                Ok(()) => self.failing.retain(|k| *k != "treat as full"),
+                Err(e) => self.failed("treat as full", &format!("{hwnd:#x}: {e}")),
+            }
+        }
         if value != 0 {
             // SAFETY: a property of a window; a stale handle just fails.
             match unsafe { RemovePropW(handle_of(hwnd), NON_RUDE) } {
@@ -722,7 +733,12 @@ impl Worker {
                 }
             }
         }
-        self.call(m.hwnd, false, kind) && back
+        let unmarked = self.call(m.hwnd, false, kind);
+        if store_frame(m.hwnd) {
+            // SAFETY: as above; gone with the window otherwise.
+            let _ = unsafe { RemovePropW(handle_of(m.hwnd), TREAT_AS_FULL) };
+        }
+        unmarked && back
     }
 
     /// The journal keeps the line till the unmark takes or the window is gone or reused; unreadable, it is unmarked anyway.
@@ -981,6 +997,11 @@ fn framed(hwnd: Hwnd) -> bool {
     // SAFETY: plain query; a stale handle has no style.
     let style = unsafe { GetWindowLongPtrW(handle_of(hwnd), GWL_STYLE) } as u32;
     style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0
+}
+
+/// The frame host's window around a Store app.
+fn store_frame(hwnd: Hwnd) -> bool {
+    class_name(handle_of(hwnd)) == STORE_FRAME_CLASS
 }
 
 /// 0 for a window that is gone.
