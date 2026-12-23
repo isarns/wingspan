@@ -262,7 +262,8 @@ pub fn moved_to_other_screen_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
     let primary = primary_screen();
     let h = TestWindow::open("e2e home");
     let a = TestWindow::open("e2e moved");
-    let (width, height) = size_of_rect(a.frame());
+    // Its own rect's: the invisible border differs by scaling.
+    let (width, height) = size_of_rect(a.rect());
     maximize_by_api(&a);
     full_screen(&a)?;
     chord(&[VK_LWIN, VK_SHIFT, VK_LEFT]);
@@ -275,7 +276,7 @@ pub fn moved_to_other_screen_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
             a.frame()
         );
         ensure!(!a.is_maximized(), "the window is maximized");
-        let (w_now, h_now) = size_of_rect(a.frame());
+        let (w_now, h_now) = size_of_rect(a.rect());
         ensure!(
             w_now.abs_diff(width) <= 1 && h_now.abs_diff(height) <= 1,
             "the window is {w_now}x{h_now}, want its old size {width}x{height}"
