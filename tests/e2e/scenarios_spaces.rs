@@ -1994,6 +1994,68 @@ pub fn window_picked_beside_a_minimized_full_screen_brings_it_back(
     finish(&s)
 }
 
+/// As [`window_picked_beside_a_minimized_full_screen_brings_it_back`], the full screen's app busy for a while: it covers its screen again, still behind the window picked.
+pub fn slow_full_screen_comes_back_behind_the_window_picked(ctx: &Ctx) -> Result<(), String> {
+    /// It must answer well after wingspan asked it back, but before its space is left again after a second.
+    const LATE: Duration = Duration::from_millis(400);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut busy = Duration::from_millis(700);
+    let late = set_up_tries_n(&s, 8, || {
+        let h = TestWindow::open("e2e slow home");
+        let a = TestWindow::open("e2e slow A");
+        let old = a.frame();
+        let (device, home, of_a) = home_and_full(&h, &a)?;
+        let g = TestWindow::open_dialog("e2e slow guest");
+        ensure!(
+            !is_cloaked(g.hwnd()),
+            "set-up: the guest is not on A's space"
+        );
+        a.minimize();
+        minimized_shows(&a, &device, home, &h)?;
+        let left = format!("minimized {}", log_id(&a));
+        let lefts = || log_lines().iter().filter(|l| l.starts_with(&left)).count();
+        let before = lefts();
+        a.freeze(busy);
+        g.activate_hidden();
+        wait_for(TIMEOUT, || shows(&device, of_a))?;
+        let asked = Instant::now();
+        wait_until(TIMEOUT, || !a.frozen());
+        let late = asked.elapsed();
+        if late < LATE {
+            busy += LATE - late;
+            return Ok(Err(format!("A answered {} ms after", late.as_millis())));
+        }
+        let back = || {
+            shows(&device, of_a)?;
+            ensure!(!a.is_minimized(), "A is still minimized");
+            ensure!(
+                covers(a.frame(), a.monitor()),
+                "A is at {:?}, not over its whole screen",
+                a.frame()
+            );
+            in_front(&g, &[&h])?;
+            ensure!(
+                window_at(g.client_middle()) == g.hwnd(),
+                "something covers the guest"
+            );
+            Ok(())
+        };
+        let there = wait_for(TIMEOUT, back).and_then(|()| holds(OBSERVE, back));
+        if lefts() > before {
+            return Ok(Err(format!(
+                "A took {} ms: its space was left again",
+                late.as_millis()
+            )));
+        }
+        there.map_err(|e| format!("A answered {} ms after: {e}", late.as_millis()))?;
+        back_then_left(&a, &device, of_a, old, &[])?;
+        Ok(Ok(late))
+    })?;
+    note(format!("A answered {} ms after", late.as_millis()));
+    finish(&s)
+}
+
 /// Minimized while the user is on another Windows desktop: on the way back its space gives way to home.
 pub fn minimized_while_away_shows_home_on_return(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

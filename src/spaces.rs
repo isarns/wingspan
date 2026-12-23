@@ -342,6 +342,8 @@ pub fn focus_shown(screen: &ScreenId) {
     let foreground = unsafe { GetForegroundWindow() };
     if space_of(raw(foreground)) != Some((screen.clone(), space)) {
         let _ = focus(top_window(screen, space), Instant::now());
+        // Still minimized, its full screen was asked back without the focus it has now.
+        wake(screen);
     }
 }
 
@@ -360,29 +362,24 @@ pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesErr
     Ok(())
 }
 
-/// The screen was asked to its space: a full screen minimized there comes back, behind the window in front of it.
+/// The screen was asked to its space: a full screen minimized there comes back, active only if it is in front: not over a window picked there, nor under Mission Control.
 fn wake(screen: &ScreenId) {
     let Some(h) = fullscreen_shown(screen).filter(|&h| is_minimized(h)) else {
         return;
     };
-    // SAFETY: plain query.
-    let front = unsafe { GetForegroundWindow() };
     with(|s| {
         s.waking.push(h);
         s.set_timer(WAKE_TIMER, WAKES);
     });
-    // SAFETY: plain call, posted to the window's own thread.
-    let _ = unsafe { ShowWindowAsync(handle(h), SW_RESTORE) };
-    if raw(front) == h || space_of(raw(front)) != space_of(h) {
-        return;
-    }
-    // It activates itself, over the window picked there: that one again, once it has.
-    let started = Instant::now();
     // SAFETY: plain query.
-    while unsafe { GetForegroundWindow() } == front && started.elapsed() < MAXIMIZE_LANDS {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let _ = focus(front, Instant::now());
+    let how = if raw(unsafe { GetForegroundWindow() }) == h {
+        SW_RESTORE
+    } else {
+        SW_SHOWNOACTIVATE
+    };
+    // Either way to its normal place, which is the whole screen ([`fill::cover_monitor`]).
+    // SAFETY: plain call, posted to the window's own thread.
+    let _ = unsafe { ShowWindowAsync(handle(h), how) };
 }
 
 /// To a normal space; across screens the window is moved by the work areas' offset, kept inside and cut to the new one if larger.

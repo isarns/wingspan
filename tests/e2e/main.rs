@@ -668,6 +668,10 @@ mod driver {
             window_picked_beside_a_minimized_full_screen_brings_it_back,
         ),
         (
+            "slow_full_screen_comes_back_behind_the_window_picked",
+            slow_full_screen_comes_back_behind_the_window_picked,
+        ),
+        (
             "minimized_while_away_shows_home_on_return",
             minimized_while_away_shows_home_on_return,
         ),

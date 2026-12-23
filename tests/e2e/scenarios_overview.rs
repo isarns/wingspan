@@ -2882,7 +2882,7 @@ pub fn win_ctrl_arrow_inside_overview(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// `Win+Ctrl+→` in the open overview to a space whose full screen is minimized: it comes back, and the overview stays open. What is in front is noted, inside and after `Esc`.
+/// `Win+Ctrl+→` in the open overview to a space whose full screen is minimized: it comes back, the overview stays open and the foreground where it was; after `Esc` the full screen has it.
 pub fn keys_inside_overview_to_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -2897,42 +2897,25 @@ pub fn keys_inside_overview_to_a_minimized_full_screen(ctx: &Ctx) -> Result<(), 
     })?;
     park(a.work_area());
     open_overview()?;
-    let before = foreground();
+    let front = foreground();
     let closes = close_lines().len();
     chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
-    let open = || {
+    let inside = wait_for(TIMEOUT, || {
         let lines = close_lines();
         ensure!(lines.len() == closes, "the overview closed: {lines:?}");
-        held()
-    };
-    let inside = wait_for(TIMEOUT, || {
-        open()?;
         scenarios_spaces::shows(&device, of_a)?;
         ensure!(!a.is_minimized(), "A is still minimized");
         Ok(())
     })
-    .and_then(|()| holds(OBSERVE, open));
-    note(format!(
-        "in front: {} before the keys, {} after them, A is {}",
-        named(before),
-        named(foreground()),
-        hex(a.hwnd())
-    ));
+    .and_then(|()| front_kept(front, closes));
     let closed = inside.and_then(|()| close_with_esc());
     if !overview_windows(CARDS_CLASS).is_empty() {
         chord(&[VK_ESCAPE]);
     }
     closed?;
     nothing_held()?;
-    wait_for(TIMEOUT, || {
-        ensure!(!is_cloaked(a.hwnd()), "A's space is not shown");
-        ensure!(hidden_by_shell(h.hwnd()), "H on Desktop is not cloaked");
-        Ok(())
-    })?;
-    note(format!("in front after Esc: {}", named(foreground())));
-    if foreground() != a.hwnd() {
-        a.activate();
-    }
+    wait_for(TIMEOUT, || scenarios_spaces::in_front(&a, &[&h]))
+        .map_err(|e| format!("after Esc: {e}"))?;
     leave_full_screen(&a, old)?;
     finish(&s)
 }
