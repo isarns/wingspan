@@ -2598,7 +2598,8 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
             if live && hwnd == unsafe { GetForegroundWindow() } {
                 show_asking(hwnd, root, &screen);
             }
-            match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
+            let owned = |l: &mut Layout| l.add_owned(h, root).then(Change::default);
+            match change(|l| owned(l).ok_or(SpacesError::NoWindow)) {
                 Ok((before, change)) => {
                     with(|s| s.owners.push((h, root)));
                     match apply(before, change, FocusRule::Keep, How::Instant) {
