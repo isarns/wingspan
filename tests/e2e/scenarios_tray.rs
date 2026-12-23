@@ -911,6 +911,12 @@ pub fn settings_file_deleted_is_recreated(ctx: &Ctx) -> Result<(), String> {
     drop(held);
     command(&app, CMD_ENABLED)?;
     file_says(&app, &in_force).map_err(|e| format!("once the file is free: {e}"))?;
+    // The file said so before this save too; its temporary file is gone once the save is over.
+    wait_for(TIMEOUT, || {
+        let saved = lines_starting("settings saved: ").len();
+        ensure!(saved == 2, "{saved} `settings saved` lines, want 2");
+        Ok(())
+    })?;
     let folder = file.parent().ok_or("the settings file has no folder")?;
     let left: Vec<String> = fs::read_dir(folder)
         .map_err(|e| format!("list {}: {e}", folder.display()))?
