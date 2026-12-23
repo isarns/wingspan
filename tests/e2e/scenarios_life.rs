@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -10,7 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SendMessageW, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION,
 };
 use windows::core::GUID;
+use wingspan::cloak::Shell;
 use wingspan::decide::{FILL_SETTLE, own_desktop_name};
+use wingspan::explorer;
 use wingspan::layout::{Entry, Hidden};
 use wingspan::settings::Animation;
 
@@ -18,7 +21,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::{move_to, win_ctrl};
 use crate::scenarios_core::*;
-use crate::scenarios_gates::centre;
+use crate::scenarios_gates::{centre, with_a_limit};
 use crate::scenarios_rules::*;
 use crate::scenarios_screens::minimized;
 use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, open_menu};
@@ -1213,7 +1216,7 @@ fn lands_late(h: &TestWindow, since: Instant, undone: &str) -> Result<(), String
         "hidden before the old hide lands: {:?}",
         log_lines()
     );
-    wingspan::cloak::Shell::connect()?.hide(h.hwnd())?;
+    Shell::connect()?.hide(h.hwnd())?;
     settles(|| {
         ensure!(!is_cloaked(h.hwnd()), "hidden by the old hide");
         ensure!(
@@ -1302,6 +1305,24 @@ pub fn late_hide_after_a_new_start_is_undone(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     finish(&s)
+}
+
+/// An answer that took longer than the limit is still one: the next call is made at once.
+pub fn slow_answer_is_no_silence(_ctx: &Ctx) -> Result<(), String> {
+    with_a_limit("e2e slow answer", |hwnd| {
+        let shell = Shell::connect()?;
+        let view = shell.view(hwnd).map_err(|e| e.text)?;
+        let slow = explorer::ask(|| {
+            let shown = view.set_cloak(false);
+            thread::sleep(Duration::from_millis(2300));
+            shown
+        });
+        ensure!(matches!(slow, Some(Ok(()))), "set-up: the call: {slow:?}");
+        ensure!(!explorer::late(), "taken for no answer");
+        let next = explorer::ask(|| view.set_cloak(false));
+        ensure!(matches!(next, Some(Ok(()))), "the next call: {next:?}");
+        Ok(())
+    })
 }
 
 /// Killed right after its second cloak, every cloaked window is in the journal; the next start shows them.

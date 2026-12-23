@@ -46,6 +46,7 @@ mod asking {
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
+    use windows::Win32::Foundation::RPC_E_CALL_COMPLETE;
     use windows::Win32::System::Com::{
         CoCancelCall, CoDisableCallCancellation, CoEnableCallCancellation,
     };
@@ -62,6 +63,8 @@ mod asking {
         thread: u32,
         until: Instant,
         logged: bool,
+        /// A cancel went out: Explorer had not answered.
+        cancelled: bool,
     }
 
     static CALL: Mutex<Option<Call>> = Mutex::new(None);
@@ -101,20 +104,23 @@ mod asking {
                 thread: GetCurrentThreadId(),
                 until,
                 logged: was_silent,
+                cancelled: false,
             });
             CoEnableCallCancellation(None)
         };
         CHANGED.notify_one();
         let answer = call();
-        *call_now() = None;
+        let cancelled = call_now().take().is_some_and(|c| c.cancelled);
         if enabled.is_ok() {
             // SAFETY: as above.
             let _ = unsafe { CoDisableCallCancellation(None) };
         }
         let now = Instant::now();
-        patience.ended(now >= until, now);
+        patience.ended(cancelled, now);
         PATIENCE.set(Some(patience));
-        if was_silent && now < until {
+        if !cancelled && now >= until {
+            log!("explorer: answered after {} ms", (now - begun).as_millis());
+        } else if !cancelled && was_silent {
             log!("explorer: answers again");
         }
         Some(answer)
@@ -156,7 +162,10 @@ mod asking {
             if wait.is_zero() {
                 // SAFETY: a plain call; under the lock, so never for a later call of that thread.
                 let cancelled = unsafe { CoCancelCall(late.thread, 0) };
-                if !std::mem::replace(&mut late.logged, true) {
+                late.cancelled |= cancelled.is_ok();
+                // Between two calls, or just answered: nothing to cancel.
+                let over = matches!(&cancelled, Err(e) if e.code() == RPC_E_CALL_COMPLETE);
+                if !over && !std::mem::replace(&mut late.logged, true) {
                     log!(
                         "explorer: no answer in {} ms; cancelled: {}",
                         super::WAIT.as_millis(),

@@ -1603,7 +1603,7 @@ impl Hang {
 }
 
 /// `gate` on a thread of its own, the only one here whose [`explorer::ask`] has a time limit.
-fn with_a_limit(title: &str, gate: fn(HWND) -> Result<(), String>) -> Result<(), String> {
+pub fn with_a_limit(title: &str, gate: fn(HWND) -> Result<(), String>) -> Result<(), String> {
     let w = TestWindow::open(title);
     let mut cloaks = Cloaks::connect()?;
     cloaks.remember(w.hwnd());

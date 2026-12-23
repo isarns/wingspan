@@ -824,6 +824,7 @@ mod driver {
             "late_hide_after_a_new_start_is_undone",
             late_hide_after_a_new_start_is_undone,
         ),
+        ("slow_answer_is_no_silence", slow_answer_is_no_silence),
         ("tray_icon_is_registered", tray_icon_is_registered),
         ("keyboard_select_opens_menu", keyboard_select_opens_menu),
         (
