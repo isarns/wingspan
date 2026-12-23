@@ -2003,7 +2003,7 @@ fn click_in_held_enter(s: &Start, overlay: HWND, at: Held) -> Result<(), String>
         wait_until(TIMEOUT, || said("anim: over"));
         drop(held);
         let all = all_over(&id, since)?;
-        // The watchdog ends an enter after a second: the click came too late for this try.
+        // The watchdog ended the enter, a second after its start or 1.465 s once its picture was up: the click came too late for this try.
         if all.iter().any(Told::gave_up) {
             undo(&w)?;
             return Ok(Err(format!("the watchdog came before the click: {all:?}")));

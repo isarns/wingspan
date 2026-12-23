@@ -761,9 +761,16 @@ pub fn keeper_leaves_a_closed_store_app_closed(ctx: &Ctx) -> Result<(), String> 
     let s = Start::now();
     drop(SettingsClosed);
     let _closed = SettingsClosed;
+    let a = TestWindow::open("e2e store frame A");
     let frame = open_settings()?;
     settings_app(frame)?;
-    let a = TestWindow::open("e2e store frame A");
+    // It takes the front itself, seconds later under emulation.
+    ensure!(
+        wait_until(TIMEOUT * 3, || foreground() == frame),
+        "set-up: Settings is not in the foreground (foreground: {})",
+        foreground_text()
+    );
+    a.activate_hidden();
     maximize_by_api(&a);
     full_screen(&a)?;
     wait_for(TIMEOUT, || {

@@ -1173,7 +1173,7 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A smaller mode for a moment, over before wingspan reads the screens: the title bar it brought back is hidden again.
+/// Another resolution for a moment, over before wingspan reads the screens: the title bar it brought back is hidden again.
 pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -1184,7 +1184,7 @@ pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
         let height = hide_caption(&w)?;
         let read = || lines_starting("spaces: screens changed").len();
         let (before, asked) = (read(), Instant::now());
-        drop(Smaller::set(&main.device)?);
+        drop(Resized::set(&main.device)?);
         let took = asked.elapsed().as_millis();
         ensure!(
             primary_screen().rect == main.rect,
@@ -1203,7 +1203,7 @@ pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
         }
         if read > 0 {
             return Ok(Err(format!(
-                "wingspan read the smaller screen, {took} ms for both changes"
+                "wingspan read the resized screen, {took} ms for both changes"
             )));
         }
         note(format!("both changes took {took} ms"));

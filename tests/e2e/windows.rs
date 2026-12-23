@@ -1998,33 +1998,37 @@ impl Drop for Unplugged {
     }
 }
 
-/// A screen at a smaller resolution, not saved anywhere; back as it was on drop.
-pub struct Smaller {
+/// A screen at another resolution, not saved anywhere; back as it was on drop.
+pub struct Resized {
     device: String,
     was: DEVMODEW,
     pub rect: RECT,
 }
 
-impl Smaller {
-    /// The largest mode narrower and lower than now; returns once Windows lists the screen so.
-    pub fn set(device: &str) -> Result<Smaller, String> {
+impl Resized {
+    /// The largest mode narrower and lower than now, else the smallest one wider and higher; returns once Windows lists the screen so.
+    pub fn set(device: &str) -> Result<Resized, String> {
         let mode = |which| display_mode(device, which);
         let was = mode(ENUM_CURRENT_SETTINGS).ok_or("set-up: no current display mode")?;
-        let smaller = (0..)
+        let area = |m: &DEVMODEW| m.dmPelsWidth * m.dmPelsHeight;
+        let (smaller, larger): (Vec<_>, Vec<_>) = (0..)
             .map_while(|n| mode(ENUM_DISPLAY_SETTINGS_MODE(n)))
             .filter(|m| {
+                let wider = m.dmPelsWidth.cmp(&was.dmPelsWidth);
                 m.dmBitsPerPel == was.dmBitsPerPel
-                    && m.dmPelsWidth < was.dmPelsWidth
-                    && m.dmPelsHeight < was.dmPelsHeight
+                    && wider.is_ne()
+                    && wider == m.dmPelsHeight.cmp(&was.dmPelsHeight)
             })
-            .max_by_key(|m| m.dmPelsWidth * m.dmPelsHeight)
-            .ok_or("set-up: the screen has no smaller mode")?;
-        let mut changed = Smaller {
+            .partition(|m| m.dmPelsWidth < was.dmPelsWidth);
+        let other = smaller.into_iter().max_by_key(area);
+        let other = other.or_else(|| larger.into_iter().min_by_key(area));
+        let other = other.ok_or("set-up: the screen has no other mode")?;
+        let mut changed = Resized {
             device: device.to_owned(),
             was,
             rect: RECT::default(),
         };
-        changed.rect = changed.apply(&smaller)?;
+        changed.rect = changed.apply(&other)?;
         Ok(changed)
     }
 
@@ -2053,7 +2057,7 @@ impl Smaller {
     }
 }
 
-impl Drop for Smaller {
+impl Drop for Resized {
     fn drop(&mut self) {
         // Never panics: this may run while unwinding.
         if let Err(e) = self.apply(&self.was) {

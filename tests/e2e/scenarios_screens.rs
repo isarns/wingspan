@@ -58,7 +58,7 @@ pub fn minimized(w: &TestWindow) -> Result<(), String> {
     Ok(())
 }
 
-/// A smaller resolution and back, one full screen shown and one hidden: both fit the screen each time and keep their old place.
+/// Another resolution and back, one full screen shown and one hidden: both fit the screen each time and keep their old place.
 pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -79,9 +79,9 @@ pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
         fits(&b, screen)
     };
     {
-        let smaller = Smaller::set(&main.device)?;
-        wait_for(TIMEOUT, || both_fit(smaller.rect)).map_err(|e| format!("smaller: {e}"))?;
-        holds(OBSERVE, || both_fit(smaller.rect)).map_err(|e| format!("smaller, later: {e}"))?;
+        let other = Resized::set(&main.device)?;
+        wait_for(TIMEOUT, || both_fit(other.rect)).map_err(|e| format!("resized: {e}"))?;
+        holds(OBSERVE, || both_fit(other.rect)).map_err(|e| format!("resized, later: {e}"))?;
     }
     wait_for(TIMEOUT, || both_fit(main.rect)).map_err(|e| format!("back: {e}"))?;
     // A maximize sooner after it was placed again is the app's own undo.
@@ -133,7 +133,7 @@ pub fn window_sent_beside_a_full_screen_is_listed_there(ctx: &Ctx) -> Result<(),
     finish(&s)
 }
 
-/// Minimized while its screen goes to a smaller resolution and back: restored, it fits that screen each time and keeps its old place.
+/// Minimized while its screen goes to another resolution and back: restored, it fits that screen each time and keeps its old place.
 pub fn minimized_full_screen_fits_a_changed_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -163,9 +163,9 @@ pub fn minimized_full_screen_fits_a_changed_screen(ctx: &Ctx) -> Result<(), Stri
     minimized(&w)?;
     let mut before = changes();
     {
-        let smaller = Smaller::set(&main.device)?;
+        let other = Resized::set(&main.device)?;
         changed_since(before)?;
-        restored_on(smaller.rect).map_err(|e| format!("smaller: {e}"))?;
+        restored_on(other.rect).map_err(|e| format!("resized: {e}"))?;
         minimized(&w)?;
         before = changes();
     }
