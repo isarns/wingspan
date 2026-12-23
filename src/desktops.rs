@@ -144,9 +144,14 @@ fn desktop_of(hwnd: HWND) -> Result<Option<GUID>, String> {
 
 /// Shown on every desktop: it belongs to none of them. `Err` if Explorer does not answer.
 fn pinned(hwnd: HWND) -> Result<bool, String> {
+    let sure = |answer: winvd::Result<bool>| match answer {
+        Err(winvd::Error::ComError(code)) if decide::no_answer(code.0) => {
+            Err(winvd::Error::ComError(code))
+        }
+        other => Ok(other.unwrap_or(false)),
+    };
     step("pinned", || {
-        Ok(winvd::is_pinned_window(hwnd).unwrap_or(false)
-            || winvd::is_pinned_app(hwnd).unwrap_or(false))
+        Ok(sure(winvd::is_pinned_window(hwnd))? || sure(winvd::is_pinned_app(hwnd))?)
     })
     .map_err(|e| e.to_string())
 }
