@@ -813,6 +813,11 @@ mod driver {
             "overlay_survives_a_close_message",
             overlay_survives_a_close_message,
         ),
+        ("cut_leave_shows_no_black", cut_leave_shows_no_black),
+        (
+            "cut_leave_picture_never_comes_back",
+            cut_leave_picture_never_comes_back,
+        ),
         (
             "overlay_is_click_through_and_not_in_alt_tab",
             overlay_is_click_through_and_not_in_alt_tab,

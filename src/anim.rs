@@ -707,7 +707,6 @@ fn run(engine: isize, commands: Receiver<Command>, shared: Arc<Shared>) {
     let mut overlay = Overlay {
         window,
         backdrop,
-        pictured: false,
         engine: HWND(engine as *mut _),
         shared,
         running: None,
@@ -973,8 +972,6 @@ struct Overlay {
     window: HWND,
     /// Black or a leave's still picture, just under the overlay while a slide shows a black space.
     backdrop: HWND,
-    /// The backdrop holds a picture of the screen, not yet painted black.
-    pictured: bool,
     /// wingspan's window: the thread's messages go there.
     engine: HWND,
     shared: Arc<Shared>,
@@ -1673,7 +1670,7 @@ impl Overlay {
     }
 
     /// If either space is black: black just under the overlay, or (`still`) the screen as it looks now; true if that picture is up.
-    fn show_backdrop(&mut self, seq: u64, plan: &SlidePlan, still: bool) -> bool {
+    fn show_backdrop(&self, seq: u64, plan: &SlidePlan, still: bool) -> bool {
         if !plan.from.black && !plan.to.black {
             return false;
         }
@@ -1701,7 +1698,6 @@ impl Overlay {
                         let done = BitBlt(to, 0, 0, width, height, from, m.left, m.top, SRCCOPY);
                         ReleaseDC(self.backdrop, to);
                         ReleaseDC(None, from);
-                        self.pictured = done.is_ok();
                         done.is_ok()
                     };
                     if self.wanted(seq) {
@@ -1720,8 +1716,7 @@ impl Overlay {
         })
     }
 
-    fn blacken(&mut self) {
-        self.pictured = false;
+    fn blacken(&self) {
         // SAFETY: the backdrop, painted now by its class's black brush, on its own thread.
         let _ = unsafe {
             RedrawWindow(
@@ -1972,14 +1967,6 @@ impl Overlay {
             let slid = std::mem::take(&mut *lock(&self.shared.slide));
             for thumbnail in taken.iter().chain(&slid) {
                 let _ = DwmUnregisterThumbnail(thumbnail.handle);
-            }
-            // A cut leave's picture goes too; only a shown window is painted, so shown unseen for it.
-            if self.pictured
-                && SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 0, LWA_ALPHA).is_ok()
-            {
-                let _ = ShowWindow(self.backdrop, SW_SHOWNOACTIVATE);
-                self.blacken();
-                let _ = ShowWindow(self.backdrop, SW_HIDE);
             }
             taken.is_some()
         }
