@@ -36,9 +36,16 @@ pub fn starts_and_quits(ctx: &Ctx) -> Result<(), String> {
         lines.first()
     );
     ensure!(
-        lines.get(1) == Some(&ready),
-        "second log line {:?}, want {ready:?}",
+        lines
+            .get(1)
+            .is_some_and(|l| l.starts_with("keeper: started (pid ")),
+        "second log line {:?}, want `keeper: started (pid …)`",
         lines.get(1)
+    );
+    ensure!(
+        lines.get(2) == Some(&ready),
+        "third log line {:?}, want {ready:?}",
+        lines.get(2)
     );
 
     let pid = app.pid();
