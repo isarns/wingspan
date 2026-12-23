@@ -1713,6 +1713,9 @@ impl Overlay {
             return;
         }
         let up = self.prepare_slide(seq, plan).and_then(|sliding| {
+            if !self.wanted(seq) {
+                return Err("given up on".to_owned());
+            }
             // SAFETY: the overlay, on its own thread.
             let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
             self.show_backdrop(seq, &sliding.plan, false);
