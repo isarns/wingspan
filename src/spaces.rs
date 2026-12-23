@@ -1137,6 +1137,8 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
             again: false,
         })
     });
+    // Covered already: Windows would minimize it for a Win+Down pressed before the rest is done.
+    arm_keys();
     let screen = change
         .shown
         .first()
@@ -1166,6 +1168,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         }
         Err(e) => {
             with(|s| s.full.retain(|f| f.hwnd != h));
+            arm_keys();
             uncover(hwnd, &covered);
             log!("enter failed {} at switch: {e:?}; put back", id(h));
             Err(e)
