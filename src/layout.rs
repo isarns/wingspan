@@ -653,6 +653,11 @@ impl Layout {
     }
 }
 
+/// The window of a space that is in front, a full screen's guests as good as itself; `order`: the windows on screen, top first.
+pub fn front_of(space: &Space, order: &[Hwnd]) -> Option<Hwnd> {
+    order.iter().copied().find(|h| space.windows.contains(h))
+}
+
 /// A slide's way from `from` to `to`, both found in one strip (`after`'s, else `before`'s: one may be gone).
 pub fn slide_step(before: &Strip, after: &Strip, from: SpaceId, to: SpaceId) -> Option<Step> {
     [after, before].iter().find_map(|strip| {
@@ -1845,6 +1850,19 @@ mod tests {
         assert_eq!(l.minimized(2).unwrap(), Change::default());
         // Restored, it is followed back.
         assert_eq!(follow(&l, 1, &[]), Some((s(1), full)));
+    }
+
+    #[test]
+    fn a_window_over_a_full_screen_stays_in_front_of_it() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.enter_full_screen(1).unwrap();
+        l.add_window(2, &s(1));
+        let strip = l.strip(&s(1)).unwrap();
+        let space = &strip.spaces[strip.shown_index()];
+        assert_eq!(front_of(space, &[9, 2, 1]), Some(2), "a small one over it");
+        assert_eq!(front_of(space, &[1, 9, 2]), Some(1), "clicked since");
+        assert_eq!(front_of(space, &[9]), None);
     }
 
     #[test]

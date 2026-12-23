@@ -6,7 +6,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_RIGHT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_LWIN, VK_RIGHT,
+};
 use wingspan::settings::Settings;
 
 use crate::checks::*;
@@ -225,10 +227,14 @@ fn switched(on: &Screen, before: usize, what: &str, after: &str) -> Result<(), S
 
 /// Pointer on the screen, `Win+Ctrl+→`: M8's keys.
 fn key_right(on: &Screen) -> Result<(), String> {
+    key(on, VK_RIGHT, "Win+Ctrl+Right")
+}
+
+fn key(on: &Screen, arrow: VIRTUAL_KEY, what: &str) -> Result<(), String> {
     move_to(middle_of(on.rect));
     let before = shown_lines(&on.device).len();
-    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
-    switched(on, before, "keys", "Win+Ctrl+Right")
+    chord(&[VK_LWIN, VK_CONTROL, arrow]);
+    switched(on, before, "keys", what)
 }
 
 pub fn arrival_other_app_goes_to_normal(ctx: &Ctx) -> Result<(), String> {
@@ -503,7 +509,7 @@ pub fn arrival_in_front_a_moment_later_is_shown(ctx: &Ctx) -> Result<(), String>
     finish(&s)
 }
 
-/// The full-screen app's About, settings or login window stays small over it.
+/// The full-screen app's About, settings or login window stays small over it, also after a switch away and back.
 pub fn arrival_same_app_fixed_size_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -526,6 +532,26 @@ pub fn arrival_same_app_fixed_size_stays(ctx: &Ctx) -> Result<(), String> {
         );
         no_arrival(&a2)
     })?;
+    // Whichever was in front is so again: the small one, then A once it is clicked.
+    for (front, name) in [(&a2, "A2"), (&a, "A")] {
+        if foreground() != front.hwnd() {
+            front.activate();
+        }
+        key(&main, VK_LEFT, "Win+Ctrl+Left")?;
+        key_right(&main)?;
+        let as_it_was = || {
+            ensure!(
+                foreground() == front.hwnd() && window_at(front.client_middle()) == front.hwnd(),
+                "{name} is not in front (foreground: {})",
+                foreground_text()
+            );
+            ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
+            Ok(())
+        };
+        wait_for(TIMEOUT, as_it_was)
+            .and_then(|()| holds(OBSERVE, as_it_was))
+            .map_err(|e| format!("{name} was in front, away and back: {e}"))?;
+    }
     control_arrives(&main)?;
     a.close();
     finish(&s)

@@ -17,11 +17,12 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetLastActivePopup, GetShellWindow,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_THICKFRAME,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -43,8 +44,8 @@ use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
     Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Strip, Traits,
-    aim, armed, can_step, classify, disconnected, holds_focus, journal_entries, journal_text,
-    key_do, migrate as fold, parse_journal, place, renamed, slide_step,
+    aim, armed, can_step, classify, disconnected, front_of, holds_focus, journal_entries,
+    journal_text, key_do, migrate as fold, parse_journal, place, renamed, slide_step,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -1123,8 +1124,8 @@ fn move_focus(rule: FocusRule, change: &Change, hide: &[Hwnd]) -> Option<Result<
     }
 }
 
-/// Top first: the windows in front go first.
-fn by_z_order(windows: &mut [Hwnd]) {
+/// Every top-level window, the one in front first.
+fn z_order() -> Vec<Hwnd> {
     let mut order = Vec::new();
     // SAFETY: plain queries; the walk ends at the bottom of the z-order.
     unsafe {
@@ -1134,29 +1135,42 @@ fn by_z_order(windows: &mut [Hwnd]) {
             at = GetWindow(h, GW_HWNDNEXT).ok();
         }
     }
+    order
+}
+
+/// Top first: the windows in front go first.
+fn by_z_order(windows: &mut [Hwnd]) {
+    let order = z_order();
     windows.sort_by_key(|h| order.iter().position(|x| x == h).unwrap_or(usize::MAX));
 }
 
-/// Its full-screen window, else its window nearest the top, else the shell's desktop.
+/// Its window nearest the top, else its full screen (minimized), else the shell's desktop.
 fn top_window(screen: &ScreenId, space: SpaceId) -> HWND {
-    let windows = list(screen)
-        .into_iter()
-        .find(|x| x.id == space)
-        .map(|x| match x.kind {
-            Kind::FullScreen(h) => vec![h],
-            Kind::Normal => x.windows,
-        })
-        .unwrap_or_default();
-    // SAFETY: plain queries; the walk ends at the bottom of the z-order.
-    unsafe {
-        let mut at = GetTopWindow(None).ok();
-        while let Some(h) = at {
-            if windows.contains(&raw(h)) && IsWindowVisible(h).as_bool() {
-                return h;
-            }
-            at = GetWindow(h, GW_HWNDNEXT).ok();
+    // SAFETY: plain query.
+    let shell = unsafe { GetShellWindow() };
+    let Some(x) = list(screen).into_iter().find(|x| x.id == space) else {
+        return shell;
+    };
+    let full = match x.kind {
+        Kind::FullScreen(h) => Some(h),
+        Kind::Normal => None,
+    };
+    let mut order = z_order();
+    order.retain(|&h| {
+        // SAFETY: plain query.
+        let visible = unsafe { IsWindowVisible(handle(h)) }.as_bool();
+        visible && (full.is_none() || !is_minimized(h))
+    });
+    match (front_of(&x, &order), full) {
+        // Its own palettes and dialogs always lie over it: the one used last, or itself.
+        (Some(h), Some(full)) if owner_chain(handle(h)).any(|o| o == full) => {
+            // SAFETY: plain query.
+            let last = raw(unsafe { GetLastActivePopup(handle(full)) });
+            let there = x.windows.contains(&last) && order.contains(&last);
+            handle(if there { last } else { full })
         }
-        GetShellWindow()
+        (Some(h), _) | (None, Some(h)) => handle(h),
+        (None, None) => shell,
     }
 }
 
