@@ -1338,10 +1338,11 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
     ];
     let a = TestWindow::open("e2e journal A");
     maximize_by_api(&a);
-    let died = app.ends_within(patient(TIMEOUT)).ok_or_else(|| {
+    // Windows' error reporting holds a crashed process for up to 14 s on a slow VM.
+    let held = patient(Duration::from_secs(20));
+    let died = app.ends_within(held).ok_or_else(|| {
         format!(
-            "wingspan still runs {:?} after the enter: it did not die after its second cloak",
-            patient(TIMEOUT)
+            "wingspan still runs {held:?} after the enter: it did not die after its second cloak"
         )
     })?;
     // Every test window, A too: whichever two the engine hid, the journal must list them.
