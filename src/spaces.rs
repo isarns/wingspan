@@ -902,10 +902,9 @@ impl State {
     fn settle_late(&mut self) {
         let hidden = self.layout.hidden();
         let listed = self.late.windows().count();
-        for h in self
-            .late
-            .look(Instant::now(), |h| is_shell_cloaked(handle(h)))
-        {
+        for h in self.late.look(Instant::now(), |h| {
+            is_shell_cloaked(handle(h)) && !closed_frame(handle(h))
+        }) {
             if !hidden.contains(&h) && !self.cloaked.contains(&h) {
                 log!("hidden late {}; shown again", id(h));
                 self.cloaked.push(h);
@@ -2083,9 +2082,11 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
     };
     for e in entries {
         let hwnd = handle(e.hwnd);
-        if pid_of(hwnd) != e.pid || closed_frame(hwnd) {
+        if pid_of(hwnd) != e.pid {
             continue;
         }
+        // Asked for once: Windows may use the frame again. Never sized, nor kept if refused.
+        let closed = closed_frame(hwnd);
         let (showed, refused) = match e.hidden {
             Some(Hidden::Cloak) => {
                 // Not cloaked yet, a cloak wingspan stopped waiting for may be on its way: asked for all the same.
@@ -2108,12 +2109,13 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
         done.shown += usize::from(showed);
         let mut full = e.full;
         if let Some(back) = e.full
+            && !closed
             && let Ok(maximized) = fill::maximize_back(hwnd, back)
         {
             done.maximized.extend(maximized.then_some(e.hwnd));
             full = None;
         }
-        if refused {
+        if refused && !closed {
             done.rest.push(Entry { full, ..*e });
         }
     }
