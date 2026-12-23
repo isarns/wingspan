@@ -362,6 +362,26 @@ impl Told {
             .and_then(|v| v.parse().ok())
     }
 
+    /// From "up" to the watchdog or its last line; `None`: not up before that.
+    fn cut_after_up(&self) -> Option<Duration> {
+        let us = |l: &Option<String>| field(l.as_deref()?, "us")?.parse::<u64>().ok();
+        let cut = [us(&self.watchdog), us(&self.end)]
+            .into_iter()
+            .flatten()
+            .min()?;
+        cut.checked_sub(us(&self.shown)?).map(Duration::from_micros)
+    }
+
+    /// From the ask to its end, as the engine says.
+    fn over_after(&self) -> Option<Duration> {
+        since_ask(&self.over)
+    }
+
+    /// From the ask to the engine's watchdog, if that ended it.
+    fn watchdog_after(&self) -> Option<Duration> {
+        since_ask(&self.watchdog)
+    }
+
     /// From the maximize to the grow's end, as the animation thread says (an enter that got there).
     fn total_ms(&self) -> Option<u64> {
         self.end
@@ -378,6 +398,12 @@ impl Told {
             (how, cause) => format!("{how}/{cause}"),
         }
     }
+}
+
+/// An engine line's `ms=`.
+fn since_ask(line: &Option<String>) -> Option<Duration> {
+    let ms = field(line.as_deref()?, "ms")?.parse().ok()?;
+    Some(Duration::from_millis(ms))
 }
 
 /// Tied by `seq=`: the thread can log `anim: shown` before the engine logs `anim: asked`.
@@ -654,11 +680,15 @@ fn no_switch_after_moved_close_abort(id: &str, since: usize) -> Result<bool, Str
 
 /// Waits (every [`LOOK_EVERY`]) for `anim: shown` about `id` from line `since`; whether it came.
 pub fn shown_since(id: &str, since: usize) -> bool {
-    let shown = format!("anim: shown {id} ");
+    said_since(&format!("anim: shown {id} "), since)
+}
+
+/// Waits (every [`LOOK_EVERY`]) for a line from line `since` that begins with `start`; whether it came.
+fn said_since(start: &str, since: usize) -> bool {
     look_until(TIMEOUT, || {
         log_lines()
             .get(since..)
-            .is_some_and(|new| new.iter().any(|l| l.starts_with(&shown)))
+            .is_some_and(|new| new.iter().any(|l| l.starts_with(start)))
     })
 }
 
@@ -1834,6 +1864,240 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
         late.join(",")
     ));
     finish(&s)
+}
+
+/// How far past a second from the ask a late animation is held.
+const PAST_THE_SECOND: Duration = Duration::from_millis(50);
+
+/// A late leave's picture comes up no sooner than this after the ask: its second from "up" ends well past the ask's.
+const LATE_UP: Duration = Duration::from_millis(500);
+
+/// Held past a second from the ask, but not from "up", as a slow compositor holds it: it still runs to its end.
+pub fn late_animations_run_their_course(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e late animation");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let enter = set_up_tries(&s, || {
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        let ran = held_past_the_second(overlay, &id, since, "enter")?;
+        full_screen(&w).map_err(|e| format!("after the enter: {e}"))?;
+        if ran.is_err() {
+            leave_by_api(&w);
+            left_full_screen(&w, restored).map_err(|e| format!("after a missed enter: {e}"))?;
+        }
+        Ok(ran)
+    })?;
+    note(enter);
+    let leave = set_up_tries(&s, || {
+        if !covers(w.frame(), w.monitor()) {
+            maximize_by_api(&w);
+            full_screen(&w).map_err(|e| format!("before the leave: {e}"))?;
+        }
+        slides_over(app.pid())?;
+        let since = log_lines().len();
+        leave_by_api(&w);
+        let ran = held_past_the_second(overlay, &id, since, "leave")?;
+        left_full_screen(&w, restored).map_err(|e| format!("after the leave: {e}"))?;
+        Ok(ran)
+    })?;
+    note(leave);
+    finish(&s)
+}
+
+/// The overlay's thread held once the switch is made, till past a second from the ask (a leave's before "up" too).
+fn held_past_the_second(
+    overlay: HWND,
+    id: &str,
+    since: usize,
+    what: &str,
+) -> Result<Result<String, String>, String> {
+    if !said_since(&format!("anim: asked {id} "), since) {
+        return Ok(Err(format!("the {what} was not animated")));
+    }
+    let asked = Instant::now();
+    let length = if what == "enter" {
+        Duration::from_millis(u64::from(DURATION_MS))
+    } else {
+        let held = HeldOverlay::hold(overlay)?;
+        watch_till(asked + LATE_UP, || true);
+        drop(held);
+        Duration::ZERO
+    };
+    let switched = said_since(&format!("{what} {id} "), since);
+    let held = HeldOverlay::hold(overlay)?;
+    watch_till(asked + WATCHDOG + PAST_THE_SECOND, || true);
+    drop(held);
+    ensure!(switched, "no `{what}` line: {:?}", anim_about(id));
+    let all = all_over(id, since)?;
+    let [t] = &all[..] else {
+        return Err(format!("want one {what} animation: {all:?}"));
+    };
+    let over = t.over_after().unwrap_or_default();
+    if t.done() {
+        return Ok(if over >= WATCHDOG {
+            Ok(format!(
+                "{what} done {} ms after the ask, overlay up {} ms",
+                over.as_millis(),
+                t.up_ms().unwrap_or_default()
+            ))
+        } else {
+            Err(format!(
+                "the {what} was over {} ms after the ask, before it was held",
+                over.as_millis()
+            ))
+        });
+    }
+    ensure!(t.gave_up(), "the {what} did not run its course: {t:?}");
+    match t.cut_after_up() {
+        Some(up) if up < WATCHDOG + length => Err(format!(
+            "the {what} was cut {} ms after it came up, want {} at least: {t:?}",
+            up.as_millis(),
+            (WATCHDOG + length).as_millis()
+        )),
+        Some(up) => Ok(Err(format!(
+            "the {what} was not done {} ms after it came up",
+            up.as_millis()
+        ))),
+        None => Ok(Err(format!(
+            "the {what} was not up within a second of the ask"
+        ))),
+    }
+}
+
+/// A hung animation is down this soon after its time is over.
+const HANG_SLACK: Duration = Duration::from_millis(500);
+
+/// A thread of wingspan's that hangs during an animation.
+struct Hang {
+    /// `enter` or `leave`.
+    what: &'static str,
+    /// It hangs from this log line of the window on.
+    from: &'static str,
+    /// The engine's thread hangs, not the overlay's.
+    engine: bool,
+    /// What the animation may take from "up"; `None`: it hangs before that, so a second from the ask.
+    from_up: Option<Duration>,
+}
+
+/// Either thread hung: the other takes the overlay down in time, and the window still ends where it belongs.
+pub fn hung_animation_comes_down_by_itself(ctx: &Ctx) -> Result<(), String> {
+    let enters = WATCHDOG + Duration::from_millis(u64::from(DURATION_MS));
+    let hang = |what, from, engine, from_up| Hang {
+        what,
+        from,
+        engine,
+        from_up,
+    };
+    let hangs = [
+        hang("enter", "anim: asked", false, None),
+        hang("enter", "enter", false, Some(enters)),
+        hang("enter", "anim: shown", true, Some(enters)),
+        hang("leave", "leave", false, Some(WATCHDOG)),
+    ];
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e hung animation");
+    let restored = w.frame();
+    for hang in &hangs {
+        let story = set_up_tries(&s, || {
+            if foreground() != w.hwnd() {
+                w.activate();
+            }
+            let entered = log_lines().len();
+            maximize_by_api(&w);
+            let enter = (hang.what == "enter")
+                .then(|| comes_down(&app, overlay, &w, hang, entered))
+                .transpose()?;
+            full_screen(&w)?;
+            slides_over(app.pid())?;
+            let left = log_lines().len();
+            leave_by_api(&w);
+            let came_down = match enter {
+                Some(came_down) => came_down,
+                None => comes_down(&app, overlay, &w, hang, left)?,
+            };
+            left_full_screen(&w, restored)?;
+            slides_over(app.pid())?;
+            Ok(came_down)
+        })
+        .map_err(|e| {
+            format!(
+                "{} hung from `{}` (engine {}): {e}",
+                hang.what, hang.from, hang.engine
+            )
+        })?;
+        note(story);
+    }
+    finish(&s)
+}
+
+/// One hang: down while it lasts, neither before the animation's time is over nor long after.
+fn comes_down(
+    app: &App,
+    overlay: HWND,
+    w: &TestWindow,
+    hang: &Hang,
+    since: usize,
+) -> Result<Result<String, String>, String> {
+    let id = log_id(w);
+    if !said_since(&format!("{} {id} ", hang.from), since) {
+        return Ok(Err(format!("no `{}` line", hang.from)));
+    }
+    let hung = if hang.engine { app.window()? } else { overlay };
+    let held = HeldOverlay::hold(hung)?;
+    let down = if hang.engine {
+        format!("anim: {} cut {id} ", hang.what)
+    } else {
+        format!("anim: over {id} ")
+    };
+    let came = said_since(&down, since);
+    let still_up = hang.engine && visible(overlay);
+    let black = backdrop_of(app.pid()).is_some_and(visible);
+    drop(held);
+    ensure!(
+        came && !still_up,
+        "the overlay did not come down while the thread hung: {:?}",
+        anim_about(&id)
+    );
+    let all = all_over(&id, since)?;
+    let [t] = &all[..] else {
+        return Err(format!("want one {} animation: {all:?}", hang.what));
+    };
+    if t.done() {
+        return Ok(Err(format!("the {} was over before the hang", hang.what)));
+    }
+    let up = t.cut_after_up();
+    let (took, want) = match (hang.from_up, up) {
+        (Some(want), Some(up)) => (up, want),
+        (None, None) => (t.watchdog_after().unwrap_or_default(), WATCHDOG),
+        _ => {
+            return Ok(Err(format!(
+                "the hang came too late or too soon for its overlay: {t:?}"
+            )));
+        }
+    };
+    ensure!(
+        took >= want && took <= want + patient(HANG_SLACK),
+        "taken down after {} ms, want {}: {t:?}",
+        took.as_millis(),
+        want.as_millis()
+    );
+    Ok(Ok(format!(
+        "{} hung from `{}` (engine {}): down after {} ms of {}; backdrop still visible {black}",
+        hang.what,
+        hang.from,
+        hang.engine,
+        took.as_millis(),
+        want.as_millis()
+    )))
 }
 
 /// The overlay is wingspan's, not the shell's: it shows again after the restart.

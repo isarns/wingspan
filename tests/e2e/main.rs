@@ -595,6 +595,14 @@ mod driver {
         ),
         ("watchdog_is_armed_every_time", watchdog_is_armed_every_time),
         (
+            "late_animations_run_their_course",
+            late_animations_run_their_course,
+        ),
+        (
+            "hung_animation_comes_down_by_itself",
+            hung_animation_comes_down_by_itself,
+        ),
+        (
             "animation_survives_explorer_restart",
             animation_survives_explorer_restart,
         ),
