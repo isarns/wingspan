@@ -990,6 +990,24 @@ mod driver {
             "taskbar_shown_after_explorer_restart",
             taskbar_shown_after_explorer_restart,
         ),
+        ("taskbar_hides_under_notepad", taskbar_hides_under_notepad),
+        (
+            "taskbar_hides_under_file_explorer",
+            taskbar_hides_under_file_explorer,
+        ),
+        ("taskbar_hides_under_chrome", taskbar_hides_under_chrome),
+        (
+            "taskbar_gives_notepad_its_property_back",
+            taskbar_gives_notepad_its_property_back,
+        ),
+        (
+            "taskbar_leaves_the_apps_last_property",
+            taskbar_leaves_the_apps_last_property,
+        ),
+        (
+            "taskbar_file_explorer_f11_leaves_nothing",
+            taskbar_file_explorer_f11_leaves_nothing,
+        ),
         (
             "arrival_other_app_goes_to_normal",
             arrival_other_app_goes_to_normal,

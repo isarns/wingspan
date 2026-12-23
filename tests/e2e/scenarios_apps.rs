@@ -24,7 +24,7 @@ use crate::scenarios_drag::drags_and_rests;
 use crate::windows::*;
 
 /// How to start a real app and know its top-level window.
-struct RealApp {
+pub(crate) struct RealApp {
     name: &'static str,
     program: &'static str,
     args: &'static [&'static str],
@@ -34,7 +34,16 @@ struct RealApp {
     exe: &'static str,
 }
 
-const EXPLORER: RealApp = RealApp {
+/// Its title bar is its own, and its window says it is never full screen.
+pub(crate) const NOTEPAD: RealApp = RealApp {
+    name: "Notepad",
+    program: "notepad.exe",
+    args: &[],
+    class: "Notepad",
+    exe: "notepad.exe",
+};
+
+pub(crate) const EXPLORER: RealApp = RealApp {
     name: "File Explorer",
     program: "explorer.exe",
     // An empty folder: a full one keeps Explorer too busy for wingspan's hit-test for a while.
@@ -43,7 +52,7 @@ const EXPLORER: RealApp = RealApp {
     exe: "explorer.exe",
 };
 
-const CHROME: RealApp = RealApp {
+pub(crate) const CHROME: RealApp = RealApp {
     name: "Google Chrome",
     program: r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     args: &[
@@ -54,14 +63,6 @@ const CHROME: RealApp = RealApp {
     ],
     class: "Chrome_WidgetWin_1",
     exe: "chrome.exe",
-};
-
-const NOTEPAD: RealApp = RealApp {
-    name: "Notepad",
-    program: "notepad.exe",
-    args: &[],
-    class: "Notepad",
-    exe: "Notepad.exe",
 };
 
 /// A Windows Forms window as a script or a small tool makes one: nothing set but its title.
@@ -130,7 +131,7 @@ fn windows_of(app: &RealApp) -> Vec<HWND> {
 }
 
 /// A new window of `app`, normal, at a known place on the primary screen, past its opening grace.
-fn open(app: &RealApp) -> Result<(TestWindow, Closes), String> {
+pub(crate) fn open(app: &RealApp) -> Result<(TestWindow, Closes), String> {
     let before = windows_of(app);
     Command::new(app.program)
         .args(app.args)
@@ -359,7 +360,7 @@ pub fn fill_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// The middle of the second caption button from the right (the app draws its own buttons).
-fn click_maximize_spot(w: &TestWindow) {
+pub(crate) fn click_maximize_spot(w: &TestWindow) {
     let frame = w.frame();
     click_at(POINT {
         x: frame.right - 69,

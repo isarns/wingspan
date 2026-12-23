@@ -8,16 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_RIGHT,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_RIGHT,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetPropW, RemovePropW, SetPropW};
+use windows::core::{PCWSTR, w};
 use wingspan::dock::{DWELL, HIDE_AFTER, Marked, parse_journal};
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_apps::{CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open};
 use crate::scenarios_life::{
     keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
 };
@@ -80,6 +82,51 @@ fn marked_of(w: &TestWindow) -> Marked {
         pid: window_pid(w.hwnd()),
         non_rude: 0,
     }
+}
+
+/// An app's "never full screen" on its window: Notepad and File Explorer set it to 1.
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
+
+/// Its value; 0 without one.
+fn non_rude(w: &TestWindow) -> isize {
+    // SAFETY: plain query.
+    unsafe { GetPropW(w.hwnd(), NON_RUDE) }.0 as isize
+}
+
+/// As its app would.
+fn set_non_rude(w: &TestWindow, value: isize) -> Result<(), String> {
+    // SAFETY: a plain number under a name; no pointer is read through it.
+    unsafe { SetPropW(w.hwnd(), NON_RUDE, HANDLE(value as *mut _)) }
+        .map_err(|e| format!("set-up: set NonRudeHWND: {e}"))
+}
+
+fn wait_non_rude(w: &TestWindow, want: isize, when: &str) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let now = non_rude(w);
+        ensure!(
+            now == want,
+            "{when}: {}'s NonRudeHWND is {now}, want {want}",
+            w.title()
+        );
+        Ok(())
+    })
+}
+
+/// Off its window, and the journal knows its value.
+fn taken_off(w: &TestWindow, value: isize, when: &str) -> Result<(), String> {
+    wait_non_rude(w, 0, when)?;
+    let want = Marked {
+        non_rude: value,
+        ..marked_of(w)
+    };
+    wait_for(TIMEOUT, || {
+        let listed = bar_journal();
+        ensure!(
+            listed == [want],
+            "{when}: the taskbar journal lists {listed:?}, want [{want:?}]"
+        );
+        Ok(())
+    })
 }
 
 /// The primary and the screen left of it (by place), both taskbars shown; a set-up failure otherwise.
@@ -978,5 +1025,227 @@ pub fn taskbar_shown_after_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     a.activate();
     both_hold_shown(&main, &side).map_err(|e| format!("after the restart, A focused: {e}"))?;
     nothing_left()?;
+    finish(&s)
+}
+
+/// A real app's taskbar stays down this long: Explorer brought it back within a second over Notepad.
+const HELD: Duration = Duration::from_secs(10);
+
+/// Full screen by its maximize button, the taskbar down from the first look on.
+fn real_app_full(w: &TestWindow, device: &str) -> Result<(), String> {
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    click_maximize_spot(w);
+    wait_lowered(device, &format!("with {} full screen on it", w.title()))
+}
+
+/// A real app full screen: its taskbar stays down but for the bottom edge, the other screen's stays up, and its `own` property is back at the end.
+fn real_app_hides(ctx: &Ctx, app: &RealApp, own: isize) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, side) = two_screens()?;
+    let (w, _closes) = open(app)?;
+    wait_non_rude(&w, own, "set-up")?;
+    let old = w.frame();
+    let watch = ShownWatch::start(&side.device);
+    real_app_full(&w, &main.device)?;
+    holds(HELD, || {
+        ensure!(
+            bar_lowered(&main.device),
+            "{}'s taskbar came back over {} ({})",
+            main.device,
+            w.title(),
+            bars_text()
+        );
+        Ok(())
+    })?;
+    full_screen(&w)?;
+    taken_off(&w, own, "full screen")?;
+    let up = reveal(&main, &w)?;
+    ensure!(
+        non_rude(&w) == 0,
+        "the reveal put {}'s NonRudeHWND back",
+        w.title()
+    );
+    let down = conceal(&main, &w)?;
+    taken_off(&w, own, "after the reveal")?;
+    note(format!(
+        "{}: up {} ms, down {} ms",
+        w.title(),
+        up.as_millis(),
+        down.as_millis()
+    ));
+    watch
+        .stop()
+        .map_err(|e| format!("{}, the other screen: {e}", side.device))?;
+    click_maximize_spot(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
+    wait_non_rude(&w, own, "after leaving")?;
+    both_hold_shown(&main, &side).map_err(|e| format!("after leaving: {e}"))?;
+    nothing_left()?;
+    finish(&s)
+}
+
+pub fn taskbar_hides_under_notepad(ctx: &Ctx) -> Result<(), String> {
+    real_app_hides(ctx, &NOTEPAD, 1)
+}
+
+pub fn taskbar_hides_under_file_explorer(ctx: &Ctx) -> Result<(), String> {
+    real_app_hides(ctx, &EXPLORER, 1)
+}
+
+pub fn taskbar_hides_under_chrome(ctx: &Ctx) -> Result<(), String> {
+    real_app_hides(ctx, &CHROME, 0)
+}
+
+/// Notepad has its property back after a quit, a crash (the keeper) and a crash without the keeper (the next start).
+pub fn taskbar_gives_notepad_its_property_back(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    for how in ["quit", "kill", "kill, then start again"] {
+        let app = App::start(&ctx.app);
+        let (main, side) = two_screens()?;
+        let keeper = keeper_started(None)?;
+        let (w, _closes) = open(&NOTEPAD)?;
+        wait_non_rude(&w, 1, "set-up")?;
+        real_app_full(&w, &main.device)?;
+        full_screen(&w)?;
+        taken_off(&w, 1, how)?;
+        let mut again = None;
+        match how {
+            "quit" => {
+                app.quit();
+            }
+            "kill" => app.kill(),
+            _ => {
+                let gone = Command::new("taskkill")
+                    .args(["/f", "/pid", &keeper.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| format!("taskkill the keeper: {e}"))?;
+                ensure!(
+                    gone.success() && wait_until(TIMEOUT, || !process_alive(keeper)),
+                    "set-up: the keeper (pid {keeper}) still runs ({gone})"
+                );
+                app.kill();
+                taken_off(&w, 1, "killed without a keeper")?;
+                again = Some(App::start_again(&ctx.app));
+            }
+        }
+        wait_non_rude(&w, 1, how)?;
+        both_hold_shown(&main, &side).map_err(|e| format!("{how}: {e}"))?;
+        nothing_left().map_err(|e| format!("{how}: {e}"))?;
+        drop(again);
+    }
+    finish(&s)
+}
+
+/// The value put back is the app's own; one the app sets while full screen comes off at the next mark and is the one that stays.
+pub fn taskbar_leaves_the_apps_last_property(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let mut a = open_app("e2e taskbar property A", None)?;
+    set_non_rude(&a, 0x2a)?;
+    let old = a.frame();
+    make_full(&a)?;
+    hidden_first(&main.device)?;
+    taken_off(&a, 0x2a, "full screen")?;
+    leave_by_api(&a);
+    // Home before the next click on its maximize button.
+    left_full_screen(&a, old)?;
+    wait_non_rude(&a, 0x2a, "after leaving")?;
+    nothing_left()?;
+
+    make_full(&a)?;
+    hidden_first(&main.device)?;
+    taken_off(&a, 0x2a, "full screen again")?;
+    set_non_rude(&a, 7)?;
+    reveal_taskbar(&main)?;
+    move_to(middle_of(main.rect));
+    taken_off(&a, 7, "set again, then concealed")?;
+    wait_lowered(&main.device, "after the property came off again")?;
+    // With the window's next move, no reveal needed; it still covers its screen.
+    set_non_rude(&a, 8)?;
+    let r = a.rect();
+    a.place(r.left, r.top, r.right - r.left + 1, r.bottom - r.top + 1);
+    taken_off(&a, 8, "set again, then moved")?;
+    // Explorer may see the property before wingspan has it off again.
+    wait_lowered(&main.device, "set again, then moved")?;
+    holds(OBSERVE, || {
+        ensure!(
+            bar_lowered(&main.device),
+            "set again, then moved: {}'s taskbar came back ({})",
+            main.device,
+            bars_text()
+        );
+        Ok(())
+    })?;
+    set_non_rude(&a, 9)?;
+    leave_by_api(&a);
+    wait_shown(&main.device, "after leaving")?;
+    nothing_left()?;
+    holds(OBSERVE, || {
+        ensure!(
+            non_rude(&a) == 9,
+            "after leaving: NonRudeHWND is {}, want the app's 9",
+            non_rude(&a)
+        );
+        Ok(())
+    })?;
+    // SAFETY: the property this scenario set, off its own window.
+    let _ = unsafe { RemovePropW(a.hwnd(), NON_RUDE) };
+    a.close();
+    finish(&s)
+}
+
+/// File Explorer's own F11 inside wingspan's full screen, ended by F11 or by leaving: its property is as F11 alone leaves it.
+pub fn taskbar_file_explorer_f11_leaves_nothing(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, side) = two_screens()?;
+    for by_f11 in [true, false] {
+        let how = if by_f11 {
+            "F11 twice"
+        } else {
+            "F11, then left"
+        };
+        let (w, _closes) = open(&EXPLORER)?;
+        wait_non_rude(&w, 1, "set-up")?;
+        real_app_full(&w, &main.device)?;
+        full_screen(&w)?;
+        taken_off(&w, 1, how)?;
+        w.press_f11();
+        holds(OBSERVE, || {
+            ensure!(
+                bar_lowered(&main.device),
+                "{how}: {}'s taskbar came back in F11 ({})",
+                main.device,
+                bars_text()
+            );
+            Ok(())
+        })?;
+        if !by_f11 {
+            win(VK_DOWN);
+            wait_shown(&main.device, "after Win+Down")?;
+            nothing_left()?;
+            ensure!(
+                non_rude(&w) == 0,
+                "{how}: NonRudeHWND is back while File Explorer is in its own full screen"
+            );
+        }
+        w.press_f11();
+        // Its F11 may end wingspan's full screen too; else the taskbar goes down again, and the property off.
+        if by_f11 && !wait_until(OBSERVE, || !logged("leave", &log_id(&w)).is_empty()) {
+            wait_lowered(&main.device, how)?;
+            taken_off(&w, 1, how)?;
+            note(format!("{how}: still full screen"));
+            leave_by_api(&w);
+        }
+        wait_non_rude(&w, 1, how)?;
+        both_hold_shown(&main, &side).map_err(|e| format!("{how}: {e}"))?;
+        nothing_left().map_err(|e| format!("{how}: {e}"))?;
+    }
     finish(&s)
 }
