@@ -1197,9 +1197,13 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
             Duration::from_millis(next_random(&mut seed) % u64::from(span + 1))
         };
         maximize_by_api(&w);
+        // Up too late it goes instant: this round's kill then comes after it.
         ensure!(
-            shown_since(&id, 0),
-            "round {round}: the enter was never animated: {:?}",
+            any_said_since(
+                &["shown", "enter cut"].map(|what| format!("anim: {what} {id} ")),
+                0
+            ),
+            "round {round}: the enter was neither animated nor instant: {:?}",
             log_lines()
         );
         thread::sleep(pause);
