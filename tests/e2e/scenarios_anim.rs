@@ -1901,7 +1901,7 @@ impl Drop for WindowsAnimation {
     }
 }
 
-/// The leave stays the freeze-frame hand-over either way; the settings are read at each enter.
+/// The leave ends in a slide, so it is instant only with the effects off; the settings are read at each enter.
 pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1959,9 +1959,10 @@ pub fn windows_animations_off_goes_instant(ctx: &Ctx) -> Result<(), String> {
                 notes.push(format!("{what}: {}", skipped[0]));
             }
         }
+        let leaves = usize::from(want.0);
         ensure!(
-            count("leave") == 1,
-            "{what}: want the leave's freeze-frame asked for: {all:?}"
+            count("leave") == leaves,
+            "{what}: want {leaves} leave animations: {all:?}"
         );
         notes.push(format!("{what}: {}", tally(&all)));
     }
