@@ -30,7 +30,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
     FindWindowW, GetClassNameW, GetMessageW, GetShellWindow, GetWindowRect, HWND_TOPMOST,
-    IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
     RegisterClassW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP,
@@ -730,7 +730,7 @@ fn run(engine: isize, commands: Receiver<Command>, shared: Arc<Shared>) {
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if overlay.growing() || overlay.sliding() {
+        if overlay.growing() || overlay.sliding() || overlay.covering() {
             overlay.frame();
             // SAFETY: `msg` outlives each call. Drains what came meanwhile, without waiting.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -879,6 +879,10 @@ struct Running {
     /// An enter's DWM counts just before the overlay showed, and when the grow reached its end.
     counts_up: Option<Counts>,
     counts_end: Option<Counts>,
+    /// An enter's switch is made: the overlay goes once the cover has settled ([`Overlay::settled`]).
+    switched: Option<Instant>,
+    /// When its window was first seen no longer maximized after that: the app has done the cover.
+    landed: Option<Instant>,
 }
 
 impl Running {
@@ -958,8 +962,6 @@ struct Sliding {
     started: Option<Instant>,
     ended: bool,
     frames: u32,
-    /// An enter's switch came before its end: the overlay goes at its end.
-    switched: bool,
 }
 
 /// How late a guard fire may be for an earlier arming of the timer.
@@ -1043,6 +1045,32 @@ impl Overlay {
         )
     }
 
+    /// An enter's switch is made: the overlay is up only till its cover has settled.
+    fn covering(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.switched.is_some())
+    }
+
+    /// The overlay may go: Windows' fade of the covered window is over ([`motion::cover_settled`]).
+    fn settled(&mut self) -> bool {
+        let Some(running) = self.running.as_mut() else {
+            return false;
+        };
+        let Some(switched) = running.switched else {
+            return false;
+        };
+        // SAFETY: plain query; a window that is gone is not maximized.
+        if running.landed.is_none()
+            && !unsafe { IsZoomed(HWND(running.source as *mut _)) }.as_bool()
+        {
+            running.landed = Some(Instant::now());
+        }
+        motion::cover_settled(
+            switched.elapsed(),
+            running.landed.map(|at| at.elapsed()),
+            self.deadline.saturating_duration_since(Instant::now()),
+        )
+    }
+
     fn message(&mut self, msg: &MSG) {
         if msg.hwnd == self.window && msg.message == WM_TIMER && msg.wParam.0 == GUARD_TIMER {
             self.expire();
@@ -1102,14 +1130,14 @@ impl Overlay {
                 }
             }
             Command::Switched { seq } => {
-                let Some(running) = self.running.as_ref().filter(|r| r.seq == seq) else {
+                let slid = self.slide.as_ref().is_some_and(|s| s.seq == seq);
+                let Some(running) = self.running.as_mut().filter(|r| r.seq == seq) else {
                     return;
                 };
-                let leave = matches!(running.kind, Kind::Leave { .. });
-                match self.slide.as_mut().filter(|s| s.seq == seq) {
-                    Some(_) if leave => self.leave_switched(),
-                    Some(slide) if !slide.ended => slide.switched = true,
-                    _ => self.finish(),
+                match running.kind {
+                    Kind::Enter { .. } => running.switched = Some(Instant::now()),
+                    Kind::Leave { .. } if slid => self.leave_switched(),
+                    Kind::Leave { .. } => self.finish(),
                 }
             }
             Command::Abort { seq } => {
@@ -1232,6 +1260,8 @@ impl Overlay {
             moved_in: None,
             counts_up,
             counts_end: None,
+            switched: None,
+            landed: None,
         });
         if let Err(e) = self.composed() {
             self.cut(&format!("wait for the compositor: {e}"), true);
@@ -1400,6 +1430,10 @@ impl Overlay {
         }) {
             self.slid();
         }
+        // Asked at each frame, also while the slide runs: the fade counts from the landing.
+        if self.settled() && !self.sliding() {
+            self.finish();
+        }
     }
 
     /// The grow's thumbnail where the grow is now; false if that failed (cut).
@@ -1454,19 +1488,17 @@ impl Overlay {
         true
     }
 
-    /// At its end: a slide of its own goes; an enter's waits there for the switch, unless it came.
+    /// At its end: a slide of its own goes; an enter's stays there till the overlay goes.
     fn slid(&mut self) {
         let Some(slide) = self.slide.as_mut() else {
             return;
         };
         slide.ended = true;
-        let switched = slide.switched;
         match &self.running {
             None => {
                 self.end_slide("done", "");
                 self.hide();
             }
-            Some(_) if switched => self.finish(),
             Some(_) => {
                 let placed = match &self.slide {
                     Some(slide) => self.place_parts(&slide.plan, &slide.parts, 1.0, false),
@@ -1492,7 +1524,6 @@ impl Overlay {
             started: None,
             ended: false,
             frames: 0,
-            switched: false,
         })
     }
 

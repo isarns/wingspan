@@ -120,7 +120,7 @@ Notes:
 
 - A borderless, click-through, always-on-top overlay window covering the window's monitor. wingspan never hides it, so it stays visible across the switch.
 - Live window thumbnails from the compositor (`DwmRegisterThumbnail`) drawn on the overlay and animated frame by frame from the window's restored rectangle to the full monitor, in step with the compositor.
-- Under the overlay, do the real work with instant calls: cover the monitor with the window, make its space, show and hide windows. Take the overlay away last.
+- Under the overlay, do the real work with instant calls: cover the monitor with the window, make its space, show and hide windows. Take the overlay away last, once Windows' own fade of the covered window is over: before that the desktop shows through it.
 - If thumbnails cannot look right, the next candidate is window capture plus composition visuals.
 
 **Known hard part:** wingspan only learns about a maximize after Windows has started its own maximize animation. Stopping the two from showing together is the main problem to solve.

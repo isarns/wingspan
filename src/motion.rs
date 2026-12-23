@@ -169,6 +169,18 @@ impl Grow {
     }
 }
 
+/// Windows' 250 ms fade from maximized to normal shows the desktop alone if the overlay goes too early: seen up to 324 ms after the cover landed (VM).
+const COVER_FADES: Duration = Duration::from_millis(350);
+/// An app that has not done the cover this long after the switch is not waited for.
+const COVER_LANDS: Duration = Duration::from_millis(500);
+/// The overlay goes this long before the animation thread's guard would take it down.
+const COVER_SPARE: Duration = Duration::from_millis(200);
+
+/// Whether an enter's overlay may go: the switch made `switched` ago, the window no longer maximized since `landed`, the guard firing in `left`.
+pub fn cover_settled(switched: Duration, landed: Option<Duration>, left: Duration) -> bool {
+    left <= COVER_SPARE || landed.map_or(switched >= COVER_LANDS, |since| since >= COVER_FADES)
+}
+
 /// Chromium windows stop drawing while cloaked, so their thumbnail would show stale holes.
 pub fn grows_stale(class: &str) -> bool {
     class.starts_with("Chrome_WidgetWin_")
@@ -650,6 +662,21 @@ mod tests {
         // Outside 0..1 it is held at the ends.
         assert!(ease_inverse(-1.0).abs() < 1e-9);
         assert!((ease_inverse(2.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_overlay_outlasts_the_covers_fade_but_not_the_guard() {
+        let long = ms(5000);
+        // Counted from the landing, not from the switch.
+        assert!(!cover_settled(ms(450), Some(ms(349)), long));
+        assert!(cover_settled(ms(450), Some(ms(350)), long));
+        // An app that does not do the cover is waited for only so long.
+        assert!(!cover_settled(ms(499), None, long));
+        assert!(cover_settled(ms(500), None, long));
+        // The guard is near: at once.
+        assert!(!cover_settled(ms(10), Some(ms(5)), ms(201)));
+        assert!(cover_settled(ms(10), Some(ms(5)), ms(200)));
+        assert!(cover_settled(ms(10), None, Duration::ZERO));
     }
 
     #[test]
