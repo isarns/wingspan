@@ -363,15 +363,15 @@ impl Layout {
         })
     }
 
-    /// As [`Layout::show`], from the space that goes to a normal one, with a window held by its title bar taken along.
+    /// As [`Layout::show`], to a normal space, with a window held by its title bar taken along from any space shown: held over `screen`, it may still be listed on another.
     pub fn show_with(
         &mut self,
         held: Hwnd,
         screen: &ScreenId,
         space: SpaceId,
     ) -> Result<Change, SpacesError> {
-        let shown = self.strip(screen).ok_or(SpacesError::NoScreen)?.shown;
-        if self.space_of(held) != Some((screen.clone(), shown)) {
+        let (on, its) = self.space_of(held).ok_or(SpacesError::NoWindow)?;
+        if self.strip(&on).is_none_or(|x| x.shown != its) {
             return Err(SpacesError::NoWindow);
         }
         let moved = self.move_window(held, screen, space)?;
@@ -1796,8 +1796,7 @@ mod tests {
         assert_eq!(change.shown, vec![(s(1), next)]);
         assert_eq!(l.hidden(), vec![3]);
         assert_eq!(change.changed, vec![s(1)]);
-        // Not on the space that goes, or to a full-screen space: not taken, nothing changed.
-        assert!(l.show_with(9, &s(1), home).is_err());
+        // On a hidden space, or to a full-screen space: not taken, nothing changed.
         assert!(l.show_with(3, &s(1), home).is_err());
         let (full, _) = l.enter_full_screen(2).unwrap();
         l.show(&s(1), next).unwrap();
@@ -1806,6 +1805,11 @@ mod tests {
             Err(SpacesError::FullScreenSpace)
         );
         assert_eq!(l.strip(&s(1)).unwrap().shown, next);
+        // Held over this screen and still listed on the other: taken all the same.
+        let change = l.show_with(9, &s(1), home).unwrap();
+        assert_eq!(l.space_of(9), Some((s(1), home)));
+        assert_eq!(change.changed, vec![s(2), s(1)]);
+        assert_eq!(l.strip(&s(1)).unwrap().shown, home);
     }
 
     #[test]

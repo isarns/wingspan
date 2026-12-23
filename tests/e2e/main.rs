@@ -296,6 +296,10 @@ mod driver {
             unplugged_screen_leaves_a_minimized_full_screen_minimized,
         ),
         (
+            "keys_take_a_window_held_over_another_screen_along",
+            keys_take_a_window_held_over_another_screen_along,
+        ),
+        (
             "window_sent_beside_a_full_screen_is_listed_there",
             window_sent_beside_a_full_screen_is_listed_there,
         ),

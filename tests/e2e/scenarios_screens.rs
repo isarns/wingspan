@@ -1,7 +1,9 @@
 //! Screens that change under wingspan: another resolution, one unplugged, a window sent to one that shows a full screen.
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_RIGHT, VK_SHIFT};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_LEFT, VK_LWIN, VK_RIGHT, VK_SHIFT,
+};
 use wingspan::decide::FILL_SETTLE;
 
 use crate::checks::*;
@@ -277,5 +279,50 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
     })
     .map_err(|e| format!("plugged in again: {e}"))?;
     o.close();
+    finish(&s)
+}
+
+/// `Win+Ctrl+←` while a window is held over the left screen's full screen: it goes along to the space shown, in front of that one's window, held and let go.
+pub fn keys_take_a_window_held_over_another_screen_along(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e held over");
+    let home = TestWindow::open("e2e held over home");
+    let left = on_left_screen(&home)?;
+    let a = TestWindow::open("e2e held over full");
+    on_left_screen(&a)?;
+    let old = a.frame();
+    a.activate();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    w.activate();
+    wait_for(TIMEOUT, || in_front(&w, &[&home])).map_err(|e| format!("set-up: {e}"))?;
+    let along = || {
+        in_front(&w, &[&a])?;
+        ensure!(!is_cloaked(home.hwnd()), "the left screen's home is hidden");
+        Ok(())
+    };
+    let over = centre(left.rect);
+    let on = POINT {
+        x: over.x + 40,
+        y: over.y + 40,
+    };
+    drag_via(
+        w.caption_point(),
+        over,
+        || {
+            ensure!(w.in_move_loop(), "set-up: the window is not being dragged");
+            chord(&[VK_LWIN, VK_CONTROL, VK_LEFT]);
+            wait_for(TIMEOUT, along)
+        },
+        on,
+        along,
+    )?;
+    wait_for(TIMEOUT, along).map_err(|e| format!("let go: {e}"))?;
+    holds(OBSERVE, along).map_err(|e| format!("let go, later: {e}"))?;
+    a.activate();
+    wait_for(TIMEOUT, || in_front(&a, &[&w, &home])).map_err(|e| format!("switched: {e}"))?;
+    leave_by_api(&a);
+    left_full_screen(&a, old)?;
     finish(&s)
 }
