@@ -78,8 +78,9 @@ pub fn second_copy_exits(ctx: &Ctx) -> Result<(), String> {
     ensure!(app.is_running(), "the first copy stopped");
 
     let after = log_text();
+    let started = format!("wingspan {} started", env!("CARGO_PKG_VERSION"));
     ensure!(
-        after.starts_with(&before) && after.matches(" started").count() == 1,
+        after.starts_with(&before) && after.matches(&started).count() == 1,
         "the second copy wrote to the log: {after:?}"
     );
     app.quit();
