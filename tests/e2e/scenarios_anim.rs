@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_INFORMATION, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
@@ -2771,6 +2771,124 @@ const MOVES_ON_FOR: Duration = Duration::from_millis(1100);
 
 /// B2 and C are maximized "by hand" this long after they begin to show.
 const BY_HAND_AFTER: Duration = Duration::from_millis(2000);
+
+/// What happens last to a window wingspan has covered already, its enter still under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastAct {
+    Restored,
+    MaximizedThenRestored,
+    Maximized,
+    Clicked,
+    WinDown,
+}
+
+/// wingspan's main thread stands still from right after the cover: what was done last must count once it goes on.
+pub fn last_act_during_an_enter_counts(ctx: &Ctx) -> Result<(), String> {
+    use LastAct::*;
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    overlay(&app)?;
+    let engine = app.window()?;
+    let w = TestWindow::open("e2e last act");
+    let id = log_id(&w);
+    let (old, outer) = (w.frame(), w.rect());
+    let covered = || !w.is_maximized() && covers(w.frame(), w.monitor());
+    // Its restore rect can be the cover by now.
+    let as_before = || {
+        undo(&w)?;
+        w.place(
+            outer.left,
+            outer.top,
+            outer.right - outer.left,
+            outer.bottom - outer.top,
+        );
+        wait_for(TIMEOUT, || {
+            ensure!(near(w.frame(), old), "at {:?}, want {old:?}", w.frame());
+            Ok(())
+        })
+    };
+    let end = || {
+        let listed = journal().iter().any(|e| e.hwnd == w.hwnd().0 as isize);
+        match (listed, w.is_maximized(), w.is_minimized()) {
+            (true, false, false) if covered() => "full".to_owned(),
+            (true, true, false) => "maximized on its space".to_owned(),
+            (false, false, false) if near(w.frame(), old) => "left".to_owned(),
+            (_, maximized, minimized) => format!(
+                "listed {listed}, maximized {maximized}, minimized {minimized}, at {:?}",
+                w.frame()
+            ),
+        }
+    };
+    let mut wrong = Vec::new();
+    for entering in [true, false] {
+        for act in [Restored, MaximizedThenRestored, Maximized, Clicked, WinDown] {
+            let when = if entering {
+                "in the enter"
+            } else {
+                "after the enter"
+            };
+            let what = format!("{act:?} {when}");
+            let want = match act {
+                // Normal already, so nothing to restore; its restore rect is the cover.
+                Restored | MaximizedThenRestored => "full",
+                // No press, so an app that fights the enter: it stays as it is.
+                Maximized => "maximized on its space",
+                Clicked | WinDown => "left",
+            };
+            let end = set_up_tries_n(&s, SET_UP_TRIES, || {
+                if foreground() != w.hwnd() {
+                    w.activate();
+                }
+                let since = log_lines().len();
+                let entered = [format!("enter {id} ")];
+                maximize_by_api(&w);
+                look_until(TIMEOUT, || {
+                    covered() && (entering || logged_since(&entered, since))
+                });
+                let held = HeldOverlay::hold(engine)?;
+                // The enter's first line after the cover: before it, the keys used to be Windows' still.
+                let shown = logged_since(&["space shown ".to_owned()], since);
+                let done = logged_since(&entered, since);
+                let over = logged_since(&[format!("anim: over {id} ")], since);
+                let missed = !covered() || over || if entering { shown } else { !done };
+                if !missed {
+                    match act {
+                        Restored => restore_by_api(&w),
+                        MaximizedThenRestored => {
+                            maximize_by_api(&w);
+                            restore_by_api(&w);
+                        }
+                        Maximized => maximize_by_api(&w),
+                        Clicked => w.click_maximize_button(),
+                        WinDown => crate::input::win(VK_DOWN),
+                    }
+                    thread::sleep(FOCUS_HOLD);
+                }
+                drop(held);
+                all_over(&id, since)?;
+                if missed {
+                    as_before()?;
+                    return Ok(Err(format!(
+                        "{what}: not caught there (space shown {shown}, entered {done}, animation over {over})"
+                    )));
+                }
+                // Then past wingspan's last look at a fresh full screen: it stays so.
+                wait_until(TIMEOUT, || end() == want);
+                thread::sleep(FILL_SETTLE + FOCUS_HOLD);
+                let end = end();
+                as_before()?;
+                Ok(Ok(end))
+            })?;
+            note(format!("{what}: {end}"));
+            if end != want {
+                wrong.push(format!("{what}: {end}, want {want}"));
+            }
+        }
+    }
+    ensure!(wrong.is_empty(), "{}", wrong.join("; "));
+    app.quit();
+    finish(&s)
+}
 
 /// wingspan is paused this long from before C shows: over well before C's maximize.
 const PAUSED_FOR: Duration = Duration::from_millis(1500);

@@ -640,6 +640,10 @@ mod driver {
             mac_leaves_keep_no_gdi_objects,
         ),
         (
+            "last_act_during_an_enter_counts",
+            last_act_during_an_enter_counts,
+        ),
+        (
             "opens_maximized_while_held_up",
             opens_maximized_while_held_up,
         ),
