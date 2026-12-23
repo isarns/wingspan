@@ -71,6 +71,8 @@ pub(crate) const SHELL_TIMER: usize = 33;
 /// A look at the Windows desktop shortly after a cloak wingspan did not make (a desktop switch cloaks many).
 pub(crate) const DESKTOP_TIMER: usize = 35;
 pub(crate) const OWNER_TIMER: usize = 37;
+/// A look at the full screens wingspan asked back from minimized ([`wake`]).
+pub(crate) const WAKE_TIMER: usize = 39;
 /// The shortest a timer runs: out of the change that found it.
 const OWNER_IN: Duration = Duration::from_millis(10);
 
@@ -92,6 +94,8 @@ const COVER_LANDS: Duration = Duration::from_secs(1);
 const MAXIMIZED_FOR: Duration = Duration::from_secs(2);
 /// How long show-all and the replay wait for the maximizes they posted.
 const MAXIMIZE_LANDS: Duration = Duration::from_millis(300);
+/// How long a full screen has to come back from minimized before its space is left again.
+const WAKES: Duration = Duration::from_secs(1);
 /// The pause between two focus requests.
 const FOCUS_GAP: Duration = Duration::from_millis(20);
 
@@ -140,6 +144,8 @@ struct State {
     just_hidden: (Vec<Hwnd>, Option<Instant>),
     /// Uncloaks wingspan is making.
     expected: Vec<(Hwnd, Instant)>,
+    /// Full screens asked back from minimized and not seen back yet ([`wake`]).
+    waking: Vec<Hwnd>,
     /// Owned windows and their root owners: they go where the owner goes.
     owners: Vec<(Hwnd, Hwnd)>,
     /// Put back at a leave, with its old place and when: looked at once more ([`put_back_again`]).
@@ -196,6 +202,11 @@ fn handle(h: Hwnd) -> HWND {
     HWND(h as *mut _)
 }
 
+fn is_minimized(h: Hwnd) -> bool {
+    // SAFETY: plain query; a stale handle just answers no.
+    unsafe { IsIconic(handle(h)) }.as_bool()
+}
+
 /// How a log line names a window.
 fn id(h: Hwnd) -> String {
     format!("hwnd={:#x}", h as usize)
@@ -228,6 +239,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         left: Vec::new(),
         just_hidden: (Vec::new(), None),
         expected: Vec::new(),
+        waking: Vec::new(),
         owners: Vec::new(),
         maximized: Vec::new(),
         hides: 0,
@@ -339,14 +351,33 @@ pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesErr
         How::Instant => FocusRule::Keep,
     };
     apply(before, change, rule, how)?;
-    // SAFETY: plain query.
-    let minimized = |&h: &Hwnd| unsafe { IsIconic(handle(h)) }.as_bool();
-    if let Some(h) = fullscreen_shown(screen).filter(minimized) {
-        // Else the space is empty.
-        // SAFETY: plain call, posted to the window's own thread.
-        let _ = unsafe { ShowWindowAsync(handle(h), SW_RESTORE) };
-    }
+    wake(screen);
     Ok(())
+}
+
+/// The screen was asked to its space: a full screen minimized there comes back, behind the window in front of it.
+fn wake(screen: &ScreenId) {
+    let Some(h) = fullscreen_shown(screen).filter(|&h| is_minimized(h)) else {
+        return;
+    };
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() };
+    with(|s| {
+        s.waking.push(h);
+        s.set_timer(WAKE_TIMER, WAKES);
+    });
+    // SAFETY: plain call, posted to the window's own thread.
+    let _ = unsafe { ShowWindowAsync(handle(h), SW_RESTORE) };
+    if raw(front) == h || space_of(raw(front)) != space_of(h) {
+        return;
+    }
+    // It activates itself, over the window picked there: that one again, once it has.
+    let started = Instant::now();
+    // SAFETY: plain query.
+    while unsafe { GetForegroundWindow() } == front && started.elapsed() < MAXIMIZE_LANDS {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = focus(front, Instant::now());
 }
 
 /// To a normal space; across screens the window is moved by the work areas' offset, kept inside and cut to the new one if larger.
@@ -529,6 +560,7 @@ fn change(
     f: impl FnOnce(&mut Layout) -> Result<Change, SpacesError>,
 ) -> Result<(Layout, Change), SpacesError> {
     with(|s| {
+        s.layout.note_minimized(is_minimized);
         let before = s.layout.clone();
         f(&mut s.layout).map(|change| (before, change))
     })
@@ -668,6 +700,7 @@ fn planned(before: &Layout, after: &Layout, change: &Change) -> Option<Planned> 
 fn preview(op: impl FnOnce(&mut Layout) -> Result<Change, SpacesError>) -> Option<Planned> {
     with(|s| {
         let mut after = s.layout.clone();
+        after.note_minimized(is_minimized);
         let change = op(&mut after).ok()?;
         planned(&s.layout, &after, &change)
     })
@@ -1377,12 +1410,30 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
     }
 }
 
-/// Rule 4: its space, if shown, gives way to the one it came from; a restore is followed back to it.
+/// Rule 4, whoever notices it: a minimized full screen's space, if shown, gives way to its home; a restore is followed back.
 pub(crate) fn minimized(hwnd: HWND) {
-    if is_away() {
+    give_way(raw(hwnd), FocusRule::Top, How::Slide);
+}
+
+/// Seen not minimized: the next time it is, its space gives way at once.
+pub(crate) fn awake(hwnd: HWND) {
+    with(|s| s.waking.retain(|&x| x != raw(hwnd)));
+}
+
+/// [`minimized`] on every screen, for one that was not noticed: the focus moves only if its window goes.
+fn look_at_minimized() {
+    for screen in screens() {
+        if let Some(h) = fullscreen_shown(&screen.id) {
+            give_way(h, FocusRule::Keep, How::Instant);
+        }
+    }
+}
+
+fn give_way(h: Hwnd, rule: FocusRule, how: How) {
+    let waking = with(|s| s.waking.contains(&h)).unwrap_or(true);
+    if is_away() || waking || !is_minimized(h) {
         return;
     }
-    let h = raw(hwnd);
     let gone = |on: &ScreenId| !enumerate().0.iter().any(|x| &x.id == on);
     if space_of(h).is_some_and(|(screen, _)| gone(&screen)) {
         // Windows can minimize what stood on an unplugged screen: [`screens_changed`] sees to it, the focus stays.
@@ -1395,8 +1446,7 @@ pub(crate) fn minimized(hwnd: HWND) {
         if change.shown.is_empty() {
             return Ok(());
         }
-        let rule = FocusRule::Top;
-        apply_then(before, change, rule, How::Slide, say, Slid::Here).map(|_| ())
+        apply_then(before, change, rule, how, say, Slid::Here).map(|_| ())
     });
     if let Err(e) = done {
         log!("minimized {}: {e:?}", id(h));
@@ -1774,8 +1824,9 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
             Slid::Here,
         )
     });
-    if let Err(e) = done {
-        log!("follow {} by={}: {e:?}", id(h), by.word());
+    match done {
+        Ok(_) => wake(&screen),
+        Err(e) => log!("follow {} by={}: {e:?}", id(h), by.word()),
     }
 }
 
@@ -2290,6 +2341,7 @@ pub(crate) fn rescan() {
     }
     if !away {
         look_around();
+        look_at_minimized();
     }
 }
 
@@ -2428,6 +2480,13 @@ pub(crate) fn on_timer(timer: usize) -> bool {
         DISPLAY_TIMER => screens_changed(),
         RETRY_TIMER => retry_hides(),
         OWNER_TIMER => end_beside_owner(),
+        WAKE_TIMER => {
+            with(|s| {
+                s.kill_timer(WAKE_TIMER);
+                s.waking.clear();
+            });
+            look_at_minimized();
+        }
         SHELL_TIMER => retry_shell(true),
         DESKTOP_TIMER => {
             with(|s| s.kill_timer(DESKTOP_TIMER));
@@ -2899,8 +2958,9 @@ fn show_for(h: Hwnd, screen: &ScreenId, space: SpaceId, by: &str) {
         let rule = FocusRule::Window(h);
         apply_then(before, change, rule, How::Slide, say, Slid::Here)
     });
-    if let Err(e) = done {
-        log!("follow {} by={by}: {e:?}", id(h));
+    match done {
+        Ok(_) => wake(screen),
+        Err(e) => log!("follow {} by={by}: {e:?}", id(h)),
     }
 }
 

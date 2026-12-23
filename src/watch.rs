@@ -59,8 +59,6 @@ struct WindowState {
     /// When its first sight's event happened ([`opening_at`]); `None`: unknown, opening over.
     first_seen: Option<Instant>,
     frames: Frames,
-    /// As a turn last saw it.
-    minimized: bool,
     /// Where wingspan filled it from, for a Fill on the filled window to put back.
     filled: Option<crate::decide::Back>,
     /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
@@ -95,7 +93,6 @@ impl WindowState {
             above_logged: false,
             first_seen,
             frames: Frames { restored, place },
-            minimized,
             filled: None,
             filled_at: None,
             fill_target: None,
@@ -1543,6 +1540,9 @@ fn handle(hwnd: HWND, seen: Seen) {
     if tracked {
         spaces::refit(hwnd);
     }
+    if tracked && !now.minimized {
+        spaces::awake(hwnd);
+    }
     if tracked && settle_full(hwnd, &now, seen.first) {
         record(Pending {
             key,
@@ -1690,9 +1690,7 @@ fn handle(hwnd: HWND, seen: Seen) {
             };
             let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
-        Action::Nothing if tracked && pending.now.minimized && !pending.known.minimized => {
-            spaces::minimized(hwnd);
-        }
+        Action::Nothing if tracked && pending.now.minimized => spaces::minimized(hwnd),
         Action::Nothing | Action::Enter | Action::Leave | Action::Forget => {}
     }
     if spaces::is_full(key) {
@@ -2054,7 +2052,6 @@ fn record(pending: Pending) {
                 above_logged,
                 first_seen: known.first_seen,
                 frames,
-                minimized: now.minimized,
                 filled: known.filled,
                 filled_at: known.filled_at,
                 fill_target: known.fill_target,

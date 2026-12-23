@@ -160,6 +160,8 @@ pub struct Layout {
     next: u64,
     /// `(full-screen space, space shown when it was made)`.
     came_from: Vec<(SpaceId, SpaceId)>,
+    /// Full-screen windows that are minimized ([`Layout::note_minimized`]).
+    asleep: Vec<Hwnd>,
 }
 
 fn normal(id: SpaceId, windows: Vec<Hwnd>) -> Space {
@@ -182,6 +184,7 @@ impl Layout {
             strips: Vec::new(),
             next: 1,
             came_from: Vec::new(),
+            asleep: Vec::new(),
         };
         for screen in screens {
             let strip = l.fresh_strip(screen);
@@ -308,13 +311,27 @@ impl Layout {
         })
     }
 
-    /// The space a full screen came from, of either kind, else the normal one left of it.
+    /// Before a change that may show another space: which full screens have nothing to show.
+    pub fn note_minimized(&mut self, minimized: impl Fn(Hwnd) -> bool) {
+        self.asleep = self.full_screens();
+        self.asleep.retain(|&h| minimized(h));
+    }
+
+    /// The space a full screen came from, of either kind, past those whose full screen is minimized, else the normal one left of it.
     fn home(&self, i: usize, j: usize) -> Option<SpaceId> {
         let strip = &self.strips[i];
-        let own = strip.spaces[j].id;
-        let from = self.came_from.iter().find(|x| x.0 == own).map(|x| x.1);
-        from.and_then(|f| strip.index(f))
-            .filter(|&k| k != j)
+        let from = |k: usize| {
+            let own = strip.spaces[k].id;
+            let from = self.came_from.iter().find(|x| x.0 == own)?.1;
+            strip.index(from)
+        };
+        let asleep = |k: usize| match strip.spaces[k].kind {
+            Kind::FullScreen(h) => self.asleep.contains(&h),
+            Kind::Normal => false,
+        };
+        // Each came from an older one, so the walk ends.
+        std::iter::successors(from(j), |&k| from(k))
+            .find(|&k| !asleep(k))
             .or_else(|| strip.normal_left_of(j))
             .map(|k| strip.spaces[k].id)
     }
@@ -1828,6 +1845,40 @@ mod tests {
         assert_eq!(l.minimized(2).unwrap(), Change::default());
         // Restored, it is followed back.
         assert_eq!(follow(&l, 1, &[]), Some((s(1), full)));
+    }
+
+    #[test]
+    fn the_way_home_passes_full_screens_that_are_minimized() {
+        let mut l = two();
+        for h in [1, 2, 3] {
+            l.add_window(h, &s(1));
+        }
+        let home = l.strip(&s(1)).unwrap().shown;
+        // 2 goes full screen out of 1's space, 3 out of 2's.
+        let (first, _) = l.enter_full_screen(1).unwrap();
+        l.remove_window(2);
+        l.add_window(2, &s(1));
+        let (second, _) = l.enter_full_screen(2).unwrap();
+        l.remove_window(3);
+        l.add_window(3, &s(1));
+        let (third, _) = l.enter_full_screen(3).unwrap();
+
+        // None minimized but itself: where it came from.
+        l.note_minimized(|h| h == 3);
+        let change = l.clone().minimized(3).unwrap();
+        assert_eq!(change.shown, vec![(s(1), second)]);
+        l.note_minimized(|h| h == 3 || h == 2);
+        let change = l.clone().minimized(3).unwrap();
+        assert_eq!(change.shown, vec![(s(1), first)]);
+        // All of them: the normal one, and a leave takes its window there.
+        l.note_minimized(|_| true);
+        let change = l.clone().minimized(3).unwrap();
+        assert_eq!(change.shown, vec![(s(1), home)]);
+        l.note_minimized(|h| h == 1 || h == 2);
+        let change = l.end_full_screen(3, false).unwrap();
+        assert_eq!(change.shown, vec![(s(1), home)]);
+        assert_eq!(l.space_of(3), Some((s(1), home)));
+        assert!(ids(&l, &s(1)).contains(&first) && !ids(&l, &s(1)).contains(&third));
     }
 
     #[test]

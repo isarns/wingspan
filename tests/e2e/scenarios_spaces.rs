@@ -1879,6 +1879,182 @@ pub fn windows_desktop_away(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Minimized, and wingspan has seen to it: `space` is shown with `home` on it, and stays.
+fn minimized_shows(
+    w: &TestWindow,
+    device: &str,
+    space: SpaceNo,
+    home: &TestWindow,
+) -> Result<(), String> {
+    let there = || {
+        ensure!(w.is_minimized(), "{} is not minimized", w.title());
+        shows(device, space)?;
+        ensure!(!is_cloaked(home.hwnd()), "{} is hidden", home.title());
+        Ok(())
+    };
+    wait_for(TIMEOUT, there)
+        .and_then(|()| holds(OBSERVE, there))
+        .map_err(|e| format!("{} minimized: {e}", w.title()))
+}
+
+/// Full screen again on `space` after a minimize, then left for `old`.
+fn back_then_left(
+    w: &TestWindow,
+    device: &str,
+    space: SpaceNo,
+    old: RECT,
+    still_hidden: &[&TestWindow],
+) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(!w.is_minimized(), "{} is still minimized", w.title());
+        shows(device, space)?;
+        ensure!(
+            covers(w.frame(), w.monitor()),
+            "{} is at {:?}, not full screen",
+            w.title(),
+            w.frame()
+        );
+        Ok(())
+    })?;
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    leave_by_api(w);
+    left_full_screen_except(w, old, still_hidden)
+        .map(|_| ())
+        .map_err(|e| format!("{} left: {e}", w.title()))
+}
+
+/// B went full screen out of A's space: with A minimized, B's minimize and B's leave go home, past A's empty space.
+pub fn way_home_passes_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e passed home");
+    let a = TestWindow::open("e2e passed A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    // A dialog's frame: it opens on A's space and stays there.
+    let b = TestWindow::open_dialog("e2e passed B");
+    let b_old = b.frame();
+    maximize_by_api(&b);
+    let of_b = full_screen(&b)?;
+    b.minimize();
+    minimized_shows(&b, &device, of_a, &a).map_err(|e| format!("A not minimized: {e}"))?;
+    a.minimize();
+    minimized_shows(&a, &device, home, &h)?;
+    b.restore();
+    wait_for(TIMEOUT, || {
+        ensure!(!b.is_minimized(), "B is still minimized");
+        shows(&device, of_b)
+    })?;
+    b.minimize();
+    minimized_shows(&b, &device, home, &h)?;
+    b.restore();
+    back_then_left(&b, &device, of_b, b_old, &[&a])?;
+    shows(&device, home).map_err(|e| format!("B left: {e}"))?;
+    a.restore();
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// A window on a minimized full screen's space, picked: that space comes back with its full screen, behind the one picked.
+pub fn window_picked_beside_a_minimized_full_screen_brings_it_back(
+    ctx: &Ctx,
+) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e woken home");
+    let a = TestWindow::open("e2e woken A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    let g = TestWindow::open_dialog("e2e woken guest");
+    ensure!(
+        !is_cloaked(g.hwnd()),
+        "set-up: the guest is not on A's space"
+    );
+    a.minimize();
+    minimized_shows(&a, &device, home, &h)?;
+    ensure!(hidden_by_shell(g.hwnd()), "the guest is still shown");
+    g.activate_hidden();
+    let back = || {
+        shows(&device, of_a)?;
+        ensure!(!a.is_minimized(), "A is still minimized");
+        in_front(&g, &[&h])?;
+        ensure!(
+            window_at(g.client_middle()) == g.hwnd(),
+            "something covers the guest"
+        );
+        Ok(())
+    };
+    wait_for(TIMEOUT, back)
+        .and_then(|()| holds(OBSERVE, back))
+        .map_err(|e| format!("the guest picked: {e}"))?;
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// Minimized while the user is on another Windows desktop: on the way back its space gives way to home.
+pub fn minimized_while_away_shows_home_on_return(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e slept home");
+    let a = TestWindow::open("e2e slept A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    let other = new_desktop()?;
+    let since = log_lines().len();
+    go_to(other);
+    // In front there, so A's minimize activates nothing on the first desktop.
+    let mut w = TestWindow::open("e2e slept W");
+    wait_for(TIMEOUT, || {
+        logged_since(since, "away: on another Windows desktop")
+    })?;
+    a.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || a.is_minimized()),
+        "set-up: A did not minimize"
+    );
+    let since = log_lines().len();
+    go_to(s.desktop);
+    wait_for(TIMEOUT, || logged_since(since, "away: back"))?;
+    minimized_shows(&a, &device, home, &h)?;
+    w.close();
+    // Gone first: the leave's checks want one Windows desktop.
+    winvd::remove_desktop(other, s.desktop)
+        .map_err(|e| format!("remove the other desktop: {e:?}"))?;
+    a.restore();
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// The keys go to a minimized full screen whose app hangs: its empty space is left again, and shown once the app answers.
+pub fn hung_minimized_full_screen_is_left_again(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e hung home");
+    let a = TestWindow::open("e2e hung A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    a.minimize();
+    minimized_shows(&a, &device, home, &h)?;
+    a.freeze(patient(TIMEOUT) * 2);
+    move_to(centre(a.work_area()));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || shows(&device, of_a)).map_err(|e| format!("by the keys: {e}"))?;
+    wait_for(TIMEOUT, || shows(&device, home)).map_err(|e| format!("A still hangs: {e}"))?;
+    ensure!(a.frozen(), "set-up: A answered before home was shown again");
+    ensure!(
+        wait_until(TIMEOUT * 3, || !a.frozen() && !a.is_minimized()),
+        "A did not come back from minimized once it answered"
+    );
+    if is_cloaked(a.hwnd()) {
+        // Restored behind: picked, as from the taskbar.
+        a.activate_hidden();
+    }
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
 /// A window wingspan hid, moved to another Windows desktop, is let go there: shown on it, no longer wingspan's.
 pub fn window_moved_to_other_desktop_is_shown(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

@@ -2060,6 +2060,72 @@ pub fn leave_during_animation(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Minimized in the enter's last stage, its space made and the overlay still up: home is shown, and the keys bring it back.
+pub fn minimize_during_animation(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let h = TestWindow::open("e2e minimize during animation home");
+    let screen = primary_screen();
+    let (w, old) = set_up_tries_n(&s, CLOSE_TRIES, || {
+        let w = TestWindow::open("e2e minimize during animation");
+        let old = w.frame();
+        let id = log_id(&w);
+        let since = log_lines().len();
+        let said = |what: &str| {
+            let prefix = format!("{what} {id} ");
+            log_lines()
+                .get(since..)
+                .is_some_and(|new| new.iter().any(|l| l.starts_with(&prefix)))
+        };
+        maximize_by_api(&w);
+        ensure!(look_until(TIMEOUT, || said("enter")), "it did not enter");
+        let held = HeldThread::hold(overlay)?;
+        w.minimize();
+        wait_until(TIMEOUT, || said("anim: over"));
+        drop(held);
+        let all = all_over(&id, since)?;
+        let stage = all
+            .first()
+            .and_then(|t| t.abort.as_deref())
+            .and_then(|l| field(l, "stage"));
+        if stage == Some("EnterSwitched") {
+            return Ok(Ok((w, old)));
+        }
+        let missed = format!("not minimized in its last stage: {all:?}");
+        w.restore();
+        full_screen(&w)?;
+        leave_by_api(&w);
+        left_full_screen(&w, old)?;
+        Ok(Err(missed))
+    })?;
+    let own = entered_space(&log_id(&w))?;
+    let home_shown = || {
+        ensure!(w.is_minimized(), "the window is no longer minimized");
+        ensure!(!is_cloaked(h.hwnd()), "the home window is hidden");
+        let strip = strip_of(&screen.device);
+        ensure!(
+            strip
+                .as_ref()
+                .is_some_and(|x| x.shown != own && x.spaces.contains(&(own, true))),
+            "want home shown and the full-screen space {own} kept: {strip:?}"
+        );
+        Ok(())
+    };
+    wait_for(TIMEOUT, home_shown).and_then(|()| holds(OBSERVE, home_shown))?;
+    move_to(centre(screen.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        ensure!(!w.is_minimized(), "the window is still minimized");
+        shows(&screen.device, own)
+    })
+    .map_err(|e| format!("its space shown by the keys: {e}"))?;
+    full_screen(&w)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    finish(&s)
+}
+
 pub fn enter_then_leave_back_to_back(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();

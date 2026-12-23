@@ -651,6 +651,22 @@ mod driver {
         ),
         ("keys_work_during_the_slide", keys_work_during_the_slide),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
+        (
+            "way_home_passes_a_minimized_full_screen",
+            way_home_passes_a_minimized_full_screen,
+        ),
+        (
+            "window_picked_beside_a_minimized_full_screen_brings_it_back",
+            window_picked_beside_a_minimized_full_screen_brings_it_back,
+        ),
+        (
+            "minimized_while_away_shows_home_on_return",
+            minimized_while_away_shows_home_on_return,
+        ),
+        (
+            "hung_minimized_full_screen_is_left_again",
+            hung_minimized_full_screen_is_left_again,
+        ),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (
             "transient_resize_keeps_full_screen",
@@ -904,6 +920,7 @@ mod driver {
         ),
         ("close_during_animation", close_during_animation),
         ("leave_during_animation", leave_during_animation),
+        ("minimize_during_animation", minimize_during_animation),
         (
             "enter_then_leave_back_to_back",
             enter_then_leave_back_to_back,
