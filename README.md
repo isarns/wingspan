@@ -207,7 +207,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
 - A window tool that fills the whole work area by keyboard does not end full screen at first: wingspan covers the screen again, up to three times per full screen (`caption again hwnd=…` in the log). The fourth time it shows the title bar and stops (`reason=fights`), and the next fill ends full screen. Within about a second after full screen starts or ends, a fill can also be overridden once with `undone hwnd=…` in the log. Leave full screen first, then use the tool.
 - While a window running as administrator is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
-- If Windows refuses to hide a window, it stays visible (`cloak failed` in the log).
+- If Windows refuses to hide a window, it stays visible (`cloak failed` in the log). If Explorer only gives no answer, wingspan tries again.
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
 - `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
 - When a screen is unplugged, its spaces are gone; plugging it in again does not bring them back.
