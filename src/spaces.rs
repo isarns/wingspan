@@ -76,6 +76,8 @@ const DISPLAY_DEBOUNCE: Duration = Duration::from_millis(500);
 const RETRY_EVERY: Duration = Duration::from_millis(250);
 const RETRY_FOR: Duration = Duration::from_secs(1);
 const EXPECTED_FOR: Duration = Duration::from_secs(1);
+/// Explorer's late answer came 10 to 60 ms after the hide (measured), later on a busy PC.
+const LATE_SHOW: Duration = Duration::from_secs(1);
 /// m8-gates G6: a fresh Explorer's cloak answers 2 to 3 s after it is back; tried each second for 30 s, then every 30 s.
 pub(crate) const SHELL_RETRY_EVERY: Duration = Duration::from_secs(1);
 pub(crate) const SHELL_RETRY_FOR: Duration = Duration::from_secs(30);
@@ -121,6 +123,8 @@ struct State {
     retry: Vec<(Hwnd, Instant)>,
     /// Hides given up on: they stay shown on their hidden space till it is shown.
     given_up: Vec<Hwnd>,
+    /// What the last change hid, and when.
+    just_hidden: (Vec<Hwnd>, Option<Instant>),
     /// Uncloaks wingspan is making.
     expected: Vec<(Hwnd, Instant)>,
     /// Owned windows and their root owners: they go where the owner goes.
@@ -203,6 +207,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         retry: Vec::new(),
         given_up: Vec::new(),
         left: Vec::new(),
+        just_hidden: (Vec::new(), None),
         expected: Vec::new(),
         owners: Vec::new(),
         maximized: Vec::new(),
@@ -560,6 +565,9 @@ fn apply_then(
     by_z_order(&mut hide);
     let shown = show.iter().filter(|&&h| uncloak(h)).count();
     let focused = move_focus(rule, &change, &hide);
+    if !hide.is_empty() {
+        with(|s| s.just_hidden = (hide.clone(), Some(Instant::now())));
+    }
     for &h in &hide {
         cloak(h);
     }
@@ -1575,6 +1583,16 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
     let front = unsafe { GetForegroundWindow() };
     let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == hwnd)
         && crate::layout::stays(space_of(raw(front)).as_ref(), &screen, space);
+    let just_hidden = with(|s| {
+        let (hidden, at) = &s.just_hidden;
+        hidden.contains(&h) && at.is_some_and(|at| at.elapsed() < LATE_SHOW)
+    });
+    if by.late(just_hidden == Some(true), front == hwnd || dialog) {
+        log!("hide again {}: a late Explorer showed it", id(h));
+        with(|s| s.cloaked.retain(|&x| x != h));
+        cloak(h);
+        return;
+    }
     let focus = if dialog { raw(front) } else { h };
     let say = |focused: &Option<Result<Focused, String>>| {
         log!("follow {} by={}{}", id(h), by.word(), note(focused));

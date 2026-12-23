@@ -626,6 +626,47 @@ pub fn focus_moves_off_before_cloak(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Explorer answers an activation late and shows the window a switch has just hidden (here the driver does): hidden again, not followed.
+pub fn window_shown_late_is_hidden_again(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e late show home");
+    let mut a = TestWindow::open("e2e late show A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    let shell = Shell::connect().map_err(|e| format!("set-up: {e:?}"))?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("set-up: Win+Ctrl+Left: {e}"))?;
+    win_ctrl(VK_RIGHT);
+    let on_a = || {
+        shows(&device, space_a)?;
+        in_front(&a, &[&h])
+    };
+    wait_for(TIMEOUT, on_a).map_err(|e| format!("set-up: Win+Ctrl+Right: {e}"))?;
+    shell
+        .show(h.hwnd())
+        .map_err(|e| format!("set-up: the driver's own show: {e:?}"))?;
+    let id = log_id(&h);
+    wait_for(TIMEOUT, || {
+        ensure!(
+            log_lines()
+                .iter()
+                .any(|l| l.starts_with(&format!("hide again {id}:"))),
+            "no `hide again {id}` line; follow lines: {:?}",
+            logged("follow", &id)
+        );
+        on_a()
+    })
+    .and_then(|()| holds(OBSERVE, on_a))
+    .map_err(|e| format!("home's window shown late: {e}"))?;
+    a.close();
+    finish(&s)
+}
+
 /// Left and right pressed at once, then the other way round: both count, though the way back opens only as the first is made.
 pub fn keys_there_and_back_at_once(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

@@ -379,6 +379,10 @@ mod driver {
             second_full_screen_goes_right_of_shown,
         ),
         ("focus_moves_off_before_cloak", focus_moves_off_before_cloak),
+        (
+            "window_shown_late_is_hidden_again",
+            window_shown_late_is_hidden_again,
+        ),
         ("keys_there_and_back_at_once", keys_there_and_back_at_once),
         ("windows_desktop_away", windows_desktop_away),
         (

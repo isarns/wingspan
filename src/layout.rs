@@ -683,6 +683,11 @@ impl By {
             By::Foreground => in_front,
         }
     }
+
+    /// Explorer answers an activation late: a window a switch has just hidden shows again, behind.
+    pub fn late(self, just_hidden: bool, in_front: bool) -> bool {
+        self == By::Uncloak && just_hidden && !in_front
+    }
 }
 
 /// Every cause a window's turn was told of: it follows if any still holds.
@@ -1471,6 +1476,14 @@ mod tests {
             "its foreground event follows"
         );
         assert!(!By::Foreground.counts(false, false));
+    }
+
+    #[test]
+    fn a_window_just_hidden_and_shown_behind_is_not_followed() {
+        assert!(By::Uncloak.late(true, false));
+        assert!(!By::Uncloak.late(true, true), "the user's own click");
+        assert!(!By::Foreground.late(true, false));
+        assert!(!By::Uncloak.late(false, false), "someone else's");
     }
 
     #[test]
