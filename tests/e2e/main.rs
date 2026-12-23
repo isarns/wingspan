@@ -465,6 +465,10 @@ mod driver {
             "win_ctrl_arrow_inside_overview",
             win_ctrl_arrow_inside_overview,
         ),
+        (
+            "keys_inside_overview_to_a_minimized_full_screen",
+            keys_inside_overview_to_a_minimized_full_screen,
+        ),
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
         (
             "dialog_over_overview_shows_its_owner",
@@ -666,6 +670,10 @@ mod driver {
         (
             "minimized_while_away_shows_home_on_return",
             minimized_while_away_shows_home_on_return,
+        ),
+        (
+            "minimize_and_foreground_order",
+            minimize_and_foreground_order,
         ),
         (
             "hung_minimized_full_screen_is_left_again",

@@ -11,7 +11,8 @@ use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    FindWindowExW, GW_OWNER, GetWindow, OBJID_WINDOW, SW_SHOWNORMAL,
+    EVENT_SYSTEM_MINIMIZESTART, FindWindowExW, GW_OWNER, GetWindow, OBJID_WINDOW, SW_MINIMIZE,
+    SW_SHOWNORMAL,
 };
 use windows::core::{PCWSTR, w};
 use wingspan::cloak::{Shell, is_shell_cloaked};
@@ -24,7 +25,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_anim::{anim_lines, overlay, shown_since};
 use crate::scenarios_core::{
-    maximize_by_api, on_left_screen, shrunk_to_800x600, start_menu_stayed_shut,
+    maximize_by_api, on_left_screen, open_on_left_screen, shrunk_to_800x600, start_menu_stayed_shut,
 };
 use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
 use crate::scenarios_life::restart_shell;
@@ -2023,6 +2024,75 @@ pub fn minimized_while_away_shows_home_on_return(ctx: &Ctx) -> Result<(), String
     winvd::remove_desktop(other, s.desktop)
         .map_err(|e| format!("remove the other desktop: {e:?}"))?;
     a.restore();
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// Notes, not judged, what Windows says in which order when a full screen is minimized beside the user's window on the left screen: first by its program, once it lost the focus, then by its button.
+pub fn minimize_and_foreground_order(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (b, _) = open_on_left_screen("e2e order B")?;
+    let h = TestWindow::open("e2e order H");
+    let a = TestWindow::open("e2e order A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    for by in ["its program", "its button"] {
+        let events = WinEvents::start()?;
+        let since = Instant::now();
+        b.activate();
+        ensure!(
+            wait_until(TIMEOUT, || foreground() == b.hwnd()),
+            "set-up: B is not in front (foreground: {})",
+            foreground_text()
+        );
+        if by == "its button" {
+            click_at(a.minimize_button());
+        } else {
+            a.show(SW_MINIMIZE);
+        }
+        let shown = minimized_shows(&a, &device, home, &h);
+        let seen: Vec<_> = events
+            .since(since)
+            .into_iter()
+            .filter(|e| [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART].contains(&e.kind))
+            .collect();
+        drop(events);
+        let who = |hwnd: isize| match [("A", &a), ("B", &b), ("H", &h)]
+            .iter()
+            .find(|(_, w)| w.hwnd().0 as isize == hwnd)
+        {
+            Some((name, _)) => (*name).to_owned(),
+            None => describe(HWND(hwnd as *mut _)),
+        };
+        let order: Vec<String> = seen
+            .iter()
+            .map(|e| {
+                let what = if e.kind == EVENT_SYSTEM_FOREGROUND {
+                    "foreground"
+                } else {
+                    "minimize"
+                };
+                let at = e.at.duration_since(since).as_millis();
+                format!("+{at} ms {what} {}", who(e.hwnd))
+            })
+            .collect();
+        note(format!(
+            "minimized by {by}: {order:?}; in front at the end: {}",
+            who(foreground().0 as isize)
+        ));
+        shown?;
+        ensure!(
+            seen.iter()
+                .any(|e| e.kind == EVENT_SYSTEM_MINIMIZESTART && e.hwnd == a.hwnd().0 as isize),
+            "set-up: no EVENT_SYSTEM_MINIMIZESTART for A"
+        );
+        a.restore();
+        wait_for(TIMEOUT, || {
+            ensure!(!a.is_minimized(), "A is still minimized");
+            shows(&device, of_a)
+        })?;
+    }
     back_then_left(&a, &device, of_a, old, &[])?;
     finish(&s)
 }

@@ -24,11 +24,11 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_MENU, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    FindWindowExW, GA_ROOT, GW_OWNER, GetAncestor, GetClientRect, GetWindow, GetWindowRect,
-    GetWindowTextW, IsHungAppWindow, IsWindow, IsWindowVisible, IsZoomed, OBJID_WINDOW,
-    PostMessageW, PostThreadMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_APP,
-    WM_CLOSE, WM_QUIT, WindowFromPoint,
+    EVENT_SYSTEM_MINIMIZESTART, FindWindowExW, GA_ROOT, GW_OWNER, GetAncestor, GetClientRect,
+    GetWindow, GetWindowRect, GetWindowTextW, IsHungAppWindow, IsWindow, IsWindowVisible, IsZoomed,
+    OBJID_WINDOW, PostMessageW, PostThreadMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_CLOSE, WM_QUIT, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::cloak::Shell;
@@ -257,7 +257,7 @@ unsafe extern "system" fn on_event(
     }
 }
 
-/// Cloak, uncloak and foreground events from a hook thread, stamped as they arrive; one at a time.
+/// Cloak, uncloak, foreground and minimize events from a hook thread, stamped as they arrive; one at a time.
 pub struct WinEvents {
     thread: u32,
     pump: Option<JoinHandle<()>>,
@@ -277,6 +277,15 @@ impl WinEvents {
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
                         EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(on_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    ),
+                    SetWinEventHook(
+                        EVENT_SYSTEM_MINIMIZESTART,
+                        EVENT_SYSTEM_MINIMIZESTART,
                         None,
                         Some(on_event),
                         0,

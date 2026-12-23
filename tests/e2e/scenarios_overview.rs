@@ -2882,6 +2882,61 @@ pub fn win_ctrl_arrow_inside_overview(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `Win+Ctrl+→` in the open overview to a space whose full screen is minimized: it comes back, and the overview stays open. What is in front is noted, inside and after `Esc`.
+pub fn keys_inside_overview_to_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e inside home");
+    let a = TestWindow::open("e2e inside A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    a.minimize();
+    wait_for(TIMEOUT, || {
+        ensure!(a.is_minimized(), "set-up: A is not minimized");
+        scenarios_spaces::shows(&device, home).map_err(|e| format!("set-up: {e}"))
+    })?;
+    park(a.work_area());
+    open_overview()?;
+    let before = foreground();
+    let closes = close_lines().len();
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    let open = || {
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        held()
+    };
+    let inside = wait_for(TIMEOUT, || {
+        open()?;
+        scenarios_spaces::shows(&device, of_a)?;
+        ensure!(!a.is_minimized(), "A is still minimized");
+        Ok(())
+    })
+    .and_then(|()| holds(OBSERVE, open));
+    note(format!(
+        "in front: {} before the keys, {} after them, A is {}",
+        named(before),
+        named(foreground()),
+        hex(a.hwnd())
+    ));
+    let closed = inside.and_then(|()| close_with_esc());
+    if !overview_windows(CARDS_CLASS).is_empty() {
+        chord(&[VK_ESCAPE]);
+    }
+    closed?;
+    nothing_held()?;
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(a.hwnd()), "A's space is not shown");
+        ensure!(hidden_by_shell(h.hwnd()), "H on Desktop is not cloaked");
+        Ok(())
+    })?;
+    note(format!("in front after Esc: {}", named(foreground())));
+    if foreground() != a.hwnd() {
+        a.activate();
+    }
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
 /// A window on a space not shown closes while the overview is open: it leaves that space's preview, and no card has it.
 pub fn overview_sees_spaces_changed(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, work2)) = two_screens()?;
