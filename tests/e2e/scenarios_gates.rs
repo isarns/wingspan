@@ -32,11 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::cloak::Shell;
+use wingspan::decide::{LATE_FOR, no_answer};
+use wingspan::explorer;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_life::{ShellDown, run_elevated};
+use crate::scenarios_life::{ShellDown, hang_explorer, run_elevated};
 use crate::windows::*;
 
 /// What a follow gate counts as arriving with the action; later ones are noted as late.
@@ -167,6 +169,25 @@ pub fn cloak_hold(raw: isize) -> i32 {
             1
         }
     }
+}
+
+/// `--late-call <hwnd>` shows the window with the shell's cloak, as the keeper would; `--late-call drop` lets go of its connection a second after it said `connected`, and says how long that took.
+pub fn late_call(what: &str) -> i32 {
+    let done = Shell::connect().and_then(|shell| {
+        if what != "drop" {
+            return shell.show(HWND(hwnd_value(what)? as *mut _));
+        }
+        println!("connected");
+        thread::sleep(Duration::from_secs(1));
+        let asked = Instant::now();
+        drop(shell);
+        println!("{} ms", asked.elapsed().as_millis());
+        Ok(())
+    });
+    if let Err(e) = &done {
+        println!("late-call: {e}");
+    }
+    i32::from(done.is_err())
 }
 
 /// What `WindowFromPoint` finds at `point`: the window there and its top-level window.
@@ -1528,6 +1549,161 @@ pub fn gate_explorer_restart(_ctx: &Ctx) -> Result<(), String> {
         second(shown)
     );
     Ok(())
+}
+
+/// How long Explorer hangs at most: past every limit of [`explorer::ask`].
+const HANG: Duration = Duration::from_secs(6);
+
+/// Explorer paused by a thread of its own, which lets it go on after [`HANG`] even if a call never comes back.
+struct Hang {
+    go_on_in: mpsc::Sender<Duration>,
+    thread: JoinHandle<Result<Duration, String>>,
+}
+
+impl Hang {
+    fn start() -> Result<Hang, String> {
+        let (go_on_in, told) = mpsc::channel();
+        let (say, paused) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let held = hang_explorer()?;
+            let _ = say.send(());
+            thread::sleep(told.recv_timeout(HANG).unwrap_or_default());
+            held.resume()
+        });
+        let hang = Hang { go_on_in, thread };
+        match paused.recv() {
+            Ok(()) => Ok(hang),
+            Err(_) => Err(hang.over().err().unwrap_or_default()),
+        }
+    }
+
+    fn go_on_in(&self, wait: Duration) {
+        let _ = self.go_on_in.send(wait);
+    }
+
+    /// Going on now, or when it was told; how long it hung.
+    fn over(self) -> Result<Duration, String> {
+        drop(self.go_on_in);
+        self.thread
+            .join()
+            .map_err(|_| "the pause panicked".to_owned())?
+    }
+}
+
+/// `gate` on a thread of its own, the only one here whose [`explorer::ask`] has a time limit.
+fn with_a_limit(title: &str, gate: fn(HWND) -> Result<(), String>) -> Result<(), String> {
+    let w = TestWindow::open(title);
+    let mut cloaks = Cloaks::connect()?;
+    cloaks.remember(w.hwnd());
+    let raw = w.hwnd().0 as isize;
+    let limited = thread::spawn(move || {
+        explorer::guard_this_thread();
+        gate(HWND(raw as *mut _))
+    });
+    limited
+        .join()
+        .map_err(|_| "the gate's thread panicked".to_owned())?
+}
+
+fn start_late_call(what: &str) -> Result<Holder, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+    Command::new(exe)
+        .args(["--late-call", what])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(Holder)
+        .map_err(|e| format!("set-up: start the late call: {e}"))
+}
+
+/// G11: whether `CoCancelCall` ends a `SetCloak` while Explorer hangs, and whether the hide is made later; how long letting go of a connection takes.
+pub fn gate_cancelled_hide(_ctx: &Ctx) -> Result<(), String> {
+    with_a_limit("Gate cancelled hide", |hwnd| {
+        let shell = Shell::connect()?;
+        let view = shell.view(hwnd).map_err(|e| e.text)?;
+        for round in 1..=5 {
+            explorer::fresh();
+            let hang = Hang::start()?;
+            let asked = Instant::now();
+            let answer = explorer::ask(|| view.set_cloak(true));
+            let took = asked.elapsed();
+            let hung = hang.over()?;
+            let going = Instant::now();
+            let made = wait_until(LATE_FOR, || cloaked_by_shell(hwnd));
+            note(format!(
+                "round {round}: SetCloak came back after {} ms: {answer:?}; Explorer hung {} ms; the hide was {}",
+                took.as_millis(),
+                hung.as_millis(),
+                if made {
+                    format!("made {} ms later", going.elapsed().as_millis())
+                } else {
+                    "not made".to_owned()
+                }
+            ));
+            view.set_cloak(false).map_err(|e| e.text)?;
+        }
+        Ok(())
+    })?;
+    let mut call = start_late_call("drop")?;
+    let out = call.0.stdout.take().ok_or("set-up: no output")?;
+    let mut lines = BufReader::new(out).lines().map_while(Result::ok);
+    let said = lines.next();
+    ensure!(
+        said.as_deref() == Some("connected"),
+        "set-up: the late call said {said:?}"
+    );
+    let hang = Hang::start()?;
+    let took = lines.next();
+    let hung = hang.over()?;
+    note(format!(
+        "letting go of a connection took {took:?}; Explorer hung {} ms",
+        hung.as_millis()
+    ));
+    Ok(())
+}
+
+/// G12: a hide given up, then the show, both waiting for Explorer: which one it makes last. The show comes from the same connection, then from another process, as the keeper's does.
+pub fn gate_late_calls_in_order(_ctx: &Ctx) -> Result<(), String> {
+    with_a_limit("Gate late calls", |hwnd| {
+        let shell = Shell::connect()?;
+        let view = shell.view(hwnd).map_err(|e| e.text)?;
+        for (from, rounds) in [("the same connection", 20), ("another process", 10)] {
+            let mut hidden = 0;
+            for _ in 0..rounds {
+                explorer::fresh();
+                let hang = Hang::start()?;
+                let given_up = explorer::ask(|| view.set_cloak(true));
+                ensure!(
+                    matches!(&given_up, Some(Err(e)) if no_answer(e.code)),
+                    "set-up: the hide was not given up: {given_up:?}"
+                );
+                if from == "another process" {
+                    let mut call = start_late_call(&format!("{:#x}", hwnd.0 as usize))?;
+                    // Time to start, and to ask.
+                    hang.go_on_in(Duration::from_secs(2));
+                    let ended = wait_for_exit(&mut call.0, patient(READY_TIMEOUT));
+                    ensure!(
+                        ended.is_some_and(|code| code.success()),
+                        "set-up: the show from another process: {ended:?}"
+                    );
+                } else {
+                    hang.go_on_in(Duration::from_millis(500));
+                    view.set_cloak(false).map_err(|e| e.text)?;
+                }
+                hang.over()?;
+                thread::sleep(Duration::from_secs(1));
+                if cloaked_by_shell(hwnd) {
+                    hidden += 1;
+                    view.set_cloak(false).map_err(|e| e.text)?;
+                }
+            }
+            note(format!(
+                "the show from {from}: hidden after its answer in {hidden} of {rounds} rounds"
+            ));
+        }
+        Ok(())
+    })
 }
 
 /// G7: an owned window when its owner is hidden; does it have a view of its own?

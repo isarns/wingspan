@@ -119,7 +119,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms> [--insist]] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms> [--insist]] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd> | --late-call <hwnd>|drop\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -1193,6 +1193,8 @@ mod driver {
         ("gate_other_process_uncloaks", gate_other_process_uncloaks),
         ("gate_explorer_restart", gate_explorer_restart),
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
+        ("gate_cancelled_hide", gate_cancelled_hide),
+        ("gate_late_calls_in_order", gate_late_calls_in_order),
         (
             "titlebar_conceals_system_caption",
             titlebar_conceals_system_caption,
@@ -1397,6 +1399,8 @@ mod driver {
         attach: Option<Attach>,
         /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
         cloak_hold: Option<isize>,
+        /// `--late-call <hwnd>|drop`: one call to the shell for the gates, then the end.
+        late_call: Option<String>,
         /// `--task-view-facts`: the Task View gate's diagnostic (no wingspan runs).
         facts: bool,
         fixtures: Option<PathBuf>,
@@ -1477,6 +1481,10 @@ mod driver {
                 "--cloak-hold" => {
                     let hwnd = value(&mut args, "--cloak-hold", "a window handle")?;
                     options.cloak_hold = Some(hwnd_value(&hwnd)?);
+                }
+                "--late-call" => {
+                    options.late_call =
+                        Some(value(&mut args, "--late-call", "a window handle or drop")?);
                 }
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
@@ -1781,6 +1789,9 @@ mod driver {
         if let Some(hwnd) = options.cloak_hold {
             return cloak_hold(hwnd);
         }
+        if let Some(what) = &options.late_call {
+            return late_call(what);
+        }
         if let Some(what) = &options.post {
             return post_to_wingspan(what);
         }
@@ -1991,7 +2002,7 @@ mod driver {
     }
 
     /// A window handle as printed (`0x…`) or in decimal.
-    fn hwnd_value(text: &str) -> Result<isize, String> {
+    pub fn hwnd_value(text: &str) -> Result<isize, String> {
         let parsed = match text.strip_prefix("0x") {
             Some(hex) => isize::from_str_radix(hex, 16),
             None => text.parse(),

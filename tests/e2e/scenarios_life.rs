@@ -1093,7 +1093,7 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
 const HELD_UP: Duration = Duration::from_secs(4);
 
 /// Every thread of the shell's Explorer paused; it goes on when this is dropped.
-fn hang_explorer() -> Result<Suspended, String> {
+pub fn hang_explorer() -> Result<Suspended, String> {
     Suspended::process(shell_pid().ok_or("set-up: no taskbar")?)
 }
 

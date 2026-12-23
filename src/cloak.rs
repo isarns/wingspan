@@ -27,6 +27,9 @@ pub struct Shell {
     collection: IUnknown,
 }
 
+/// A window's view in the shell (`IApplicationView`).
+pub struct View(IUnknown);
+
 /// `this` must be a live COM object whose vtable has more than `index` entries.
 unsafe fn slot(this: *mut c_void, index: usize) -> *const c_void {
     unsafe { *(*(this as *const *const *const c_void)).add(index) }
@@ -74,28 +77,25 @@ impl Shell {
     }
 
     pub fn hide(&self, hwnd: HWND) -> Result<(), String> {
-        self.cloak(hwnd, 2).map_err(|f| f.text)
+        self.set_cloak(hwnd, true).map_err(|f| f.text)
     }
 
     pub fn show(&self, hwnd: HWND) -> Result<(), String> {
-        self.cloak(hwnd, 0).map_err(|f| f.text)
+        self.set_cloak(hwnd, false).map_err(|f| f.text)
     }
 
     /// [`Shell::hide`] or [`Shell::show`] with the shell's code, for retry and reconnect decisions.
     pub fn set_cloak(&self, hwnd: HWND, hidden: bool) -> Result<(), Failed> {
-        self.cloak(hwnd, if hidden { 2 } else { 0 })
+        explorer::ask(|| self.view(hwnd)?.set_cloak(hidden))
+            .unwrap_or_else(|| Err(Failed::unasked()))
     }
 
-    fn cloak(&self, hwnd: HWND, flags: i32) -> Result<(), Failed> {
-        explorer::ask(|| self.cloak_now(hwnd, flags)).unwrap_or_else(|| Err(Failed::unasked()))
-    }
-
-    fn cloak_now(&self, hwnd: HWND, flags: i32) -> Result<(), Failed> {
-        type View = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
-        type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
-        // SAFETY: slots fixed by the shell's interfaces (spike, 25H2/26H2); `out` checked before use.
+    /// With no time limit of its own.
+    pub fn view(&self, hwnd: HWND) -> Result<View, Failed> {
+        type Get = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
+        // SAFETY: a slot fixed by the shell's interface (spike, 25H2/26H2); `out` checked before use.
         unsafe {
-            let get: View = std::mem::transmute(slot(self.collection.as_raw(), GET_VIEW_FOR_HWND));
+            let get: Get = std::mem::transmute(slot(self.collection.as_raw(), GET_VIEW_FOR_HWND));
             let mut out = std::ptr::null_mut();
             let found = get(self.collection.as_raw(), hwnd, &mut out);
             if found.is_err() || out.is_null() {
@@ -104,14 +104,24 @@ impl Shell {
                     text: format!("no view: {found:?}"),
                 });
             }
-            let view = IUnknown::from_raw(out);
-            let set: Cloak = std::mem::transmute(slot(view.as_raw(), SET_CLOAK));
-            let done = set(view.as_raw(), 1, flags);
-            done.ok().map_err(|e| Failed {
-                code: done.0,
-                text: format!("SetCloak: {e}"),
-            })
+            Ok(View(IUnknown::from_raw(out)))
         }
+    }
+}
+
+impl View {
+    /// With no time limit of its own.
+    pub fn set_cloak(&self, hidden: bool) -> Result<(), Failed> {
+        type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
+        // SAFETY: a slot fixed by the shell's interface (spike, 25H2/26H2).
+        let done = unsafe {
+            let set: Cloak = std::mem::transmute(slot(self.0.as_raw(), SET_CLOAK));
+            set(self.0.as_raw(), 1, if hidden { 2 } else { 0 })
+        };
+        done.ok().map_err(|e| Failed {
+            code: done.0,
+            text: format!("SetCloak: {e}"),
+        })
     }
 }
 

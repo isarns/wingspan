@@ -283,7 +283,7 @@ builds it and prints its path (`Executable tests/e2e/main.rs (…\e2e-<hash>.exe
 - The update scenarios need `--fixtures <folder>`, made by [`tests/update-fixtures.sh`](tests/update-fixtures.sh) (on macOS, with minisign and cargo-xwin). `elevated_window_is_left_alone` needs a scheduled task `ws-elevated` that runs `C:\ws\elevated.cmd` as administrator.
 - The scenarios with `chrome` in their name need Google Chrome installed for all users.
 - The scenarios with two screens, such as `two_screens_switch_alone`, need a second screen to the left of the main one.
-- The `gate_` scenarios test Windows itself, not wingspan: whether its cloak hides each kind of window, and what the taskbar, `Alt+Tab` and Task View do with a hidden one. They run only when `--only` names them (`--only gate_`).
+- The `gate_` scenarios test Windows itself, not wingspan: whether its cloak hides each kind of window, what the taskbar, `Alt+Tab` and Task View do with a hidden one, and what a hung Explorer does with a call that was given up. They run only when `--only` names them (`--only gate_`).
 
 It first empties its scratch folder, `%TEMP%\wingspan-e2e`, and stops if a file there is still in use. It prints `PASS <name>` or `FAIL <name>: <reason>` for each scenario, and its exit code is the number of failures.
 
