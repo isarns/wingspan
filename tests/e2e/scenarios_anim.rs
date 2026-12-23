@@ -1166,6 +1166,11 @@ pub fn overlay_survives_a_close_message(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     let ran = set_up_tries(&s, || {
+        // The leave of a try before slides on: its end must not be in this recording.
+        wait_for(TIMEOUT, || {
+            ensure!(!is_window_visible(overlay), "the overlay is still up");
+            Ok(())
+        })?;
         let mac = enter_round(&w, &s, &id, restored, true)?;
         let t = mac.only("enter")?;
         if t.gave_up() {
