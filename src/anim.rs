@@ -965,7 +965,7 @@ struct Sliding {
 }
 
 /// How late a guard fire may be for an earlier arming of the timer.
-const GUARD_SLACK: Duration = Duration::from_millis(100);
+pub const GUARD_SLACK: Duration = Duration::from_millis(100);
 
 /// The overlay as the animation thread keeps it.
 struct Overlay {

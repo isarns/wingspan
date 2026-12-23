@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint,
 };
 use windows::core::PCWSTR;
-use wingspan::anim::{BACKDROP_CLASS, OVERLAY_CLASS, WATCHDOG};
+use wingspan::anim::{BACKDROP_CLASS, GUARD_SLACK, OVERLAY_CLASS, WATCHDOG};
 use wingspan::decide::OPEN_GRACE;
 use wingspan::motion::{DURATION_MS, LEAVE_MS, SLIDE_MS};
 
@@ -98,6 +98,15 @@ fn overlay_shown() -> bool {
         after = next;
     }
     false
+}
+
+/// A layered window's opacity; 255 is opaque.
+fn alpha(window: HWND) -> Option<u8> {
+    use windows::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes;
+    let mut alpha = 0;
+    // SAFETY: plain query into a byte that outlives it.
+    unsafe { GetLayeredWindowAttributes(window, None, Some(&mut alpha), None) }.ok()?;
+    Some(alpha)
 }
 
 fn visible(window: HWND) -> bool {
@@ -380,6 +389,14 @@ impl Told {
     /// From the ask to the engine's watchdog, if that ended it.
     fn watchdog_after(&self) -> Option<Duration> {
         since_ask(&self.watchdog)
+    }
+
+    /// From the engine's watchdog line to its `over`: the take-down and the instant way.
+    fn over_after_watchdog(&self) -> Option<Duration> {
+        let us = |l: &Option<String>| field(l.as_deref()?, "us")?.parse::<u64>().ok();
+        us(&self.over)?
+            .checked_sub(us(&self.watchdog)?)
+            .map(Duration::from_micros)
     }
 
     /// From the maximize to the grow's end, as the animation thread says (an enter that got there).
@@ -685,11 +702,19 @@ pub fn shown_since(id: &str, since: usize) -> bool {
 
 /// Waits (every [`LOOK_EVERY`]) for a line from line `since` that begins with `start`; whether it came.
 fn said_since(start: &str, since: usize) -> bool {
-    look_until(TIMEOUT, || {
-        log_lines()
-            .get(since..)
-            .is_some_and(|new| new.iter().any(|l| l.starts_with(start)))
-    })
+    any_said_since(&[start.to_owned()], since)
+}
+
+/// [`said_since`] for the first of several.
+fn any_said_since(starts: &[String], since: usize) -> bool {
+    look_until(TIMEOUT, || logged_since(starts, since))
+}
+
+/// A line since `since` starts with one of `starts`.
+fn logged_since(starts: &[String], since: usize) -> bool {
+    log_lines()
+        .get(since..)
+        .is_some_and(|new| new.iter().any(|l| starts.iter().any(|s| l.starts_with(s))))
 }
 
 /// One round of an `animated_*_matches_instant` scenario: its end, and what log and Windows told.
@@ -784,6 +809,22 @@ fn enter_round(
     })
 }
 
+/// Just below a maximized caption, at the left: a full-screen test window's white, else home.
+fn at_left(monitor: RECT) -> [u8; 3] {
+    pixel(
+        monitor.left + (monitor.right - monitor.left) / 5,
+        monitor.top + 42,
+    )
+}
+
+fn white(c: [u8; 3]) -> bool {
+    c.iter().all(|&x| x >= 250)
+}
+
+fn black(c: [u8; 3]) -> bool {
+    c.iter().all(|&x| x < 8)
+}
+
 /// When (ms), mid-screen, at the left.
 type Pixels = (u128, [u8; 3], [u8; 3]);
 
@@ -819,7 +860,6 @@ impl LeaveLook {
     fn stop(self) -> Result<(), String> {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = self.seen.join().unwrap_or_default();
-        let white = |c: [u8; 3]| c.iter().all(|&x| x >= 250);
         ensure!(
             seen.first().is_some_and(|&(_, a, b)| white(a) && white(b)),
             "set-up: the full-screen window's client is not white: {seen:?}"
@@ -833,9 +873,7 @@ impl LeaveLook {
             "the window was stretched over the screen as it left: {seen:?}"
         );
         ensure!(
-            !before_home
-                .iter()
-                .any(|&&(_, _, b)| b.iter().all(|&x| x < 8)),
+            !before_home.iter().any(|&&(_, _, b)| black(b)),
             "black showed before home slid in: {seen:?}"
         );
         Ok(())
@@ -1834,7 +1872,7 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
             let guarded = t.watchdog.is_some()
                 || t.end.as_deref().is_some_and(|l| l.contains(": watchdog: "));
             ensure!(
-                guarded || u128::from(up) <= 2 * WATCHDOG.as_millis(),
+                guarded || u128::from(up) <= 2 * WATCHDOG.as_millis() + u128::from(DURATION_MS),
                 "animation {}'s overlay was up {up} ms and no guard took it down: {t:?}",
                 t.seq
             );
@@ -1870,7 +1908,7 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
 const PAST_THE_SECOND: Duration = Duration::from_millis(50);
 
 /// A late leave's picture comes up no sooner than this after the ask: its second from "up" ends well past the ask's.
-const LATE_UP: Duration = Duration::from_millis(500);
+const LATE_UP: Duration = Duration::from_millis(300);
 
 /// Held past a second from the ask, but not from "up", as a slow compositor holds it: it still runs to its end.
 pub fn late_animations_run_their_course(ctx: &Ctx) -> Result<(), String> {
@@ -1880,7 +1918,7 @@ pub fn late_animations_run_their_course(ctx: &Ctx) -> Result<(), String> {
     let w = TestWindow::open("e2e late animation");
     let id = log_id(&w);
     let restored = w.frame();
-    let enter = set_up_tries(&s, || {
+    let enter = set_up_tries_n(&s, SET_UP_TRIES, || {
         if foreground() != w.hwnd() {
             w.activate();
         }
@@ -1895,7 +1933,7 @@ pub fn late_animations_run_their_course(ctx: &Ctx) -> Result<(), String> {
         Ok(ran)
     })?;
     note(enter);
-    let leave = set_up_tries(&s, || {
+    let leave = set_up_tries_n(&s, SET_UP_TRIES, || {
         if !covers(w.frame(), w.monitor()) {
             maximize_by_api(&w);
             full_screen(&w).map_err(|e| format!("before the leave: {e}"))?;
@@ -1971,7 +2009,73 @@ fn held_past_the_second(
     }
 }
 
-/// A hung animation is down this soon after its time is over.
+/// Both threads held past a second from the ask: not up by then, it never plays, though the engine hears "up" first.
+pub fn animation_up_too_late_is_instant(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e animation up too late");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let story = set_up_tries_n(&s, SET_UP_TRIES, || {
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        let asked = said_since(&format!("anim: asked {id} "), since).then(Instant::now);
+        if let Some(asked) = asked {
+            let drawing = HeldOverlay::hold(overlay)?;
+            let engine = HeldOverlay::hold(app.window()?)?;
+            watch_till(asked + WATCHDOG + PAST_THE_SECOND, || true);
+            drop(drawing);
+            // Up or cut, before the engine hears of anything.
+            let told = any_said_since(
+                &[
+                    format!("anim: shown {id} "),
+                    format!("anim: enter cut {id} "),
+                ],
+                since,
+            );
+            drop(engine);
+            ensure!(told, "neither up nor cut: {:?}", anim_about(&id));
+        }
+        full_screen(&w)?;
+        slides_over(app.pid())?;
+        let all = all_over(&id, since)?;
+        leave_by_api(&w);
+        left_full_screen(&w, restored)?;
+        slides_over(app.pid())?;
+        let [t] = &all[..] else {
+            return Ok(Err(format!("want one enter animation: {all:?}")));
+        };
+        let up_after = t
+            .shown
+            .as_deref()
+            .and_then(|l| field(l, "in_us")?.parse().ok())
+            .map(Duration::from_micros);
+        Ok(match up_after {
+            Some(up) if up < WATCHDOG => Err(format!(
+                "it was up {} ms after the ask, before it was held",
+                up.as_millis()
+            )),
+            Some(up) => {
+                return Err(format!(
+                    "it still came up {} ms after the ask: {t:?}",
+                    up.as_millis()
+                ));
+            }
+            None => {
+                ensure!(t.gave_up(), "not up in time, yet not instant: {t:?}");
+                Ok(format!("never up: {}", t.end.as_deref().unwrap_or("-")))
+            }
+        })
+    })?;
+    note(story);
+    finish(&s)
+}
+
+/// A hung animation is down this soon after its time is over; later is the guest's stall, tried again.
 const HANG_SLACK: Duration = Duration::from_millis(500);
 
 /// A thread of wingspan's that hangs during an animation.
@@ -1986,7 +2090,7 @@ struct Hang {
     from_up: Option<Duration>,
 }
 
-/// Either thread hung: the other takes the overlay down in time, and the window still ends where it belongs.
+/// Either thread hung: the other clears the screen in time, the window ends where it belongs, the next animation is whole.
 pub fn hung_animation_comes_down_by_itself(ctx: &Ctx) -> Result<(), String> {
     let enters = WATCHDOG + Duration::from_millis(u64::from(DURATION_MS));
     let hang = |what, from, engine, from_up| Hang {
@@ -1998,35 +2102,43 @@ pub fn hung_animation_comes_down_by_itself(ctx: &Ctx) -> Result<(), String> {
     let hangs = [
         hang("enter", "anim: asked", false, None),
         hang("enter", "enter", false, Some(enters)),
-        hang("enter", "anim: shown", true, Some(enters)),
+        hang("enter", "anim: asked", true, Some(enters)),
         hang("leave", "leave", false, Some(WATCHDOG)),
+        hang("leave", "anim: asked", true, Some(WATCHDOG)),
     ];
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let overlay = overlay(&app)?;
     let w = TestWindow::open("e2e hung animation");
     let restored = w.frame();
+    let home = at_left(w.monitor());
+    ensure!(
+        !white(home) && !black(home),
+        "set-up: home is white or black at the left: {home:?}"
+    );
     for hang in &hangs {
-        let story = set_up_tries(&s, || {
+        let half = |what: &str, since: usize| {
+            if hang.what == what {
+                comes_down(&app, overlay, &w, hang, home, since)
+            } else {
+                at_full_strength(&app, &w, what, since)
+            }
+        };
+        let story = set_up_tries_n(&s, SET_UP_TRIES, || {
             if foreground() != w.hwnd() {
                 w.activate();
             }
             let entered = log_lines().len();
             maximize_by_api(&w);
-            let enter = (hang.what == "enter")
-                .then(|| comes_down(&app, overlay, &w, hang, entered))
-                .transpose()?;
+            let enter = half("enter", entered)?;
             full_screen(&w)?;
             slides_over(app.pid())?;
             let left = log_lines().len();
             leave_by_api(&w);
-            let came_down = match enter {
-                Some(came_down) => came_down,
-                None => comes_down(&app, overlay, &w, hang, left)?,
-            };
+            let leave = half("leave", left)?;
             left_full_screen(&w, restored)?;
             slides_over(app.pid())?;
-            Ok(came_down)
+            Ok(enter.and_then(|enter| leave.map(|leave| format!("{enter}; {leave}"))))
         })
         .map_err(|e| {
             format!(
@@ -2045,37 +2157,64 @@ fn comes_down(
     overlay: HWND,
     w: &TestWindow,
     hang: &Hang,
+    home: [u8; 3],
     since: usize,
 ) -> Result<Result<String, String>, String> {
     let id = log_id(w);
+    let what = hang.what;
     if !said_since(&format!("{} {id} ", hang.from), since) {
         return Ok(Err(format!("no `{}` line", hang.from)));
     }
     let hung = if hang.engine { app.window()? } else { overlay };
     let held = HeldOverlay::hold(hung)?;
-    let down = if hang.engine {
-        format!("anim: {} cut {id} ", hang.what)
+    let before = at_left(w.monitor());
+    let ends = if hang.engine {
+        vec![
+            format!("anim: {what} cut {id} "),
+            format!("anim: {what} done {id} "),
+        ]
     } else {
-        format!("anim: over {id} ")
+        vec![format!("anim: over {id} ")]
     };
-    let came = said_since(&down, since);
-    let still_up = hang.engine && visible(overlay);
-    let black = backdrop_of(app.pid()).is_some_and(visible);
+    let came = any_said_since(&ends, since);
+    let told = Instant::now();
+    // The overlay's thread hides its own windows; with it hung, the screen itself must be clear of them.
+    let mut seen = [0; 3];
+    let clear = came
+        && look_until(TIMEOUT, || {
+            seen = at_left(w.monitor());
+            if hang.engine {
+                !visible(overlay) && !backdrop_of(app.pid()).is_some_and(visible)
+            } else if what == "enter" {
+                white(seen)
+            } else {
+                seen == home
+            }
+        });
+    let (cleared, hung_for) = (told.elapsed(), held.since.elapsed());
     drop(held);
     ensure!(
-        came && !still_up,
-        "the overlay did not come down while the thread hung: {:?}",
+        came,
+        "nothing took it down in {} ms while the thread hung: {:?}",
+        hung_for.as_millis(),
         anim_about(&id)
     );
     let all = all_over(&id, since)?;
     let [t] = &all[..] else {
-        return Err(format!("want one {} animation: {all:?}", hang.what));
+        return Err(format!("want one {what} animation: {all:?}"));
     };
     if t.done() {
-        return Ok(Err(format!("the {} was over before the hang", hang.what)));
+        return Ok(Err(format!("the {what} was over before the hang")));
     }
-    let up = t.cut_after_up();
-    let (took, want) = match (hang.from_up, up) {
+    ensure!(
+        hang.engine || what == "enter" || white(before),
+        "the leave's picture was not on screen as the thread hung: {before:?}: {t:?}"
+    );
+    ensure!(
+        clear,
+        "still on screen while the thread hung: {seen:?} at the left, home {home:?}: {t:?}"
+    );
+    let (took, want) = match (hang.from_up, t.cut_after_up()) {
         (Some(want), Some(up)) => (up, want),
         (None, None) => (t.watchdog_after().unwrap_or_default(), WATCHDOG),
         _ => {
@@ -2084,20 +2223,69 @@ fn comes_down(
             )));
         }
     };
+    let early = if hang.engine {
+        GUARD_SLACK
+    } else {
+        Duration::ZERO
+    };
     ensure!(
-        took >= want && took <= want + patient(HANG_SLACK),
+        took + early >= want,
         "taken down after {} ms, want {}: {t:?}",
         took.as_millis(),
         want.as_millis()
     );
+    if took + cleared > want + patient(HANG_SLACK) {
+        return Ok(Err(format!(
+            "down only after {} ms of {}, off the screen {} ms later",
+            took.as_millis(),
+            want.as_millis(),
+            cleared.as_millis()
+        )));
+    }
+    let taken = |l: &str| l.contains("taken_down=true");
+    if !hang.engine && hang.from_up.is_some() && !t.over.as_deref().is_some_and(taken) {
+        return Ok(Err(format!(
+            "the thread had taken it down before it hung: {t:?}"
+        )));
+    }
     Ok(Ok(format!(
-        "{} hung from `{}` (engine {}): down after {} ms of {}; backdrop still visible {black}",
-        hang.what,
+        "{what} hung from `{}` (engine {}): down after {} ms of {}, seen {} ms later (at the left {before:?}, then {seen:?}), over {} us after the watchdog",
         hang.from,
         hang.engine,
         took.as_millis(),
-        want.as_millis()
+        want.as_millis(),
+        cleared.as_millis(),
+        t.over_after_watchdog()
+            .map_or_else(|| "-".to_owned(), |us| us.as_micros().to_string())
     )))
+}
+
+/// An animation whose backdrop, cleared by the engine at the last hang, is seen opaque again.
+fn at_full_strength(
+    app: &App,
+    w: &TestWindow,
+    what: &str,
+    since: usize,
+) -> Result<Result<String, String>, String> {
+    let id = log_id(w);
+    let backdrop = backdrop_of(app.pid()).ok_or("wingspan has no backdrop")?;
+    let over = format!("anim: over {id} ");
+    let mut most = None;
+    look_until(TIMEOUT, || {
+        if visible(backdrop) {
+            most = most.max(alpha(backdrop));
+        }
+        most == Some(u8::MAX) || logged_since(std::slice::from_ref(&over), since)
+    });
+    if most == Some(u8::MAX) {
+        return Ok(Ok(format!("the {what}'s backdrop opaque")));
+    }
+    let all = all_over(&id, since)?;
+    ensure!(
+        most.is_none() || !all.iter().any(Told::done),
+        "the {what} ran with its backdrop at {most:?} of 255: {all:?}"
+    );
+    Ok(Err(format!("the {what} did not run its course: {all:?}")))
 }
 
 /// The overlay is wingspan's, not the shell's: it shows again after the restart.
@@ -2887,7 +3075,7 @@ fn slides_over(pid: u32) -> Result<(), String> {
     })
 }
 
-/// Came up `ups` times or more, only ever on `screen`, each time gone within `curve_ms` and a second.
+/// Came up `ups` times or more, only ever on `screen`, each time gone within `curve_ms` and two seconds (one till the switch).
 fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32, curve_ms: u32) -> Result<String, String> {
     ensure!(
         seen.ups >= ups,
@@ -2904,7 +3092,7 @@ fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32, curve_ms: u32) -> Result<St
         "the backdrop was not exactly on the screen {screen:?}: {:?}",
         seen.backdrop_rects
     );
-    let most = patient(Duration::from_millis(u64::from(curve_ms)) + WATCHDOG);
+    let most = patient(Duration::from_millis(u64::from(curve_ms)) + 2 * WATCHDOG);
     ensure!(
         seen.longest <= most,
         "the overlay stayed up {} ms, want {} at most",

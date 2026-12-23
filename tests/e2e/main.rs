@@ -599,6 +599,10 @@ mod driver {
             late_animations_run_their_course,
         ),
         (
+            "animation_up_too_late_is_instant",
+            animation_up_too_late_is_instant,
+        ),
+        (
             "hung_animation_comes_down_by_itself",
             hung_animation_comes_down_by_itself,
         ),
