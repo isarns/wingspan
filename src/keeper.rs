@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SetTimer, WM_APP,
 };
 
+use crate::decide::LATE_FOR;
 use crate::spaces::{self, SHELL_RETRY_EVERY, SHELL_RETRY_FOR};
 use crate::update::exit_code_text;
 use crate::{autostart, log, titlebar};
@@ -112,6 +113,23 @@ pub fn run(parent: u32) -> i32 {
         );
     }
     spaces::run_after_replay(&entries);
+    // A cloak wingspan stopped waiting for may land after these answers: looked for before the journal lets go.
+    let answered = Instant::now();
+    while answered.elapsed() < LATE_FOR {
+        thread::sleep(SHELL_RETRY_EVERY);
+        if spaces::journal_now().0 != was {
+            log!("keeper: a new wingspan has the journal");
+            return 0;
+        }
+        let late = spaces::still_cloaked(&entries);
+        if late.is_empty() {
+            continue;
+        }
+        let done = spaces::replay(&late, &mut shell);
+        log!("keeper: {} hidden late, {} shown", late.len(), done.shown);
+        left.retain(|e| !late.iter().any(|x| x.hwnd == e.hwnd));
+        left.extend(done.rest);
+    }
     // What the shell would not show stays listed for the next start, which checks pid and cloak again.
     spaces::rewrite_journal(&was, &left);
     0

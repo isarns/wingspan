@@ -1147,7 +1147,7 @@ pub fn taskbar_back_after_crash(ctx: &Ctx) -> Result<(), String> {
         lines_starting("keeper: ")
     );
     // The keeper's unmark, not a taskbar that came back by itself; read before the next start clears the log.
-    wait_for(TIMEOUT, || {
+    wait_for(LET_GO, || {
         let recovered = lines_starting("taskbar: recovered");
         ensure!(
             recovered == ["taskbar: recovered n=1"],

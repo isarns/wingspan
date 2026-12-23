@@ -1135,6 +1135,48 @@ pub fn no_answer(code: i32) -> bool {
     matches!(code, NO_ANSWER | RPC_S_CALL_CANCELLED)
 }
 
+/// How long a window shown again is looked at for an older cloak: COM promises no order between two calls.
+pub const LATE_FOR: Duration = Duration::from_secs(5);
+
+/// Windows with a cloak that Explorer did not answer and may still make, and since when they are shown again.
+#[derive(Debug, Default, Clone)]
+pub struct LateCloaks(Vec<(isize, Option<Instant>)>);
+
+impl LateCloaks {
+    pub fn unanswered(&mut self, h: isize) {
+        self.gone(h);
+        self.0.push((h, None));
+    }
+
+    /// Its uncloak was answered; whether an older cloak may still come. Shown once more, its time runs on.
+    pub fn shown(&mut self, h: isize, now: Instant) -> bool {
+        let found = self.0.iter_mut().find(|x| x.0 == h);
+        found.map(|x| x.1.get_or_insert(now)).is_some()
+    }
+
+    pub fn gone(&mut self, h: isize) {
+        self.0.retain(|x| x.0 != h);
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = isize> {
+        self.0.iter().map(|x| x.0)
+    }
+
+    /// One is shown and still to be looked at.
+    pub fn waits(&self) -> bool {
+        self.0.iter().any(|x| x.1.is_some())
+    }
+
+    /// Those shown and `cloaked` by now; one whose time is over is forgotten, after this look.
+    pub fn look(&mut self, now: Instant, cloaked: impl Fn(isize) -> bool) -> Vec<isize> {
+        let shown = self.0.iter().filter(|x| x.1.is_some());
+        let found = shown.map(|x| x.0).filter(|&h| cloaked(h)).collect();
+        let over = |at: Instant| now.saturating_duration_since(at) >= LATE_FOR;
+        self.0.retain(|x| !x.1.is_some_and(over));
+        found
+    }
+}
+
 /// The window class of a Store app's frame, which `ApplicationFrameHost.exe` owns.
 pub const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
 
@@ -3048,6 +3090,35 @@ mod tests {
             full_screen: true,
             ..settling
         }));
+    }
+
+    #[test]
+    fn a_cloak_never_answered_is_looked_for_after_its_window_is_shown() {
+        let now = Instant::now();
+        let mut late = LateCloaks::default();
+        assert!(!late.shown(1, now), "its cloak was answered");
+        late.unanswered(1);
+        late.unanswered(2);
+        // Hidden still, or for all wingspan knows: nothing to look at, and no end to it.
+        assert!(!late.waits());
+        assert!(late.look(now + 2 * LATE_FOR, |_| true).is_empty());
+        assert_eq!(late.windows().collect::<Vec<_>>(), [1, 2]);
+        let shown = now + 2 * LATE_FOR;
+        assert!(late.shown(1, shown) && late.waits());
+        assert!(late.look(shown + LATE_FOR / 2, |_| false).is_empty());
+        // The old cloak lands: shown again, which does not start its time anew.
+        assert_eq!(late.look(shown + LATE_FOR / 2, |_| true), [1]);
+        assert!(late.shown(1, shown + LATE_FOR / 2));
+        // One last look when its time is over.
+        assert_eq!(late.look(shown + LATE_FOR, |_| true), [1]);
+        assert_eq!(late.windows().collect::<Vec<_>>(), [2]);
+        assert!(!late.waits());
+        // Another cloak unanswered: from the start.
+        late.shown(2, shown);
+        late.unanswered(2);
+        assert!(!late.waits());
+        late.gone(2);
+        assert_eq!(late.windows().count(), 0);
     }
 
     #[test]

@@ -1629,7 +1629,7 @@ pub fn overlay_gone_after_kill(ctx: &Ctx) -> Result<(), String> {
 
         // The next start reads the killed one's journal and shows what it hid.
         let again = App::start_again(&ctx.app);
-        wait_for(TIMEOUT, || {
+        wait_for(LET_GO, || {
             at_start(&s)?;
             ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
             Ok(())
@@ -1736,7 +1736,7 @@ pub fn kill_during_animation_leaves_no_overlay(ctx: &Ctx) -> Result<(), String> 
 
         // The next start reads the killed one's journal and shows what it hid.
         let again = App::start_again(&ctx.app);
-        wait_for(TIMEOUT, || {
+        wait_for(LET_GO, || {
             at_start(&s)?;
             ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
             Ok(())

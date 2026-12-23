@@ -906,7 +906,7 @@ pub fn titlebar_kill_with_busy_app_ends_maximized(ctx: &Ctx) -> Result<(), Strin
     let app = App::start(&ctx.app);
     let s = Start::now();
     let journal = journal_of(&app);
-    let keeper = keeper_started(None).map_err(|e| format!("set-up: {e}"))?;
+    keeper_started(None).map_err(|e| format!("set-up: {e}"))?;
     let a = TestWindow::open("e2e titlebar keeper busy A");
     let before = a.rect();
     hide_caption(&a)?;
@@ -914,8 +914,8 @@ pub fn titlebar_kill_with_busy_app_ends_maximized(ctx: &Ctx) -> Result<(), Strin
     app.kill();
     wait_for(TIMEOUT, || {
         ensure!(
-            !process_alive(keeper),
-            "the keeper (pid {keeper}) still runs"
+            !lines_starting("keeper: shown ").is_empty(),
+            "the keeper has not shown the windows"
         );
         Ok(())
     })?;

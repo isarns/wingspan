@@ -836,10 +836,10 @@ pub fn kill_then_restart_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let _again = App::start_again(&ctx.app);
     // Ruling P14: the replay maximizes it back and rule 7 leaves it so; never filled.
     settles(|| {
-        at_start(&s)?;
         ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
         maximized_back("the window", &w, old)
     })
+    .and_then(|()| wait_for(LET_GO, || at_start(&s)))
     .map_err(|e| format!("after the next start: {e}"))?;
     let (line, shown) = journal_shown()?;
     ensure!(
@@ -1276,7 +1276,7 @@ fn keeper_pid(after: Option<u32>) -> Option<u32> {
         .filter(|&pid| Some(pid) != after)
 }
 
-/// After a kill: every window shown and `a` maximized back within 2 s, the journal empty, the keeper gone.
+/// After a kill: every window shown and `a` maximized back within 2 s; the journal empty and the keeper gone [`LATE_FOR`] later.
 pub fn keeper_showed(
     keeper: u32,
     shown: &[(&str, &TestWindow)],
@@ -1288,7 +1288,17 @@ pub fn keeper_showed(
         for (name, w) in shown {
             ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
         }
-        maximized_back("A", a, old)?;
+        maximized_back("A", a, old)
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
+    let took = killed.elapsed();
+    keeper_done(keeper).map_err(|e| format!("after the kill: {e}"))?;
+    Ok(took)
+}
+
+/// The keeper has let go of the journal and ended.
+fn keeper_done(keeper: u32) -> Result<(), String> {
+    wait_for(LET_GO, || {
         let listed = journal();
         ensure!(listed.is_empty(), "the journal still lists {listed:?}");
         ensure!(
@@ -1297,8 +1307,6 @@ pub fn keeper_showed(
         );
         Ok(())
     })
-    .map_err(|e| format!("after the kill: {e}"))?;
-    Ok(killed.elapsed())
 }
 
 /// Killed, wingspan leaves its keeper to show every window and maximize the full screen back.

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
@@ -32,9 +32,9 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_maximized_rect,
-    at_old_size, away_after, carried, covers, frame_to_window, is_console, may_request_focus,
-    no_answer, shell_gone, view_late, within_a_pixel,
+    Bounds, FocusStep, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
+    at_maximized_rect, at_old_size, away_after, carried, covers, frame_to_window, is_console,
+    may_request_focus, no_answer, shell_gone, view_late, within_a_pixel,
 };
 use crate::desktops;
 use crate::explorer;
@@ -132,6 +132,8 @@ struct State {
     retry: Vec<(Hwnd, Instant)>,
     /// Hides Explorer did not answer: in `cloaked` too, as it may still make them.
     doubtful: Vec<Hwnd>,
+    /// Windows an old cloak may still hide: in the journal till they are known to stay shown.
+    late: LateCloaks,
     /// Hides given up on: they stay shown on their hidden space till it is shown.
     given_up: Vec<Hwnd>,
     /// What the last change hid, and when.
@@ -218,6 +220,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         cloaked: Vec::new(),
         retry: Vec::new(),
         doubtful: Vec::new(),
+        late: LateCloaks::default(),
         given_up: Vec::new(),
         left: Vec::new(),
         just_hidden: (Vec::new(), None),
@@ -822,10 +825,31 @@ impl State {
         }
     }
 
-    /// Every window hidden by wingspan or about to be, and every full screen with its old place.
+    /// An old cloak that landed on a window shown since: hidden by wingspan again, so shown again.
+    fn settle_late(&mut self) {
+        let hidden = self.layout.hidden();
+        let listed = self.late.windows().count();
+        for h in self
+            .late
+            .look(Instant::now(), |h| is_shell_cloaked(handle(h)))
+        {
+            if !hidden.contains(&h) && !self.cloaked.contains(&h) {
+                log!("hidden late {}; shown again", id(h));
+                self.cloaked.push(h);
+            }
+        }
+        if self.late.windows().count() < listed {
+            self.write_journal()
+                .unwrap_or_else(|e| log!("spaces: journal: {e}"));
+        }
+    }
+
+    /// Every window hidden by wingspan, about to be or perhaps still to be, and every full screen with its old place.
     fn entries(&self) -> Vec<Entry> {
         let full: Vec<(Hwnd, Bounds)> = self.full.iter().map(|f| (f.hwnd, f.back)).collect();
-        journal_entries(&self.layout, &self.cloaked, &full, |h| pid_of(handle(h)))
+        let mut hidden = self.cloaked.clone();
+        hidden.extend(self.late.windows().filter(|h| !self.cloaked.contains(h)));
+        journal_entries(&self.layout, &hidden, &full, |h| pid_of(handle(h)))
     }
 
     /// Logs `journal: <n> hidden, <m> full` when the counts change.
@@ -901,7 +925,10 @@ fn shell_call(h: Hwnd, hidden: bool) -> Option<Result<(), Failed>> {
 fn uncloak(h: Hwnd) -> bool {
     // SAFETY: plain query.
     if !unsafe { IsWindow(handle(h)) }.as_bool() {
-        with(|s| s.cloaked.retain(|&x| x != h));
+        with(|s| {
+            s.cloaked.retain(|&x| x != h);
+            s.late.gone(h);
+        });
         return false;
     }
     match shell_call(h, false) {
@@ -910,6 +937,9 @@ fn uncloak(h: Hwnd) -> bool {
                 s.cloaked.retain(|&x| x != h);
                 s.expected.push((h, Instant::now()));
                 s.set_timer(EXPECTED_TIMER, EXPECTED_FOR);
+                if s.late.shown(h, Instant::now()) {
+                    s.set_timer(RETRY_TIMER, RETRY_EVERY);
+                }
             });
             true
         }
@@ -975,6 +1005,7 @@ fn cloak(h: Hwnd) {
         Err(e) if no_answer(e.code) => {
             s.cloaked.push(h);
             s.doubtful.push(h);
+            s.late.unanswered(h);
             s.retry.retain(|&(x, _)| x != h);
             s.set_timer(RETRY_TIMER, RETRY_EVERY);
             false
@@ -1826,7 +1857,9 @@ pub(crate) fn gone(hwnd: HWND, destroyed: bool) {
         if s.full.iter().any(|f| f.hwnd == h) || (!destroyed && s.cloaked.contains(&h)) {
             return false;
         }
-        let listed = s.cloaked.contains(&h) || s.layout.hidden().contains(&h);
+        let listed = s.cloaked.contains(&h)
+            || s.layout.hidden().contains(&h)
+            || s.late.windows().any(|x| x == h);
         s.layout.remove_window(h);
         s.owners.retain(|&(owned, _)| owned != h);
         if !destroyed {
@@ -1837,6 +1870,7 @@ pub(crate) fn gone(hwnd: HWND, destroyed: bool) {
         s.given_up.retain(|&x| x != h);
         s.expected.retain(|&(x, _)| x != h);
         s.maximized.retain(|&(x, _)| x != h);
+        s.late.gone(h);
         listed
     });
     // P29: off the journal at once; a reused pid would otherwise match it at the next replay.
@@ -1883,6 +1917,8 @@ pub(crate) struct Replayed {
     /// Windows uncloaked or unminimized.
     pub(crate) shown: usize,
     pub(crate) maximized: Vec<Hwnd>,
+    /// Uncloaks the shell answered, of windows cloaked or not.
+    pub(crate) answered: Vec<Hwnd>,
     /// Entries the shell would not uncloak yet (their maximize done, if any).
     pub(crate) rest: Vec<Entry>,
 }
@@ -1892,6 +1928,7 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
     let mut done = Replayed {
         shown: 0,
         maximized: Vec::new(),
+        answered: Vec::new(),
         rest: Vec::new(),
     };
     for e in entries {
@@ -1900,16 +1937,23 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
             continue;
         }
         let (showed, refused) = match e.hidden {
-            Some(Hidden::Cloak) if is_shell_cloaked(hwnd) => {
-                let ok = set_cloak(shell, hwnd, false).is_ok();
-                (ok, !ok)
+            Some(Hidden::Cloak) => {
+                // Not cloaked yet, a cloak wingspan stopped waiting for may be on its way: asked for all the same.
+                let cloaked = is_shell_cloaked(hwnd);
+                match set_cloak(shell, hwnd, false) {
+                    Ok(()) => {
+                        done.answered.push(e.hwnd);
+                        (cloaked, false)
+                    }
+                    Err(refused) => (false, cloaked || no_answer(refused.code)),
+                }
             }
             // SAFETY: plain call, posted to the window's thread.
             Some(Hidden::Minimize) => {
                 let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
                 (true, false)
             }
-            _ => (false, false),
+            None => (false, false),
         };
         done.shown += usize::from(showed);
         let mut full = e.full;
@@ -1926,21 +1970,36 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
     done
 }
 
-/// The journal's text now (empty if there is none) and its entries.
-pub(crate) fn journal_now() -> (String, Vec<Entry>) {
-    let text = fs::read_to_string(journal_path()).unwrap_or_default();
-    let entries = parse_journal(&text);
-    (text, entries)
+/// Those of `entries` hidden by the shell now, their maximize aside.
+pub(crate) fn still_cloaked(entries: &[Entry]) -> Vec<Entry> {
+    let cloaked = |e: &&Entry| {
+        let hwnd = handle(e.hwnd);
+        e.hidden == Some(Hidden::Cloak) && pid_of(hwnd) == e.pid && is_shell_cloaked(hwnd)
+    };
+    let found = entries.iter().filter(cloaked);
+    found.map(|e| Entry { full: None, ..*e }).collect()
 }
 
-/// The keeper's write: only while the journal still reads `was` (a wingspan started since owns it).
-pub(crate) fn rewrite_journal(was: &str, entries: &[Entry]) {
-    if journal_now().0 == was {
+/// The journal's text (empty if there is none) and when it was written: a new wingspan's may read the same.
+pub(crate) type Written = (String, Option<SystemTime>);
+
+/// The journal now, and its entries.
+pub(crate) fn journal_now() -> (Written, Vec<Entry>) {
+    let path = journal_path();
+    let at = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let entries = parse_journal(&text);
+    ((text, at), entries)
+}
+
+/// The keeper's write: only while the journal is still the one it read (a wingspan started since owns it).
+pub(crate) fn rewrite_journal(was: &Written, entries: &[Entry]) {
+    if journal_now().0 == *was {
         write_journal(entries).unwrap_or_else(|e| log!("keeper: journal: {e}"));
     }
 }
 
-/// A crashed wingspan's journal, as the keeper would have shown it; then emptied.
+/// A crashed wingspan's journal, as the keeper would have shown it; emptied once its windows are known to stay shown.
 pub(crate) fn replay_journal() {
     let (_, entries) = journal_now();
     let mut shell = with(|s| s.shell.take()).flatten();
@@ -1951,6 +2010,17 @@ pub(crate) fn replay_journal() {
         s.maximized.extend(done.maximized.iter().map(|&h| (h, now)));
         // Still wingspan's to show: listed, and shown by the next `apply` the shell retry runs.
         s.cloaked.extend(&refused);
+        // Perhaps not hidden yet, nor shown for good.
+        s.doubtful.extend(&refused);
+        for &h in refused.iter().chain(&done.answered) {
+            s.late.unanswered(h);
+        }
+        for &h in &done.answered {
+            s.late.shown(h, now);
+        }
+        if s.late.windows().next().is_some() {
+            s.set_timer(RETRY_TIMER, RETRY_EVERY);
+        }
         if !refused.is_empty() {
             s.restart = Some(now);
             s.gave_up = false;
@@ -2548,7 +2618,10 @@ fn retry_hides() {
     // After a shell restart its show-all shows them.
     let skip = is_away() || with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(true);
     if !skip {
-        with(State::settle_doubts);
+        with(|s| {
+            s.settle_doubts();
+            s.settle_late();
+        });
     }
     let stuck = if skip { Vec::new() } else { left_hidden() };
     let tried = stuck.len();
@@ -2563,7 +2636,7 @@ fn retry_hides() {
             s.refused = None;
         }
         if s.retry.is_empty() {
-            if !refused && s.doubtful.is_empty() {
+            if !refused && s.doubtful.is_empty() && !s.late.waits() {
                 s.kill_timer(RETRY_TIMER);
             }
             return Some(Vec::new());
@@ -2585,7 +2658,7 @@ fn retry_hides() {
                 }
                 s.retry.retain(|(h, _)| !late.contains(h));
                 s.given_up.extend(late);
-                if s.retry.is_empty() && !refused {
+                if s.retry.is_empty() && !refused && !s.late.waits() {
                     s.kill_timer(RETRY_TIMER);
                 }
                 None
