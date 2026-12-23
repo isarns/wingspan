@@ -577,28 +577,38 @@ pub fn titlebar_no_hook_refuses(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Minimized and restored at once, over and over: read halfway, at its icon's place, it was not moved by the user.
+/// Minimized and back, its app busy halfway: minimized no longer, but still at its icon's place. The user did not move it there.
 pub fn titlebar_minimized_and_back_at_once_stays_hidden(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let w = TestWindow::open("e2e titlebar minimized and back");
+    let mut w = TestWindow::open_helper(
+        "e2e titlebar minimized and back",
+        &Helper {
+            flags: &["--busy-in", "unminimize"],
+            ..Helper::default()
+        },
+    );
     let old = w.frame();
     let height = hide_caption(&w)?;
-    let id = log_id(&w);
-    for round in 1..=20 {
-        let before = logged("minimized", &id).len();
-        w.minimize();
-        wait_until(TIMEOUT, || logged("minimized", &id).len() > before);
-        thread::sleep(Duration::from_millis(round * 5));
-        w.restore();
-        wait_for(TIMEOUT, || hidden(&w, height))
-            .map_err(|e| format!("round {round}: {e}; {:?}", caption_lines(&w, "letgo")))?;
-    }
+    w.minimize();
+    wait_for(TIMEOUT, || {
+        ensure!(w.is_minimized(), "the window did not minimize");
+        Ok(())
+    })?;
+    w.restore();
+    wait_for(TIMEOUT, || {
+        ensure!(w.was_busy(), "set-up: it was not busy at that point");
+        Ok(())
+    })?;
+    wait_for(TIMEOUT, || hidden(&w, height))
+        .and_then(|()| holds(OBSERVE, || hidden(&w, height)))
+        .map_err(|e| format!("{e}; {:?}", caption_lines(&w, "letgo")))?;
     let let_go = caption_lines(&w, "letgo");
     ensure!(let_go.is_empty(), "taken for moved: {let_go:?}");
     full_screen(&w)?;
     leave_by_api(&w);
     left_full_screen(&w, old)?;
+    w.close();
     finish(&s)
 }
 

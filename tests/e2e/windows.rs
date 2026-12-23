@@ -2268,6 +2268,8 @@ pub enum BusyIn {
     Restore = 1,
     /// In the maximize that ends its full screen: maximized already, still at its monitor's rect.
     Leave,
+    /// In its first restore from minimized: minimized no longer, still at its icon's place, on no screen.
+    Unminimize,
 }
 
 /// Longer than wingspan's two looks at a full screen take.
@@ -2765,16 +2767,20 @@ fn undo_cover(hwnd: HWND) {
 /// `--busy-in`: what a busy app does by chance. The event is one Windows sends too, so that wingspan looks now.
 fn busy_in(hwnd: HWND) {
     let mut rect = RECT::default();
-    // SAFETY: plain queries of this thread's own window; `rect` outlives the call.
-    let zoomed = unsafe {
+    // SAFETY: plain queries of this thread's own window; `rect` outlives the calls.
+    let (zoomed, nowhere) = unsafe {
         let _ = GetWindowRect(hwnd, &mut rect);
-        IsZoomed(hwnd).as_bool()
+        let nowhere = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid();
+        let iconic = IsIconic(hwnd).as_bool();
+        (IsZoomed(hwnd).as_bool(), nowhere && !iconic)
     };
     let Some(on) = screen_of(hwnd) else { return };
     let at = if zoomed && crate::checks::covers(rect, on.rect) {
         BusyIn::Leave
     } else if !zoomed && crate::checks::covers(rect, on.work) {
         BusyIn::Restore
+    } else if nowhere {
+        BusyIn::Unminimize
     } else {
         return;
     };
