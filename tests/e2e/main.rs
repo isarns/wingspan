@@ -1134,6 +1134,10 @@ mod driver {
             titlebar_snap_then_unsnap_shows_caption,
         ),
         (
+            "titlebar_quick_snap_and_unsnap_keeps_full_screen",
+            titlebar_quick_snap_and_unsnap_keeps_full_screen,
+        ),
+        (
             "titlebar_key_move_cancel_keeps_full_screen",
             titlebar_key_move_cancel_keeps_full_screen,
         ),

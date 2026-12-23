@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 use wingspan::decide::{FIGHT_TRIES, FILL_SETTLE, HIDE_DELAY, PLACE_SETTLE, REVEAL_DWELL, SLIDE};
+use wingspan::watch::RESTORE_SETTLE;
 
 use crate::checks::*;
 use crate::driver::*;
@@ -580,6 +581,47 @@ pub fn titlebar_snap_then_unsnap_shows_caption(ctx: &Ctx) -> Result<(), String> 
         Ok(())
     })?;
     settles(|| caption_on_screen(&w))?;
+    finish(&s)
+}
+
+/// Win+Left and Win+Right at once: back within [`RESTORE_SETTLE`], so still full screen, the caption hidden again.
+pub fn titlebar_quick_snap_and_unsnap_keeps_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (mut w, height, away) = set_up_tries_n(&s, 6, || {
+        let w = TestWindow::open("e2e titlebar quick unsnap");
+        let height = hide_caption(&w)?;
+        let top = w.rect().top;
+        let snapped = || w.rect().top != top;
+        chord(&[VK_LWIN, VK_LEFT]);
+        ensure!(
+            wait_until(TIMEOUT, snapped),
+            "set-up: Win+Left did not snap"
+        );
+        let since = Instant::now();
+        chord(&[VK_LWIN, VK_RIGHT]);
+        let back = wait_until(TIMEOUT, || !snapped());
+        let away = since.elapsed();
+        if back && away < RESTORE_SETTLE / 2 {
+            return Ok(Ok((w, height, away)));
+        }
+        chord(&[VK_ESCAPE]);
+        let why = format!("back {back}, {} ms after the snap", away.as_millis());
+        drop(w);
+        Ok(Err(why))
+    })?;
+    let id = log_id(&w);
+    let as_before = || {
+        hidden(&w, height)?;
+        let leaves = leave_lines(&id);
+        ensure!(leaves.is_empty(), "wingspan left full screen: {leaves:?}");
+        Ok(())
+    };
+    wait_for(TIMEOUT, as_before)
+        .and_then(|()| holds(OBSERVE, as_before))
+        .map_err(|e| format!("back {} ms after the snap: {e}", away.as_millis()))?;
+    note(format!("back {} ms after the snap", away.as_millis()));
+    w.close();
     finish(&s)
 }
 

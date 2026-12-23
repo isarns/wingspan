@@ -101,6 +101,8 @@ struct Held {
     own_menu: bool,
     /// Seen minimized: no zone, and its restore is placed again (I2).
     iconic: bool,
+    /// Since when it is off its screen, not dragged: only an app's moment till [`watch::RESTORE_SETTLE`] is over.
+    off: Option<Instant>,
 }
 
 /// The bar sliding down or up: one top-only move at a time, each once the last has landed.
@@ -213,6 +215,7 @@ pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
         uncovered: false,
         own_menu: false,
         iconic: false,
+        off: None,
     };
     let mut journal = entries();
     journal.push(entry(&held));
@@ -484,14 +487,17 @@ pub fn on_timer() {
     keep_ticking();
 }
 
-/// Judges each placement asked `PLACE_SETTLE` ago whose window moved since (Ruling A).
+/// Judges each placement asked `PLACE_SETTLE` ago whose window moved since (Ruling A), and each window still off its screen.
 pub fn on_settle() {
     let now = Instant::now();
     let due: Vec<isize> = STATE.with_borrow_mut(|s| {
         s.held
             .iter_mut()
             // A sliding window is judged once its slide ends.
-            .filter(|h| h.slide.is_none() && h.moved && settled(h.placing, now))
+            .filter(|h| {
+                h.off.is_some_and(|at| off_left(at, now).is_zero())
+                    || h.slide.is_none() && h.moved && settled(h.placing, now)
+            })
             .map(|h| {
                 h.moved = false;
                 h.hwnd
@@ -509,7 +515,12 @@ fn settled(placing: Placing, now: Instant) -> bool {
     matches!(placing, Placing::Asked(at) if now.saturating_duration_since(at) >= PLACE_SETTLE)
 }
 
-/// Runs while a placement waits to be judged, firing when the first one is due; else killed.
+/// How much of [`watch::RESTORE_SETTLE`] a window off its screen since `at` still has to come back.
+fn off_left(at: Instant, now: Instant) -> Duration {
+    watch::RESTORE_SETTLE.saturating_sub(now.saturating_duration_since(at))
+}
+
+/// Runs while a placement or a window off its screen waits to be judged, firing when the first one is due; else killed.
 fn arm() {
     let now = Instant::now();
     let (window, next) = STATE.with_borrow(|s| {
@@ -527,6 +538,7 @@ fn arm() {
                 }
                 Placing::Placed => None,
             })
+            .chain(s.held.iter().filter_map(|h| Some(off_left(h.off?, now))))
             .min();
         (s.window, next)
     });
@@ -1116,6 +1128,10 @@ fn step(key: isize, now: Instant) {
     if unsafe { IsIconic(hwnd) }.as_bool() {
         return check(key);
     }
+    if held.off.is_some() {
+        // Perhaps snapped just now: no step moves it.
+        return;
+    }
     let Some(top) = window_rect(hwnd).map(|r| r.top) else {
         return;
     };
@@ -1227,8 +1243,15 @@ fn check(key: isize) {
     let hwnd = HWND(key as *mut _);
     let now = place_of(hwnd);
     if let Some((reason, to)) = moved_by_user(hwnd, &held, now) {
+        let now = Instant::now();
+        let since = held.off.unwrap_or(now);
+        // An app that shrinks for a moment comes back: looked at again by the timer, as M8 does.
+        if reason == "moved" && !off_left(since, now).is_zero() {
+            return update(key, |h| h.off = Some(since));
+        }
         return let_go(key, reason, to, true);
     }
+    update(key, |h| h.off = None);
     // SAFETY: plain query.
     if unsafe { IsZoomed(hwnd) }.as_bool() {
         // Its restore rect becomes the caption-visible one, so a restore can't put the caption above.
