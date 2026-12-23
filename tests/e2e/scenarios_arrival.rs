@@ -458,6 +458,34 @@ pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The full-screen app's About, settings or login window stays small over it.
+pub fn arrival_same_app_fixed_size_stays(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let later = ms(patient(LATER));
+    let mut a = full_screen_a(
+        "e2e arrival fixed A",
+        &["--second-window-after-ms", &later, "--second-fixed"],
+        None,
+    )?;
+    let a2 = later_window(&a, "e2e arrival fixed A 2")?;
+    let opened = a2.frame();
+    holds(OBSERVE, || {
+        ensure!(!is_cloaked(a.hwnd()), "A is cloaked");
+        ensure!(!is_cloaked(a2.hwnd()), "A2 is cloaked");
+        let frame = a2.frame();
+        ensure!(
+            near(frame, opened),
+            "A2 opened at {opened:?} and is now at {frame:?}"
+        );
+        no_arrival(&a2)
+    })?;
+    control_arrives(&main)?;
+    a.close();
+    finish(&s)
+}
+
 /// As Notepad or Explorer whose last window was maximized: M9's enter wins over M7's open-big fill (M9-R10).
 pub fn arrival_same_app_opened_maximized_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

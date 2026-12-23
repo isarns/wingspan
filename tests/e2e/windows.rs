@@ -2139,6 +2139,8 @@ pub struct HelperFlags {
     pub second_after: Option<Duration>,
     /// `--second-maximized`: that second window opens maximized.
     pub second_maximized: bool,
+    /// `--second-fixed`: that second window has a caption but no resize frame and no maximize button.
+    pub second_fixed: bool,
     /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
     pub dpi: Option<Dpi>,
 }
@@ -2361,6 +2363,8 @@ const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
 static NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
 /// `--second-maximized`, in this helper process.
 static SECOND_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+/// `--second-fixed`, in this helper process.
+static SECOND_FIXED: AtomicBool = AtomicBool::new(false);
 /// The helper's title and its window's rect as it opened, for the windows it opens later.
 static OPENED: OnceLock<(String, RECT)> = OnceLock::new();
 /// How long a `--self-activate` helper's window stays open.
@@ -2816,6 +2820,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
     NO_ACTIVATE.store(flags.no_activate, Ordering::Relaxed);
     SECOND_MAXIMIZED.store(flags.second_maximized, Ordering::Relaxed);
+    SECOND_FIXED.store(flags.second_fixed, Ordering::Relaxed);
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
     } else if flags.no_activate {
@@ -3124,11 +3129,16 @@ fn open_later(first: HWND, timer: usize) {
         } else {
             show
         };
+        let style = if SECOND_FIXED.load(Ordering::Relaxed) {
+            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0))
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
         let made = create_window_styled(
             TEST_CLASS,
             &second,
             show,
-            (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE::default()),
+            (style, WINDOW_EX_STYLE::default()),
             Some(place),
             HWND::default(),
         );

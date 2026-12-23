@@ -1120,6 +1120,10 @@ mod driver {
             arrival_same_app_gets_own_fullscreen,
         ),
         (
+            "arrival_same_app_fixed_size_stays",
+            arrival_same_app_fixed_size_stays,
+        ),
+        (
             "arrival_same_app_opened_maximized_gets_own_fullscreen",
             arrival_same_app_opened_maximized_gets_own_fullscreen,
         ),
@@ -1433,6 +1437,7 @@ mod driver {
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--second-maximized" => options.helper.second_maximized = true,
+                "--second-fixed" => options.helper.second_fixed = true,
                 "--borderless" => options.helper.borderless = true,
                 "--frame" => {
                     let text = value(&mut args, "--frame", "<x>,<y>,<w>,<h>")?;
