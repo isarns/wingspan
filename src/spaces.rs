@@ -2083,7 +2083,7 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
     };
     for e in entries {
         let hwnd = handle(e.hwnd);
-        if pid_of(hwnd) != e.pid {
+        if pid_of(hwnd) != e.pid || closed_frame(hwnd) {
             continue;
         }
         let (showed, refused) = match e.hidden {
@@ -2124,7 +2124,8 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
 pub(crate) fn still_cloaked(entries: &[Entry]) -> Vec<Entry> {
     let cloaked = |e: &&Entry| {
         let hwnd = handle(e.hwnd);
-        e.hidden == Some(Hidden::Cloak) && pid_of(hwnd) == e.pid && is_shell_cloaked(hwnd)
+        let there = pid_of(hwnd) == e.pid && !closed_frame(hwnd);
+        there && e.hidden == Some(Hidden::Cloak) && is_shell_cloaked(hwnd)
     };
     let found = entries.iter().filter(cloaked);
     found.map(|e| Entry { full: None, ..*e }).collect()
@@ -2879,6 +2880,11 @@ pub(crate) fn empty(hwnd: HWND) -> bool {
     // SAFETY: plain query; `rect` outlives it.
     let known = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
     known && (rect.right <= rect.left || rect.bottom <= rect.top)
+}
+
+/// A Store app's frame that Windows keeps, cloaked, after the app has closed: nothing to show.
+fn closed_frame(hwnd: HWND) -> bool {
+    empty(hwnd) && anim::class_of(hwnd) == STORE_FRAME_CLASS
 }
 
 /// Visible and not empty: an owner to go by.
