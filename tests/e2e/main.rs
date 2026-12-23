@@ -284,6 +284,10 @@ mod driver {
             resolution_change_fits_full_screens,
         ),
         (
+            "resolution_there_and_back_while_held_up",
+            resolution_there_and_back_while_held_up,
+        ),
+        (
             "minimized_full_screen_fits_a_changed_screen",
             minimized_full_screen_fits_a_changed_screen,
         ),

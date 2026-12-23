@@ -9,6 +9,7 @@ use wingspan::decide::FILL_SETTLE;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_anim::HeldThread;
 use crate::scenarios_core::{maximize_by_api, on_left_screen};
 use crate::scenarios_gates::centre;
 use crate::scenarios_spaces::in_front;
@@ -93,6 +94,33 @@ pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
     wait_for(TIMEOUT, || in_front(&a, &[&b]))?;
     leave_by_api(&a);
     left_full_screen(&a, a_old)?;
+    finish(&s)
+}
+
+/// Another resolution and back while wingspan is held up, its window moved meanwhile: no move by hand, so it is still full screen after.
+pub fn resolution_there_and_back_while_held_up(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let wingspan = app_window().ok_or("wingspan's window is gone")?;
+    let w = TestWindow::open("e2e there and back");
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    let held = HeldThread::hold(wingspan)?;
+    drop(Resized::set(&main.device)?);
+    w.place(main.rect.left + 60, main.rect.top + 60, 640, 420);
+    ensure!(
+        primary_screen().rect == main.rect && w.frame() != main.rect,
+        "set-up: the screen is {:?}, the window at {}",
+        primary_screen().rect,
+        rect_text(w.frame())
+    );
+    drop(held);
+    wait_for(TIMEOUT, || fits(&w, main.rect))?;
+    holds(OBSERVE, || fits(&w, main.rect))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
     finish(&s)
 }
 
