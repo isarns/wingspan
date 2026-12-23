@@ -379,6 +379,7 @@ mod driver {
             second_full_screen_goes_right_of_shown,
         ),
         ("focus_moves_off_before_cloak", focus_moves_off_before_cloak),
+        ("keys_there_and_back_at_once", keys_there_and_back_at_once),
         ("windows_desktop_away", windows_desktop_away),
         (
             "window_moved_to_other_desktop_is_shown",

@@ -321,6 +321,12 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
     if told {
         mask();
     }
+    // The way back opens with the switch: pressed before that is made, it counts too.
+    match verdict {
+        Verdict::Act(Chord::SpaceLeft) if told => arm(&[Chord::SpaceRight], true),
+        Verdict::Act(Chord::SpaceRight) if told => arm(&[Chord::SpaceLeft], true),
+        _ => {}
+    }
     told || verdict == Verdict::Swallow
 }
 

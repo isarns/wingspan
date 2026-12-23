@@ -626,6 +626,48 @@ pub fn focus_moves_off_before_cloak(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Left and right pressed at once, then the other way round: both count, though the way back opens only as the first is made.
+pub fn keys_there_and_back_at_once(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e there and back home");
+    let mut a = TestWindow::open("e2e there and back A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    move_to(centre(primary_screen().rect));
+    let pressed = |lefts: usize, rights: usize| {
+        let (left, right) = (keys_lines(&device, "left"), keys_lines(&device, "right"));
+        ensure!(
+            (left, right) == (lefts, rights),
+            "{left} left and {right} right `keys:` lines, want {lefts} and {rights}"
+        );
+        Ok(())
+    };
+    win_ctrl(VK_LEFT);
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        pressed(1, 1)?;
+        shows(&device, space_a)?;
+        in_front(&a, &[&h])
+    })
+    .map_err(|e| format!("left, then right: {e}"))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("set-up: Win+Ctrl+Left: {e}"))?;
+    win_ctrl(VK_RIGHT);
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        pressed(3, 2)?;
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    })
+    .map_err(|e| format!("right, then left: {e}"))?;
+    a.close();
+    finish(&s)
+}
+
 /// S13: the overlay never takes the foreground, so the keyboard hook still hears the keys.
 pub fn keys_work_while_the_overlay_shows(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = mac\n"));

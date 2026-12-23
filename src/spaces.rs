@@ -554,6 +554,8 @@ fn apply_then(
             return Err(SpacesError::Refused(format!("journal: {e}")));
         }
     };
+    // Before anything is shown: a key pressed as soon as the switch is seen already counts from there.
+    arm_keys();
     let mut hide = hide;
     by_z_order(&mut hide);
     let shown = show.iter().filter(|&&h| uncloak(h)).count();
@@ -1646,6 +1648,8 @@ pub(crate) fn on_chord(chord: Chord) {
     if let Err(e) = done {
         log!("keys: {}: {e:?}", word(chord));
     }
+    // The hook opened the way back ([`keys`]); no switch, no way back.
+    arm_keys();
 }
 
 /// A window's screen as the log names it.
