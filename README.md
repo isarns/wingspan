@@ -184,6 +184,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator never go full screen and are never filled.
+- A window whose app refuses a bigger size never goes full screen: it goes back to its old place and size.
 - On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
 - A window tool that fills the whole work area by keyboard within about a second after full screen starts or ends is overridden once (`undone hwnd=…` in the log). Use it again after that.
 - While a window running as administrator is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
