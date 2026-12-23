@@ -168,6 +168,7 @@ mod driver {
             fill_explorer_by_title_double_click,
         ),
         ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
+        ("fill_console_by_drag_to_top", fill_console_by_drag_to_top),
         (
             "fill_windows_forms_by_drag_to_top",
             fill_windows_forms_by_drag_to_top,
@@ -219,6 +220,7 @@ mod driver {
             "fill_click_with_tiny_move_keeps_it_filled",
             fill_click_with_tiny_move_keeps_it_filled,
         ),
+        ("console_full_screen_and_back", console_full_screen_and_back),
         (
             "windows_forms_full_screen_and_back",
             windows_forms_full_screen_and_back,

@@ -77,6 +77,21 @@ const WINDOWS_FORMS: RealApp = RealApp {
     exe: "powershell.exe",
 };
 
+/// A classic console window, whatever terminal is the default.
+const CONSOLE: RealApp = RealApp {
+    name: "a console window",
+    // Through the shell, which hands it none of the driver's empty input: with that it ends at once.
+    program: "rundll32.exe",
+    args: &[
+        "shell32.dll,ShellExec_RunDLL",
+        "conhost.exe",
+        "cmd.exe",
+        "/k",
+    ],
+    class: "ConsoleWindowClass",
+    exe: "cmd.exe",
+};
+
 /// Closes a real app's window however the scenario ends.
 pub struct Closes(HWND);
 
@@ -375,9 +390,19 @@ pub fn file_explorer_leave_comes_home(ctx: &Ctx) -> Result<(), String> {
 
 /// A Windows Forms window puts its own old bounds back when a maximize ends: full screen stays, and each leave comes home.
 pub fn windows_forms_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
+    full_screen_and_back(ctx, &WINDOWS_FORMS)
+}
+
+/// A classic console window keeps itself within the work area: it covers its screen all the same.
+pub fn console_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
+    full_screen_and_back(ctx, &CONSOLE)
+}
+
+/// In by its maximize button and by a maximize of its app's, still there after 5 s; out by the button and by Win+Down.
+fn full_screen_and_back(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (w, _closes) = open(&WINDOWS_FORMS)?;
+    let (w, _closes) = open(app)?;
     let (id, old) = (log_id(&w), w.frame());
     let stays = |entered: usize| {
         full_screen(&w)?;
@@ -411,6 +436,10 @@ pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
 /// File Explorer dragged by its tab row to the top fills; a double-click puts it back where the drag began.
 pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
     fills_by_drag_to_top(ctx, &EXPLORER)
+}
+
+pub fn fill_console_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    fills_by_drag_to_top(ctx, &CONSOLE)
 }
 
 /// A Windows Forms window keeps its own bounds over a maximize: filled and back all the same.
