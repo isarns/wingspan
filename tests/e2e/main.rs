@@ -586,6 +586,10 @@ mod driver {
             owner_moved_beside_its_full_screen_popup_ends_it,
         ),
         (
+            "owner_moved_beside_its_minimized_full_screen_leaves_it_minimized",
+            owner_moved_beside_its_minimized_full_screen_leaves_it_minimized,
+        ),
+        (
             "second_window_goes_with_its_main_window",
             second_window_goes_with_its_main_window,
         ),

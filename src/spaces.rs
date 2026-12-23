@@ -1258,7 +1258,13 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
         })
         .flatten();
     let mut refused = None;
+    // SAFETY: plain query.
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     match why {
+        // Nobody asked for the window itself: it stays minimized.
+        Why::Owner if minimized => {
+            refused = fill::restore_to(hwnd, full.back).err();
+        }
         Why::Toggle | Why::WinDown | Why::Owner => {
             refused = fill::put_back(hwnd, full.back).err();
             // Landed before a queued look reads it: still maximized, it would enter again.

@@ -1208,6 +1208,56 @@ fn owner_moved_beside(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     finish(&s)
 }
 
+/// The owner of a minimized full screen is moved to its screen: the full screen ends, still minimized, and restores to its old place.
+pub fn owner_moved_beside_its_minimized_full_screen_leaves_it_minimized(
+    ctx: &Ctx,
+) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e moved owner");
+    let at = h.rect();
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e owned minimized",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            ..Helper::default()
+        },
+    );
+    let left = on_left_screen(&w)?;
+    let old = w.frame();
+    w.activate();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    w.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || w.is_minimized()),
+        "set-up: the window did not minimize"
+    );
+    h.place(
+        left.rect.left + 40,
+        left.rect.top + 40,
+        at.right - at.left,
+        at.bottom - at.top,
+    );
+    let ended = || {
+        left_by(&log_id(&w), "owner")?;
+        ensure!(w.is_minimized(), "the window is no longer minimized");
+        Ok(())
+    };
+    wait_for(TIMEOUT, ended)?;
+    holds(OBSERVE, ended).map_err(|e| format!("later: {e}"))?;
+    w.restore();
+    wait_for(TIMEOUT, || {
+        ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("restored: {e}"))?;
+    w.close();
+    finish(&s)
+}
+
 /// An app's second window (owned, no `WS_POPUP`) goes to its main window's full screen and home with it, always visible.
 pub fn second_window_goes_with_its_main_window(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
