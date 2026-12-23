@@ -237,7 +237,7 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
     let size = size_of_rect(a.frame());
     let size_owned = size_of_rect(o.frame());
     for w in [&a, &o] {
-        w.activate();
+        w.activate_hidden();
         wait_for(TIMEOUT, || in_front(w, &[])).map_err(|e| format!("set-up: {e}"))?;
         maximize_by_api(w);
         full_screen(w)?;
@@ -320,7 +320,7 @@ pub fn keys_take_a_window_held_over_another_screen_along(ctx: &Ctx) -> Result<()
     )?;
     wait_for(TIMEOUT, along).map_err(|e| format!("let go: {e}"))?;
     holds(OBSERVE, along).map_err(|e| format!("let go, later: {e}"))?;
-    a.activate();
+    a.activate_hidden();
     wait_for(TIMEOUT, || in_front(&a, &[&w, &home])).map_err(|e| format!("switched: {e}"))?;
     leave_by_api(&a);
     left_full_screen(&a, old)?;

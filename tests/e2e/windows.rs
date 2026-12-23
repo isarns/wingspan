@@ -1963,9 +1963,9 @@ impl Unplugged {
             before: screens(),
             device: device.to_owned(),
         };
-        // Documented: `DM_POSITION` with no size detaches it.
+        // Windows 11 ignores the documented `DM_POSITION` alone: it takes no size only from the size's own fields.
         let mut off = was;
-        off.dmFields = DM_POSITION;
+        off.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
         (off.dmPelsWidth, off.dmPelsHeight) = (0, 0);
         save_mode(device, &off).map_err(|e| format!("set-up: detach {device}: {e}"))?;
         wait_for(TIMEOUT, || {

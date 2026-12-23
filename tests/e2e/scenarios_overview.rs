@@ -3006,7 +3006,7 @@ pub fn keys_take_a_held_window_along(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (a, b) = a_and_b(work1, "held")?;
-    let stays = TestWindow::open("e2e held stays");
+    let mut stays = TestWindow::open("e2e held stays");
     drag_to_new_desktop(&d1, work1, &b)?;
     close_with_esc()?;
     wait_for(TIMEOUT, || {
@@ -3049,6 +3049,7 @@ pub fn keys_take_a_held_window_along(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })?;
     holds(OBSERVE, along).map_err(|e| format!("let go: {e}"))?;
+    stays.close();
     finish(&s)
 }
 
@@ -3058,7 +3059,7 @@ pub fn keys_take_a_held_dialogs_owner_along(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (a, b) = a_and_b(work1, "held family")?;
-    let stays = TestWindow::open("e2e held family stays");
+    let mut stays = TestWindow::open("e2e held family stays");
     drag_to_new_desktop(&d1, work1, &b)?;
     close_with_esc()?;
     wait_for(TIMEOUT, || {
@@ -3122,6 +3123,7 @@ pub fn keys_take_a_held_dialogs_owner_along(ctx: &Ctx) -> Result<(), String> {
             .collect::<Vec<_>>()
     );
     d.close();
+    stays.close();
     finish(&s)
 }
 

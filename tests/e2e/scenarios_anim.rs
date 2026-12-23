@@ -2125,6 +2125,8 @@ pub fn minimize_during_animation(ctx: &Ctx) -> Result<(), String> {
             return Ok(Ok((w, old)));
         }
         let missed = format!("not minimized in its last stage: {all:?}");
+        // Seen first, or the restore overtakes it.
+        wait_until(TIMEOUT, || said("minimized"));
         w.restore();
         full_screen(&w)?;
         leave_by_api(&w);
