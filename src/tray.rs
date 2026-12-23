@@ -201,6 +201,8 @@ fn ask(window: HWND, icon: &Icon, step: &Step, held: &mut Option<HICON>) -> Resu
             copy_text(&mut data.szTip, icon.state().tooltip());
             // One this window may still have there goes first; none there just fails.
             let _ = tell(NIM_DELETE, &icon_data(window));
+            // Till Explorer agrees to version 4 below, clicks come the old way.
+            VERSION_4.store(false, Ordering::Relaxed);
             let exact = show_picture(NIM_ADD, &mut data, icon.picture(), held)?;
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let version_4 = tell(NIM_SETVERSION, &data);
