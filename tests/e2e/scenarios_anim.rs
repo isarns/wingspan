@@ -803,6 +803,11 @@ fn enter_round(
     let end = (shape(enter, own), full);
     leave_by_api(w);
     left_full_screen(w, restored).map_err(|e| format!("after the leave: {e}"))?;
+    // The leave's slide goes on after it, and the next round must not see it end.
+    ensure!(
+        !mac || wait_until(TIMEOUT, || !overlay_shown()),
+        "the overlay is still up after the leave"
+    );
     Ok(Round {
         end,
         all,
@@ -3913,7 +3918,15 @@ pub fn hand_maximize_while_held_up(ctx: &Ctx) -> Result<(), String> {
         thread::sleep(BY_HAND_AFTER.saturating_sub(w.appeared().elapsed()));
         drop(held);
         let took = w.maximized_after();
-        if !done || took.is_none_or(|took| took > after + GRACE_MARGIN) {
+        // Opening: about when asked. By hand: any time clearly past the grace.
+        let in_its_time = |took: Duration| {
+            if after < OPEN_GRACE {
+                took <= after + GRACE_MARGIN
+            } else {
+                took >= OPEN_GRACE + GRACE_MARGIN
+            }
+        };
+        if !done || !took.is_some_and(in_its_time) {
             return Ok(Err(format!("{title}: maximized {took:?} after it showed")));
         }
         Ok(Ok(w))
