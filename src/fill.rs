@@ -20,7 +20,11 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
     THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext,
+    GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
+    SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
@@ -41,9 +45,9 @@ use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
     drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
-    hook_lost, is_double_click, may_drag_away, note_gesture, on_button, pack_frame, past_drag_rect,
-    press_caption, rearm, remembered_size_framed, resolve, standard_frame, told_twice, window_for,
-    within_a_pixel,
+    hook_lost, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale, pack_frame,
+    past_drag_rect, press_caption, rearm, remembered_size_framed, resolve, standard_frame,
+    told_twice, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -788,20 +792,8 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     let Some((frame, to)) = rects else {
         return;
     };
-    // SAFETY: plain call, posted to the window's thread (never waits); lands before its move loop (V2c).
-    let placed = unsafe {
-        SetWindowPos(
-            window,
-            HWND::default(),
-            to.left,
-            to.top,
-            to.right - to.left,
-            to.bottom - to.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
-    }
-    .is_ok();
-    if placed {
+    // Posted, so it lands before its move loop (V2c).
+    if move_window(window, to).is_ok() {
         let main = HWND(MAIN.load(Ordering::Relaxed) as *mut _);
         // A 64-bit lParam (x64 only) holds the frame; the main thread forgets the Fill.
         let frame = LPARAM(pack_frame(frame) as isize);
@@ -904,18 +896,8 @@ pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
         return;
     }
     let to = frame_to_window(target, from_win(window), frame);
-    // SAFETY: plain call; a failure leaves the window filled within its borders' error.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND::default(),
-            to.left,
-            to.top,
-            to.right - to.left,
-            to.bottom - to.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
-    };
+    // A failure leaves the window filled within its borders' error.
+    let _ = move_window(hwnd, to);
 }
 
 /// What [`cover_monitor`] asked for: the visible frame, the old place (workspace coordinates), the monitor.
@@ -997,22 +979,35 @@ fn place(hwnd: HWND, back: Bounds, show: u32) -> Result<(), String> {
 
 /// Its normal place `at` (workspace coordinates), shown as `show`; `was`: its placement until now.
 fn set_place(hwnd: HWND, was: WINDOWPLACEMENT, at: Bounds, show: u32) -> Result<(), String> {
-    let placement = WINDOWPLACEMENT {
-        rcNormalPosition: to_win(at),
-        showCmd: show,
-        // Posted to the window's thread: a busy or hung app never holds up wingspan.
-        flags: was.flags | WPF_ASYNCWINDOWPLACEMENT,
-        ..was
+    let put = |was: WINDOWPLACEMENT, at: Bounds| {
+        let placement = WINDOWPLACEMENT {
+            rcNormalPosition: to_win(at),
+            showCmd: show,
+            // Posted to the window's thread: a busy or hung app never holds up wingspan.
+            flags: was.flags | WPF_ASYNCWINDOWPLACEMENT,
+            ..was
+        };
+        // SAFETY: plain call; `placement` outlives it.
+        unsafe { SetWindowPlacement(hwnd, &placement) }
+            .map_err(|e| format!("SetWindowPlacement: {e}"))
     };
-    // SAFETY: plain call; `placement` outlives it.
-    unsafe { SetWindowPlacement(hwnd, &placement) }
-        .map_err(|e| format!("SetWindowPlacement: {e}"))?;
+    let to = to_screen(at);
+    in_its_pixels(hwnd, to, |to| put(placement_of(hwnd)?, to_workspace(to)))
+        .unwrap_or_else(|| put(was, at))?;
     let was_normal =
         was.showCmd != SW_SHOWMAXIMIZED.0 as u32 && was.showCmd != SW_SHOWMINIMIZED.0 as u32;
     if told_twice(was_normal, show == SW_SHOWNOACTIVATE.0 as u32) {
-        let to = to_screen(at);
-        // SAFETY: plain call, posted right behind the placement; a window already there stays as it is.
-        let _ = unsafe {
+        // Right behind the placement; a window already there stays as it is.
+        let _ = move_window(hwnd, to);
+    }
+    Ok(())
+}
+
+/// Its window rect becomes `to`, posted to its thread (never waits).
+fn move_window(hwnd: HWND, to: Bounds) -> windows::core::Result<()> {
+    let place = |to: Bounds| {
+        // SAFETY: plain call.
+        unsafe {
             SetWindowPos(
                 hwnd,
                 HWND::default(),
@@ -1022,9 +1017,43 @@ fn set_place(hwnd: HWND, was: WINDOWPLACEMENT, at: Bounds, show: u32) -> Result<
                 to.bottom - to.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             )
-        };
+        }
+    };
+    in_its_pixels(hwnd, to, place).unwrap_or_else(|| place(to))
+}
+
+/// `f` with `at` in the own pixels of a window that Windows scales (else `None`): in ours each corner takes the scale of the screen it is on.
+fn in_its_pixels<T>(hwnd: HWND, at: Bounds, f: impl FnOnce(Bounds) -> T) -> Option<T> {
+    // SAFETY: plain query; the RECT outlives it.
+    let screen = unsafe { MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST) };
+    let (ours, its) = scaled(hwnd, screen)?;
+    // SAFETY: the window's own awareness for this thread, taken back below.
+    let was = unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) };
+    let done = f(on_one_scale(at, ours, its));
+    // SAFETY: as above.
+    unsafe { SetThreadDpiAwarenessContext(was) };
+    Some(done)
+}
+
+/// `screen` in our pixels and in those of a window that Windows scales; `None` if it is per-monitor aware.
+fn scaled(hwnd: HWND, screen: HMONITOR) -> Option<(Bounds, Bounds)> {
+    // SAFETY: plain queries.
+    let (its, awareness) = unsafe {
+        let its = GetWindowDpiAwarenessContext(hwnd);
+        (its, GetAwarenessFromDpiAwarenessContext(its))
+    };
+    if awareness != DPI_AWARENESS_UNAWARE && awareness != DPI_AWARENESS_SYSTEM_AWARE {
+        return None;
     }
-    Ok(())
+    let ours = monitor_info(screen)?;
+    // SAFETY: the window's own awareness for this thread, taken back at once.
+    let its = unsafe {
+        let was = SetThreadDpiAwarenessContext(its);
+        let seen = monitor_info(screen);
+        SetThreadDpiAwarenessContext(was);
+        seen?
+    };
+    Some((from_win(ours.rcMonitor), from_win(its.rcMonitor)))
 }
 
 fn placement_of(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
@@ -1131,13 +1160,26 @@ fn shift(b: Bounds, x: i32, y: i32) -> Bounds {
 /// Invisible resize border of a standard frame: left, right and bottom; the caption has none.
 fn border(hwnd: HWND) -> i32 {
     // SAFETY: plain queries.
-    unsafe {
+    let (border, screen) = unsafe {
         let dpi = match GetDpiForWindow(hwnd) {
             0 => 96,
             dpi => dpi,
         };
-        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-    }
+        (
+            GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi),
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    // In its own pixels so far: Windows scales it with the window.
+    scaled(hwnd, screen).map_or(border, |(ours, its)| {
+        let at = Bounds {
+            right: its.left + border,
+            ..its
+        };
+        let at = on_one_scale(at, its, ours);
+        at.right - at.left
+    })
 }
 
 fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {

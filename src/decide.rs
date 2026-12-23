@@ -362,6 +362,25 @@ pub fn frame_to_window(target: Bounds, window: Bounds, frame: Bounds) -> Bounds 
     }
 }
 
+/// `at` in the pixels in which its screen is `to`, not `from`: by that one screen's scale, place and size apart as Windows does it.
+pub fn on_one_scale(at: Bounds, from: Bounds, to: Bounds) -> Bounds {
+    let scale = |v: i32, of: i32, by: i32| {
+        (f64::from(v) * f64::from(by) / f64::from(of.max(1))).round() as i32
+    };
+    let x = |v| scale(v, from.right - from.left, to.right - to.left);
+    let y = |v| scale(v, from.bottom - from.top, to.bottom - to.top);
+    let (left, top) = (
+        to.left + x(at.left - from.left),
+        to.top + y(at.top - from.top),
+    );
+    Bounds {
+        left,
+        top,
+        right: left + x(at.right - at.left),
+        bottom: top + y(at.bottom - at.top),
+    }
+}
+
 /// Window rect framing `target`: borders from a `measured` (window, frame), else a standard frame's.
 pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i32) -> Bounds {
     let (window, frame) = borders(measured, border);
@@ -2515,6 +2534,36 @@ mod tests {
             fill_plan(false, Some(before), work2, None, None),
             Plan::Fill(work2, None)
         );
+    }
+
+    #[test]
+    fn on_one_scale_keeps_a_border_over_the_next_screen() {
+        // 1920x1080 at 150 % left of the primary, as a window that is not DPI-aware sees it.
+        let (ours, its) = (rect(-1920, 0, 0, 1080), rect(-1920, 0, -640, 720));
+        assert_eq!(
+            on_one_scale(rect(-1932, 0, 12, 1020), ours, its),
+            rect(-1928, 0, -632, 680)
+        );
+        // The same scale: the same rect.
+        assert_eq!(
+            on_one_scale(rect(-1931, 0, 11, 1019), ours, ours),
+            rect(-1931, 0, 11, 1019)
+        );
+        // Read off the VM: where Windows says such a window is, and its own place for that.
+        assert_eq!(
+            on_one_scale(rect(-840, 67, -506, 318), its, ours),
+            rect(-300, 101, 201, 478)
+        );
+        assert_eq!(
+            on_one_scale(rect(-300, 101, 201, 478), ours, its),
+            rect(-840, 67, -506, 318)
+        );
+        // 2560x1440 at 225 %: a place read in our pixels is its own again exactly.
+        let (ours, its) = (rect(-2560, 0, 0, 1440), rect(-2560, 0, -1422, 640));
+        for at in 0..100 {
+            let own = rect(-2500 + at, 80 + at, -2000 + 2 * at, 457);
+            assert_eq!(on_one_scale(on_one_scale(own, its, ours), ours, its), own);
+        }
     }
 
     #[test]
