@@ -223,6 +223,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - The tray menu turns dark through an undocumented part of Windows. If a Windows update removes it, the menu stays light.
 - While a full-screen window's title bar shows, its content sits lower by the height of the title bar, and the bottom rows go past the screen. A Mac covers the content instead.
 - While a full-screen window's title bar shows, that screen's taskbar shows too. A Mac keeps the Dock away.
+- A double-click on the title bar of a snapped window only ends the snap, as Windows does it. The next one fills the window.
 - A drag that starts after the pointer has been held still on the title bar for about half a second moves a filled window at its full size. By then Windows has started its own move, and a resize would be undone. Drag without the pause, or double-click the title bar first. Apps whose title bar is a separate window, such as File Explorer, always move at full size.
 - Mission Control and App Exposé never take the keyboard focus: wingspan reads their keys before any app does. A screen reader therefore has nothing to read while they are open. (With a program running as administrator, or a wingspan window that takes the keyboard, in front, they take the focus as Windows needs.)
 - Mission Control's keys don't work while a wingspan window that takes the keyboard is in front: Windows does not let a program see its own keys then.
