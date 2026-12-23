@@ -458,6 +458,51 @@ pub fn arrival_same_app_gets_own_fullscreen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Shown behind, in front 0 to 300 ms later (a hide the shell refuses for a late view waits up to a second): never hidden under the user.
+pub fn arrival_in_front_a_moment_later_is_shown(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let mut a = full_screen_a("e2e arrival moment A", &[], None)?;
+    for after in [0, 20, 50, 150, 300] {
+        for round in 1..=5 {
+            let title = format!("e2e arrival moment {after} {round}");
+            let mut b = open_of(
+                OTHER_EXE,
+                &title,
+                &["--activate-after-ms", &after.to_string()],
+                true,
+            );
+            let who = |e| format!("in front after {after} ms, round {round}: {e}");
+            let shown = || {
+                ensure!(!is_cloaked(b.hwnd()), "B is hidden");
+                ensure!(
+                    foreground() == b.hwnd(),
+                    "B is not the foreground (foreground: {})",
+                    foreground_text()
+                );
+                ensure!(hidden_by_shell(a.hwnd()), "A is not cloaked");
+                Ok(())
+            };
+            let timeline = Timeline::start(&a);
+            // Opening it took longer than the last retry of a refused hide.
+            let kept = wait_for(TIMEOUT, shown)
+                .and_then(|()| holds(OBSERVE, shown))
+                .map_err(who);
+            timeline.finish(&format!("A={} B={}", hex(&a), hex(&b)), kept)?;
+            b.close();
+            key_right(&main)?;
+            wait_for(TIMEOUT, || {
+                ensure!(!is_cloaked(a.hwnd()), "A is still cloaked");
+                Ok(())
+            })
+            .map_err(who)?;
+        }
+    }
+    a.close();
+    finish(&s)
+}
+
 /// The full-screen app's About, settings or login window stays small over it.
 pub fn arrival_same_app_fixed_size_stays(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

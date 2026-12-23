@@ -331,12 +331,16 @@ pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesErr
 
 /// To a normal space; across screens the window is moved by the work areas' offset, kept inside and cut to the new one if larger.
 pub fn move_window(hwnd: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), SpacesError> {
+    move_to(hwnd, screen, space).map(|_| ())
+}
+
+fn move_to(hwnd: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<Applied, SpacesError> {
     let from = space_of(hwnd).ok_or(SpacesError::NoWindow)?.0;
     let (before, change) = change(|l| l.move_window(hwnd, screen, space))?;
     if &from != screen {
         move_across(handle(hwnd), &from, screen);
     }
-    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+    apply(before, change, FocusRule::Keep, How::Instant)
 }
 
 /// A normal space at the end of the screen's list; not shown.
@@ -1484,14 +1488,14 @@ fn holds(by: By, hwnd: HWND, member: Hwnd) -> bool {
 }
 
 impl State {
-    /// The window, or its root owner, if wingspan hid it: the one whose space a follow shows.
-    fn hid(&self, hwnd: HWND) -> Option<Hwnd> {
-        if self.cloaked.contains(&raw(hwnd)) {
-            return Some(raw(hwnd));
-        }
+    /// The window, or its root owner, if wingspan hid it or is about to ([`By::finds`]): the one whose space a follow shows.
+    fn hid(&self, hwnd: HWND, by: By) -> Option<Hwnd> {
         // SAFETY: plain query.
         let root = raw(unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
-        self.cloaked.contains(&root).then_some(root)
+        let waits = |h| self.retry.iter().any(|&(x, _)| x == h);
+        [raw(hwnd), root]
+            .into_iter()
+            .find(|&h| by.finds(self.cloaked.contains(&h), waits(h)))
     }
 }
 
@@ -1582,9 +1586,11 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
     let h = raw(hwnd);
     let hid = with(|s| {
         let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
-        s.hid(hwnd).filter(|_| !ours)
+        s.hid(hwnd, by).filter(|_| !ours)
     });
-    if !hid.flatten().is_some_and(|member| holds(by, hwnd, member)) {
+    let hid = hid.flatten().is_some_and(|member| holds(by, hwnd, member));
+    // On its way to a full screen of its own: that space is shown, not the one it waits on.
+    if !hid || crate::arrival::entering(hwnd) {
         return false;
     }
     // SAFETY: plain query.
@@ -1604,10 +1610,14 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
 /// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
 pub(crate) fn follow(hwnd: HWND, told: Causes) {
     // Looked at again: wingspan may have shown or hidden it meanwhile (no loop).
-    let Some(member) = with(|s| s.hid(hwnd)).flatten() else {
+    let hid = |by| {
+        let member = with(|s| s.hid(hwnd, by)).flatten();
+        member.filter(|&member| holds(by, hwnd, member))
+    };
+    let Some(by) = told.first(|by| hid(by).is_some()) else {
         return;
     };
-    let Some(by) = told.first(|by| holds(by, hwnd, member)) else {
+    let Some(member) = hid(by) else {
         return;
     };
     if is_away() {
@@ -2497,8 +2507,22 @@ fn retry_hides() {
     if due.is_empty() && !freed {
         return;
     }
+    // SAFETY: plain queries.
+    let (front, root) = unsafe {
+        let front = GetForegroundWindow();
+        (front, raw(GetAncestor(front, GA_ROOTOWNER)))
+    };
     for (h, since) in due {
-        cloak(h);
+        if !with(|s| s.retry.iter().any(|&(x, _)| x == h)).unwrap_or(false) {
+            // On the space a follow below has just shown.
+            continue;
+        }
+        if (raw(front) == h || root == h) && !holds_focus(HELD.get(), is_away()) {
+            // The user is in it, or in its dialog, by now.
+            follow(front, Causes::of(By::Foreground));
+        } else {
+            cloak(h);
+        }
         let still = with(|s| s.retry.iter().any(|&(x, _)| x == h)).unwrap_or(false);
         if still && since.elapsed() >= RETRY_FOR {
             with(|s| {
@@ -2626,7 +2650,12 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
     with(|s| s.layout.add_window(h, &screen));
     let done = match arrival {
         Arrival::Join => Ok(()),
-        Arrival::To(screen, space) => move_window(h, &screen, space),
+        Arrival::To(screen, space) => move_to(h, &screen, space).map(|done| {
+            // In front only since the hook looked: the focus was taken off it, and its own event finds it behind.
+            if done.focused.is_some() && !crate::arrival::entering(hwnd) {
+                show_for(h, &screen, space, "arrival");
+            }
+        }),
         Arrival::FullScreen => enter(hwnd, How::Slide, Instant::now()).map(|_| ()),
     };
     if let Err(e) = done {
@@ -2646,16 +2675,20 @@ fn show_asking(hwnd: HWND, root: Hwnd, on: &ScreenId) {
     if &screen != on || shown(&screen) == Some(space) {
         return;
     }
-    let h = raw(hwnd);
+    show_for(raw(hwnd), &screen, space, "dialog");
+}
+
+/// That space, the focus on `h`; logged `follow … by=<by>`.
+fn show_for(h: Hwnd, screen: &ScreenId, space: SpaceId, by: &str) {
     let say = |focused: &Option<Result<Focused, String>>| {
-        log!("follow {} by=dialog{}", id(h), note(focused));
+        log!("follow {} by={by}{}", id(h), note(focused));
     };
-    let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
+    let done = change(|l| l.show(screen, space)).and_then(|(before, change)| {
         let rule = FocusRule::Window(h);
         apply_then(before, change, rule, How::Slide, say, Slid::Here)
     });
     if let Err(e) = done {
-        log!("follow {} by=dialog: {e:?}", id(h));
+        log!("follow {} by={by}: {e:?}", id(h));
     }
 }
 

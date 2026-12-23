@@ -1120,6 +1120,10 @@ mod driver {
             arrival_same_app_gets_own_fullscreen,
         ),
         (
+            "arrival_in_front_a_moment_later_is_shown",
+            arrival_in_front_a_moment_later_is_shown,
+        ),
+        (
             "arrival_same_app_fixed_size_stays",
             arrival_same_app_fixed_size_stays,
         ),
@@ -1589,6 +1593,13 @@ mod driver {
                     };
                 }
                 "--no-activate" => options.helper.no_activate = true,
+                "--activate-after-ms" => {
+                    let ms = value(&mut args, "--activate-after-ms", "milliseconds")?;
+                    let ms = ms.parse().map_err(|_| {
+                        format!("--activate-after-ms needs milliseconds, not {ms:?}")
+                    })?;
+                    options.helper.activate_after = Some(Duration::from_millis(ms));
+                }
                 "--popup" => options.helper.popup = true,
                 "--empty" => options.helper.empty = true,
                 "--insist" => options.helper.insist = true,

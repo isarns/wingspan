@@ -2109,6 +2109,8 @@ pub struct HelperFlags {
     pub popup: bool,
     /// `--no-activate`: shown without taking the foreground, which it never asks for.
     pub no_activate: bool,
+    /// `--activate-after-ms <n>`: shown behind, it takes the foreground `n` ms later.
+    pub activate_after: Option<Duration>,
     /// `--busy-in <point>`: busy for [`BUSY_FOR`], once, there.
     pub busy_in: Option<BusyIn>,
     /// `--undo-cover <n>`: covering its monitor for 200 ms, back at its maximized rect (not maximized), `n` times.
@@ -2823,7 +2825,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     SECOND_FIXED.store(flags.second_fixed, Ordering::Relaxed);
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
-    } else if flags.no_activate {
+    } else if flags.no_activate || flags.activate_after.is_some() {
         SW_SHOWNOACTIVATE
     } else {
         SW_SHOWNORMAL
@@ -2913,6 +2915,14 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                     // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                     unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
                 }
+            }
+            if let Some(after) = flags.activate_after {
+                if after.is_zero() {
+                    take_foreground(hwnd);
+                }
+                let ms = after.as_millis().max(1) as u32;
+                // SAFETY: a window of this thread; the timer runs till it is in front.
+                unsafe { SetTimer(hwnd, SELF_ACTIVATE_TIMER, ms, None) };
             }
             if flags.self_activate {
                 take_foreground(hwnd);

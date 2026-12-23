@@ -685,6 +685,11 @@ impl By {
         }
     }
 
+    /// A hidden window is followed; one whose hide still `waits` for its late view only in front: apps uncloak their own new windows.
+    pub fn finds(self, hidden: bool, waits: bool) -> bool {
+        hidden || (waits && self == By::Foreground)
+    }
+
     /// P24: an app frame (`ApplicationFrameWindow`) uncloaks itself, so its uncloak counts only in front.
     pub fn counts(self, app_frame: bool, in_front: bool) -> bool {
         match self {
@@ -1466,6 +1471,19 @@ mod tests {
                 .all(|line| !line.starts_with("0x1 "))
         );
         assert_eq!(parse_journal(&journal_text(&after)), after);
+    }
+
+    #[test]
+    fn a_window_whose_hide_still_waits_is_followed_once_in_front() {
+        assert!(
+            By::Foreground.finds(false, true),
+            "else its hide comes late"
+        );
+        assert!(!By::Uncloak.finds(false, true), "its app shows it behind");
+        for by in [By::Foreground, By::Uncloak] {
+            assert!(by.finds(true, false), "hidden by wingspan");
+            assert!(!by.finds(false, false), "never hidden");
+        }
     }
 
     #[test]
