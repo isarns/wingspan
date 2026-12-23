@@ -2618,9 +2618,14 @@ fn look_around() {
 
 /// The screens as last read, or not: until they are read again nobody knows what covers or stands where.
 pub(crate) fn screens_stale() -> bool {
-    let now = places(&enumerate().0);
+    let screens = enumerate().0;
+    let now = places(&screens);
     let stale = with(|s| now != s.places).unwrap_or(false);
-    if stale && with(|s| s.timers.contains(&DISPLAY_TIMER)) == Some(false) {
+    // Disconnected, they are not read: the reconnect brings a display change of its own.
+    if stale
+        && !disconnected(&screens)
+        && with(|s| s.timers.contains(&DISPLAY_TIMER)) == Some(false)
+    {
         display_changed();
     }
     stale
