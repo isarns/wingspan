@@ -127,7 +127,7 @@ Notes:
 
 **Hard rules:**
 
-- A failure anywhere in the animation skips it and does the instant path. So does one that is not on screen within a second. Once it is on screen, it is gone within a second on top of its own length, whatever happens.
+- A failure anywhere in the animation skips it and does the instant path. So does one that is not on screen within a second. Once it is on screen, each part of it (the grow, a leave's still picture, the slide) is gone within a second on top of its own length, whatever happens.
 - Only the monitor that switches is animated. The others do not switch.
 - **The owner judges, from the PC.** They send screen recordings of each test build; compare them with the Mac recording frame by frame.
 

@@ -55,7 +55,7 @@ pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 /// The black under a slide's empty space, or a leave's still picture: just under the overlay, as click-through as it.
 pub const BACKDROP_CLASS: PCWSTR = w!("wingspan-backdrop");
 
-/// PRD section 5: the longest from the ask to "up", then, on top of its own length, from "up" to its end.
+/// PRD section 5: the longest from the ask to "up", then on top of the length of each part (grow, still picture, slide).
 pub const WATCHDOG: Duration = Duration::from_millis(1000);
 
 /// `wParam` says what (see [`news`]), `lParam` the animation's number; `WM_APP + 1..4`, `+ 6` used.
@@ -444,21 +444,23 @@ impl Animator {
             .shared
             .wanted
             .compare_exchange(seq, 0, Ordering::SeqCst, Ordering::SeqCst);
-        let taken = self.take_down_window(seq);
         let slid: Vec<Thumbnail> = {
             let mut slot = lock(&self.shared.slide);
             let (gone, kept) = slot.iter().partition(|t| t.seq <= seq);
             *slot = kept;
             gone
         };
+        if !slid.is_empty() {
+            let backdrop = HWND(self.shared.backdrop.load(Ordering::SeqCst) as *mut _);
+            // SAFETY: the animation thread's window: clear at once, as its hide waits for that thread; `show_backdrop` undoes it.
+            let _ = unsafe { SetLayeredWindowAttributes(backdrop, COLORREF(0), 0, LWA_ALPHA) };
+            // SAFETY: asks the animation thread's window to hide, without waiting for that thread.
+            let _ = unsafe { ShowWindowAsync(backdrop, SW_HIDE) };
+        }
+        let taken = self.take_down_window(seq);
         for thumbnail in &slid {
             // SAFETY: a thumbnail of this process, taken out of the shared slot: unregistered once.
             let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
-        }
-        if !slid.is_empty() {
-            let backdrop = HWND(self.shared.backdrop.load(Ordering::SeqCst) as *mut _);
-            // SAFETY: asks the animation thread's window to hide, without waiting for that thread.
-            let _ = unsafe { ShowWindowAsync(backdrop, SW_HIDE) };
         }
         let _ = self.send(Command::Abort { seq });
         taken || !slid.is_empty()
