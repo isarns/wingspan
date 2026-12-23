@@ -895,6 +895,7 @@ fn abort_if_changed(hwnd: HWND, destroyed: bool) {
     };
     let now = read(hwnd, destroyed);
     if motion::stands(stage, now.gone, now.maximized, now.minimized) {
+        note_landed(hwnd);
         return;
     }
     let why = if now.gone {
@@ -906,6 +907,16 @@ fn abort_if_changed(hwnd: HWND, destroyed: bool) {
     };
     abort_flight(why);
     carry_on();
+}
+
+/// A window's own resize before the animation ends comes after a cover that did land.
+fn note_landed(hwnd: HWND) {
+    let landed = spaces::full_view(hwnd)
+        .zip(anim::frame_bounds(hwnd))
+        .is_some_and(|(full, frame)| covers(bounds(frame), full.monitor));
+    if landed {
+        spaces::landed(hwnd);
+    }
 }
 
 /// Runs `f` unless the turn is taken (then false), then what queued meanwhile ([`carry_on`]).
@@ -1705,7 +1716,7 @@ fn never_landed(hwnd: HWND) -> bool {
         let undone = || at_maximized(hwnd, anim::frame_bounds(hwnd).map(bounds));
         let at_once = || just_entered(hwnd, &full, Instant::now()) && undone();
         !pressed_since(hwnd, &full)
-            && (still_landing(full.settled, full.done.elapsed()) || at_once())
+            && (still_landing(full.settled || full.landed, full.done.elapsed()) || at_once())
     })
 }
 

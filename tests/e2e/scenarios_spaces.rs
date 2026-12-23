@@ -1391,7 +1391,15 @@ pub fn cover_undone_twice_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
 
 /// An app that resizes its window right after the enter means it: full screen ends and its own size stands.
 pub fn own_resize_right_after_enter_stands(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
+    own_resize_stands(App::start(&ctx.app))
+}
+
+/// The same while Mac-style's grow is still on screen.
+pub fn own_resize_during_mac_enter_stands(ctx: &Ctx) -> Result<(), String> {
+    own_resize_stands(App::start_with(&ctx.app, Some("animation = mac\n")))
+}
+
+fn own_resize_stands(_app: App) -> Result<(), String> {
     let s = Start::now();
     let mut w = TestWindow::open_helper(
         "e2e resizes itself",

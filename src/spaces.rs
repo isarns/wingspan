@@ -103,6 +103,8 @@ struct Full {
     done: Instant,
     /// Its frame was seen covering its monitor and wingspan stopped placing it.
     settled: bool,
+    /// Seen covering while its enter's animation still ran: nothing settles till that is over.
+    landed: bool,
     /// Placed once more after its app undid the cover ([`placed_again`]).
     again: bool,
     /// The one correcting move after the cover was made.
@@ -1140,6 +1142,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
             entered: asked,
             done: Instant::now(),
             settled: false,
+            landed: false,
             corrected: false,
             again: false,
         })
@@ -1349,6 +1352,7 @@ pub(crate) struct FullView {
     pub entered: Instant,
     pub done: Instant,
     pub settled: bool,
+    pub landed: bool,
     pub corrected: bool,
     pub again: bool,
 }
@@ -1369,6 +1373,7 @@ pub(crate) fn full_view(hwnd: HWND) -> Option<FullView> {
             entered: f.entered,
             done: f.done,
             settled: f.settled,
+            landed: f.landed,
             corrected: f.corrected,
             again: f.again,
         })
@@ -1390,8 +1395,17 @@ pub(crate) fn placed_again(hwnd: HWND) {
     with(|s| {
         if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
             f.again = true;
-            f.settled = false;
+            (f.settled, f.landed) = (false, false);
             f.done = Instant::now();
+        }
+    });
+}
+
+/// Its frame covers its monitor, its enter's animation still running.
+pub(crate) fn landed(hwnd: HWND) {
+    with(|s| {
+        if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
+            f.landed = true;
         }
     });
 }
@@ -1921,6 +1935,7 @@ pub(crate) fn migrate() -> usize {
                 entered: Instant::now(),
                 done: Instant::now(),
                 settled: false,
+                landed: false,
                 corrected: false,
                 again: false,
             }),

@@ -322,6 +322,10 @@ mod driver {
             own_resize_right_after_enter_stands,
         ),
         (
+            "own_resize_during_mac_enter_stands",
+            own_resize_during_mac_enter_stands,
+        ),
+        (
             "window_that_never_covers_is_let_go",
             window_that_never_covers_is_let_go,
         ),
