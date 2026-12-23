@@ -40,9 +40,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
 };
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, STATE_SYSTEM_INVISIBLE, ShowScrollBar};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE, GetDpiForWindow,
+    GetSystemMetricsForDpi, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_ESCAPE, VK_F11,
@@ -57,14 +58,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
     FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER,
     GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
-    GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING, MINMAXINFO,
-    MSG, NCCALCSIZE_PARAMS, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD,
-    SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    GetMessageW, GetPropW, GetScrollBarInfo, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, OBJID_HSCROLL, OBJID_VSCROLL, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SB_BOTH, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SCROLLBARINFO, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SM_CXVSCROLL, SM_CYHSCROLL, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
     SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW, SetTimer,
@@ -74,8 +76,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
     WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
     WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    WS_EX_LEFTSCROLLBAR, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::{OPEN_GRACE, REVEAL_DWELL, SLIDE};
@@ -1367,6 +1369,39 @@ impl TestWindow {
         .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
     }
 
+    /// Its frame's own scroll bars that show, on screen.
+    pub fn scroll_bars(&self) -> Vec<RECT> {
+        let client = self.client_on_screen();
+        [(OBJID_VSCROLL, SM_CXVSCROLL), (OBJID_HSCROLL, SM_CYHSCROLL)]
+            .into_iter()
+            .filter_map(|(which, size)| {
+                let mut bar = SCROLLBARINFO {
+                    cbSize: size_of::<SCROLLBARINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: a window of this test; `bar` outlives the call.
+                unsafe { GetScrollBarInfo(self.hwnd, which, &mut bar) }.ok()?;
+                let mut at = bar.rcScrollBar;
+                // Windows gives it the primary screen's scaling: only the edge on the client is right.
+                // SAFETY: plain queries.
+                let size = unsafe { GetSystemMetricsForDpi(size, GetDpiForWindow(self.hwnd)) };
+                match which {
+                    OBJID_HSCROLL => at.bottom = at.top + size,
+                    _ if at.left < client.left => at.left = at.right - size,
+                    _ => at.right = at.left + size,
+                }
+                (bar.rgstate[0] & STATE_SYSTEM_INVISIBLE.0 == 0).then_some(at)
+            })
+            .collect()
+    }
+
+    /// Its frame's scroll bars come or go, as an app's do with what it shows.
+    pub fn show_scroll_bars(&self, on: bool) {
+        // SAFETY: a window of this test.
+        unsafe { ShowScrollBar(self.hwnd, SB_BOTH, on) }
+            .unwrap_or_else(|e| panic!("scroll bars of {:?}: {e}", self.title));
+    }
+
     /// The client area, on screen.
     pub fn client_on_screen(&self) -> RECT {
         let mut client = RECT::default();
@@ -1962,6 +1997,8 @@ pub struct HelperFlags {
     pub menu: bool,
     /// `--own-caption`: draws its own title bar in the client area, as Chromium does.
     pub own_caption: bool,
+    /// `--scroll-bars left|right`: a vertical scroll bar on that side and a horizontal one, in its frame.
+    pub scroll_bars: Option<Side>,
     /// `--keep-on-screen`: moves itself back down whenever its top goes above its screen.
     pub keep_on_screen: bool,
     /// `--colour <RRGGBB>`: its client painted solid.
@@ -1989,6 +2026,13 @@ pub struct HelperFlags {
 pub enum Dpi {
     Unaware,
     System,
+}
+
+/// `--scroll-bars`: where the vertical one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
 }
 
 /// `--kind`: windows that are not an app's main window.
@@ -3100,7 +3144,17 @@ fn create_helper_window(
         Some(Kind::Tool) => (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
         Some(Kind::Popup) => (WS_POPUP, plain),
         None if flags.borderless => (WS_POPUP, plain),
-        None => (WS_OVERLAPPEDWINDOW, plain),
+        None => match flags.scroll_bars {
+            Some(side) => (
+                WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL,
+                if side == Side::Left {
+                    WS_EX_LEFTSCROLLBAR
+                } else {
+                    plain
+                },
+            ),
+            None => (WS_OVERLAPPEDWINDOW, plain),
+        },
     };
     let popup = RECT {
         right: FIRST_PLACE.left + 300,

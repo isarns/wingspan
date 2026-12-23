@@ -21,7 +21,7 @@ use wingspan::watch::RESTORE_SETTLE;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_apps::{CHROME, click_maximize_spot, open};
+use crate::scenarios_apps::{CHROME, CONSOLE, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
 use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_maximized};
 use crate::scenarios_tray::{open_menu, shown_menu};
@@ -50,12 +50,19 @@ fn full_screen_by_api(w: &TestWindow) -> Result<(), String> {
         .map_err(|e| format!("full screen: {e}"))
 }
 
-/// The client is the screen exactly, the caption's `height` rows above it, the window normal.
+/// The client, with any scroll bars of its frame, is the screen exactly, the caption's `height` rows above it, the window normal.
 pub(crate) fn hidden(w: &TestWindow, height: i32) -> Result<(), String> {
     let (client, monitor, frame) = (w.client_on_screen(), w.monitor(), w.frame());
+    let bars = w.scroll_bars();
+    let inside = bars.iter().fold(client, |all, bar| RECT {
+        left: all.left.min(bar.left),
+        top: all.top.min(bar.top),
+        right: all.right.max(bar.right),
+        bottom: all.bottom.max(bar.bottom),
+    });
     ensure!(
-        client == monitor,
-        "the client is at {client:?}, want its screen {monitor:?}"
+        inside == monitor,
+        "the client is at {client:?}, its scroll bars at {bars:?}, want its screen {monitor:?}"
     );
     ensure!(
         frame.top == monitor.top - height,
@@ -326,6 +333,69 @@ pub fn titlebar_fullscreen_left_screen(ctx: &Ctx) -> Result<(), String> {
     );
     w.close();
     finish(&s)
+}
+
+/// A scroll bar of the window's own frame stays on its screen, whichever screen is beside it, and may come and go.
+pub fn titlebar_scroll_bars_stay_on_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (left_screen, primary) = both_screens()?;
+    // Each on the screen whose neighbour is on the bar's side.
+    for (side, screen) in [("right", left_screen), ("left", primary)] {
+        let mut w = TestWindow::open_helper(
+            "e2e titlebar scroll bars",
+            &Helper {
+                flags: &["--scroll-bars", side],
+                ..Helper::default()
+            },
+        );
+        w.place(screen.left + 100, 100, 700, 500);
+        // More often than a window may put itself back (R7).
+        bars_stay(&w, 2, FIGHT_TRIES + 1, |on| w.show_scroll_bars(on))
+            .and_then(|()| none_of(&w, &["again", "uncover"]))
+            .map_err(|e| format!("the vertical bar on the {side}: {e}"))?;
+        w.close();
+    }
+    let (w, closes) = open(&CONSOLE)?;
+    w.place(left_screen.left + 100, 100, 780, 520);
+    // No bar while there are no lines above the shown ones; as it comes back, the console widens itself by it.
+    bars_stay(&w, 1, 1, |on| {
+        let lines = if on {
+            "3000"
+        } else {
+            "[Console]::WindowHeight"
+        };
+        type_text(&format!(
+            "powershell -NoProfile -Command [Console]::BufferHeight={lines}\r"
+        ));
+    })
+    .map_err(|e| format!("the console: {e}"))?;
+    drop(closes);
+    finish(&s)
+}
+
+/// Its `count` scroll bars stay on its screen in full screen, gone and back `times` times.
+fn bars_stay(w: &TestWindow, count: usize, times: u32, show: impl Fn(bool)) -> Result<(), String> {
+    let bars = |want: usize| {
+        let bars = w.scroll_bars();
+        ensure!(
+            bars.len() == want,
+            "set-up: its scroll bars are {bars:?}, want {want}"
+        );
+        Ok(())
+    };
+    bars(count)?;
+    let height = hide_caption(w)?;
+    for on in [false, true].repeat(times as usize) {
+        show(on);
+        wait_for(TIMEOUT * 4, || {
+            bars(if on { count } else { 0 })?;
+            hidden(w, height)
+        })
+        .and_then(|()| holds(PLACE_SETTLE * 2, || hidden(w, height)))
+        .map_err(|e| format!("scroll bars shown {on}: {e}"))?;
+    }
+    Ok(())
 }
 
 /// M8's leave while the caption is hidden: back exactly where it was, the caption's journal gone.
@@ -1510,10 +1580,27 @@ pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
     let _park = Park;
     let s = Start::now();
     let mut w = TestWindow::open("e2e titlebar drag");
-    let id = log_id(&w);
+    drag_lets_go(&w, true)?;
+    w.close();
+    finish(&s)
+}
+
+/// The same for a console, whose window Windows says belongs to the program that runs in it; it does not follow the pointer, so it goes back to its old place.
+pub fn titlebar_console_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
+    let _park = Park;
+    let s = Start::now();
+    let (w, closes) = open(&CONSOLE)?;
+    drag_lets_go(&w, false)?;
+    drop(closes);
+    finish(&s)
+}
+
+fn drag_lets_go(w: &TestWindow, follows: bool) -> Result<(), String> {
+    let id = log_id(w);
     let old = w.frame();
-    let height = hide_caption(&w)?;
-    reveal(&w, height)?;
+    let height = hide_caption(w)?;
+    reveal(w, height)?;
     let before = w.frame();
     let work = w.work_area();
     let from = w.caption_point();
@@ -1528,11 +1615,15 @@ pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
     let (width, tall) = (old.right - old.left, old.bottom - old.top);
     let left = before.left.min(work.right - width).max(work.left);
     let top = (before.top + 200).min(work.bottom - tall).max(work.top);
-    let want = RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + tall,
+    let want = if follows {
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + tall,
+        }
+    } else {
+        old
     };
     let dropped = |w: &TestWindow| {
         let frame = w.frame();
@@ -1543,16 +1634,14 @@ pub fn titlebar_drag_lets_go(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     };
     wait_for(TIMEOUT, || {
-        dropped(&w)?;
-        caption_line(&w, "letgo", "reason=drag")?;
+        dropped(w)?;
+        caption_line(w, "letgo", "reason=drag")?;
         left_by(&id, "moved").map(|_| ())
     })?;
     holds(OBSERVE, || {
-        dropped(&w)?;
-        none_of(&w, &["again", "hide"])
-    })?;
-    w.close();
-    finish(&s)
+        dropped(w)?;
+        none_of(w, &["again", "hide"])
+    })
 }
 
 /// I2: minimized from the revealed bar: no zone while minimized, and the restore comes back hidden.

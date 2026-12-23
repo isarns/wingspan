@@ -88,7 +88,7 @@ const WINDOWS_FORMS: RealApp = RealApp {
 };
 
 /// A classic console window, whatever terminal is the default.
-const CONSOLE: RealApp = RealApp {
+pub(crate) const CONSOLE: RealApp = RealApp {
     name: "a console window",
     // Through the shell, which hands it none of the driver's empty input: with that it ends at once.
     program: "rundll32.exe",
@@ -406,32 +406,6 @@ pub fn windows_forms_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
 /// A classic console window keeps itself within the work area: it covers its screen all the same.
 pub fn console_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
     full_screen_and_back(ctx, &CONSOLE)
-}
-
-/// Larger than the work area it does not follow a drag, it only cuts itself to that: let go, it is back at its old place.
-pub fn console_drag_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let (w, _closes) = open(&CONSOLE)?;
-    let old = w.frame();
-    maximize_by_api(&w);
-    full_screen(&w)?;
-    let from = spot_noted(&CONSOLE, &w, "full screen")?;
-    let to = POINT {
-        x: from.x - 200,
-        y: from.y + 200,
-    };
-    drag(from, to);
-    settles(|| {
-        left_by(&log_id(&w), "moved")?;
-        let frame = w.frame();
-        ensure!(
-            near_by(frame, old, 2),
-            "the window's frame is {frame:?}, want its old one: {old:?}"
-        );
-        Ok(())
-    })?;
-    finish(&s)
 }
 
 /// In by its maximize button and by a maximize of its app's, still there after 5 s; out by the button and by Win+Down.

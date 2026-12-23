@@ -116,7 +116,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -238,10 +238,6 @@ mod driver {
             fill_click_with_tiny_move_keeps_it_filled,
         ),
         ("console_full_screen_and_back", console_full_screen_and_back),
-        (
-            "console_drag_ends_full_screen",
-            console_drag_ends_full_screen,
-        ),
         (
             "windows_forms_full_screen_and_back",
             windows_forms_full_screen_and_back,
@@ -1096,6 +1092,10 @@ mod driver {
             titlebar_fullscreen_chrome_keeps_strip,
         ),
         (
+            "titlebar_scroll_bars_stay_on_screen",
+            titlebar_scroll_bars_stay_on_screen,
+        ),
+        (
             "titlebar_fullscreen_left_screen",
             titlebar_fullscreen_left_screen,
         ),
@@ -1210,6 +1210,10 @@ mod driver {
             titlebar_fullscreen_space_switch_conceals,
         ),
         ("titlebar_drag_lets_go", titlebar_drag_lets_go),
+        (
+            "titlebar_console_drag_lets_go",
+            titlebar_console_drag_lets_go,
+        ),
         (
             "titlebar_minimize_from_revealed_bar",
             titlebar_minimize_from_revealed_bar,
@@ -1364,6 +1368,16 @@ mod driver {
                 }
                 "--menu" => options.helper.menu = true,
                 "--own-caption" => options.helper.own_caption = true,
+                "--scroll-bars" => {
+                    let side = value(&mut args, "--scroll-bars", "left or right")?;
+                    options.helper.scroll_bars = Some(match side.as_str() {
+                        "left" => Side::Left,
+                        "right" => Side::Right,
+                        _ => {
+                            return Err(format!("--scroll-bars needs left or right, not {side:?}"));
+                        }
+                    });
+                }
                 "--keep-on-screen" => options.helper.keep_on_screen = true,
                 "--maximize-after-ms" => {
                     let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
