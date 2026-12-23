@@ -151,6 +151,9 @@ struct State {
     journaled: (usize, usize),
     /// `WINGSPAN_TEST_DIE_AFTER_CLOAK`: abort right after this many hides (the crash tests).
     die_after: Option<u32>,
+    /// Hides tried, and `WINGSPAN_TEST_NO_ANSWER`: the one of them that is not made, as if Explorer hung.
+    asked: u32,
+    no_answer_at: Option<u32>,
     timers: Vec<usize>,
     /// The taskbar (`Shell_TrayWnd`) and its process when last looked at: a new one is a new Explorer.
     taskbar: Option<(Hwnd, u32)>,
@@ -206,9 +209,9 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
     let primary = primary
         .or_else(|| ids.first().cloned())
         .ok_or("no screen")?;
-    let die_after = std::env::var("WINGSPAN_TEST_DIE_AFTER_CLOAK")
-        .ok()
-        .and_then(|v| v.parse().ok());
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+    let die_after = number("WINGSPAN_TEST_DIE_AFTER_CLOAK");
+    let no_answer_at = number("WINGSPAN_TEST_NO_ANSWER");
     STATE.set(Some(State {
         window,
         layout: Layout::new(&ids),
@@ -230,6 +233,8 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         hides: 0,
         journaled: (0, 0),
         die_after,
+        asked: 0,
+        no_answer_at,
         timers: Vec::new(),
         taskbar: taskbar(),
         restart: None,
@@ -985,7 +990,17 @@ fn cloak(h: Hwnd) {
     if !unsafe { IsWindow(handle(h)) }.as_bool() {
         return;
     }
-    let Some(done) = shell_call(h, true) else {
+    let unanswered = with(|s| {
+        s.asked += 1;
+        s.no_answer_at == Some(s.asked)
+    });
+    let done = if unanswered == Some(true) {
+        explorer::ran_late();
+        Some(Err(Failed::unasked()))
+    } else {
+        shell_call(h, true)
+    };
+    let Some(done) = done else {
         return;
     };
     let die = with(|s| match &done {

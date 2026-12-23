@@ -763,6 +763,15 @@ mod driver {
         ("quit_while_idle_is_clean", quit_while_idle_is_clean),
         ("starts_while_explorer_hangs", starts_while_explorer_hangs),
         ("works_while_explorer_hangs", works_while_explorer_hangs),
+        ("late_hide_is_undone", late_hide_is_undone),
+        (
+            "late_hide_after_a_kill_is_undone",
+            late_hide_after_a_kill_is_undone,
+        ),
+        (
+            "late_hide_after_a_quit_is_undone",
+            late_hide_after_a_quit_is_undone,
+        ),
         ("tray_icon_is_registered", tray_icon_is_registered),
         ("keyboard_select_opens_menu", keyboard_select_opens_menu),
         (
@@ -2095,6 +2104,7 @@ mod driver {
         set_fill_hook_lost(false);
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
+        set_no_answer(None);
         set_no_keeper(false);
         set_no_keys_hook(false);
         set_keys_hook_lost(false);
@@ -2546,6 +2556,14 @@ mod driver {
         DIE_AFTER_CLOAK.store(n.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_NO_ANSWER=<n>` to the wingspans the scenario starts (0: none).
+    static NO_ANSWER_AT: AtomicU32 = AtomicU32::new(0);
+
+    /// Until the scenario ends: wingspan's `n`-th hide is not made, and counts as not answered by Explorer.
+    pub fn set_no_answer(n: Option<u32>) {
+        NO_ANSWER_AT.store(n.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// Gives `WINGSPAN_TEST_NO_KEEPER=1` to the wingspans the scenario starts ([`set_no_keeper`]).
     static NO_KEEPER: AtomicBool = AtomicBool::new(false);
 
@@ -2624,6 +2642,10 @@ mod driver {
         match DIE_AFTER_CLOAK.load(Ordering::Relaxed) {
             0 => command.env_remove("WINGSPAN_TEST_DIE_AFTER_CLOAK"),
             n => command.env("WINGSPAN_TEST_DIE_AFTER_CLOAK", n.to_string()),
+        };
+        match NO_ANSWER_AT.load(Ordering::Relaxed) {
+            0 => command.env_remove("WINGSPAN_TEST_NO_ANSWER"),
+            n => command.env("WINGSPAN_TEST_NO_ANSWER", n.to_string()),
         };
         if NO_KEEPER.load(Ordering::Relaxed) {
             command.env("WINGSPAN_TEST_NO_KEEPER", "1");

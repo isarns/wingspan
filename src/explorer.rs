@@ -34,7 +34,7 @@ impl Patience {
 }
 
 #[cfg(windows)]
-pub use asking::{ask, fresh, guard_this_thread, silent};
+pub use asking::{ask, fresh, guard_this_thread, ran_late, silent};
 
 #[cfg(windows)]
 mod asking {
@@ -121,6 +121,14 @@ mod asking {
         PATIENCE
             .get()
             .is_some_and(|p| p.wait(Instant::now()).is_none())
+    }
+
+    /// As if a call had just run out of time (the tests' `WINGSPAN_TEST_NO_ANSWER`).
+    pub fn ran_late() {
+        if let Some(mut patience) = PATIENCE.get() {
+            patience.ended(true, Instant::now());
+            PATIENCE.set(Some(patience));
+        }
     }
 
     /// A new Explorer: nothing known against it.

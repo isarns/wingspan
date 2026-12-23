@@ -1189,6 +1189,99 @@ pub fn works_while_explorer_hangs(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// When the driver makes the hide wingspan stopped waiting for, as an Explorer that goes on would.
+const LANDS_AFTER: Duration = Duration::from_secs(3);
+
+/// `a` enters while the hide of `h` gets no answer; since when wingspan goes on without it.
+fn hide_unanswered(h: &TestWindow, a: &TestWindow) -> Result<Instant, String> {
+    maximize_by_api(a);
+    let said = format!("cloak failed {}", log_id(h));
+    ensure!(
+        wait_until(TIMEOUT, || !lines_starting(&said).is_empty()),
+        "set-up: no `{said}` line: {:?}",
+        log_lines()
+    );
+    Ok(Instant::now())
+}
+
+/// The old hide of `h` lands; `undone`, the start of a log line, says it was seen, and `h` stays shown.
+fn lands_late(h: &TestWindow, since: Instant, undone: &str) -> Result<(), String> {
+    std::thread::sleep(LANDS_AFTER.saturating_sub(since.elapsed()));
+    ensure!(
+        !is_cloaked(h.hwnd()),
+        "hidden before the old hide lands: {:?}",
+        log_lines()
+    );
+    wingspan::cloak::Shell::connect()?.hide(h.hwnd())?;
+    settles(|| {
+        ensure!(!is_cloaked(h.hwnd()), "hidden by the old hide");
+        ensure!(
+            !lines_starting(undone).is_empty(),
+            "no `{undone}` line: {:?}",
+            log_lines()
+        );
+        Ok(())
+    })
+}
+
+/// Explorer makes a hide wingspan stopped waiting for once the window's space is shown again: it is shown.
+pub fn late_hide_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e late hide home");
+    let mut a = TestWindow::open("e2e late hide A");
+    let since = hide_unanswered(&h, &a)?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(h.hwnd()), "the hide was not tried again");
+        Ok(())
+    })?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "its space does not show");
+        Ok(())
+    })?;
+    lands_late(&h, since, &format!("hidden late {}", log_id(&h)))?;
+    a.close();
+    finish(&s)
+}
+
+/// The same with wingspan killed in between: its keeper is still there to see the hide land.
+pub fn late_hide_after_a_kill_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let h = TestWindow::open("e2e late hide kill home");
+    let a = TestWindow::open("e2e late hide kill A");
+    let since = hide_unanswered(&h, &a)?;
+    app.terminate();
+    lands_late(&h, since, "keeper: 1 hidden late, 1 shown")?;
+    keeper_done(keeper)?;
+    finish(&s)
+}
+
+/// The same with wingspan closed in between: a quit leaves the keeper running for it.
+pub fn late_hide_after_a_quit_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let h = TestWindow::open("e2e late hide quit home");
+    let a = TestWindow::open("e2e late hide quit A");
+    let since = hide_unanswered(&h, &a)?;
+    app.quit();
+    ensure!(
+        !lines_starting("keeper: left running for ").is_empty(),
+        "the quit left no keeper: {:?}",
+        log_lines()
+    );
+    lands_late(&h, since, "keeper: 1 hidden late, 1 shown")?;
+    keeper_done(keeper)?;
+    finish(&s)
+}
+
 /// Killed right after its second cloak, every cloaked window is in the journal; the next start shows them.
 pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();

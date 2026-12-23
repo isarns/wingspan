@@ -124,7 +124,7 @@ pub struct Failed {
 
 impl Failed {
     /// Explorer did not answer a moment ago: no call was made.
-    fn unasked() -> Failed {
+    pub(crate) fn unasked() -> Failed {
         Failed {
             code: NO_ANSWER,
             text: "Explorer does not answer".to_owned(),
