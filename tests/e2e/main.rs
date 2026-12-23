@@ -171,6 +171,15 @@ mod driver {
         ),
         ("fill_with_left_appbar", fill_with_left_appbar),
         ("fill_with_top_appbar", fill_with_top_appbar),
+        ("moved_then_filled_goes_back", moved_then_filled_goes_back),
+        (
+            "snapped_moved_then_filled_goes_back",
+            snapped_moved_then_filled_goes_back,
+        ),
+        (
+            "snapped_then_filled_goes_back",
+            snapped_then_filled_goes_back,
+        ),
         (
             "full_screen_with_an_appbar_on_the_primary",
             full_screen_with_an_appbar_on_the_primary,

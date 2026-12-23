@@ -106,8 +106,7 @@ pub fn window_sent_beside_a_full_screen_is_listed_there(ctx: &Ctx) -> Result<(),
     finish(&s)
 }
 
-/// The left screen unplugged with its shown window, a hidden full screen and a shown one whose owner is on the primary:
-/// all show on the primary, both full screens at their old size. Plugged in again, it has one normal space.
+/// The left screen unplugged with its shown window, a hidden full screen and one shown whose owner is on the primary: all show there, both full screens at their old size; plugged in again, it has one normal space.
 pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();

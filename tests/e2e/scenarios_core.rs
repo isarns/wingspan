@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::MONITORINFO;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_LWIN, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PostMessageW, SW_MAXIMIZE, SW_RESTORE, SetCursorPos, WM_POWERBROADCAST,
     WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK,
@@ -19,7 +19,7 @@ use wingspan::settings::Animation;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_anim::MAC;
+use crate::scenarios_anim::{HeldThread, MAC};
 use crate::scenarios_life::lines_starting;
 use crate::taskbar::{left, primary, screens, shown, taskbar_on, topmost};
 use crate::windows::*;
@@ -1026,6 +1026,114 @@ pub fn fill_with_left_appbar(ctx: &Ctx) -> Result<(), String> {
 
 pub fn fill_with_top_appbar(ctx: &Ctx) -> Result<(), String> {
     fill_with_appbar(ctx, Edge::Top)
+}
+
+/// Snapped to the left half by `Win+Left`, Snap Assist closed.
+fn snap_left(w: &TestWindow) -> Result<(), String> {
+    ensure!(
+        foreground() == w.hwnd(),
+        "set-up: the window is not in front (foreground: {})",
+        foreground_text()
+    );
+    let work = w.work_area();
+    chord(&[VK_LWIN, VK_LEFT]);
+    let half = wait_until(TIMEOUT, || {
+        let frame = w.frame();
+        frame.left <= work.left + 1 && frame.bottom >= work.bottom - 1
+    });
+    chord(&[VK_ESCAPE]);
+    ensure!(
+        half,
+        "set-up: Win+Left did not snap it: {}",
+        rect_text(w.frame())
+    );
+    Ok(())
+}
+
+/// Moved and double-clicked with wingspan's main thread held: filled, then back to where the move left it.
+fn filled_after_an_unseen_move(ctx: &Ctx, snapped: bool) -> Result<(), String> {
+    let left = left_screen()
+        .ok_or("set-up: no screen left of the primary")?
+        .work;
+    let here = primary_screen().work;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = app_window().ok_or("wingspan's window is gone")?;
+    for (name, work) in [("to the left screen", left), ("on its screen", here)] {
+        set_up_tries(&s, || {
+            let w = TestWindow::open(&format!("e2e moved then filled {name}"));
+            if snapped {
+                snap_left(&w)?;
+            }
+            // wingspan has seen it there, and it is no opening window any more.
+            thread::sleep(OPEN_WAIT);
+            let seen = w.frame();
+            let held = HeldThread::hold(main)?;
+            if snapped {
+                // By its title, as a user un-snaps it: its size from before the snap comes back.
+                let to = POINT {
+                    x: (work.left + work.right) / 2,
+                    y: work.top + 150,
+                };
+                drag(w.caption_point(), to);
+                wait_until(TIMEOUT, || !w.in_move_loop());
+            } else {
+                w.place(work.left + 330, work.top + 40, 640, 420);
+            }
+            let before = w.frame();
+            ensure!(
+                !near(before, seen),
+                "set-up: it did not move {name}: {}",
+                rect_text(before)
+            );
+            w.double_click_title();
+            let maximized = wait_until(TIMEOUT, || w.is_maximized());
+            drop(held);
+            if !maximized {
+                return Ok(Err(format!("{name}: the double-click did not maximize it")));
+            }
+            let fill = filled(&s, &w, w.work_area());
+            if !logged("enter", &log_id(&w)).is_empty() {
+                // The held thread had a lock the mouse hook waits for: Windows skipped the hook.
+                return Ok(Err(format!(
+                    "{name}: wingspan's mouse hook saw no double-click"
+                )));
+            }
+            fill.map_err(|e| format!("{name}: after the double-click: {e}"))?;
+            w.double_click_title();
+            unfilled(&s, &w, before, 0).map_err(|e| {
+                format!(
+                    "{name}: after the second double-click: {e}; wingspan last saw it at {}",
+                    rect_text(seen)
+                )
+            })?;
+            Ok(Ok(()))
+        })?;
+    }
+    finish(&s)
+}
+
+pub fn moved_then_filled_goes_back(ctx: &Ctx) -> Result<(), String> {
+    filled_after_an_unseen_move(ctx, false)
+}
+
+pub fn snapped_moved_then_filled_goes_back(ctx: &Ctx) -> Result<(), String> {
+    filled_after_an_unseen_move(ctx, true)
+}
+
+/// A snapped window filled by a double-click comes back to its half, not to its place from before the snap.
+pub fn snapped_then_filled_goes_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e snapped then filled");
+    snap_left(&w)?;
+    thread::sleep(OPEN_WAIT);
+    let half = w.frame();
+    w.double_click_title();
+    filled(&s, &w, w.work_area()).map_err(|e| format!("after the double-click: {e}"))?;
+    w.double_click_title();
+    unfilled(&s, &w, half, 1).map_err(|e| format!("after the second double-click: {e}"))?;
+    finish(&s)
 }
 
 /// A top appbar offsets only the primary's workspace: full screen on either screen comes back exactly.

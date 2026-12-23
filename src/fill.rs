@@ -41,10 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, border_from_maximized,
-    covers, drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
-    hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
-    pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
-    standard_frame, told_twice, window_for, within_a_pixel,
+    covers, drag_away_rects, drag_in_time, fill_plan, frame_before, frame_to_window, gesture_on,
+    hit_pending_on, hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button,
+    on_one_scale, pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed,
+    resolve, standard_frame, told_twice, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -835,10 +835,11 @@ pub struct Applied {
     pub filled: bool,
 }
 
-/// Asks, never waits: normal in its work area, or back as `remembered` says ([`fill_plan`]).
+/// Asks, never waits: normal in its work area, or back as `remembered` says ([`fill_plan`]); `seen`: [`normal_place`] with `before`.
 pub fn apply(
     hwnd: HWND,
     before: Option<Rect>,
+    seen: Option<Bounds>,
     remembered: Option<Back>,
     by_placement: bool,
     filled: bool,
@@ -851,7 +852,9 @@ pub fn apply(
     let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
         .ok_or("no monitor")?;
     let work = from_win(monitor.rcWork);
-    let before = before.map(bounds);
+    let placement = placement_of(hwnd)?;
+    let held = from_win(placement.rcNormalPosition);
+    let before = frame_before(before.map(bounds), seen, held);
     let snapped = before.map(|frame| {
         if within_a_pixel(frame, work) {
             work
@@ -859,15 +862,6 @@ pub fn apply(
             frame
         }
     });
-
-    let mut placement = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain query; `placement` outlives it.
-    unsafe { GetWindowPlacement(hwnd, &mut placement) }
-        .map_err(|e| format!("GetWindowPlacement: {e}"))?;
-    let held = from_win(placement.rcNormalPosition);
     let normal = to_screen(held);
     let border = border(hwnd);
     let fresh = back_to(
@@ -1088,6 +1082,13 @@ fn placement_of(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
     unsafe { GetWindowPlacement(hwnd, &mut placement) }
         .map_err(|e| format!("GetWindowPlacement: {e}"))?;
     Ok(placement)
+}
+
+/// Its `rcNormalPosition` now: where it is, or for a snapped or maximized window where it was before.
+pub fn normal_place(hwnd: HWND) -> Option<Bounds> {
+    placement_of(hwnd)
+        .ok()
+        .map(|p| from_win(p.rcNormalPosition))
 }
 
 /// Its window rect and visible frame now, in screen coordinates.

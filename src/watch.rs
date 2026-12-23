@@ -94,6 +94,7 @@ impl WindowState {
         let was_maximized = maximized_at_first_sight(hwnd);
         // SAFETY: plain query.
         let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let place = fill::normal_place(hwnd);
         let restored = (!was_maximized && !minimized && !fullscreen(hwnd))
             .then(|| anim::frame_bounds(hwnd))
             .flatten();
@@ -103,7 +104,7 @@ impl WindowState {
             above: desktops::runs_above(hwnd),
             above_logged: false,
             first_seen,
-            frames: Frames { restored },
+            frames: Frames { restored, place },
             filled: None,
             filled_at: None,
             fill_target: None,
@@ -121,6 +122,8 @@ impl WindowState {
 pub struct Frames {
     /// Where it restores to, as last seen neither maximized, minimized nor fullscreen.
     pub restored: Option<Rect>,
+    /// [`fill::normal_place`] then, read just before: another by its Fill says it was moved unseen.
+    pub place: Option<Bounds>,
 }
 
 /// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
@@ -129,13 +132,15 @@ fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
     shown.then(|| anim::frame_bounds(hwnd)).flatten()
 }
 
-/// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`].
-fn frames_after(known: Frames, now: &Now, frame: Option<Rect>) -> Frames {
-    let restored = match frame {
-        Some(frame) if !now.maximized => Some(frame),
-        _ => known.restored,
-    };
-    Frames { restored }
+/// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`], `place` read before it.
+fn frames_after(known: Frames, now: &Now, frame: Option<Rect>, place: Option<Bounds>) -> Frames {
+    match frame {
+        Some(frame) if !now.maximized => Frames {
+            restored: Some(frame),
+            place,
+        },
+        _ => known,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1824,6 +1829,7 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
     match fill::apply(
         hwnd,
         before,
+        known.frames.place,
         known.filled,
         opened || dragged,
         known.filled_now,
@@ -1993,8 +1999,9 @@ fn record(pending: Pending) {
     } = pending;
     let hwnd = HWND(key as *mut _);
     let tracked = spaces::is_full(key);
+    let place = fill::normal_place(hwnd);
     let frame = frame_now(hwnd, &now);
-    let frames = frames_after(known.frames, &now, frame);
+    let frames = frames_after(known.frames, &now, frame, place);
     let filled_now = still_filled(&known, &now, frame, tracked);
     arm_if_filled(hwnd, &known, filled_now, &now, frame);
     if !now.maximized && !now.minimized && !now.gone {

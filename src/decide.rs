@@ -369,6 +369,12 @@ pub fn correct_wanted(frame: Bounds, target: Bounds, age: Duration) -> bool {
     age < SETTLE_CAP && frame != target
 }
 
+/// The frame it was last seen at, unless Windows' normal place for it (`seen` then, `held` now) changed since: moved unseen.
+pub fn frame_before(frame: Option<Bounds>, seen: Option<Bounds>, held: Bounds) -> Option<Bounds> {
+    // Within a pixel: Windows rounds the place of a window with a scaling of its own.
+    frame.filter(|_| seen.is_none_or(|seen| within_a_pixel(seen, held)))
+}
+
 /// Opened or dragged: its normal place, which Windows set from before the drag; else its frame.
 pub fn back_to(
     before: Option<Bounds>,
@@ -2932,6 +2938,49 @@ mod tests {
             full_screen: true,
             ..settling
         }));
+    }
+
+    #[test]
+    fn a_window_moved_unseen_goes_back_to_where_windows_has_it() {
+        let work = rect(0, 0, 1920, 1032);
+        let border = 7;
+        // What a Fill remembers of a window last seen at `frame`, Windows then holding `seen` for it, now `held`.
+        let back = |frame, seen, held| {
+            let before = frame_before(Some(frame), seen, held);
+            back_to(before, held, standard_frame(held, border), work, false)
+        };
+        let (opened, moved) = (rect(93, 100, 907, 707), rect(-1000, 100, -346, 527));
+        let opened_frame = standard_frame(opened, border);
+        // Seen where it is: that frame.
+        assert_eq!(
+            back(opened_frame, Some(opened), opened),
+            Some(Back::Frame(opened_frame))
+        );
+        // Moved to the other screen and filled before a look.
+        assert_eq!(
+            back(opened_frame, Some(opened), moved),
+            Some(Back::Placement(moved))
+        );
+        // Snapped to the left half: Windows still holds the place from before the snap.
+        let half = rect(0, 0, 960, 1032);
+        assert_eq!(back(half, Some(opened), opened), Some(Back::Frame(half)));
+        // Snapped, then moved unseen.
+        assert_eq!(
+            back(half, Some(opened), moved),
+            Some(Back::Placement(moved))
+        );
+        // Rounded otherwise (a window with a scaling of its own), or never read: not moved.
+        let rounded = rect(94, 100, 908, 707);
+        assert_eq!(back(half, Some(opened), rounded), Some(Back::Frame(half)));
+        assert_eq!(back(half, None, moved), Some(Back::Frame(half)));
+        // Seen filled, dragged off and maximized unseen: it has a new place to come back to.
+        let filled = window_for(work, None, border);
+        let before = frame_before(Some(work), Some(filled), moved);
+        let fresh = back_to(before, moved, standard_frame(moved, border), work, false);
+        assert_eq!(
+            fill_plan(false, before, work, fresh, None),
+            Plan::Fill(work, Some(Back::Placement(moved)))
+        );
     }
 
     #[test]
