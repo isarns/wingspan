@@ -611,6 +611,10 @@ mod driver {
             hung_animation_comes_down_by_itself,
         ),
         (
+            "next_animation_after_a_hang_keeps_its_backdrop",
+            next_animation_after_a_hang_keeps_its_backdrop,
+        ),
+        (
             "animation_survives_explorer_restart",
             animation_survives_explorer_restart,
         ),

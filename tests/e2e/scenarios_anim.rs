@@ -2350,6 +2350,65 @@ fn at_full_strength(
     Ok(Err(format!("the {what} did not run its course: {all:?}")))
 }
 
+/// Asked for while the last one's thread still hangs: that one's end does not take the new backdrop away.
+pub fn next_animation_after_a_hang_keeps_its_backdrop(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open("e2e animation after a hang");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let backdrop = backdrop_of(app.pid()).ok_or("set-up: wingspan has no backdrop")?;
+    let story = set_up_tries_n(&s, SET_UP_TRIES, || {
+        if foreground() != w.hwnd() {
+            w.activate();
+        }
+        let entered = log_lines().len();
+        maximize_by_api(&w);
+        let switched = said_since(&format!("enter {id} "), entered);
+        let held = HeldOverlay::hold(overlay)?;
+        let over = said_since(&format!("anim: over {id} "), entered);
+        full_screen(&w)?;
+        let left = log_lines().len();
+        leave_by_api(&w);
+        let asked = format!("anim: asked {id} ");
+        said_since(&asked, left);
+        let seq = log_lines()[left..]
+            .iter()
+            .find(|l| l.starts_with(&asked))
+            .and_then(|l| field(l, "seq").map(str::to_owned));
+        drop(held);
+        let shown = [format!("anim: shown {id} ")];
+        let ends = ["done", "cut"]
+            .map(|how| format!("anim: slide {how} seq={} ", seq.as_deref().unwrap_or("?")));
+        let (mut looks, mut bare) = (0, 0);
+        look_until(TIMEOUT, || {
+            // In this order, so that a look counts only if it was up before and after.
+            let up = logged_since(&shown, left);
+            let gone = visible(overlay) && !visible(backdrop);
+            let ended = logged_since(&ends, left);
+            if up && !ended {
+                looks += 1;
+                bare += u32::from(gone);
+            }
+            ended
+        });
+        left_full_screen(&w, restored)?;
+        slides_over(app.pid())?;
+        let hung = all_over(&id, entered)?;
+        if !switched || !over || !hung.first().is_some_and(|t| !t.done()) || looks == 0 {
+            return Ok(Err(format!("no hang, or no animation after it: {hung:?}")));
+        }
+        ensure!(
+            bare == 0,
+            "the leave ran without its backdrop in {bare} of {looks} looks: {hung:?}"
+        );
+        Ok(Ok(format!("the leave kept its backdrop in {looks} looks")))
+    })?;
+    note(story);
+    finish(&s)
+}
+
 /// The overlay is wingspan's, not the shell's: it shows again after the restart.
 pub fn animation_survives_explorer_restart(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
