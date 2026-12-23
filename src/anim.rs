@@ -1239,6 +1239,11 @@ impl Overlay {
             self.cut(&format!("wait for the compositor: {e}"), true);
             return;
         }
+        // Here, not in the engine: busy, it hears "up" before its own watchdog.
+        if asked.elapsed() >= WATCHDOG {
+            self.cut("not up within a second", true);
+            return;
+        }
         log!(
             "anim: shown hwnd={source:#x} us={} seq={seq} in_us={}{detail}",
             log::micros(),
