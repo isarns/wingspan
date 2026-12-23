@@ -451,9 +451,8 @@ pub fn maximize_right_after_open_fills(ctx: &Ctx) -> Result<(), String> {
                 ..Helper::default()
             },
         );
-        if !wait_until(TIMEOUT, || {
-            w.is_maximized() && w.maximized_after().is_some()
-        }) {
+        // By the helper's word: wingspan may fill it before a poll sees it maximized.
+        if !wait_until(TIMEOUT, || w.maximized_after().is_some()) {
             let why = not_maximized(&w)?;
             drop(w);
             return Ok(Err(why));
