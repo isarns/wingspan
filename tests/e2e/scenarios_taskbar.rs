@@ -909,13 +909,13 @@ pub fn taskbar_back_after_crash(ctx: &Ctx) -> Result<(), String> {
 
 /// The keeper killed first, then wingspan: nothing unmarks A till the next start recovers it.
 pub fn taskbar_back_after_crash_and_restart(ctx: &Ctx) -> Result<(), String> {
-    let mut app = App::start(&ctx.app);
+    let app = App::start(&ctx.app);
     let s = Start::now();
     let (main, side) = two_screens()?;
     let keeper = keeper_started(None)?;
     let a = full_screen_app("e2e taskbar restart A", None)?;
     hidden_first(&main.device)?;
-    // Else `taskkill /im` may end wingspan first and the keeper unmark A before its own end.
+    // Before wingspan: else the keeper would unmark A, and nothing is left for the next start.
     let gone = Command::new("taskkill")
         .args(["/f", "/pid", &keeper.to_string()])
         .stdin(Stdio::null())
@@ -927,20 +927,7 @@ pub fn taskbar_back_after_crash_and_restart(ctx: &Ctx) -> Result<(), String> {
         gone.success() && wait_until(TIMEOUT, || !process_alive(keeper)),
         "set-up: the keeper (pid {keeper}) still runs after taskkill /f /pid ({gone})"
     );
-    let killed = Command::new("taskkill")
-        .args(["/f", "/im", "wingspan.exe"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("taskkill: {e}"))?;
-    ensure!(killed.success(), "taskkill /f /im wingspan.exe: {killed}");
-    ensure!(
-        app.ends_within(patient(TIMEOUT)).is_some(),
-        "wingspan still runs {:?} after taskkill /f /im wingspan.exe",
-        patient(TIMEOUT)
-    );
-    drop(app);
+    app.kill();
     let line = marked_of(&a);
     let listed = bar_journal();
     ensure!(

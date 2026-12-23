@@ -128,14 +128,18 @@ impl ShellDown {
     pub fn kill() -> Result<ShellDown, String> {
         expect_shell_restart();
         let down = ShellDown { up: false };
+        let pid = shell_pid().ok_or("set-up: no taskbar, so no Explorer to stop")?;
         let killed = Command::new("taskkill")
-            .args(["/f", "/im", "explorer.exe"])
+            .args(["/f", "/pid", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| format!("taskkill explorer.exe: {e}"))?;
-        ensure!(killed.success(), "taskkill /f /im explorer.exe: {killed}");
+            .map_err(|e| format!("taskkill Explorer: {e}"))?;
+        ensure!(
+            killed.success(),
+            "taskkill /f /pid {pid} (Explorer): {killed}"
+        );
         ensure!(
             wait_until(TIMEOUT, || shell_pid().is_none()
                 && on_fresh_thread(|| winvd::get_desktop_count().is_err())),
