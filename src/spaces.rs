@@ -118,7 +118,7 @@ struct Full {
     again: bool,
     /// The one correcting move after the cover was made.
     corrected: bool,
-    /// Its screen changed while it was minimized ([`refit`]).
+    /// Its screen changed while it was minimized ([`awake`]).
     unfit: bool,
 }
 
@@ -1370,11 +1370,9 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
         })
         .flatten();
     let mut refused = None;
-    // SAFETY: plain query.
-    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     match why {
         // Nobody asked for the window itself: it stays minimized.
-        Why::Owner if minimized => {
+        Why::Owner if is_minimized(h) => {
             refused = fill::restore_to(hwnd, full.back).err();
         }
         Why::Toggle | Why::WinDown | Why::Owner => {
@@ -1430,9 +1428,16 @@ pub(crate) fn minimized(hwnd: HWND) {
     give_way(raw(hwnd), FocusRule::Top, How::Slide);
 }
 
-/// Seen not minimized: the next time it is, its space gives way at once.
+/// Seen not minimized: the next time it is, its space gives way at once. If its screen changed under it, it is fitted now.
 pub(crate) fn awake(hwnd: HWND) {
-    with(|s| s.waking.retain(|&x| x != raw(hwnd)));
+    let h = raw(hwnd);
+    let unfit = with(|s| {
+        s.waking.retain(|&x| x != h);
+        s.full.iter().any(|f| f.hwnd == h && f.unfit)
+    });
+    if unfit == Some(true) {
+        fit(hwnd);
+    }
 }
 
 /// [`minimized`] on every screen, for one that was not noticed: the focus moves only if its window goes.
@@ -2378,7 +2383,6 @@ pub(crate) fn rescan() {
     }
     if !away {
         look_around();
-        look_at_minimized();
     }
 }
 
@@ -2615,8 +2619,7 @@ fn screens_changed() {
 /// A full screen that ended because its screen went: its old size, where Windows put it.
 fn to_old_size(hwnd: HWND, back: Bounds) {
     let work = fill::screen_of(hwnd).map(|(_, work)| work);
-    // SAFETY: plain query.
-    if unsafe { IsIconic(hwnd) }.as_bool() {
+    if is_minimized(raw(hwnd)) {
         // Its rects are its icon's now: where it restores to says where it is.
         if let (Some(now), Some(work)) = (fill::normal_place(hwnd), work) {
             let to = at_old_size(fill::to_screen(back), fill::to_screen(now), work);
@@ -2639,18 +2642,15 @@ fn fit_full_screens() {
     }
 }
 
-/// A full screen on its screen as that is now, and settled anew: a changed screen brought its title bar back. One still held by `titlebar` is that one's to place, a minimized one waits for [`refit`].
+/// A full screen on its screen as that is now, and settled anew: a changed screen brought its title bar back. One still held by `titlebar` is that one's to place, a minimized one waits for [`awake`].
 fn fit(hwnd: HWND) {
     let h = raw(hwnd);
-    // SAFETY: plain query.
-    if unsafe { IsIconic(hwnd) }.as_bool() {
+    if is_minimized(h) {
         with(|s| {
             if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == h) {
                 f.unfit = true;
             }
         });
-        // Its minimize may have gone unheard while the screens changed.
-        minimized(hwnd);
         return;
     }
     // SAFETY: plain query.
@@ -2687,17 +2687,7 @@ fn fit(hwnd: HWND) {
     crate::watch::look_at_leave();
 }
 
-/// Seen again after its screen changed under it minimized: fitted now.
-pub(crate) fn refit(hwnd: HWND) {
-    let h = raw(hwnd);
-    let due = with(|s| s.full.iter().any(|f| f.hwnd == h && f.unfit)).unwrap_or(false);
-    // SAFETY: plain query.
-    if due && !unsafe { IsIconic(hwnd) }.as_bool() {
-        fit(hwnd);
-    }
-}
-
-/// Each window listed on the screen it stands on: an event that came while the screens were unknown, or while away, was dropped.
+/// Each window listed on the screen it stands on, and no screen left on a minimized full screen: an event that came while the screens were unknown, or while away, was dropped.
 fn look_around() {
     if is_away() {
         return;
@@ -2714,6 +2704,7 @@ fn look_around() {
     for (h, screen) in listed {
         follow_screen(handle(h), &screen);
     }
+    look_at_minimized();
 }
 
 /// The screens as last read, or not: until they are read again nobody knows what covers or stands where.
