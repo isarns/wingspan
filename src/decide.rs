@@ -1141,6 +1141,12 @@ pub fn no_answer(code: i32) -> bool {
 /// How long a window shown again is looked at for an older cloak: COM promises no order between two calls.
 pub const LATE_FOR: Duration = Duration::from_secs(5);
 
+/// Since when a call Explorer did not answer at `asked` is in doubt; `None`: no longer. Its time starts once Explorer answers again.
+pub fn doubt_since(asked: Instant, now: Instant, silent: bool) -> Option<Instant> {
+    let since = if silent { now } else { asked };
+    (now.saturating_duration_since(since) < LATE_FOR).then_some(since)
+}
+
 /// Windows with a cloak that Explorer did not answer and may still make, and since when they are shown again.
 #[derive(Debug, Default, Clone)]
 pub struct LateCloaks(Vec<(isize, Option<Instant>)>);
@@ -3132,6 +3138,22 @@ mod tests {
         assert!(!late.waits());
         late.gone(2);
         assert_eq!(late.windows().count(), 0);
+    }
+
+    #[test]
+    fn a_doubt_lasts_till_explorer_has_answered_for_a_while() {
+        let asked = Instant::now();
+        let mut since = asked;
+        // Explorer hangs for longer than that: an old show is still to come.
+        for later in [LATE_FOR / 2, LATE_FOR, 3 * LATE_FOR] {
+            since = doubt_since(since, asked + later, true).expect("still in doubt");
+        }
+        let answers = asked + 3 * LATE_FOR;
+        assert_eq!(
+            doubt_since(since, answers + LATE_FOR / 2, false),
+            Some(answers)
+        );
+        assert_eq!(doubt_since(since, answers + LATE_FOR, false), None);
     }
 
     #[test]

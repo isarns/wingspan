@@ -33,9 +33,9 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, FocusStep, LATE_FOR, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
-    at_maximized_rect, at_old_size, away_after, carried, covers, frame_to_window, is_console,
-    may_request_focus, no_answer, shell_gone, view_late, within_a_pixel,
+    Bounds, FocusStep, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
+    at_maximized_rect, at_old_size, away_after, carried, covers, doubt_since, frame_to_window,
+    is_console, may_request_focus, no_answer, shell_gone, view_late, within_a_pixel,
 };
 use crate::desktops;
 use crate::explorer;
@@ -875,11 +875,12 @@ impl State {
     /// One to hide that shows is hidden again: its hide was not made, or an old show was; one to show now is shown by its uncloak.
     fn settle_doubts(&mut self) {
         let hidden = self.layout.hidden();
+        let (now, late) = (Instant::now(), explorer::late());
         for (h, since) in std::mem::take(&mut self.doubtful) {
             if hidden.contains(&h) && !is_shell_cloaked(handle(h)) {
                 self.cloaked.retain(|&x| x != h);
-                self.retry.push((h, Instant::now()));
-            } else if since.elapsed() < LATE_FOR {
+                self.retry.push((h, now));
+            } else if let Some(since) = doubt_since(since, now, late) {
                 self.doubtful.push((h, since));
             }
         }
@@ -2802,7 +2803,7 @@ fn retry_hides() {
                 }
                 s.retry.retain(|(h, _)| !late.contains(h));
                 s.given_up.extend(late);
-                if s.retry.is_empty() && !refused && !s.late.waits() {
+                if s.retry.is_empty() && !refused && s.doubtful.is_empty() && !s.late.waits() {
                     s.kill_timer(RETRY_TIMER);
                 }
                 None

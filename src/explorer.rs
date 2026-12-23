@@ -38,7 +38,7 @@ impl Patience {
 }
 
 #[cfg(windows)]
-pub use asking::{ask, fresh, guard_this_thread, ran_late, silent};
+pub use asking::{ask, fresh, guard_this_thread, late, ran_late, silent};
 
 #[cfg(windows)]
 mod asking {
@@ -125,6 +125,11 @@ mod asking {
         PATIENCE
             .get()
             .is_some_and(|p| p.wait(Instant::now()).is_none())
+    }
+
+    /// The last call ran out of time: Explorer may still make it.
+    pub fn late() -> bool {
+        PATIENCE.get().is_some_and(|p| p.late.is_some())
     }
 
     /// As if a call had just run out of time (the tests' `WINGSPAN_TEST_NO_ANSWER`).
