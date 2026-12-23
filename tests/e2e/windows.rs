@@ -1897,42 +1897,97 @@ impl Drop for ScreenAbove {
     }
 }
 
-/// `EnumDisplaySettingsW`, `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY | CDS_NORESET`, then one apply.
-fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
+/// The device's current mode, or one it offers.
+fn display_mode(device: &str, which: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
     let name = HSTRING::from(device);
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
+    // SAFETY: plain query; `name` and `mode` outlive it.
+    unsafe { EnumDisplaySettingsW(&name, which, &mut mode) }
+        .as_bool()
+        .then_some(mode)
+}
+
+fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
+    let mut mode = display_mode(device, ENUM_CURRENT_SETTINGS)
+        .ok_or_else(|| format!("{device}: no current settings"))?;
+    mode.dmFields = DM_POSITION;
+    mode.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
+    save_mode(device, &mode).map_err(|e| format!("{device} to ({x}, {y}): {e}"))
+}
+
+/// `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY | CDS_NORESET`, then one apply.
+fn save_mode(device: &str, mode: &DEVMODEW) -> Result<(), String> {
+    let name = HSTRING::from(device);
     // SAFETY: plain calls; `name` and `mode` outlive them.
-    unsafe {
-        ensure!(
-            EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool(),
-            "{device}: no current settings"
-        );
-        mode.dmFields = DM_POSITION;
-        mode.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
-        let staged = ChangeDisplaySettingsExW(
-            &name,
-            Some(&mode),
-            HWND::default(),
-            CDS_UPDATEREGISTRY | CDS_NORESET,
-            None,
-        );
+    let (staged, applied) = unsafe {
+        let how = CDS_UPDATEREGISTRY | CDS_NORESET;
+        let staged = ChangeDisplaySettingsExW(&name, Some(mode), HWND::default(), how, None);
         ensure!(
             staged == DISP_CHANGE_SUCCESSFUL,
-            "{device} to ({x}, {y}): ChangeDisplaySettingsExW gave {}",
+            "ChangeDisplaySettingsExW gave {}",
             staged.0
         );
         let applied =
             ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None);
-        ensure!(
-            applied == DISP_CHANGE_SUCCESSFUL,
-            "{device} to ({x}, {y}): applying gave {}",
-            applied.0
-        );
-    }
+        (staged, applied)
+    };
+    ensure!(applied == staged, "applying gave {}", applied.0);
     Ok(())
+}
+
+/// A screen taken off the desktop, as if unplugged; back on drop. After a killed driver: Win+P, Extend.
+pub struct Unplugged {
+    was: DEVMODEW,
+    before: Vec<Screen>,
+    device: String,
+}
+
+impl Unplugged {
+    /// Returns once Windows no longer lists the screen.
+    pub fn take(device: &str) -> Result<Unplugged, String> {
+        let was = display_mode(device, ENUM_CURRENT_SETTINGS)
+            .ok_or_else(|| format!("set-up: {device}: no current settings"))?;
+        let gone = Unplugged {
+            was,
+            before: screens(),
+            device: device.to_owned(),
+        };
+        // Documented: `DM_POSITION` with no size detaches it.
+        let mut off = was;
+        off.dmFields = DM_POSITION;
+        (off.dmPelsWidth, off.dmPelsHeight) = (0, 0);
+        save_mode(device, &off).map_err(|e| format!("set-up: detach {device}: {e}"))?;
+        wait_for(TIMEOUT, || {
+            let now = screens();
+            ensure!(
+                now.iter().all(|s| s.device != device),
+                "set-up: {device} is still there: {now:?}"
+            );
+            Ok(())
+        })?;
+        Ok(gone)
+    }
+}
+
+impl Drop for Unplugged {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        let mut was = self.was;
+        was.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        let back = save_mode(&self.device, &was).and_then(|()| {
+            wait_for(TIMEOUT, || {
+                let now = screens();
+                ensure!(now == self.before, "{now:?}, want {:?}", self.before);
+                Ok(())
+            })
+        });
+        if let Err(e) = back {
+            note(format!("attach {} again: {e}", self.device));
+        }
+    }
 }
 
 /// A screen at a smaller resolution, not saved anywhere; back as it was on drop.
@@ -1945,17 +2000,7 @@ pub struct Smaller {
 impl Smaller {
     /// The largest mode narrower and lower than now; returns once Windows lists the screen so.
     pub fn set(device: &str) -> Result<Smaller, String> {
-        let name = HSTRING::from(device);
-        let mode = |which| {
-            let mut mode = DEVMODEW {
-                dmSize: size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            // SAFETY: plain query; `name` and `mode` outlive it.
-            unsafe { EnumDisplaySettingsW(&name, which, &mut mode) }
-                .as_bool()
-                .then_some(mode)
-        };
+        let mode = |which| display_mode(device, which);
         let was = mode(ENUM_CURRENT_SETTINGS).ok_or("set-up: no current display mode")?;
         let smaller = (0..)
             .map_while(|n| mode(ENUM_DISPLAY_SETTINGS_MODE(n)))

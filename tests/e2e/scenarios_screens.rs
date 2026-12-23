@@ -1,4 +1,4 @@
-//! Screens that change under wingspan: another resolution, a window sent to a screen that shows a full screen.
+//! Screens that change under wingspan: another resolution, one unplugged, a window sent to one that shows a full screen.
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_RIGHT, VK_SHIFT};
@@ -103,5 +103,83 @@ pub fn window_sent_beside_a_full_screen_is_listed_there(ctx: &Ctx) -> Result<(),
     wait_for(TIMEOUT, || in_front(&a, &[&w])).map_err(|e| format!("switched: {e}"))?;
     leave_by_api(&a);
     left_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// The left screen unplugged with its shown window, a hidden full screen and a shown one whose owner is on the primary:
+/// all show on the primary, both full screens at their old size. Plugged in again, it has one normal space.
+pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let h = TestWindow::open("e2e unplugged owner");
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let l = TestWindow::open("e2e unplugged home");
+    let left = on_left_screen(&l)?;
+    let a = TestWindow::open("e2e unplugged full");
+    on_left_screen(&a)?;
+    let mut o = TestWindow::open_helper(
+        "e2e unplugged owned",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            ..Helper::default()
+        },
+    );
+    on_left_screen(&o)?;
+    let size = size_of_rect(a.frame());
+    let size_owned = size_of_rect(o.frame());
+    for w in [&a, &o] {
+        w.activate();
+        wait_for(TIMEOUT, || in_front(w, &[])).map_err(|e| format!("set-up: {e}"))?;
+        maximize_by_api(w);
+        full_screen(w)?;
+    }
+    let one_normal = |device: &str| {
+        let strip = strip_of(device);
+        ensure!(
+            strip
+                .as_ref()
+                .is_some_and(|x| x.spaces == [(x.shown, false)]),
+            "{device}'s strip is {strip:?}, want one normal space"
+        );
+        Ok(())
+    };
+    let all_shown = || {
+        for w in [&h, &l, &a, &o] {
+            ensure!(!is_cloaked(w.hwnd()), "{} is cloaked", named(w.hwnd()));
+        }
+        Ok(())
+    };
+    {
+        let _gone = Unplugged::take(&left.device)?;
+        let handed_over = || {
+            all_shown()?;
+            one_normal(&main.device)?;
+            for (w, size) in [(&a, size), (&o, size_owned)] {
+                left_by(&log_id(w), "screen")?;
+                let frame = w.frame();
+                let now = size_of_rect(frame);
+                ensure!(
+                    now.0.abs_diff(size.0) <= 1
+                        && now.1.abs_diff(size.1) <= 1
+                        && frame.top >= main.rect.top
+                        && screen_of(w.hwnd()).is_some_and(|on| on.rect == main.rect),
+                    "{} is at {}, want {size:?} on the primary, its title bar in view",
+                    named(w.hwnd()),
+                    rect_text(frame)
+                );
+            }
+            Ok(())
+        };
+        wait_for(TIMEOUT, handed_over).map_err(|e| format!("unplugged: {e}"))?;
+        holds(OBSERVE, handed_over).map_err(|e| format!("unplugged, later: {e}"))?;
+    }
+    settles(|| {
+        all_shown()?;
+        one_normal(&main.device)?;
+        one_normal(&left.device)
+    })
+    .map_err(|e| format!("plugged in again: {e}"))?;
+    o.close();
     finish(&s)
 }

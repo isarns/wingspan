@@ -271,6 +271,10 @@ mod driver {
             resolution_change_fits_full_screens,
         ),
         (
+            "unplugged_screen_hands_its_windows_over",
+            unplugged_screen_hands_its_windows_over,
+        ),
+        (
             "window_sent_beside_a_full_screen_is_listed_there",
             window_sent_beside_a_full_screen_is_listed_there,
         ),
@@ -1045,6 +1049,10 @@ mod driver {
             taskbar_back_after_desktop_click_in_mission_control,
         ),
         ("taskbar_reveal_needs_dwell", taskbar_reveal_needs_dwell),
+        (
+            "taskbar_that_hides_itself_is_left_alone",
+            taskbar_that_hides_itself_is_left_alone,
+        ),
         (
             "taskbar_reveal_keeps_for_start",
             taskbar_reveal_keeps_for_start,

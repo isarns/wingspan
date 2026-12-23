@@ -487,6 +487,37 @@ pub fn taskbar_hides_on_fullscreen_screen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The user's auto-hide switched on: a full screen marks nothing. Switched off: the next one lowers the taskbar again.
+pub fn taskbar_that_hides_itself_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    {
+        let _hiding = AutoHide::primary()?;
+        let mut a = full_screen_app("e2e taskbar auto-hide", None)?;
+        let left = || {
+            let ours = lines_starting("taskbar: left to Windows (auto-hide) ");
+            ensure!(
+                ours.len() == 1,
+                "want one `left to Windows` line: {:?}",
+                lines_starting("taskbar:")
+            );
+            let marks = bar_journal();
+            ensure!(marks.is_empty(), "the taskbar journal lists {marks:?}");
+            Ok(())
+        };
+        wait_for(TIMEOUT, left)?;
+        holds(OBSERVE, left).map_err(|e| format!("later: {e}"))?;
+        a.close();
+    }
+    wait_shown(&main.device, "with auto-hide off again")?;
+    let mut b = full_screen_app("e2e taskbar auto-hide off", None)?;
+    wait_lowered(&main.device, "with auto-hide off again")?;
+    b.close();
+    nothing_left()?;
+    finish(&s)
+}
+
 pub fn taskbar_hides_on_left_screen_only(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
