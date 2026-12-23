@@ -19,9 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    IsWindowVisible, IsZoomed, KillTimer, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -326,7 +326,15 @@ pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesErr
         How::Slide => FocusRule::Top,
         How::Instant => FocusRule::Keep,
     };
-    apply(before, change, rule, how).map(|_| ())
+    apply(before, change, rule, how)?;
+    // SAFETY: plain query.
+    let minimized = |&h: &Hwnd| unsafe { IsIconic(handle(h)) }.as_bool();
+    if let Some(h) = fullscreen_shown(screen).filter(minimized) {
+        // Else the space is empty.
+        // SAFETY: plain call, posted to the window's own thread.
+        let _ = unsafe { ShowWindowAsync(handle(h), SW_RESTORE) };
+    }
+    Ok(())
 }
 
 /// To a normal space; across screens the window is moved by the work areas' offset, kept inside and cut to the new one if larger.
@@ -1293,6 +1301,27 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
             log!("leave {} reason={} failed: {e:?}", id(h), why.word());
             Err(e)
         }
+    }
+}
+
+/// Rule 4: its space, if shown, gives way to the one it came from; a restore is followed back to it.
+pub(crate) fn minimized(hwnd: HWND) {
+    if is_away() {
+        return;
+    }
+    let h = raw(hwnd);
+    let say = |focused: &Option<Result<Focused, String>>| {
+        log!("minimized {}{}", id(h), note(focused));
+    };
+    let done = change(|l| l.minimized(h)).and_then(|(before, change)| {
+        if change.shown.is_empty() {
+            return Ok(());
+        }
+        let rule = FocusRule::Top;
+        apply_then(before, change, rule, How::Slide, say, Slid::Here).map(|_| ())
+    });
+    if let Err(e) = done {
+        log!("minimized {}: {e:?}", id(h));
     }
 }
 

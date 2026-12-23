@@ -13,7 +13,7 @@ Maximize a window on Windows 11 and it goes full screen on a space of its own, r
 - **Each screen has its own spaces.** `Win+Ctrl+←` and `Win+Ctrl+→` switch the screen under the pointer, and the other screens stay as they are. Pick a hidden window in the taskbar or `Alt+Tab` and its screen goes to it.
 - **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. Double-click it again for its old size, or drag it by its title bar and it gets its old size back around the pointer. A window that opens maximized opens filled.
 - Press the maximize button of a full-screen window again and it goes back to the space it came from, at its old size. Close it, or hide it to the tray, and you go back there if you were looking at it. Its space is removed.
-- Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
+- Minimizing it shows the space it came from; restored, it is back on its own. Taking it fullscreen (a video, `F11`) leaves it where it is.
 - Hidden windows are never lost: wingspan shows them all when it quits, crashes or Explorer restarts, and **Show all windows** in the tray menu does it at any time.
 - **Mission Control** (`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad, the taskbar's Task View button): the windows on the space every screen shows, with each screen's spaces in a bar along its top. It takes the place of Windows' Task View, which you get back while wingspan is paused. `Win+Ctrl+↓` shows the front app's windows. See [Mission Control](#mission-control).
 - Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
@@ -48,7 +48,8 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 - **Opens maximized:** a window that opens maximized (the app remembered it), or maximizes itself within about a second of opening, is filled instead. So is a window that is maximized when wingspan starts. Double-click its title bar for its normal size.
 - **Leave full screen** (the maximize button again, a double-click on the title bar, or `Win+↓`): the window goes back to the space it came from, at its old place and size, and its own space is removed. If you were looking at it, you go back with it. After a click this takes about a tenth of a second longer, so an app that changes its size for a moment stays full screen. `Win+↑` does nothing on a full-screen window.
 - **Close, or hide to the tray:** its space is removed. If you were looking at it, you go back to where the window came from.
-- **Minimize, or fullscreen:** nothing happens. The window keeps its space.
+- **Minimize:** the screen shows the space the window came from. The window keeps its space: restore it, or go there by key, and it is back.
+- **Fullscreen** (a video, `F11`): nothing happens. The window keeps its space.
 - **Several windows:** each gets its own space. Leave them in any order.
 - **Switch:** `Win+Ctrl+←` and `Win+Ctrl+→` show the next space on the screen under the pointer. At the end of the row nothing happens.
 - **Pick a hidden window** in the taskbar, `Alt+Tab` or Task View, or let its app bring it to the front: its screen goes to its space.

@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_SHIFT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_RIGHT, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
@@ -98,26 +98,63 @@ pub fn new_desktop() -> Result<GUID, String> {
         .map_err(|e| format!("create a desktop: {e:?}"))
 }
 
+/// Minimized, home is shown and its space kept; it comes back to its space restored, or by the keys.
 pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let screen = primary_screen();
     let h = TestWindow::open("e2e home");
     let w = TestWindow::open("e2e minimize");
     let old = w.frame();
     maximize_by_api(&w);
-    full_screen(&w)?;
-    w.minimize();
-    ensure!(
-        wait_until(TIMEOUT, || w.is_minimized()),
-        "set-up: the window did not minimize"
-    );
-    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("while minimized: {e}"))?;
+    let own = full_screen(&w)?;
+    let minimized = |how: &str| {
+        w.minimize();
+        ensure!(
+            wait_until(TIMEOUT, || w.is_minimized()),
+            "set-up: the window did not minimize ({how})"
+        );
+        let home_shown = || {
+            ensure!(w.is_minimized(), "the window is no longer minimized");
+            ensure!(!is_cloaked(h.hwnd()), "the home window is hidden");
+            let strip = strip_of(&screen.device);
+            ensure!(
+                strip
+                    .as_ref()
+                    .is_some_and(|x| x.shown != own && x.spaces.contains(&(own, true))),
+                "want home shown and the full-screen space {own} kept: {strip:?}"
+            );
+            let leaves = leave_lines(&log_id(&w));
+            ensure!(
+                leaves.is_empty(),
+                "wingspan let go of the window: {leaves:?}"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, home_shown)
+            .and_then(|()| holds(OBSERVE, home_shown))
+            .map_err(|e| format!("while minimized ({how}): {e}"))
+    };
+    minimized("then by the keys")?;
+    move_to(POINT {
+        x: (screen.rect.left + screen.rect.right) / 2,
+        y: (screen.rect.top + screen.rect.bottom) / 2,
+    });
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        ensure!(!w.is_minimized(), "the window is still minimized");
+        still_tracked(&w, &h)
+    })
+    .map_err(|e| format!("its space shown by the keys: {e}"))?;
+    minimized("then restored")?;
     w.restore();
     ensure!(
         wait_until(TIMEOUT, || !w.is_minimized()),
         "set-up: the window did not come back from minimized"
     );
-    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("back from minimized: {e}"))?;
+    wait_for(TIMEOUT, || still_tracked(&w, &h))
+        .and_then(|()| holds(OBSERVE, || still_tracked(&w, &h)))
+        .map_err(|e| format!("back from minimized: {e}"))?;
     if foreground() != w.hwnd() {
         w.activate();
     }

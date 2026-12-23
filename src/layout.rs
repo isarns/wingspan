@@ -298,28 +298,32 @@ impl Layout {
         Ok((id, change))
     }
 
-    /// Its windows go to the space it came from, of either kind (else the normal one left of it); `gone`: dropped instead.
-    pub fn end_full_screen(&mut self, hwnd: Hwnd, gone: bool) -> Result<Change, SpacesError> {
-        let (i, j) = self
-            .strips
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| {
-                s.spaces
-                    .iter()
-                    .position(|x| x.kind == Kind::FullScreen(hwnd))
-                    .map(|j| (i, j))
-            })
-            .ok_or(SpacesError::NoSpace)?;
-        let own = self.strips[i].spaces[j].id;
+    /// `(strip, space)` positions of a window's own full-screen space.
+    fn full_screen_of(&self, hwnd: Hwnd) -> Option<(usize, usize)> {
+        self.strips.iter().enumerate().find_map(|(i, s)| {
+            s.spaces
+                .iter()
+                .position(|x| x.kind == Kind::FullScreen(hwnd))
+                .map(|j| (i, j))
+        })
+    }
+
+    /// The space a full screen came from, of either kind, else the normal one left of it.
+    fn home(&self, i: usize, j: usize) -> Option<SpaceId> {
         let strip = &self.strips[i];
+        let own = strip.spaces[j].id;
         let from = self.came_from.iter().find(|x| x.0 == own).map(|x| x.1);
-        let target = from
-            .and_then(|f| strip.index(f))
+        from.and_then(|f| strip.index(f))
             .filter(|&k| k != j)
             .or_else(|| strip.normal_left_of(j))
             .map(|k| strip.spaces[k].id)
-            .ok_or(SpacesError::NoSpace)?;
+    }
+
+    /// Its windows go [`Layout::home`]; `gone`: dropped instead.
+    pub fn end_full_screen(&mut self, hwnd: Hwnd, gone: bool) -> Result<Change, SpacesError> {
+        let (i, j) = self.full_screen_of(hwnd).ok_or(SpacesError::NoSpace)?;
+        let own = self.strips[i].spaces[j].id;
+        let target = self.home(i, j).ok_or(SpacesError::NoSpace)?;
         self.came_from.retain(|x| x.0 != own);
         let drop = gone.then_some(hwnd);
         Ok(self.dissolve(i, own, target, drop))
@@ -357,6 +361,18 @@ impl Layout {
             shown: vec![(screen.clone(), space)],
             changed: vec![],
         })
+    }
+
+    /// Its full screen, if shown, has nothing left to see: the space a leave would show is shown, its own kept.
+    pub fn minimized(&mut self, hwnd: Hwnd) -> Result<Change, SpacesError> {
+        match self.full_screen_of(hwnd) {
+            Some((i, j)) if self.strips[i].spaces[j].id == self.strips[i].shown => {
+                let home = self.home(i, j).ok_or(SpacesError::NoSpace)?;
+                let screen = self.strips[i].screen.clone();
+                self.show(&screen, home)
+            }
+            _ => Ok(Change::default()),
+        }
     }
 
     pub fn neighbour(&self, screen: &ScreenId, step: Step) -> Option<SpaceId> {
@@ -1745,6 +1761,24 @@ mod tests {
             "its old space is shown: it appears there"
         );
         assert_eq!(l.strip(&s(1)).unwrap().shown, home);
+    }
+
+    #[test]
+    fn a_minimized_full_screen_shows_the_space_it_came_from_and_keeps_its_own() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let home = l.strip(&s(1)).unwrap().shown;
+        let (full, _) = l.enter_full_screen(1).unwrap();
+        let change = l.minimized(1).unwrap();
+        assert_eq!(change.shown, vec![(s(1), home)]);
+        assert_eq!(l.hidden(), vec![1]);
+        assert_eq!(l.space_of(1), Some((s(1), full)), "its space is kept");
+        // Not shown any more, or no full screen: nothing.
+        assert_eq!(l.minimized(1).unwrap(), Change::default());
+        assert_eq!(l.minimized(2).unwrap(), Change::default());
+        // Restored, it is followed back.
+        assert_eq!(follow(&l, 1, &[]), Some((s(1), full)));
     }
 
     #[test]

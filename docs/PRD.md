@@ -74,7 +74,7 @@ Terms: a **space** is a set of windows on one screen. Each screen has an ordered
    - start tracking: window → (home, full-screen space, old place)
 2. **Leave.** A tracked window is maximized again (its maximize button, a title bar double-click, the app itself) or gets `Win+↓` while in front: put it back at exactly its old place on home, show home with the chosen animation if its own space was shown, remove its space, stop tracking. Other windows on its space go home with it. A maximize less than `FILL_SETTLE` (1 s) after the enter that follows no press on the window is the app fighting it: do nothing. `Win+↑` on a full-screen window does nothing.
 3. **Close.** A tracked window is destroyed or hidden (hide-to-tray apps hide instead of closing): show home if its own space was shown, remove that space, stop tracking.
-4. **Minimize.** A tracked window is minimized: do nothing.
+4. **Minimize.** A tracked window is minimized: keep tracking it and keep its space, but if that space was shown, show home, so no empty space is left on the screen (the Mac has no minimize in full screen). Restored, it is followed back to its space; its space shown again by key or from Mission Control restores it.
 5. **Fullscreen.** A tracked window that covers its whole monitor counts as still maximized: do nothing. This stops a browser being thrown home when a video goes fullscreen.
 6. **Reality disagrees.** The window no longer covers its monitor, or is on another one: full screen ends and nothing is put back. Resized, it stays as it is. Moved at full size, or to another screen, it takes its old size where it now is, and on another screen it joins the space shown there. Home is gone: the normal space to the left stands in.
 7. **Startup.** In this order, at every start, after an update or a crash too:
@@ -295,7 +295,7 @@ On the owner's PC, with their PowerToys remaps active:
 - [ ] Close while full screen: back on home, its space gone.
 - [ ] Hide-to-tray app while full screen: same as close.
 - [ ] Two full-screen windows at once, left in either order: both return correctly.
-- [ ] Minimize a tracked window: nothing changes.
+- [ ] Minimize a tracked window: home is shown, its space stays; restored, it is back on it.
 - [ ] Fullscreen video in a tracked browser: browser stays on its own space.
 - [ ] `Win+Ctrl+←/→` switches the screen under the pointer; the other screen does not change.
 - [ ] A hidden window picked in the taskbar or `Alt+Tab`: its screen goes to its space.
