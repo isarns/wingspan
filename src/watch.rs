@@ -232,13 +232,29 @@ struct Flight {
     seq: u64,
     stage: Stage,
     hwnd: HWND,
-    /// When it was asked for: the watchdog counts from here.
+    /// When it was asked for: the watchdog counts from here until it is up.
     asked: Instant,
+    /// When its overlay was on screen (`UP`): the watchdog counts from here then.
+    up: Option<Instant>,
     job: Job,
     /// Its maximize button, read before the cover: for when it does not answer after.
     button: Option<RECT>,
     /// What [`record`] notes about the window once it is over.
     pending: Pending,
+}
+
+impl Flight {
+    fn age(&self) -> motion::Age {
+        motion::Age {
+            asked: self.asked.elapsed(),
+            up: self.up.map(|up| up.elapsed()),
+            length: match self.job {
+                Job::Enter => motion::ENTER_LENGTH,
+                // Its picture stands still; the slide after it has its own watchdog.
+                Job::Leave => Duration::ZERO,
+            },
+        }
+    }
 }
 
 /// What an animated action has to do.
@@ -556,7 +572,7 @@ fn halt() {
     }
 }
 
-/// `asked` is the time the animator stamped; the timer fires [`WATCHDOG`] after it.
+/// `asked` is the time the animator stamped; the timer fires [`WATCHDOG`] after it, and goes on if it is up by then.
 fn arm_watchdog(asked: Instant) {
     set_watchdog(WATCHDOG.saturating_sub(asked.elapsed()));
 }
@@ -597,7 +613,7 @@ fn on_watchdog_timer() {
         set_watchdog(Duration::from_millis(10));
         return;
     }
-    let age = STATE.with_borrow(|s| s.flight.as_ref().map(|f| f.asked.elapsed()));
+    let age = STATE.with_borrow(|s| s.flight.as_ref().map(Flight::age));
     match motion::watchdog(age, WATCHDOG) {
         Watchdog::Wait(left) => set_watchdog(left),
         Watchdog::Done => stop_watchdog(),
@@ -1027,6 +1043,9 @@ fn abort_flight(why: &str) {
 
 /// Returns whether it is over (then recorded); if not, it waits for the thread's next message.
 fn drive(mut flight: Flight, event: Event) -> bool {
+    if event == Event::Up {
+        flight.up = Some(Instant::now());
+    }
     let mut event = event;
     loop {
         let (stage, effect) = motion::step(flight.stage, event);
@@ -1864,6 +1883,7 @@ fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
             stage: begun.stage,
             hwnd,
             asked: begun.asked,
+            up: None,
             job: begun.job,
             button: None,
             pending,

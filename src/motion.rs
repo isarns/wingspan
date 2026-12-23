@@ -5,6 +5,9 @@ use std::time::Duration;
 /// Measured from a screen recording of the Mac's green button (both directions).
 pub const DURATION_MS: u32 = 465;
 
+/// An enter's own length: its grow's; the slide under it is shorter.
+pub const ENTER_LENGTH: Duration = Duration::from_millis(DURATION_MS as u64);
+
 /// `cubic-bezier(0.2, 0, 0.05, 1)`: the inner control points (the outer are (0, 0) and (1, 1)).
 const CONTROL: [(f64, f64); 2] = [(0.2, 0.0), (0.05, 1.0)];
 
@@ -364,7 +367,7 @@ pub enum Event {
     Failed,
     /// Engine ends it: window gone, minimized or restored before the switch, or a quit.
     Abort,
-    /// The engine's watchdog: asked [`crate::anim::WATCHDOG`] ago or longer and still under way.
+    /// The engine's watchdog ([`watchdog`]): its time is over and it is still under way.
     Watchdog,
     /// Its engine step ended it: failed and undone, or nothing to show (a leave with no switch).
     Ended,
@@ -417,23 +420,41 @@ pub fn stands(stage: Stage, gone: bool, maximized: bool, minimized: bool) -> boo
     !gone && !minimized && (maximized || switched)
 }
 
-/// The engine watchdog's verdict on one animation (PRD section 5: overlay gone in about a second).
+/// The engine watchdog's verdict on one animation (PRD section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watchdog {
-    /// It was asked for the limit ago or longer: take it down now.
+    /// Its time is over: take it down now.
     TakeDown,
-    /// Look again this much later: it is younger.
+    /// Look again this much later: it has that long yet.
     Wait(Duration),
     /// There is nothing to guard.
     Done,
 }
 
-/// Per animation, not per timer: an early or stale fire never takes a younger animation down.
-pub fn watchdog(age: Option<Duration>, limit: Duration) -> Watchdog {
-    match age {
-        Some(age) if age >= limit => Watchdog::TakeDown,
-        Some(age) => Watchdog::Wait(limit - age),
-        None => Watchdog::Done,
+/// An animation under way, as the watchdog sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Age {
+    /// Since it was asked for.
+    pub asked: Duration,
+    /// Since its overlay was on screen; `None`: not yet.
+    pub up: Option<Duration>,
+    /// Its own length, on top of the limit from "up".
+    pub length: Duration,
+}
+
+/// `limit` from the ask to "up", then `limit` and its length from "up"; per animation, so a stale fire cuts nothing.
+pub fn watchdog(age: Option<Age>, limit: Duration) -> Watchdog {
+    let Some(age) = age else {
+        return Watchdog::Done;
+    };
+    let (since, limit) = match age.up {
+        Some(up) => (up, limit + age.length),
+        None => (age.asked, limit),
+    };
+    if since >= limit {
+        Watchdog::TakeDown
+    } else {
+        Watchdog::Wait(limit - since)
     }
 }
 
@@ -539,18 +560,77 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// An enter asked for `asked` ms ago, up since `up` ms.
+    fn enter(asked: u64, up: Option<u64>) -> Option<Age> {
+        Some(Age {
+            asked: ms(asked),
+            up: up.map(ms),
+            length: ENTER_LENGTH,
+        })
+    }
+
+    /// A leave: its picture stands still.
+    fn leave(asked: u64, up: Option<u64>) -> Option<Age> {
+        Some(Age {
+            asked: ms(asked),
+            up: up.map(ms),
+            length: Duration::ZERO,
+        })
+    }
+
     #[test]
-    fn watchdog_takes_an_overdue_animation_down() {
-        assert_eq!(watchdog(Some(ms(1000)), LIMIT), Watchdog::TakeDown);
-        assert_eq!(watchdog(Some(ms(1300)), LIMIT), Watchdog::TakeDown);
+    fn watchdog_takes_an_animation_not_up_in_time_down() {
+        for age in [enter, leave] {
+            assert_eq!(watchdog(age(1000, None), LIMIT), Watchdog::TakeDown);
+            assert_eq!(watchdog(age(1300, None), LIMIT), Watchdog::TakeDown);
+        }
     }
 
     #[test]
     fn watchdog_never_cuts_a_younger_animation_short() {
-        // A stale fire handled after the next animation started: that one gets its own second.
-        assert_eq!(watchdog(Some(ms(30)), LIMIT), Watchdog::Wait(ms(970)));
-        // A timer that fires a little early.
-        assert_eq!(watchdog(Some(ms(990)), LIMIT), Watchdog::Wait(ms(10)));
+        for age in [enter, leave] {
+            // A stale fire handled after the next animation started: that one gets its own second.
+            assert_eq!(watchdog(age(30, None), LIMIT), Watchdog::Wait(ms(970)));
+            // A timer that fires a little early.
+            assert_eq!(watchdog(age(990, None), LIMIT), Watchdog::Wait(ms(10)));
+        }
+    }
+
+    #[test]
+    fn watchdog_counts_anew_from_up_with_the_animations_length() {
+        // As recorded in the VM: two enters and a leave cut a second after they were asked for.
+        assert_eq!(
+            watchdog(enter(1035, Some(826)), LIMIT),
+            Watchdog::Wait(ms(639))
+        );
+        assert_eq!(
+            watchdog(enter(1028, Some(817)), LIMIT),
+            Watchdog::Wait(ms(648))
+        );
+        assert_eq!(
+            watchdog(leave(1025, Some(412)), LIMIT),
+            Watchdog::Wait(ms(588))
+        );
+    }
+
+    #[test]
+    fn watchdog_takes_a_hung_animation_down() {
+        assert_eq!(
+            watchdog(enter(1600, Some(1464)), LIMIT),
+            Watchdog::Wait(ms(1))
+        );
+        assert_eq!(watchdog(enter(1600, Some(1465)), LIMIT), Watchdog::TakeDown);
+        assert_eq!(
+            watchdog(leave(1100, Some(999)), LIMIT),
+            Watchdog::Wait(ms(1))
+        );
+        assert_eq!(watchdog(leave(1100, Some(1000)), LIMIT), Watchdog::TakeDown);
+    }
+
+    #[test]
+    fn an_enters_length_covers_its_grow_and_its_slide() {
+        assert_eq!(ENTER_LENGTH, ms(u64::from(DURATION_MS)));
+        assert!(ENTER_LENGTH >= Curve::Out.length());
     }
 
     #[test]

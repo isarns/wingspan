@@ -55,7 +55,7 @@ pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 /// The black under a slide's empty space, or a leave's still picture: just under the overlay, as click-through as it.
 pub const BACKDROP_CLASS: PCWSTR = w!("wingspan-backdrop");
 
-/// PRD section 5: the overlay goes within about a second, by the engine's watchdog or the guard.
+/// PRD section 5: the longest from the ask to "up", then, on top of its own length, from "up" to its end.
 pub const WATCHDOG: Duration = Duration::from_millis(1000);
 
 /// `wParam` says what (see [`news`]), `lParam` the animation's number; `WM_APP + 1..4`, `+ 6` used.
@@ -776,7 +776,7 @@ enum Kind {
         start: f64,
         /// When the grow reached `to` (`AT_END` was posted).
         reached: Option<Instant>,
-        /// Every rectangle drawn (bounded: the guard ends an animation a second after it came up).
+        /// Every rectangle drawn (bounded: the guard ends the enter).
         frames: Vec<Rect>,
     },
     /// A freeze-frame at `at`.
@@ -1176,7 +1176,6 @@ impl Overlay {
         let shown = Instant::now();
         // SAFETY: the overlay, on its own thread.
         let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-        self.arm_guard(WATCHDOG);
         let leaving = matches!(kind, Kind::Leave { .. });
         let mut still = false;
         let slid = sliding.map(|mut sliding| {
@@ -1246,6 +1245,12 @@ impl Overlay {
         if let Some(line) = slide_line {
             log!("{line}");
         }
+        // From "up", as the engine's; a leave's picture has no length, its slide gets its own as it starts.
+        self.arm_guard(if leaving {
+            WATCHDOG
+        } else {
+            WATCHDOG + motion::ENTER_LENGTH
+        });
         self.tell(UP, seq);
         if ended || self.grow_ended() {
             self.reached();
