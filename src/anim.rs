@@ -1181,7 +1181,7 @@ impl Overlay {
         let leaving = matches!(kind, Kind::Leave { .. });
         let mut still = false;
         let slid = sliding.map(|mut sliding| {
-            still = self.show_backdrop(&sliding.plan, leaving);
+            still = self.show_backdrop(seq, &sliding.plan, leaving);
             sliding.shown = shown;
             if matches!(kind, Kind::Enter { .. }) {
                 sliding.started = Some(shown);
@@ -1641,7 +1641,7 @@ impl Overlay {
     }
 
     /// If either space is black: black just under the overlay, or (`still`) the screen as it looks now; true if that picture is up.
-    fn show_backdrop(&self, plan: &SlidePlan, still: bool) -> bool {
+    fn show_backdrop(&self, seq: u64, plan: &SlidePlan, still: bool) -> bool {
         if !plan.from.black && !plan.to.black {
             return false;
         }
@@ -1671,8 +1671,14 @@ impl Overlay {
                         ReleaseDC(None, from);
                         done.is_ok()
                     };
-                    SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 255, LWA_ALPHA)
-                        .map(|()| pictured)
+                    if self.wanted(seq) {
+                        SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 255, LWA_ALPHA)?;
+                    }
+                    // Asked again: the engine may have given up and cleared it just before that.
+                    if !self.wanted(seq) {
+                        SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 0, LWA_ALPHA)?;
+                    }
+                    Ok(pictured)
                 })
         };
         shown.unwrap_or_else(|e| {
@@ -1711,7 +1717,7 @@ impl Overlay {
         let up = self.prepare_slide(seq, plan).and_then(|sliding| {
             // SAFETY: the overlay, on its own thread.
             let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-            self.show_backdrop(&sliding.plan, false);
+            self.show_backdrop(seq, &sliding.plan, false);
             let layers = sliding.parts.len();
             self.slide = Some(sliding);
             self.composed()
