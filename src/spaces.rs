@@ -898,17 +898,20 @@ impl State {
         }
     }
 
-    /// An old cloak that landed on a window shown since: hidden by wingspan again, so shown again.
+    /// An old cloak that landed on a window shown since: hidden by wingspan again, so shown again, at once or with its space.
     fn settle_late(&mut self) {
         let hidden = self.layout.hidden();
         let listed = self.late.windows().count();
         for h in self.late.look(Instant::now(), |h| {
             is_shell_cloaked(handle(h)) && !closed_frame(handle(h))
         }) {
-            if !hidden.contains(&h) && !self.cloaked.contains(&h) {
-                log!("hidden late {}; shown again", id(h));
-                self.cloaked.push(h);
+            if self.cloaked.contains(&h) {
+                continue;
             }
+            if !hidden.contains(&h) {
+                log!("hidden late {}; shown again", id(h));
+            }
+            self.cloaked.push(h);
         }
         if self.late.windows().count() < listed {
             self.write_journal()
