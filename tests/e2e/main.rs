@@ -166,6 +166,10 @@ mod driver {
         ),
         ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
         (
+            "fill_windows_forms_by_drag_to_top",
+            fill_windows_forms_by_drag_to_top,
+        ),
+        (
             "fill_busy_explorer_by_title_double_click",
             fill_busy_explorer_by_title_double_click,
         ),
@@ -211,6 +215,10 @@ mod driver {
         (
             "fill_click_with_tiny_move_keeps_it_filled",
             fill_click_with_tiny_move_keeps_it_filled,
+        ),
+        (
+            "windows_forms_full_screen_and_back",
+            windows_forms_full_screen_and_back,
         ),
         (
             "file_explorer_leave_comes_home",
@@ -299,6 +307,10 @@ mod driver {
         (
             "cover_undone_twice_ends_full_screen",
             cover_undone_twice_ends_full_screen,
+        ),
+        (
+            "own_resize_right_after_enter_stands",
+            own_resize_right_after_enter_stands,
         ),
         (
             "window_that_never_covers_is_let_go",

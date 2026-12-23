@@ -6,13 +6,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_MENU, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_DOWN, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindowRect, HTCAPTION, IsWindow,
     IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NCHITTEST,
     WM_NULL,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::PCWSTR;
 use wingspan::decide::{HIT_LIFE, app_label};
 use wingspan::desktops::version_string;
 
@@ -28,6 +28,7 @@ struct RealApp {
     name: &'static str,
     program: &'static str,
     args: &'static [&'static str],
+    /// How its window class starts: Windows Forms ends it with a number of its own.
     class: &'static str,
     /// Its process's exe file name, any case.
     exe: &'static str,
@@ -63,6 +64,19 @@ const NOTEPAD: RealApp = RealApp {
     exe: "Notepad.exe",
 };
 
+/// A Windows Forms window as a script or a small tool makes one: nothing set but its title.
+const WINDOWS_FORMS: RealApp = RealApp {
+    name: "a Windows Forms window",
+    program: "powershell.exe",
+    args: &[
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::Run((New-Object Windows.Forms.Form -Property @{Text='e2e windows forms'}))",
+    ],
+    class: "WindowsForms10.Window.",
+    exe: "powershell.exe",
+};
+
 /// Closes a real app's window however the scenario ends.
 pub struct Closes(HWND);
 
@@ -77,18 +91,20 @@ impl Drop for Closes {
 
 /// Its visible top-level windows of a real size.
 fn windows_of(app: &RealApp) -> Vec<HWND> {
-    let class = HSTRING::from(app.class);
     let mut found = Vec::new();
     let mut after = HWND::default();
     // SAFETY: plain queries.
-    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), after, &class, PCWSTR::null()) } {
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, PCWSTR::null(), PCWSTR::null()) }
+    {
         after = next;
         let mut rect = RECT::default();
         // SAFETY: plain queries; `rect` outlives them.
         let shown =
             unsafe { IsWindowVisible(next).as_bool() && GetWindowRect(next, &mut rect).is_ok() };
         if shown
-            && rect.right - rect.left > 300
+            && class_name(next).starts_with(app.class)
+            && rect.right - rect.left > 200
             && rect.bottom - rect.top > 200
             && exe_name(window_pid(next)).eq_ignore_ascii_case(app.exe)
         {
@@ -357,18 +373,59 @@ pub fn file_explorer_leave_comes_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A Windows Forms window puts its own old bounds back when a maximize ends: full screen stays, and each leave comes home.
+pub fn windows_forms_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&WINDOWS_FORMS)?;
+    let (id, old) = (log_id(&w), w.frame());
+    let stays = |entered: usize| {
+        full_screen(&w)?;
+        // Past every look wingspan still takes at a new full screen.
+        thread::sleep(Duration::from_secs(5));
+        full_screen(&w)?;
+        let (enters, undone) = (logged("enter", &id), logged("undone", &id));
+        ensure!(
+            enters.len() == entered && undone.is_empty(),
+            "enters: {enters:?}, want {entered}; undone: {undone:?}"
+        );
+        Ok(())
+    };
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    w.click_maximize_button();
+    stays(1).map_err(|e| format!("after the maximize button: {e}"))?;
+    w.click_maximize_button();
+    left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
+    maximize_by_api(&w);
+    stays(2).map_err(|e| format!("maximized by its app: {e}"))?;
+    win(VK_DOWN);
+    left_full_screen_by(&w, old, "win-down").map_err(|e| format!("after Win+Down: {e}"))?;
+    finish(&s)
+}
+
 pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
     fills_by_title_double_click(ctx, &CHROME, true)
 }
 
 /// File Explorer dragged by its tab row to the top fills; a double-click puts it back where the drag began.
 pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    fills_by_drag_to_top(ctx, &EXPLORER)
+}
+
+/// A Windows Forms window keeps its own bounds over a maximize: filled and back all the same.
+pub fn fill_windows_forms_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    fills_by_drag_to_top(ctx, &WINDOWS_FORMS)
+}
+
+/// Dragged to the top it fills; a title double-click puts it back where the drag began.
+fn fills_by_drag_to_top(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (w, _closes) = open(&EXPLORER)?;
+    let (w, _closes) = open(app)?;
     let id = log_id(&w);
     let before = w.frame();
-    let at = spot_noted(&EXPLORER, &w, "normal")?;
+    let at = spot_noted(app, &w, "normal")?;
     let fills = logged("fill", &id).len();
     let monitor = w.monitor();
     drag(
@@ -379,7 +436,7 @@ pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
         },
     );
     filled_again(&s, &w, fills).map_err(|e| format!("after the drag: {e}"))?;
-    let at = spot_noted(&EXPLORER, &w, "filled")?;
+    let at = spot_noted(app, &w, "filled")?;
     double_click_at(at);
     unfilled(&s, &w, before, 0).map_err(|e| format!("after the double-click: {e}"))?;
     finish(&s)

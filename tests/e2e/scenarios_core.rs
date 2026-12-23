@@ -1805,7 +1805,7 @@ pub fn background_leave_does_not_pull_user(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// A at the size its helper gave it: `SetWindowPos` 800x600 sets the window rect, not the frame.
-fn shrunk_to_800x600(a: &TestWindow) -> Result<(), String> {
+pub fn shrunk_to_800x600(a: &TestWindow) -> Result<(), String> {
     let (width, height) = size_of_rect(a.rect());
     ensure!(
         width.abs_diff(800) <= 1 && height.abs_diff(600) <= 1,

@@ -18,7 +18,9 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_anim::{anim_lines, overlay, shown_since};
-use crate::scenarios_core::{maximize_by_api, on_left_screen, start_menu_stayed_shut};
+use crate::scenarios_core::{
+    maximize_by_api, on_left_screen, shrunk_to_800x600, start_menu_stayed_shut,
+};
 use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
 use crate::scenarios_life::restart_shell;
 use crate::scenarios_rules::new_desktop;
@@ -1300,6 +1302,36 @@ pub fn cover_undone_twice_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
         lines.len() == 2 && lines[0].ends_with("placed again") && lines[1].ends_with("ended"),
         "undone lines: {lines:?}"
     );
+    w.close();
+    finish(&s)
+}
+
+/// An app that resizes its window right after the enter means it: full screen ends and its own size stands.
+pub fn own_resize_right_after_enter_stands(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e resizes itself",
+        &Helper {
+            flags: &["--resize-after-ms", "300"],
+            ..Helper::default()
+        },
+    );
+    maximize_by_api(&w);
+    wait_for(TIMEOUT, || {
+        ensure!(w.resized(), "set-up: it never shrank itself");
+        Ok(())
+    })?;
+    // Past every look wingspan still takes at a new full screen.
+    thread::sleep(Duration::from_secs(4));
+    let (enters, leaves) = (logged("enter", &log_id(&w)), logged("leave", &log_id(&w)));
+    ensure!(
+        enters.len() == 1 && leaves.len() == 1 && leaves[0].contains("reason=moved"),
+        "enters: {enters:?}, leaves: {leaves:?}"
+    );
+    shrunk_to_800x600(&w)?;
+    let undone = undone_lines(&w);
+    ensure!(undone.is_empty(), "wingspan fought it: {undone:?}");
     w.close();
     finish(&s)
 }
