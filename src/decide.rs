@@ -1123,6 +1123,25 @@ pub fn caption_of(frame: Bounds, client: Bounds, has_caption: bool, min: i32) ->
     }
 }
 
+/// `client` and the scroll bars of the window's own frame, on either side and below: up to its borders, as wide on both sides and below.
+pub fn with_scroll_bars(
+    window: Bounds,
+    client: Bounds,
+    vertical: bool,
+    horizontal: bool,
+) -> Bounds {
+    let border = (client.left - window.left).min(window.right - client.right);
+    let mut inside = client;
+    if vertical {
+        inside.left = window.left + border;
+        inside.right = window.right - border;
+    }
+    if horizontal {
+        inside.bottom = window.bottom - border;
+    }
+    inside
+}
+
 /// The window rect whose client area is `monitor`.
 pub fn fullscreen_window(monitor: Bounds, window: Bounds, client: Bounds) -> Bounds {
     frame_to_window(monitor, window, client)
@@ -4016,6 +4035,26 @@ mod tests {
         );
         let own = rect(0, 0, 800, 600);
         assert_eq!(fullscreen_window(SCREEN, own, own), SCREEN);
+    }
+
+    #[test]
+    fn scroll_bars_count_as_the_client() {
+        let window = rect(92, 100, 908, 708);
+        let plain = rect(100, 131, 900, 700);
+        // A vertical one on the right or the left, a horizontal one below, both, none.
+        for (client, vertical, horizontal) in [
+            (rect(100, 131, 883, 700), true, false),
+            (rect(117, 131, 900, 700), true, false),
+            (rect(100, 131, 900, 683), false, true),
+            (rect(117, 131, 900, 683), true, true),
+            (plain, false, false),
+        ] {
+            let inside = with_scroll_bars(window, client, vertical, horizontal);
+            assert_eq!(inside, plain);
+        }
+        // Without one, an app's own uneven frame is left as it is.
+        let own = rect(92, 100, 900, 700);
+        assert_eq!(with_scroll_bars(window, own, false, false), own);
     }
 
     #[test]

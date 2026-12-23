@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromRect,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Controls::{STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
 };
@@ -22,13 +23,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
     GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, GetClientRect, GetGUIThreadInfo,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_MENU, OBJID_SYSMENU, OBJID_WINDOW,
-    SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos, USER_TIMER_MINIMUM,
-    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WPF_ASYNCWINDOWPLACEMENT,
-    WS_CAPTION,
+    GetScrollBarInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    OBJECT_IDENTIFIER, OBJID_HSCROLL, OBJID_MENU, OBJID_SYSMENU, OBJID_VSCROLL, OBJID_WINDOW,
+    SCROLLBARINFO, SET_WINDOW_POS_FLAGS, SM_CYCAPTION, SW_HIDE, SW_SHOWMINIMIZED,
+    SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement, SetWindowPos,
+    USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
 use crate::anim;
@@ -36,7 +38,7 @@ use crate::decide::{
     Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
     alone_vertically, bar, bottom_short, caption_of, changing_screen, contains, covers, frame_in,
     fullscreen_window, hover, journal_text, lowered, moved_off, parse_journal, placed, recover_to,
-    slide_offset, top_edge, within_a_pixel,
+    slide_offset, top_edge, with_scroll_bars, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -690,6 +692,7 @@ struct Measured {
 #[derive(Clone, Copy)]
 struct Place {
     window: Bounds,
+    /// With the scroll bars of the window's own frame.
     client: Bounds,
     frame: Bounds,
     monitor: Bounds,
@@ -699,7 +702,12 @@ struct Place {
 fn place_of(hwnd: HWND) -> Option<Place> {
     (0..3).find_map(|_| {
         let window = window_rect(hwnd)?;
-        let client = client_on_screen(hwnd)?;
+        let client = with_scroll_bars(
+            window,
+            client_on_screen(hwnd)?,
+            scroll_bar(hwnd, OBJID_VSCROLL),
+            scroll_bar(hwnd, OBJID_HSCROLL),
+        );
         let frame = frame_in(window, anim::frame_bounds(hwnd).map(bounds));
         let monitor = anim::monitor_of(hwnd).map(bounds)?;
         (window_rect(hwnd)? == window).then_some(Place {
@@ -794,6 +802,18 @@ fn client_on_screen(hwnd: HWND) -> Option<Bounds> {
         right: corners[1].x,
         bottom: corners[1].y,
     })
+}
+
+/// That scroll bar of the window's own frame shows; Windows answers, not the app.
+fn scroll_bar(hwnd: HWND, which: OBJECT_IDENTIFIER) -> bool {
+    let mut bar = SCROLLBARINFO {
+        cbSize: size_of::<SCROLLBARINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query; `bar` outlives it.
+    let read = unsafe { GetScrollBarInfo(hwnd, which, &mut bar) }.is_ok();
+    // Not its rect: that is off for a window at another scaling than the primary screen's.
+    read && bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE.0 | STATE_SYSTEM_OFFSCREEN.0) == 0
 }
 
 /// Every screen's rect.
