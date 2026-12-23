@@ -32,7 +32,7 @@ use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
     Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_maximized_rect,
-    at_old_size, away_after, covers, may_request_focus, shell_gone, view_late,
+    at_old_size, away_after, covers, is_console, may_request_focus, shell_gone, view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -1331,7 +1331,7 @@ pub(crate) fn put_back_again(after: Duration) -> bool {
     early
 }
 
-/// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`), its old size after a move at full size.
+/// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`) or could not move, its old size after a move at full size.
 pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
     let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd)).map(|f| f.back)).flatten()?;
     let old = fill::frame_of(hwnd, back)?;
@@ -1340,6 +1340,10 @@ pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
     }
     let (_, now) = fill::measure(hwnd)?;
     let (monitor, work) = fill::screen_of(hwnd)?;
+    // A console larger than the work area does not follow a drag: it only cuts itself to that.
+    if is_console(&anim::class_of(hwnd)) && at_maximized_rect(now, work) {
+        return Some(old);
+    }
     after_moved_off(old, now, monitor, work)
 }
 

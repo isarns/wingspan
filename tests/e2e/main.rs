@@ -222,6 +222,10 @@ mod driver {
         ),
         ("console_full_screen_and_back", console_full_screen_and_back),
         (
+            "console_drag_ends_full_screen",
+            console_drag_ends_full_screen,
+        ),
+        (
             "windows_forms_full_screen_and_back",
             windows_forms_full_screen_and_back,
         ),
