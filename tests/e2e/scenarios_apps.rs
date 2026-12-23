@@ -483,9 +483,9 @@ pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
     filled_again(&s, &w, fills).map_err(|e| format!("after the double-click: {e}"))?;
     let at = spot_noted(&EXPLORER, &w, "filled")?;
     let (filled, monitor) = (w.frame(), w.monitor());
-    // To the middle, 250 px down: with the follow moves the pointer stays 150 px or more from every edge.
+    // Down, hardly sideways: half on a screen of another scaling, Windows resizes it. With the follow moves the pointer stays 150 px or more from every edge.
     let to = POINT {
-        x: (monitor.left + monitor.right) / 2,
+        x: at.x.min(monitor.right - 150),
         y: monitor.top + 250,
     };
     let by = (to.x - at.x, to.y - at.y);
