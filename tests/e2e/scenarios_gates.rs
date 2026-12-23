@@ -173,6 +173,9 @@ pub fn cloak_hold(raw: isize) -> i32 {
 
 /// `--late-call <hwnd>` shows the window with the shell's cloak, as the keeper would; `--late-call drop` lets go of its connection a second after it said `connected`, and says how long that took.
 pub fn late_call(what: &str) -> i32 {
+    if what != "drop" {
+        println!("asking");
+    }
     let done = Shell::connect().and_then(|shell| {
         if what != "drop" {
             return shell.show(HWND(hwnd_value(what)? as *mut _));
@@ -1678,8 +1681,9 @@ pub fn gate_late_calls_in_order(_ctx: &Ctx) -> Result<(), String> {
         let shell = Shell::connect()?;
         let view = shell.view(hwnd).map_err(|e| e.text)?;
         for (from, rounds) in [("the same connection", 20), ("another process", 10)] {
-            let mut hidden = 0;
+            let (mut hidden, mut late, mut asked) = (0, 0, Vec::new());
             for _ in 0..rounds {
+                let mut in_time = true;
                 explorer::fresh();
                 let hang = Hang::start()?;
                 let given_up = explorer::ask(|| view.set_cloak(true));
@@ -1688,9 +1692,19 @@ pub fn gate_late_calls_in_order(_ctx: &Ctx) -> Result<(), String> {
                     "set-up: the hide was not given up: {given_up:?}"
                 );
                 if from == "another process" {
+                    let started = Instant::now();
                     let mut call = start_late_call(&format!("{:#x}", hwnd.0 as usize))?;
                     // Time to start, and to ask.
-                    hang.go_on_in(Duration::from_secs(2));
+                    let hangs_on = Duration::from_secs(2);
+                    hang.go_on_in(hangs_on);
+                    let out = call.0.stdout.take().ok_or("set-up: no output")?;
+                    let said = BufReader::new(out).lines().map_while(Result::ok).next();
+                    ensure!(
+                        said.as_deref() == Some("asking"),
+                        "set-up: the late call said {said:?}"
+                    );
+                    in_time = started.elapsed() < hangs_on;
+                    asked.push(started.elapsed().as_millis());
                     let ended = wait_for_exit(&mut call.0, patient(READY_TIMEOUT));
                     ensure!(
                         ended.is_some_and(|code| code.success()),
@@ -1702,13 +1716,15 @@ pub fn gate_late_calls_in_order(_ctx: &Ctx) -> Result<(), String> {
                 }
                 hang.over()?;
                 thread::sleep(Duration::from_secs(1));
+                late += u32::from(!in_time);
                 if cloaked_by_shell(hwnd) {
-                    hidden += 1;
+                    hidden += u32::from(in_time);
                     view.set_cloak(false).map_err(|e| e.text)?;
                 }
             }
             note(format!(
-                "the show from {from}: hidden after its answer in {hidden} of {rounds} rounds"
+                "the show from {from}: hidden after its answer in {hidden} of {} rounds; {late} not counted, asked once Explorer went on; ms from start to question: {asked:?}",
+                rounds - late
             ));
         }
         Ok(())
