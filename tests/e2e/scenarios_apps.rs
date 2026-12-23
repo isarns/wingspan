@@ -74,13 +74,13 @@ pub(crate) const CHROME: RealApp = RealApp {
     exe: "chrome.exe",
 };
 
-/// Chrome with a page of one colour.
-pub(crate) const CHROME_MAGENTA: RealApp = RealApp {
+/// Chrome with a page all magenta, then all lime, 100 ms each.
+pub(crate) const CHROME_BLINKING: RealApp = RealApp {
     args: &[
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
-        "data:text/html,<body style=background:magenta>",
+        "data:text/html,<style>body{animation:b .2s step-end infinite}@keyframes b{0%25{background:magenta}50%25{background:lime}}</style>",
     ],
     ..CHROME
 };

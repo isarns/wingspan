@@ -33,7 +33,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::frames::Frames;
 use crate::input::{click_at, move_to, win_ctrl};
-use crate::scenarios_apps::{CHROME_MAGENTA, open, open_notepad};
+use crate::scenarios_apps::{CHROME_BLINKING, open, open_notepad};
 use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
 use crate::scenarios_life::*;
@@ -2169,32 +2169,37 @@ pub fn chromium_window_grows(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The page every pixel of which [`chrome_draws_while_it_grows`] knows.
-const MAGENTA: [u8; 3] = [255, 0, 255];
+/// The two colours of [`CHROME_BLINKING`]'s page, all of it one or the other.
+const BLINKS: [[u8; 3]; 2] = [[255, 0, 255], [0, 255, 0]];
 
-/// Google Chrome goes on drawing under the overlay: its page's middle never shows anything else on the way.
+/// The least of the grow to look at: the page changes colour in its second half too.
+const GROW_SEEN: Duration = Duration::from_millis(250);
+
+/// Google Chrome goes on drawing under the overlay: its page changes colour during the grow too, and shows nothing else.
 pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let _overlay = overlay(&app)?;
-    let (w, _closes) = open(&CHROME_MAGENTA)?;
+    let (w, _closes) = open(&CHROME_BLINKING)?;
     let id = log_id(&w);
     let (restored, monitor) = (w.frame(), w.monitor());
     // In the page before, during and after; the other is reached by the grow only.
     let middle = centre(restored);
     let far = (monitor.right - 60, monitor.bottom - 60);
-    ensure!(
-        wait_until(TIMEOUT, || pixel(middle.x, middle.y) == MAGENTA),
-        "set-up: the page is not magenta: {:?}",
-        pixel(middle.x, middle.y)
-    );
-    set_up_tries(&s, || {
+    for colour in BLINKS {
+        ensure!(
+            wait_until(TIMEOUT, || pixel(middle.x, middle.y) == colour),
+            "set-up: the page is never {colour:?}: {:?}",
+            pixel(middle.x, middle.y)
+        );
+    }
+    let looked = set_up_tries_n(&s, CLOSE_TRIES, || {
+        let started = Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let looking = thread::spawn(move || {
-            let started = Instant::now();
             let mut seen: Vec<Pixels> = Vec::new();
             while !stopping.load(Ordering::Relaxed) {
                 let now = (pixel(middle.x, middle.y), pixel(far.0, far.1));
@@ -2206,6 +2211,8 @@ pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
         });
         let since = log_lines().len();
         maximize_by_api(&w);
+        shown_since(&id, since);
+        let shown = started.elapsed();
         let done = full_screen(&w).and_then(|_| all_over(&id, since));
         stop.store(true, Ordering::Relaxed);
         let seen = looking.join().unwrap_or_default();
@@ -2219,17 +2226,42 @@ pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
         if t.gave_up() {
             return Ok(Err(gave_up_miss(t)));
         }
-        note(format!("(ms, middle, bottom right): {seen:?}"));
+        let told = |name: &str| t.shown.as_deref().and_then(|l| field(l, name));
+        let start: f64 = told("start").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let before: Option<u64> = told("since_ms").and_then(|v| v.parse().ok());
+        let grew = t.total_ms().zip(before).map(|(all, at)| all - at.min(all));
+        let grew = Duration::from_millis(grew.unwrap_or(0));
+        // Two refreshes short of its end: the window itself is not up yet.
+        let end = (shown + grew).saturating_sub(Duration::from_millis(33));
+        if start > 0.5 || end < shown + GROW_SEEN {
+            return Ok(Err(format!(
+                "too little of the grow to look at: from {start} for {} ms",
+                grew.as_millis()
+            )));
+        }
         ensure!(
-            seen.iter().all(|&(_, middle, _)| middle == MAGENTA),
+            seen.iter().all(|(_, middle, _)| BLINKS.contains(middle)),
             "the middle of the page showed something else: {seen:?}"
         );
+        // Its second half: Chrome may take a moment to find itself covered.
+        let during = ((shown + end) / 2).as_millis()..end.as_millis();
+        let changes = seen
+            .windows(2)
+            .filter(|two| two[0].1 != two[1].1 && during.contains(&two[1].0))
+            .count();
         ensure!(
-            seen.last().is_some_and(|&(_, _, far)| far == MAGENTA),
+            changes > 0,
+            "the page stood still in the grow's second half, {during:?} ms: {seen:?}"
+        );
+        ensure!(
+            seen.last().is_some_and(|(_, _, far)| BLINKS.contains(far)),
             "the page does not reach the bottom right once it is full screen: {seen:?}"
         );
-        Ok(Ok(()))
+        Ok(Ok(format!(
+            "from {start}, {changes} changes of colour in {during:?} ms; (ms, middle, bottom right): {seen:?}"
+        )))
     })?;
+    note(looked);
     finish(&s)
 }
 
