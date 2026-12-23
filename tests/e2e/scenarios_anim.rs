@@ -956,6 +956,8 @@ pub fn animated_enter_matches_instant(ctx: &Ctx) -> Result<(), String> {
     app.write_settings(MAC)?;
     let overlay = overlay(&app)?;
     let (mac, ran) = set_up_tries(&s, || {
+        // A missed try's leave still slides: its overlay's hide would count as this round's.
+        slides_over(app.pid())?;
         let mac = enter_round(&w, &s, &id, restored, true).map_err(|e| format!("mac: {e}"))?;
         let t = mac.only("enter").map_err(|e| format!("mac: {e}"))?;
         if t.gave_up() {
