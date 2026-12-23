@@ -1088,8 +1088,9 @@ fn leave_round(
     let events = events.stop();
     let look = look.map_or(Ok(()), LeaveLook::stop);
     let lines = log_lines().split_off(before);
-    // Without its still picture (a stalled VM: cut by the watchdog) it is a plain instant leave.
-    if lines.iter().any(|l| field(l, "still_us").is_some()) {
+    // Without its still picture, or given up on before that was up (a stalled VM), it is a plain instant leave.
+    let given_up = lines.iter().any(|l| l.contains(" stage=LeaveAsked"));
+    if !given_up && lines.iter().any(|l| field(l, "still_us").is_some()) {
         look?;
     }
     let leave = lines
