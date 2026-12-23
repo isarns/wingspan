@@ -1532,6 +1532,9 @@ fn handle(hwnd: HWND, seen: Seen) {
         );
     }
     let opening = opening_since.is_some();
+    if tracked {
+        spaces::refit(hwnd);
+    }
     if tracked && settle_full(hwnd, &now, seen.first) {
         record(Pending {
             key,

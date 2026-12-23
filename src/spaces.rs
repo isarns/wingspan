@@ -112,6 +112,8 @@ struct Full {
     again: bool,
     /// The one correcting move after the cover was made.
     corrected: bool,
+    /// Its screen changed while it was minimized ([`refit`]).
+    unfit: bool,
 }
 
 struct State {
@@ -1191,6 +1193,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
             landed: false,
             corrected: false,
             again: false,
+            unfit: false,
         })
     });
     // Covered already: Windows would minimize it for a Win+Down pressed before the rest is done.
@@ -1310,6 +1313,11 @@ pub(crate) fn minimized(hwnd: HWND) {
         return;
     }
     let h = raw(hwnd);
+    let gone = |on: &ScreenId| !enumerate().0.iter().any(|x| &x.id == on);
+    if space_of(h).is_some_and(|(screen, _)| gone(&screen)) {
+        // Windows can minimize what stood on an unplugged screen: [`screens_changed`] sees to it, the focus stays.
+        return;
+    }
     let say = |focused: &Option<Result<Focused, String>>| {
         log!("minimized {}{}", id(h), note(focused));
     };
@@ -2033,6 +2041,7 @@ pub(crate) fn migrate() -> Result<usize, String> {
                 landed: false,
                 corrected: false,
                 again: false,
+                unfit: false,
             }),
             other => {
                 if let Some(Err(e)) = other {
@@ -2389,55 +2398,86 @@ fn screens_changed() {
 
 /// A full screen that ended because its screen went: its old size, where Windows put it.
 fn to_old_size(hwnd: HWND, back: Bounds) {
+    let work = fill::screen_of(hwnd).map(|(_, work)| work);
+    // SAFETY: plain query.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        // Its rects are its icon's now: where it restores to says where it is.
+        if let (Some(now), Some(work)) = (fill::normal_place(hwnd), work) {
+            let to = at_old_size(fill::to_screen(back), fill::to_screen(now), work);
+            let _ = fill::restore_to(hwnd, fill::to_workspace(to));
+        }
+        return;
+    }
     let old = fill::frame_of(hwnd, back);
     let now = fill::measure(hwnd).map(|(_, frame)| frame);
-    let work = fill::screen_of(hwnd).map(|(_, work)| work);
     if let (Some(old), Some(now), Some(work)) = (old, now, work) {
         fill::move_frame(hwnd, at_old_size(old, now, work));
     }
 }
 
-/// Every full screen on its screen as that is now, and settled anew: a changed screen brought its title bar back. One still held by `titlebar` is that one's to place.
+/// Every full screen on its screen as that is now.
 fn fit_full_screens() {
-    let full: Vec<(Hwnd, Bounds)> = with(|s| {
-        let monitor = |h| Some(s.screen(&s.layout.space_of(h)?.0)?.monitor);
-        let all = s.full.iter();
-        all.filter_map(|f| Some((f.hwnd, monitor(f.hwnd)?)))
-            .collect()
-    })
-    .unwrap_or_default();
-    for (h, monitor) in full {
-        let hwnd = handle(h);
-        // SAFETY: plain queries.
-        let normal = unsafe { !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() };
-        let ours = normal && !geometry_owned(h) && !fill::in_move_size(hwnd);
-        let Some((_, frame)) = fill::measure(hwnd).filter(|_| ours) else {
-            continue;
-        };
-        let off = !within_a_pixel(frame, monitor);
-        let now = Instant::now();
+    let full: Vec<Hwnd> = with(|s| s.full.iter().map(|f| f.hwnd).collect()).unwrap_or_default();
+    for h in full {
+        fit(handle(h));
+    }
+}
+
+/// A full screen on its screen as that is now, and settled anew: a changed screen brought its title bar back. One still held by `titlebar` is that one's to place, a minimized one waits for [`refit`].
+fn fit(hwnd: HWND) {
+    let h = raw(hwnd);
+    // SAFETY: plain query.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
         with(|s| {
             if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == h) {
-                (f.settled, f.landed) = (false, false);
-                if off {
-                    // As if just entered.
-                    (f.entered, f.done) = (now, now);
-                    (f.again, f.corrected) = (false, false);
-                }
+                f.unfit = true;
             }
         });
-        if off {
-            fill::move_frame(hwnd, monitor);
-            log!(
-                "fit {} to={},{},{},{}",
-                id(h),
-                monitor.left,
-                monitor.top,
-                monitor.right,
-                monitor.bottom
-            );
+        // Its minimize may have gone unheard while the screens changed.
+        minimized(hwnd);
+        return;
+    }
+    // SAFETY: plain query.
+    let normal = !unsafe { IsZoomed(hwnd) }.as_bool();
+    let ours = normal && !geometry_owned(h) && !fill::in_move_size(hwnd);
+    let (Some(FullView { monitor, .. }), Some((_, frame))) =
+        (full_view(hwnd), fill::measure(hwnd).filter(|_| ours))
+    else {
+        return;
+    };
+    let off = !within_a_pixel(frame, monitor);
+    let now = Instant::now();
+    with(|s| {
+        if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == h) {
+            (f.settled, f.landed, f.unfit) = (false, false, false);
+            if off {
+                // As if just entered.
+                (f.entered, f.done) = (now, now);
+                (f.again, f.corrected) = (false, false);
+            }
         }
-        crate::watch::look_at_leave();
+    });
+    if off {
+        fill::move_frame(hwnd, monitor);
+        log!(
+            "fit {} to={},{},{},{}",
+            id(h),
+            monitor.left,
+            monitor.top,
+            monitor.right,
+            monitor.bottom
+        );
+    }
+    crate::watch::look_at_leave();
+}
+
+/// Seen again after its screen changed under it minimized: fitted now.
+pub(crate) fn refit(hwnd: HWND) {
+    let h = raw(hwnd);
+    let due = with(|s| s.full.iter().any(|f| f.hwnd == h && f.unfit)).unwrap_or(false);
+    // SAFETY: plain query.
+    if due && !unsafe { IsIconic(hwnd) }.as_bool() {
+        fit(hwnd);
     }
 }
 

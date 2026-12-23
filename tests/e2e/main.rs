@@ -284,8 +284,16 @@ mod driver {
             resolution_change_fits_full_screens,
         ),
         (
+            "minimized_full_screen_fits_a_changed_screen",
+            minimized_full_screen_fits_a_changed_screen,
+        ),
+        (
             "unplugged_screen_hands_its_windows_over",
             unplugged_screen_hands_its_windows_over,
+        ),
+        (
+            "unplugged_screen_leaves_a_minimized_full_screen_minimized",
+            unplugged_screen_leaves_a_minimized_full_screen_minimized,
         ),
         (
             "window_sent_beside_a_full_screen_is_listed_there",

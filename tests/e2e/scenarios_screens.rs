@@ -31,6 +31,31 @@ fn fits(w: &TestWindow, screen: RECT) -> Result<(), String> {
     Ok(())
 }
 
+/// Back at `size` on `screen`, its title bar in view.
+fn old_size_on(w: &TestWindow, size: (i32, i32), screen: RECT) -> Result<(), String> {
+    let frame = w.frame();
+    let now = size_of_rect(frame);
+    ensure!(
+        now.0.abs_diff(size.0) <= 1
+            && now.1.abs_diff(size.1) <= 1
+            && frame.top >= screen.top
+            && screen_of(w.hwnd()).is_some_and(|on| on.rect == screen),
+        "{} is at {}, want {size:?} on the primary, its title bar in view",
+        named(w.hwnd()),
+        rect_text(frame)
+    );
+    Ok(())
+}
+
+fn minimized(w: &TestWindow) -> Result<(), String> {
+    w.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || w.is_minimized()),
+        "set-up: the window did not minimize"
+    );
+    Ok(())
+}
+
 /// A smaller resolution and back, one full screen shown and one hidden: both fit the screen each time and keep their old place.
 pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -106,6 +131,88 @@ pub fn window_sent_beside_a_full_screen_is_listed_there(ctx: &Ctx) -> Result<(),
     finish(&s)
 }
 
+/// Minimized while its screen goes to a smaller resolution and back: restored, it fits that screen each time and keeps its old place.
+pub fn minimized_full_screen_fits_a_changed_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let w = TestWindow::open("e2e fitted minimized");
+    let old = w.frame();
+    w.activate();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    let changes = || {
+        let lines = log_lines();
+        let changed = |l: &&String| l.starts_with("spaces: screens changed (");
+        lines.iter().filter(changed).count()
+    };
+    let changed_since = |before: usize| {
+        wait_for(TIMEOUT, || {
+            ensure!(changes() > before, "the screens were not read again");
+            Ok(())
+        })
+    };
+    let restored_on = |screen: RECT| {
+        w.restore();
+        wait_for(TIMEOUT, || fits(&w, screen))?;
+        // A maximize sooner after it was placed again is the app's own undo.
+        holds(FILL_SETTLE + OBSERVE, || fits(&w, screen))
+    };
+    minimized(&w)?;
+    let mut before = changes();
+    {
+        let smaller = Smaller::set(&main.device)?;
+        changed_since(before)?;
+        restored_on(smaller.rect).map_err(|e| format!("smaller: {e}"))?;
+        minimized(&w)?;
+        before = changes();
+    }
+    changed_since(before)?;
+    restored_on(main.rect).map_err(|e| format!("back: {e}"))?;
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    finish(&s)
+}
+
+/// The left screen unplugged with a minimized full screen: it stays minimized, the focus stays, and it comes back at its old size on the primary.
+pub fn unplugged_screen_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    let h = TestWindow::open("e2e unplugged in use");
+    let w = TestWindow::open("e2e unplugged minimized");
+    let left = on_left_screen(&w)?;
+    let size = size_of_rect(w.frame());
+    w.activate();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    minimized(&w)?;
+    h.activate();
+    wait_for(TIMEOUT, || in_front(&h, &[])).map_err(|e| format!("set-up: {e}"))?;
+    {
+        let _gone = Unplugged::take(&left.device)?;
+        let ended = || {
+            left_by(&log_id(&w), "screen")?;
+            ensure!(w.is_minimized(), "the window is no longer minimized");
+            ensure!(
+                foreground() == h.hwnd(),
+                "the focus went to {}",
+                foreground_text()
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, ended).map_err(|e| format!("unplugged: {e}"))?;
+        holds(OBSERVE, ended).map_err(|e| format!("unplugged, later: {e}"))?;
+        w.restore();
+        wait_for(TIMEOUT, || old_size_on(&w, size, main.rect))
+            .map_err(|e| format!("restored: {e}"))?;
+    }
+    finish(&s)
+}
+
 /// The left screen unplugged with its shown window, a hidden full screen and one shown whose owner is on the primary: all show there, both full screens at their old size; plugged in again, it has one normal space.
 pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -156,17 +263,7 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
             one_normal(&main.device)?;
             for (w, size) in [(&a, size), (&o, size_owned)] {
                 left_by(&log_id(w), "screen")?;
-                let frame = w.frame();
-                let now = size_of_rect(frame);
-                ensure!(
-                    now.0.abs_diff(size.0) <= 1
-                        && now.1.abs_diff(size.1) <= 1
-                        && frame.top >= main.rect.top
-                        && screen_of(w.hwnd()).is_some_and(|on| on.rect == main.rect),
-                    "{} is at {}, want {size:?} on the primary, its title bar in view",
-                    named(w.hwnd()),
-                    rect_text(frame)
-                );
+                old_size_on(w, size, main.rect)?;
             }
             Ok(())
         };

@@ -32,11 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYDOUBLECLK, SM_CYDRAG, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING,
-    SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW, SetTimer, SetWindowPlacement,
-    SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSENDCHANGING, SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW, SetTimer,
+    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
     WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
@@ -974,6 +974,11 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
 /// Its old place exactly (`rcNormalPosition` = `back`), normal, not activated; nothing to correct.
 pub fn put_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
     place(hwnd, back, SW_SHOWNOACTIVATE.0 as u32)
+}
+
+/// Minimized still, restoring to `back`.
+pub fn restore_to(hwnd: HWND, back: Bounds) -> Result<(), String> {
+    place(hwnd, back, SW_SHOWMINNOACTIVE.0 as u32)
 }
 
 /// Maximized, restoring to `back` (show-all, the start's replay).
