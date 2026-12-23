@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
-    Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
-    arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
+    Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, SETTLE_CAP,
+    Trigger, arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
     filled_after, is_fullscreen, just_filled, maximized_late, opening_at, seen_fullscreen,
     spends_gesture, stale_gesture, still_landing, ticks_ago, trigger_for, unpack_frame,
     was_maximized_after,
@@ -180,6 +180,8 @@ struct State {
     dragged: Vec<isize>,
     /// Show-alls and taskbar news that came while busy, done in order once the turn is free.
     errands: VecDeque<Errand>,
+    /// What [`LAND_TIMER`] is for ([`look_later`]).
+    looks: Looks,
 }
 
 /// Work for `spaces` from outside the window events ([`show_all`], [`taskbar_created`], a desktop change).
@@ -294,7 +296,7 @@ const LAND_END: Duration = FILL_SETTLE.saturating_add(Duration::from_millis(50))
 /// A cover never seen to land may still wait in the app's queue: it is placed again only after this.
 const LAND_WAIT: Duration = Duration::from_millis(700);
 
-/// While something is under way, or one window is due later than another.
+/// While something is under way.
 const LAND_RETRY: Duration = Duration::from_millis(100);
 
 /// How often wingspan looks at the shell again while idle, or while waiting for Explorer.
@@ -1731,8 +1733,19 @@ fn at_maximized(hwnd: HWND, frame: Option<Bounds>) -> bool {
 
 /// One more look at the full screens that have not landed.
 fn look_later(at: Instant) {
-    let window = STATE.with_borrow(|s| s.timer_window);
-    let left = at.saturating_duration_since(Instant::now());
+    STATE.with_borrow_mut(|s| s.looks.ask(at));
+    set_land_timer();
+}
+
+/// To the next look; none left, no timer.
+fn set_land_timer() {
+    let (window, next) = STATE.with_borrow(|s| (s.timer_window, s.looks.next()));
+    let Some(next) = next else {
+        // SAFETY: a timer this thread set on its own window.
+        let _ = unsafe { KillTimer(window, LAND_TIMER) };
+        return;
+    };
+    let left = next.saturating_duration_since(Instant::now());
     // Rounded up: never early.
     let ms = u32::try_from(left.as_millis()).map_or(u32::MAX, |ms| ms + 1);
     // SAFETY: a window of this thread; a timer with this id is replaced.
@@ -1750,11 +1763,9 @@ pub fn look_at_leave() {
 }
 
 fn on_land_timer() {
-    let window = STATE.with_borrow(|s| s.timer_window);
-    // SAFETY: a timer this thread set on its own window.
-    let _ = unsafe { KillTimer(window, LAND_TIMER) };
-    let mut early = false;
-    if !exclusive(|| early = spaces::put_back_again(LAND_WAIT)) || early {
+    STATE.with_borrow_mut(|s| s.looks.done(Instant::now()));
+    set_land_timer();
+    if !exclusive(|| spaces::put_back_again(LAND_WAIT)) {
         look_later(Instant::now() + LAND_RETRY);
     }
     for h in spaces::unsettled() {

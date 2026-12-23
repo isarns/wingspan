@@ -1314,13 +1314,14 @@ pub(crate) fn log_undone(hwnd: HWND, at: &str, done: Instant, frame: Option<Boun
     );
 }
 
-/// Once, `after` a leave: its app finished its own maximize over the put-back (not maximized, but at that rect), with no press since. True: one left too short ago.
-pub(crate) fn put_back_again(after: Duration) -> bool {
-    let (due, early) = with(|s| {
+/// Once, `after` a leave: its app finished its own maximize over the put-back (not maximized, but at that rect), with no press since.
+pub(crate) fn put_back_again(after: Duration) {
+    let due = with(|s| {
         let left = std::mem::take(&mut s.left).into_iter();
         let (due, early): (Vec<_>, _) = left.partition(|x| x.2.elapsed() >= after);
+        // Each has its own look ([`crate::watch::look_at_leave`]).
         s.left = early;
-        (due, !s.left.is_empty())
+        due
     })
     .unwrap_or_default();
     for (h, back, at) in due {
@@ -1350,7 +1351,6 @@ pub(crate) fn put_back_again(after: Duration) -> bool {
             let _ = fill::put_back(hwnd, back);
         }
     }
-    early
 }
 
 /// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`) or could not move, its old size after a move at full size.

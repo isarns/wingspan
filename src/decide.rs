@@ -179,6 +179,27 @@ pub fn at_maximized_rect(frame: Bounds, work: Bounds) -> bool {
         && frame.bottom - work.bottom <= PX
 }
 
+/// When windows are to be looked at again: one timer serves them all, so none may put off another's look.
+#[derive(Debug, Default)]
+pub struct Looks(Vec<Instant>);
+
+impl Looks {
+    pub fn ask(&mut self, at: Instant) {
+        if !self.0.contains(&at) {
+            self.0.push(at);
+        }
+    }
+
+    /// Those due are done with.
+    pub fn done(&mut self, now: Instant) {
+        self.0.retain(|&at| at > now);
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        self.0.iter().min().copied()
+    }
+}
+
 /// Never seen covering its monitor, `since` its cover was placed. Not for long: a window without a caption never counts as `settled`.
 pub fn still_landing(settled: bool, since: Duration) -> bool {
     !settled && since < SETTLE_CAP
@@ -3075,6 +3096,24 @@ mod tests {
         };
         assert_eq!(standard_frame(window, 8), frame);
         assert_eq!(window_for(frame, None, 8), window);
+    }
+
+    #[test]
+    fn a_look_asked_for_later_puts_off_no_other() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut looks = Looks::default();
+        assert_eq!(looks.next(), None);
+        looks.ask(at(1050));
+        looks.ask(at(1600));
+        looks.ask(at(1050));
+        assert_eq!(looks.next(), Some(at(1050)));
+        looks.done(at(1051));
+        assert_eq!(looks.next(), Some(at(1600)));
+        looks.ask(at(1200));
+        assert_eq!(looks.next(), Some(at(1200)));
+        looks.done(at(1600));
+        assert_eq!(looks.next(), None);
     }
 
     #[test]
