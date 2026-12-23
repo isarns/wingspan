@@ -1370,6 +1370,14 @@ impl TestWindow {
         .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
     }
 
+    /// Always on top from now on, not activated.
+    pub fn pin(&self) {
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: a window of this test.
+        unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, keep) }
+            .unwrap_or_else(|e| panic!("pin {:?}: {e}", self.title));
+    }
+
     /// Its frame's own scroll bars that show, on screen.
     pub fn scroll_bars(&self) -> Vec<RECT> {
         let client = self.client_on_screen();

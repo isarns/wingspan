@@ -653,9 +653,43 @@ impl Layout {
     }
 }
 
-/// The window of a space that is in front, a full screen's guests as good as itself; `order`: the windows on screen, top first.
-pub fn front_of(space: &Space, order: &[Hwnd]) -> Option<Hwnd> {
-    order.iter().copied().find(|h| space.windows.contains(h))
+/// A window on screen, as [`front_of`] weighs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OnScreen {
+    pub hwnd: Hwnd,
+    pub minimized: bool,
+    /// A modal dialog of its app is open: it takes no input.
+    pub disabled: bool,
+    /// The space's full screen owns it, so it always lies over that.
+    pub of_full: bool,
+}
+
+/// Who gets the focus on `space`: the window last used there (`used`, the latest first), not the one nearest the top (`order`, top first), as some always are. `popup`: the full screen's own window last active, as Windows has it.
+pub fn front_of(
+    space: &Space,
+    order: &[OnScreen],
+    used: &[Hwnd],
+    popup: Option<Hwnd>,
+) -> Option<Hwnd> {
+    let full = match space.kind {
+        Kind::FullScreen(h) => Some(h),
+        Kind::Normal => None,
+    };
+    let listed = |x: &&OnScreen| space.windows.contains(&x.hwnd);
+    let takes_keys = |h: &Hwnd| {
+        let seen = order.iter().filter(listed).find(|x| x.hwnd == *h);
+        seen.is_some_and(|x| !x.minimized && !x.disabled)
+    };
+    if let Some(&last) = used.iter().find(|h| takes_keys(h)) {
+        return Some(last);
+    }
+    let mut there = order.iter().filter(listed);
+    let Some(top) = there.find(|x| full.is_none() || !x.minimized) else {
+        return full;
+    };
+    // Its own palettes and dialogs always lie over it: the one used last, or itself.
+    let own = [popup, full].into_iter().flatten().find(takes_keys);
+    own.filter(|_| top.of_full).or(Some(top.hwnd))
 }
 
 /// A slide's way from `from` to `to`, both found in one strip (`after`'s, else `before`'s: one may be gone).
@@ -1873,17 +1907,72 @@ mod tests {
         assert_eq!(follow(&l, 1, &[]), Some((s(1), full)));
     }
 
+    fn full_with(full: Hwnd, guests: &[Hwnd]) -> Space {
+        let mut space = normal(SpaceId(1), [&[full], guests].concat());
+        space.kind = Kind::FullScreen(full);
+        space
+    }
+
+    fn seen(order: &[Hwnd]) -> Vec<OnScreen> {
+        let one = |&hwnd: &Hwnd| OnScreen {
+            hwnd,
+            ..OnScreen::default()
+        };
+        order.iter().map(one).collect()
+    }
+
+    #[test]
+    fn the_window_last_used_on_a_space_gets_the_focus() {
+        // 2 is always on top of the full screen 1, whichever of them is used.
+        let space = full_with(1, &[2]);
+        let front = |used: &[Hwnd]| front_of(&space, &seen(&[2, 1]), used, Some(1));
+        assert_eq!(front(&[1, 2]), Some(1));
+        assert_eq!(front(&[2, 1]), Some(2));
+        assert_eq!(front(&[]), Some(2), "none known: the one nearest the top");
+        // 3 is a palette of 1's own, always on top; 2 lies over 1.
+        let space = full_with(1, &[2, 3]);
+        let mut order = seen(&[3, 2, 1]);
+        order[0].of_full = true;
+        for last in [1, 2, 3] {
+            assert_eq!(front_of(&space, &order, &[last], Some(1)), Some(last));
+        }
+        // None known: 1 as its palette is nearest the top, or the dialog 4 it opened.
+        let space = full_with(1, &[2, 3, 4]);
+        order.extend(seen(&[4]));
+        assert_eq!(front_of(&space, &order, &[], Some(1)), Some(1));
+        assert_eq!(front_of(&space, &order, &[], Some(4)), Some(4));
+        let space = normal(SpaceId(1), vec![1, 2]);
+        assert_eq!(front_of(&space, &seen(&[2, 1]), &[1], None), Some(1));
+    }
+
+    #[test]
+    fn a_window_that_can_take_no_keys_gets_no_focus() {
+        let space = normal(SpaceId(1), vec![1, 2, 3]);
+        let mut order = seen(&[3, 1, 2, 9]);
+        let front = |order: &[OnScreen], used: &[Hwnd]| front_of(&space, order, used, None);
+        assert_eq!(front(&order, &[9]), Some(3), "on another space since");
+        assert_eq!(front(&seen(&[3, 2]), &[1]), Some(3), "hidden");
+        // Then the one used before it, not one that is always on top.
+        assert_eq!(front(&seen(&[3, 2]), &[1, 2]), Some(2));
+        order[1].minimized = true;
+        assert_eq!(front(&order, &[1, 2]), Some(2));
+        // An old Delphi app: 1 has an owner itself, so Windows names it instead of its dialog 3.
+        let space = full_with(1, &[3]);
+        let mut order = seen(&[3, 1]);
+        order[0].of_full = true;
+        order[1].disabled = true;
+        for used in [&[][..], &[1], &[3, 1]] {
+            assert_eq!(front_of(&space, &order, used, Some(1)), Some(3), "{used:?}");
+        }
+    }
+
     #[test]
     fn a_window_over_a_full_screen_stays_in_front_of_it() {
-        let mut l = two();
-        l.add_window(1, &s(1));
-        l.enter_full_screen(1).unwrap();
-        l.add_window(2, &s(1));
-        let strip = l.strip(&s(1)).unwrap();
-        let space = &strip.spaces[strip.shown_index()];
-        assert_eq!(front_of(space, &[9, 2, 1]), Some(2), "a small one over it");
-        assert_eq!(front_of(space, &[1, 9, 2]), Some(1), "clicked since");
-        assert_eq!(front_of(space, &[9]), None);
+        let space = full_with(1, &[2]);
+        let front = |order: &[Hwnd]| front_of(&space, &seen(order), &[], None);
+        assert_eq!(front(&[9, 2, 1]), Some(2), "a small one over it");
+        assert_eq!(front(&[1, 9, 2]), Some(1), "clicked since");
+        assert_eq!(front(&[9]), Some(1), "minimized or not seen: itself");
     }
 
     #[test]

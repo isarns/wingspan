@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, IsWindowEnabled, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetCursorPos, GetForegroundWindow, GetLastActivePopup, GetShellWindow,
@@ -44,9 +44,10 @@ use crate::fill;
 use crate::hooks::Registry;
 use crate::keys;
 use crate::layout::{
-    Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Strip, Traits,
-    aim, armed, can_step, classify, disconnected, front_of, holds_focus, journal_entries,
-    journal_text, key_do, migrate as fold, parse_journal, place, renamed, slide_step,
+    Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, OnScreen, Place, Step,
+    Strip, Traits, aim, armed, can_step, classify, disconnected, front_of, holds_focus,
+    journal_entries, journal_text, key_do, migrate as fold, parse_journal, place, renamed,
+    slide_step,
 };
 use crate::log;
 use crate::triggers::{Chord, word};
@@ -150,6 +151,8 @@ struct State {
     expected: Vec<(Hwnd, Instant)>,
     /// Full screens asked back from minimized and not seen back yet ([`wake`]).
     waking: Vec<Hwnd>,
+    /// The windows on a space as they were last in front, the latest first ([`top_window`]).
+    used: Vec<Hwnd>,
     /// Owned windows and their root owners: they go where the owner goes.
     owners: Vec<(Hwnd, Hwnd)>,
     /// Put back at a leave, with its old place and when: looked at once more ([`put_back_again`]).
@@ -245,6 +248,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         just_hidden: (Vec::new(), None),
         expected: Vec::new(),
         waking: Vec::new(),
+        used: Vec::new(),
         owners: Vec::new(),
         maximized: Vec::new(),
         hides: 0,
@@ -833,6 +837,15 @@ impl State {
         self.layout.join_owners(&beside);
     }
 
+    /// In front now: the latest used, if it is on a space.
+    fn note_used(&mut self, h: Hwnd) {
+        let listed = |h: Hwnd| self.layout.space_of(h).is_some();
+        if listed(h) && self.used.first() != Some(&h) {
+            self.used.retain(|&x| x != h && listed(x));
+            self.used.insert(0, h);
+        }
+    }
+
     /// The screen the window really is on, wherever it is listed.
     fn stands_on(&self, h: Hwnd) -> Option<ScreenId> {
         // SAFETY: plain query.
@@ -1148,34 +1161,38 @@ fn by_z_order(windows: &mut [Hwnd]) {
     windows.sort_by_key(|h| order.iter().position(|x| x == h).unwrap_or(usize::MAX));
 }
 
-/// Its window nearest the top, else its full screen (minimized), else the shell's desktop.
+/// Its window as [`front_of`] says, else the shell's desktop.
 fn top_window(screen: &ScreenId, space: SpaceId) -> HWND {
-    // SAFETY: plain query.
-    let shell = unsafe { GetShellWindow() };
-    let Some(x) = list(screen).into_iter().find(|x| x.id == space) else {
-        return shell;
-    };
-    let full = match x.kind {
-        Kind::FullScreen(h) => Some(h),
-        Kind::Normal => None,
-    };
-    let mut order = z_order();
-    order.retain(|&h| {
-        // SAFETY: plain query.
-        let visible = unsafe { IsWindowVisible(handle(h)) }.as_bool();
-        visible && (full.is_none() || !is_minimized(h))
-    });
-    match (front_of(&x, &order), full) {
-        // Its own palettes and dialogs always lie over it: the one used last, or itself.
-        (Some(h), Some(full)) if owner_chain(handle(h)).any(|o| o == full) => {
+    let front = list(screen)
+        .into_iter()
+        .find(|x| x.id == space)
+        .and_then(|x| {
+            let full = match x.kind {
+                Kind::FullScreen(h) => Some(h),
+                Kind::Normal => None,
+            };
+            let on_screen = |hwnd: Hwnd| {
+                let h = handle(hwnd);
+                // SAFETY: plain queries; a stale handle just answers no.
+                let (visible, enabled) =
+                    unsafe { (IsWindowVisible(h).as_bool(), IsWindowEnabled(h).as_bool()) };
+                visible.then(|| OnScreen {
+                    hwnd,
+                    minimized: is_minimized(hwnd),
+                    disabled: !enabled,
+                    of_full: owner_chain(h).any(|o| Some(o) == full),
+                })
+            };
+            let mut order = z_order();
+            order.retain(|h| x.windows.contains(h));
+            let order: Vec<OnScreen> = order.into_iter().filter_map(on_screen).collect();
+            let used = with(|s| s.used.clone()).unwrap_or_default();
             // SAFETY: plain query.
-            let last = raw(unsafe { GetLastActivePopup(handle(full)) });
-            let there = x.windows.contains(&last) && order.contains(&last);
-            handle(if there { last } else { full })
-        }
-        (Some(h), _) | (None, Some(h)) => handle(h),
-        (None, None) => shell,
-    }
+            let popup = full.map(|h| raw(unsafe { GetLastActivePopup(handle(h)) }));
+            front_of(&x, &order, &used, popup)
+        });
+    // SAFETY: plain query.
+    front.map_or_else(|| unsafe { GetShellWindow() }, handle)
 }
 
 /// `space shown` and dump lines, then the events (no state borrowed).
@@ -1865,11 +1882,12 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
     }
 }
 
-/// The spaces chords armed for what is true now (P17); after every change and foreground event.
+/// The spaces chords armed for what is true now (P17), the window in front noted; after every change and foreground event.
 pub(crate) fn arm_keys() {
     // SAFETY: plain query.
     let foreground = raw(unsafe { GetForegroundWindow() });
     let Some(now) = with(|s| {
+        s.note_used(foreground);
         let full = s.full.iter().any(|f| f.hwnd == foreground);
         armed(&s.layout, s.away, full)
     }) else {
@@ -2954,7 +2972,13 @@ fn join(hwnd: HWND, kind: Member, live: bool) {
     } else {
         Arrival::Join
     };
-    with(|s| s.layout.add_window(h, &screen));
+    // SAFETY: plain query.
+    let front = raw(unsafe { GetForegroundWindow() });
+    with(|s| {
+        s.layout.add_window(h, &screen);
+        // A new window's own foreground event came before it was on a space.
+        s.note_used(front);
+    });
     let done = match arrival {
         Arrival::Join => Ok(()),
         Arrival::To(screen, space) => move_to(h, &screen, space).map(|done| {

@@ -2056,6 +2056,49 @@ pub fn slow_full_screen_comes_back_behind_the_window_picked(ctx: &Ctx) -> Result
     finish(&s)
 }
 
+/// An always-on-top window beside a full screen: away and back by the keys, the one used last has the focus, whichever it was.
+pub fn pinned_window_takes_no_focus_at_a_switch(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e pinned home");
+    let a = TestWindow::open("e2e pinned A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    // A dialog's frame: it opens on A's space and stays there.
+    let p = TestWindow::open_dialog("e2e pinned P");
+    ensure!(!is_cloaked(p.hwnd()), "set-up: P is not on A's space");
+    p.pin();
+    // First P as it opened, in front with no click.
+    for typed in [&p, &a, &p] {
+        if foreground() != typed.hwnd() {
+            typed.activate();
+        }
+        wait_for(TIMEOUT, || in_front(typed, &[&h])).map_err(|e| format!("set-up: {e}"))?;
+        move_to(centre(a.work_area()));
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || {
+            shows(&device, home)?;
+            in_front(&h, &[&a, &p])
+        })
+        .map_err(|e| format!("away from {}: {e}", typed.title()))?;
+        win_ctrl(VK_RIGHT);
+        let back = || {
+            shows(&device, of_a)?;
+            in_front(typed, &[&h])?;
+            ensure!(
+                window_at(p.client_middle()) == p.hwnd(),
+                "something covers P, which is always on top"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, back)
+            .and_then(|()| holds(OBSERVE, back))
+            .map_err(|e| format!("back to {}: {e}", typed.title()))?;
+    }
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
 /// Minimized while the user is on another Windows desktop: on the way back its space gives way to home.
 pub fn minimized_while_away_shows_home_on_return(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

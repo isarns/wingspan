@@ -672,6 +672,10 @@ mod driver {
             slow_full_screen_comes_back_behind_the_window_picked,
         ),
         (
+            "pinned_window_takes_no_focus_at_a_switch",
+            pinned_window_takes_no_focus_at_a_switch,
+        ),
+        (
             "minimized_while_away_shows_home_on_return",
             minimized_while_away_shows_home_on_return,
         ),
