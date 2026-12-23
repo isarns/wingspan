@@ -1824,6 +1824,7 @@ fn marked_of(w: &TestWindow) -> Marked {
     Marked {
         hwnd: raw(w),
         pid: window_pid(w.hwnd()),
+        non_rude: 0,
     }
 }
 

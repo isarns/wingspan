@@ -86,16 +86,40 @@ pub fn keeps_taskbar(exe: &str, class: &str) -> bool {
 pub struct Marked {
     pub hwnd: isize,
     pub pid: u32,
+    /// The value of the app's own `NonRudeHWND`, off the window while it is marked; 0 if it had none.
+    pub non_rude: isize,
 }
 
-/// The journal line written before a mark; the handle as unsigned hex, so every handle reads back.
+/// The journal line written before a mark; handles and values as unsigned hex, so every one reads back.
 pub fn journal_line(m: Marked) -> String {
-    format!("mark {:#x} {}", m.hwnd as usize, m.pid)
+    let mark = format!("mark {:#x} {}", m.hwnd as usize, m.pid);
+    match m.non_rude {
+        0 => mark,
+        value => format!("{mark} nonrude={:#x}", value as usize),
+    }
 }
 
-/// Every well-formed `mark 0x<hex> <decimal>` line; anything else is skipped.
+/// Every well-formed `mark 0x<hex> <decimal>[ nonrude=0x<hex>]` line; anything else is skipped.
 pub fn parse_journal(text: &str) -> Vec<Marked> {
     text.lines().filter_map(parse_line).collect()
+}
+
+/// The line of a window about to be marked; `now` is its `NonRudeHWND` (0: none), which replaces the value known before.
+pub fn claimed(known: Option<Marked>, hwnd: isize, pid: u32, now: isize) -> Marked {
+    let non_rude = match now {
+        0 => known.map_or(0, |m| m.non_rude),
+        value => value,
+    };
+    Marked {
+        hwnd,
+        pid,
+        non_rude,
+    }
+}
+
+/// The value to put back at the unmark, if any: one the app has set by now stays, and an app in its own full screen (F11: no `framed`) sets it itself.
+pub fn to_put_back(m: Marked, now: isize, framed: bool) -> Option<isize> {
+    (m.non_rude != 0 && now == 0 && framed).then_some(m.non_rude)
 }
 
 /// Unmarks the lines `which` picks: (unmarks that took, lines kept); a gone or reused window's line goes uncalled.
@@ -126,12 +150,24 @@ pub fn replay(
 fn parse_line(line: &str) -> Option<Marked> {
     let mut parts = line.split(' ');
     let (mark, hwnd, pid) = (parts.next()?, parts.next()?, parts.next()?);
+    let non_rude = match parts.next() {
+        None => 0,
+        Some(value) => hex(value.strip_prefix("nonrude=")?)?,
+    };
     if mark != "mark" || parts.next().is_some() {
         return None;
     }
-    let hwnd = usize::from_str_radix(hwnd.strip_prefix("0x")?, 16).ok()? as isize;
-    let pid = pid.parse().ok()?;
-    Some(Marked { hwnd, pid })
+    Some(Marked {
+        hwnd: hex(hwnd)?,
+        pid: pid.parse().ok()?,
+        non_rude,
+    })
+}
+
+fn hex(text: &str) -> Option<isize> {
+    usize::from_str_radix(text.strip_prefix("0x")?, 16)
+        .ok()
+        .map(|n| n as isize)
 }
 
 #[cfg(test)]
@@ -230,16 +266,55 @@ mod tests {
         }
     }
 
+    fn plain(hwnd: isize, pid: u32) -> Marked {
+        Marked {
+            hwnd,
+            pid,
+            non_rude: 0,
+        }
+    }
+
+    #[test]
+    fn journal_carries_the_apps_own_value() {
+        for value in [1, 0x7fff, -1] {
+            let m = Marked {
+                non_rude: value,
+                ..plain(0x1a2b, 4321)
+            };
+            assert_eq!(parse_journal(&journal_line(m)), vec![m]);
+        }
+        let one = Marked {
+            non_rude: 1,
+            ..plain(0x1a2b, 4321)
+        };
+        assert_eq!(journal_line(one), "mark 0x1a2b 4321 nonrude=0x1");
+    }
+
+    #[test]
+    fn the_apps_last_value_is_the_one_put_back() {
+        let first = claimed(None, 0x10, 7, 1);
+        assert_eq!(first.non_rude, 1);
+        // Marked again with the property still off: the value stays known.
+        assert_eq!(claimed(Some(first), 0x10, 7, 0), first);
+        // The app set it again in between.
+        assert_eq!(claimed(Some(first), 0x10, 7, 5).non_rude, 5);
+        assert_eq!(claimed(None, 0x10, 7, 0), plain(0x10, 7));
+
+        assert_eq!(to_put_back(first, 0, true), Some(1));
+        assert_eq!(to_put_back(first, 5, true), None);
+        assert_eq!(to_put_back(first, 1, true), None);
+        assert_eq!(to_put_back(plain(0x10, 7), 0, true), None);
+        // File Explorer in its own F11 took it off itself, and sets it when F11 ends.
+        assert_eq!(to_put_back(first, 0, false), None);
+    }
+
     #[test]
     fn journal_round_trips_and_skips_bad_lines() {
-        let a = Marked {
-            hwnd: 0x1a2b,
-            pid: 4321,
-        };
-        let b = Marked { hwnd: 0x10, pid: 7 };
+        let a = plain(0x1a2b, 4321);
+        let b = plain(0x10, 7);
         assert_eq!(journal_line(a), "mark 0x1a2b 4321");
         let text = format!(
-            "{}\r\nmark zz 1\nmark 0x10\nlower 0x5\n\n{}\n",
+            "{}\r\nmark zz 1\nmark 0x10\nlower 0x5\nmark 0x5 6 nonr\nmark 0x5 6 nonrude=1\nmark 0x5 6 nonrude=0x1 7\n\n{}\n",
             journal_line(a),
             journal_line(b)
         );
@@ -249,23 +324,17 @@ mod tests {
 
     #[test]
     fn journal_round_trips_a_high_bit_handle() {
-        let m = Marked {
-            hwnd: -0x10,
-            pid: 7,
-        };
+        let m = plain(-0x10, 7);
         let line = journal_line(m);
         assert_eq!(line, format!("mark {:#x} 7", usize::MAX - 0xf));
         assert_eq!(parse_journal(&line), vec![m]);
-        let top = Marked {
-            hwnd: isize::MIN,
-            pid: 1,
-        };
+        let top = plain(isize::MIN, 1);
         assert_eq!(parse_journal(&journal_line(top)), vec![top]);
     }
 
     #[test]
     fn replay_keeps_only_live_lines_whose_unmark_failed() {
-        let m = |hwnd, pid| Marked { hwnd, pid };
+        let m = plain;
         // 0x10 unmarks, 0x20 fails, 0x30 is gone, 0x40 is reused by pid 99, 0x50 is not picked.
         let lines = [
             m(0x10, 1),

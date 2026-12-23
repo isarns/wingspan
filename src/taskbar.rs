@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
     MonitorFromWindow,
@@ -23,10 +23,11 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, ITaskbarList2, SHAppBarMessage, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, DispatchMessageW, FindWindowExW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, MSG,
-    MSGFLT_ALLOW, PM_REMOVE, PeekMessageW, RegisterWindowMessageW, SetTimer, WM_DISPLAYCHANGE,
-    WM_TIMER,
+    ChangeWindowMessageFilterEx, DispatchMessageW, FindWindowExW, GWL_STYLE, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetPropW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, KillTimer, MSG, MSGFLT_ALLOW, PM_REMOVE, PeekMessageW,
+    RegisterWindowMessageW, RemovePropW, SetPropW, SetTimer, WM_DISPLAYCHANGE, WM_TIMER,
+    WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -49,6 +50,9 @@ const WORKER_PUMP: Duration = Duration::from_millis(500);
 /// More foreground handles than this and the exe cache starts again.
 const EXES_KEPT: usize = 64;
 
+/// An app's "never full screen" on its window (Notepad, File Explorer): Explorer then ignores a mark, so it comes off while marked.
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
+
 /// The worker thread could not start: every call does nothing (today's taskbar).
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// The user's taskbar auto-hides (M9-R5): no marks, no reveal; read on the worker.
@@ -56,12 +60,13 @@ static AUTO_HIDE: AtomicBool = AtomicBool::new(false);
 
 /// What the worker does, in order; every COM and `SHAppBarMessage` call is the worker's.
 enum Job {
-    /// Journaled first, then marked; skipped while the taskbar auto-hides; `note` is logged with the outcome.
+    /// Journaled first, its [`NON_RUDE`] taken off, then marked; skipped while the taskbar auto-hides; `note` is logged with the outcome.
     Mark {
         hwnd: Hwnd,
         pid: u32,
         note: Option<String>,
     },
+    /// Its [`NON_RUDE`] put back, then unmarked.
     Unmark {
         hwnd: Hwnd,
     },
@@ -391,6 +396,26 @@ fn poll_or_not() {
     });
 }
 
+/// A lowered window that carries [`NON_RUDE`] again (File Explorer's own F11 ended) is marked again.
+pub fn window_moved(hwnd: HWND) {
+    let hwnd = hwnd.0 as Hwnd;
+    let lowered = GLUE.with_borrow(|g| {
+        g.hidden
+            .values()
+            .find(|h| h.window == hwnd && matches!(h.reveal, Reveal::Hidden | Reveal::Dwelling(_)))
+            .map(|h| h.pid)
+    });
+    if let Some(pid) = lowered
+        && non_rude(hwnd) != 0
+    {
+        send(Job::Mark {
+            hwnd,
+            pid,
+            note: None,
+        });
+    }
+}
+
 /// One tick of the reveal: the pointer on each hidden screen's bottom row, or on its taskbar.
 fn poll() {
     if AUTO_HIDE.load(Ordering::Relaxed) || !running() {
@@ -582,7 +607,7 @@ fn work(jobs: &Receiver<Job>, done: &Sender<()>) {
             Err(RecvTimeoutError::Disconnected) => Job::Quit,
         };
         match job {
-            Job::Mark { hwnd, pid, note } => worker.mark(Marked { hwnd, pid }, note.as_deref()),
+            Job::Mark { hwnd, pid, note } => worker.mark(hwnd, pid, note.as_deref()),
             Job::Unmark { hwnd } => worker.unmark(hwnd),
             Job::Reveal { hwnd } => worker.set(hwnd, false, "reveal"),
             Job::Conceal { hwnd } => worker.set(hwnd, true, "conceal"),
@@ -630,8 +655,8 @@ impl Worker {
         }
     }
 
-    fn mark(&mut self, m: Marked, note: Option<&str>) {
-        if !is_window(m.hwnd) {
+    fn mark(&mut self, hwnd: Hwnd, pid: u32, note: Option<&str>) {
+        if !is_window(hwnd) {
             return;
         }
         if auto_hides() {
@@ -640,18 +665,64 @@ impl Worker {
             }
             return;
         }
-        if !self.marked.contains(&m) {
-            if let Err(e) = append(&self.path, m) {
-                self.failed("journal", &format!("{}: {e}", self.path.display()));
-                return;
-            }
-            self.marked.push(m);
-        }
-        if self.call(m.hwnd, true, "mark")
+        if self.claim(hwnd, pid)
+            && self.call(hwnd, true, "mark")
             && let Some(note) = note
         {
             log!("taskbar: hide {note}");
         }
+    }
+
+    /// Journals the window with its [`NON_RUDE`], then takes that off; false if no line holds the window.
+    fn claim(&mut self, hwnd: Hwnd, pid: u32) -> bool {
+        let known = self
+            .marked
+            .iter()
+            .position(|m| m.hwnd == hwnd && m.pid == pid);
+        let old = known.map(|i| self.marked[i]);
+        // Without a frame, `release` could not tell it from an app in its own full screen: left on.
+        let value = if framed(hwnd) { non_rude(hwnd) } else { 0 };
+        let new = dock::claimed(old, hwnd, pid, value);
+        if old != Some(new) {
+            let written = match old {
+                None => append(&self.path, new),
+                Some(old) => replace(&self.path, old, new),
+            };
+            if let Err(e) = written {
+                self.failed("journal", &format!("{}: {e}", self.path.display()));
+                return old.is_some();
+            }
+            match known {
+                None => self.marked.push(new),
+                Some(i) => self.marked[i] = new,
+            }
+        }
+        if value != 0 {
+            // SAFETY: a property of a window; a stale handle just fails.
+            match unsafe { RemovePropW(handle_of(hwnd), NON_RUDE) } {
+                Ok(_) => self.failing.retain(|k| *k != "take off"),
+                Err(e) => self.failed("take off", &format!("NonRudeHWND of {hwnd:#x}: {e}")),
+            }
+        }
+        true
+    }
+
+    /// Its own [`NON_RUDE`] again, unless the app has set one or is in its own full screen, then unmarked: Explorer reads it at the unmark.
+    fn release(&mut self, m: Marked, kind: &'static str) -> bool {
+        let mut back = true;
+        if let Some(value) = dock::to_put_back(m, non_rude(m.hwnd), framed(m.hwnd)) {
+            // SAFETY: a property of a window; a stale handle just fails.
+            let set =
+                unsafe { SetPropW(handle_of(m.hwnd), NON_RUDE, HANDLE(value as *mut c_void)) };
+            match set {
+                Ok(()) => self.failing.retain(|k| *k != "put back"),
+                Err(e) => {
+                    back = false;
+                    self.failed("put back", &format!("NonRudeHWND of {:#x}: {e}", m.hwnd));
+                }
+            }
+        }
+        self.call(m.hwnd, false, kind) && back
     }
 
     /// The journal keeps the line till the unmark takes or the window is gone or reused; unreadable, it is unmarked anyway.
@@ -661,25 +732,30 @@ impl Worker {
         if self.replay(|m| m.hwnd == hwnd, "unmark").is_none()
             && let Some(m) = ours.filter(|m| live_pid(m.hwnd) == Some(m.pid))
         {
-            self.call(m.hwnd, false, "unmark");
+            self.release(m, "unmark");
         }
     }
 
-    /// A reveal or a conceal: only on a window this worker journaled.
+    /// A reveal or a conceal: only on a window this worker journaled; a reveal leaves its [`NON_RUDE`] off.
     fn set(&mut self, hwnd: Hwnd, on: bool, kind: &'static str) {
-        if self.marked.iter().any(|m| m.hwnd == hwnd) && is_window(hwnd) {
-            self.call(hwnd, on, kind);
+        let ours = self.marked.iter().copied().find(|m| m.hwnd == hwnd);
+        let Some(m) = ours.filter(|_| is_window(hwnd)) else {
+            return;
+        };
+        if on {
+            self.claim(hwnd, m.pid);
         }
+        self.call(hwnd, on, kind);
     }
 
-    /// Unmarks each line whose window still exists with that pid; a line whose unmark failed stays for the next replay.
+    /// Releases each line whose window still exists with that pid; a line whose release failed stays for the next replay.
     fn recover(&mut self) -> usize {
         let ours = std::mem::take(&mut self.marked);
         // Unreadable: what this worker marked is unmarked anyway, as in `unmark`.
         let n = self.replay(|_| true, "recover").unwrap_or_else(|| {
             ours.iter()
                 .filter(|m| live_pid(m.hwnd) == Some(m.pid))
-                .filter(|m| self.call(m.hwnd, false, "recover"))
+                .filter(|m| self.release(**m, "recover"))
                 .count()
         });
         if n > 0 {
@@ -688,7 +764,7 @@ impl Worker {
         n
     }
 
-    /// Unmarks the journal's lines `which` picks and rewrites it with what stays; `None` if it cannot be read.
+    /// Releases the journal's lines `which` picks and rewrites it with what stays; `None` if it cannot be read.
     fn replay(&mut self, which: impl Fn(Marked) -> bool, kind: &'static str) -> Option<usize> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
@@ -699,7 +775,7 @@ impl Worker {
             }
         };
         let lines = dock::parse_journal(&text);
-        let (n, kept) = dock::replay(&lines, which, live_pid, |m| self.call(m.hwnd, false, kind));
+        let (n, kept) = dock::replay(&lines, which, live_pid, |m| self.release(m, kind));
         if let Err(e) = rewrite(&self.path, &kept) {
             self.failed("journal", &format!("{}: {e}", self.path.display()));
         }
@@ -780,6 +856,16 @@ fn append(path: &Path, m: Marked) -> std::io::Result<()> {
     }
     let mut file = OpenOptions::new().append(true).create(true).open(path)?;
     file.write_all(format!("{}\n", dock::journal_line(m)).as_bytes())
+}
+
+/// The window's line changed in place, before its property goes (or comes off again).
+fn replace(path: &Path, old: Marked, new: Marked) -> std::io::Result<()> {
+    let mut lines = dock::parse_journal(&fs::read_to_string(path)?);
+    match lines.iter_mut().find(|m| **m == old) {
+        Some(line) => *line = new,
+        None => lines.push(new),
+    }
+    rewrite(path, &lines)
 }
 
 /// Rewritten through a new file, or deleted once empty.
@@ -882,6 +968,19 @@ fn live_pid(hwnd: Hwnd) -> Option<u32> {
 fn is_window(hwnd: Hwnd) -> bool {
     // SAFETY: plain query; any value is safe to ask about.
     unsafe { IsWindow(handle_of(hwnd)) }.as_bool()
+}
+
+/// Its [`NON_RUDE`]; 0 without one, or for a window that is gone.
+fn non_rude(hwnd: Hwnd) -> isize {
+    // SAFETY: plain query; a stale handle has no property.
+    unsafe { GetPropW(handle_of(hwnd), NON_RUDE) }.0 as isize
+}
+
+/// It has a caption or a sizing border; a window that went full screen by itself (F11) has neither.
+fn framed(hwnd: Hwnd) -> bool {
+    // SAFETY: plain query; a stale handle has no style.
+    let style = unsafe { GetWindowLongPtrW(handle_of(hwnd), GWL_STYLE) } as u32;
+    style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0
 }
 
 /// 0 for a window that is gone.

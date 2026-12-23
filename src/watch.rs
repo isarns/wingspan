@@ -853,6 +853,9 @@ unsafe extern "system" fn on_event(
     let at = happened(time);
     let moved = (event == EVENT_OBJECT_LOCATIONCHANGE).then_some(at);
     observe(hwnd, event == EVENT_OBJECT_DESTROY, moved, at, follow);
+    if moved.is_some() {
+        crate::taskbar::window_moved(hwnd);
+    }
 }
 
 /// A stamp over [`STALE_EVENT`] old or in the future counts as now.
