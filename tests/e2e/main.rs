@@ -177,8 +177,8 @@ mod driver {
             snapped_moved_then_filled_goes_back,
         ),
         (
-            "snapped_then_filled_goes_back",
-            snapped_then_filled_goes_back,
+            "snapped_window_fills_at_the_second_double_click",
+            snapped_window_fills_at_the_second_double_click,
         ),
         (
             "full_screen_with_an_appbar_on_the_primary",
