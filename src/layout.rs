@@ -1835,6 +1835,27 @@ mod tests {
     }
 
     #[test]
+    fn a_held_dialog_goes_along_with_its_owner_and_the_whole_family() {
+        // 1 owns the dialogs 2 (held) and 3; 4 is another app's.
+        let family = |held: Hwnd| {
+            let mut l = two();
+            for h in [1, 2, 3, 4] {
+                l.add_window(h, &s(1));
+            }
+            let home = l.strip(&s(1)).unwrap().shown;
+            let next = l.new_space(&s(1)).unwrap();
+            l.show_with(held, &s(1), next).unwrap();
+            l.join_owners(&[(2, 1), (3, 1)]);
+            let on = |h| l.space_of(h).unwrap().1 == next;
+            assert_eq!(l.space_of(4), Some((s(1), home)));
+            [on(1), on(2), on(3)]
+        };
+        let moved = crate::expose::drop_moves(2, &s(1), &s(1), &[(1, s(1))]);
+        assert_eq!(family(moved), [true, true, true]);
+        assert_eq!(family(2), [false, false, false], "alone it is taken back");
+    }
+
+    #[test]
     fn a_minimized_full_screen_shows_the_space_it_came_from_and_keeps_its_own() {
         let mut l = two();
         l.add_window(1, &s(1));

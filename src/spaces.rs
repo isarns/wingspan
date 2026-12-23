@@ -39,6 +39,7 @@ use crate::decide::{
 };
 use crate::desktops;
 use crate::explorer;
+use crate::expose;
 use crate::fill;
 use crate::hooks::Registry;
 use crate::keys;
@@ -1688,6 +1689,18 @@ pub(crate) fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
         .collect()
 }
 
+/// The window to move for `hwnd` to go to another space, its family after it ([`expose::drop_moves`]).
+pub(crate) fn moved_by(hwnd: Hwnd, to: &ScreenId) -> Hwnd {
+    let Some((on, _)) = space_of(hwnd) else {
+        return hwnd;
+    };
+    let owners: Vec<(Hwnd, ScreenId)> = listed_owners(handle(hwnd))
+        .into_iter()
+        .filter_map(|h| Some((h, space_of(h)?.0)))
+        .collect();
+    expose::drop_moves(hwnd, &on, to, &owners)
+}
+
 /// An owner on its own screen: hidden with that space on the enter, and the shell hides an owned window with its owner.
 pub(crate) fn owner_beside(hwnd: HWND) -> bool {
     let on = screen_of(hwnd);
@@ -1913,11 +1926,21 @@ pub(crate) fn on_chord(chord: Chord) {
     arm_keys();
 }
 
-/// The window under the pointer all the while, so nothing slides over it; not to a full-screen space.
+/// The window under the pointer all the while, so nothing slides over it; not to a full-screen space. One with an owner takes it along, as its card does.
 fn show_held(h: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), SpacesError> {
-    let (before, change) = change(|l| l.show_with(h, screen, space))?;
+    let moved = moved_by(h, screen);
+    let (before, change) = change(|l| l.show_with(moved, screen, space))?;
     apply(before, change, FocusRule::Keep, How::Instant)?;
-    log!("keys: {} taken along to space={}", id(h), space.0);
+    let with = if moved == h {
+        String::new()
+    } else {
+        format!(" with its owner {}", id(moved))
+    };
+    if space_of(h) == Some((screen.clone(), space)) {
+        log!("keys: {} taken along to space={}{with}", id(h), space.0);
+    } else {
+        log!("keys: {} not taken along: it stays with its owner", id(h));
+    }
     Ok(())
 }
 

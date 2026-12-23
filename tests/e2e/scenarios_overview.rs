@@ -3014,6 +3014,79 @@ pub fn keys_take_a_held_window_along(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `Win+Ctrl+→` while a dialog of A's is dragged by its title bar: A goes along with it, the window left behind is hidden.
+pub fn keys_take_a_held_dialogs_owner_along(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, b) = a_and_b(work1, "held family")?;
+    let stays = TestWindow::open("e2e held family stays");
+    drag_to_new_desktop(&d1, work1, &b)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(b.hwnd()), "set-up: B is not cloaked");
+        ensure!(!is_cloaked(a.hwnd()), "set-up: A is cloaked");
+        Ok(())
+    })?;
+    let owner = format!("{:#x}", a.hwnd().0 as usize);
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let frame = frame_arg(RECT {
+        left: work1.left + wide / 3,
+        top: work1.top + tall / 6,
+        right: work1.left + wide * 2 / 3,
+        bottom: work1.top + tall / 2,
+    });
+    let mut d = TestWindow::open_helper(
+        "e2e held family dialog",
+        &Helper {
+            flags: &["--owned-by", &owner, "--frame", &frame],
+            ..Helper::default()
+        },
+    );
+    let from = d.caption_point();
+    let at = |dx: i32, dy: i32| POINT {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let along = || {
+        ensure!(!is_cloaked(d.hwnd()), "the held dialog is cloaked");
+        ensure!(!is_cloaked(a.hwnd()), "its owner A is cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B's space is not shown");
+        ensure!(
+            hidden_by_shell(stays.hwnd()),
+            "the window left behind is still shown"
+        );
+        Ok(())
+    };
+    drag_via(
+        from,
+        at(40, 40),
+        || {
+            ensure!(d.in_move_loop(), "set-up: the dialog is not being dragged");
+            chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+            wait_for(TIMEOUT, along)
+        },
+        at(80, 60),
+        along,
+    )?;
+    holds(OBSERVE, along).map_err(|e| format!("let go: {e}"))?;
+    let taken = format!("keys: {} taken along to space=", log_id(&d));
+    let with = format!(" with its owner {}", log_id(&a));
+    let lines = log_lines();
+    ensure!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(&taken) && l.ends_with(&with)),
+        "no `{taken}<n>{with}` line: {:?}",
+        lines
+            .iter()
+            .filter(|l| l.starts_with("keys: "))
+            .collect::<Vec<_>>()
+    );
+    d.close();
+    finish(&s)
+}
+
 /// For `OBSERVE`: the overview stays open, the foreground stays `front`, and `spaces` keeps holding it (S18).
 fn front_kept(front: HWND, closes: usize) -> Result<(), String> {
     holds(OBSERVE, || {

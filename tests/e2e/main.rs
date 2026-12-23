@@ -432,6 +432,10 @@ mod driver {
             keys_take_a_held_window_along,
         ),
         (
+            "keys_take_a_held_dialogs_owner_along",
+            keys_take_a_held_dialogs_owner_along,
+        ),
+        (
             "app_windows_switch_with_mission",
             app_windows_switch_with_mission,
         ),
