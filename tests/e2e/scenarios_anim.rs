@@ -3541,6 +3541,15 @@ pub fn mac_enter_slides_home_away(ctx: &Ctx) -> Result<(), String> {
             n >= 2,
             "mac: the overlay held {n} thumbnails, want 2 or more: {layers}"
         );
+        // A stalled compositor shows one frame; tried again, but one in every try fails.
+        let once = mac.lines.iter().find(|l| {
+            l.starts_with("anim: slide done ")
+                && field(l, "seq") == Some(&t.seq.to_string())
+                && field(l, "frames") == Some("1")
+        });
+        if let Some(end) = once {
+            return Ok(Err(format!("the slide was drawn only once: {end}")));
+        }
         let slid = slides_ran(&mac.lines, 1).map_err(|e| format!("mac: {e}"))?;
         Ok(Ok((mac, format!("{ran}; {layers}; {slid}"), seen)))
     })?;
