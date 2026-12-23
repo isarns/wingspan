@@ -32,7 +32,7 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, FocusStep, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
+    Bounds, FocusStep, LATE_FOR, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
     at_maximized_rect, at_old_size, away_after, carried, covers, frame_to_window, is_console,
     may_request_focus, no_answer, shell_gone, view_late, within_a_pixel,
 };
@@ -130,8 +130,8 @@ struct State {
     cloaked: Vec<Hwnd>,
     /// Hides refused for a late view, with when the first was refused.
     retry: Vec<(Hwnd, Instant)>,
-    /// Hides Explorer did not answer: in `cloaked` too, as it may still make them.
-    doubtful: Vec<Hwnd>,
+    /// Hides and shows Explorer did not answer, and since when: in `cloaked` too, as it may still make either.
+    doubtful: Vec<(Hwnd, Instant)>,
     /// Windows an old cloak may still hide: in the journal till they are known to stay shown.
     late: LateCloaks,
     /// Hides given up on: they stay shown on their hidden space till it is shown.
@@ -826,13 +826,21 @@ impl State {
         (hide, show)
     }
 
-    /// A hide Explorer did not answer and did not make is made again; one to show now is shown by its uncloak.
+    /// Explorer did not answer: whether it hid or showed the window is seen later.
+    fn doubt(&mut self, h: Hwnd) {
+        self.doubtful.retain(|&(x, _)| x != h);
+        self.doubtful.push((h, Instant::now()));
+    }
+
+    /// One to hide that shows is hidden again: its hide was not made, or an old show was; one to show now is shown by its uncloak.
     fn settle_doubts(&mut self) {
         let hidden = self.layout.hidden();
-        for h in std::mem::take(&mut self.doubtful) {
+        for (h, since) in std::mem::take(&mut self.doubtful) {
             if hidden.contains(&h) && !is_shell_cloaked(handle(h)) {
                 self.cloaked.retain(|&x| x != h);
                 self.retry.push((h, Instant::now()));
+            } else if since.elapsed() < LATE_FOR {
+                self.doubtful.push((h, since));
             }
         }
     }
@@ -968,6 +976,7 @@ fn uncloak(h: Hwnd) -> bool {
                 // Its app may never show it: after 30 s only now and then. A silent Explorer will.
                 if no_answer(e.code) {
                     s.refused = None;
+                    s.doubt(h);
                 }
                 let since = *s.refused.get_or_insert_with(Instant::now);
                 let every = if s.retry.is_empty() && since.elapsed() >= SHELL_RETRY_FOR {
@@ -1026,7 +1035,7 @@ fn cloak(h: Hwnd) {
         }
         Err(e) if no_answer(e.code) => {
             s.cloaked.push(h);
-            s.doubtful.push(h);
+            s.doubt(h);
             s.late.unanswered(h);
             s.retry.retain(|&(x, _)| x != h);
             s.set_timer(RETRY_TIMER, RETRY_EVERY);
@@ -1681,7 +1690,9 @@ fn join_owner(h: Hwnd, show_it: bool) {
 pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
     let h = raw(hwnd);
     let hid = with(|s| {
-        let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
+        let shown = |of: &[(Hwnd, Instant)]| of.iter().any(|&(x, _)| x == h);
+        // An uncloak wingspan stopped waiting for is its own too, made late.
+        let ours = by == By::Uncloak && (shown(&s.expected) || shown(&s.doubtful));
         s.hid(hwnd, by).filter(|_| !ours)
     });
     let hid = hid.flatten().is_some_and(|member| holds(by, hwnd, member));
@@ -1892,6 +1903,7 @@ pub(crate) fn gone(hwnd: HWND, destroyed: bool) {
         s.given_up.retain(|&x| x != h);
         s.expected.retain(|&(x, _)| x != h);
         s.maximized.retain(|&(x, _)| x != h);
+        s.doubtful.retain(|&(x, _)| x != h);
         s.late.gone(h);
         listed
     });
@@ -2033,7 +2045,7 @@ pub(crate) fn replay_journal() {
         // Still wingspan's to show: listed, and shown by the next `apply` the shell retry runs.
         s.cloaked.extend(&refused);
         // Perhaps not hidden yet, nor shown for good.
-        s.doubtful.extend(&refused);
+        s.doubtful.extend(refused.iter().map(|&h| (h, now)));
         for &h in refused.iter().chain(&done.answered) {
             s.late.unanswered(h);
         }
