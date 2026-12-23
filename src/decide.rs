@@ -178,6 +178,11 @@ pub fn still_landing(settled: bool, since: Duration) -> bool {
     !settled && since < SETTLE_CAP
 }
 
+/// A window is told its place twice as it leaves maximized or minimized: Windows Forms answers the first with its own old bounds.
+pub fn told_twice(was_normal: bool, to_normal: bool) -> bool {
+    !was_normal && to_normal
+}
+
 /// Corrected once after the cover: oversize (guessed borders too wide) or a near miss; a drag or resize is not.
 pub fn correctable(frame: Bounds, monitor: Bounds) -> bool {
     covers(frame, monitor) || near_miss(frame, monitor)
@@ -2398,6 +2403,23 @@ mod tests {
         };
         assert_eq!(window_for(target, Some((window, dragged)), 8), standard);
         assert_eq!(window_for(target, None, 8), standard);
+    }
+
+    #[test]
+    fn told_twice_only_out_of_maximized_or_minimized() {
+        for (was_normal, to_normal, want) in [
+            (false, true, true),
+            // Win+Down's put-back, a show-all's maximize: nothing of the app's own to come back.
+            (true, true, false),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                told_twice(was_normal, to_normal),
+                want,
+                "{was_normal} {to_normal}"
+            );
+        }
     }
 
     #[test]

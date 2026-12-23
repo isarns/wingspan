@@ -42,7 +42,7 @@ use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
     drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
     hook_lost, is_double_click, may_drag_away, note_gesture, on_button, pack_frame, past_drag_rect,
-    press_caption, rearm, remembered_size_framed, resolve, standard_frame, window_for,
+    press_caption, rearm, remembered_size_framed, resolve, standard_frame, told_twice, window_for,
     within_a_pixel,
 };
 use crate::log;
@@ -884,14 +884,8 @@ pub fn apply(
         Plan::Back(Back::Frame(frame)) => (framed(frame), Some(frame), None),
         Plan::Fill(to, remember) => (framed(to), Some(to), remember),
     };
-    placement.rcNormalPosition = to_win(window);
     // Not activated: an opening window may fill in the background.
-    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-    // Posted to the window's thread: a busy or hung app never holds up wingspan.
-    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-    // SAFETY: plain call; `placement` outlives it.
-    unsafe { SetWindowPlacement(hwnd, &placement) }
-        .map_err(|e| format!("SetWindowPlacement: {e}"))?;
+    set_place(hwnd, placement, window, SW_SHOWNOACTIVATE.0 as u32)?;
     Ok(Applied {
         to: rect(settle.unwrap_or_else(|| to_screen(window))),
         settle: settle.map(rect),
@@ -950,7 +944,7 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
     let started = Instant::now();
     let mut waited = None;
     // One placement says maximized and holds its restore rect; read apart, a restore between them gave the maximized rect.
-    let (mut placement, measured) = loop {
+    let (placement, measured) = loop {
         let placement = placement_of(hwnd)?;
         let normal = placement.showCmd != SW_SHOWMAXIMIZED.0 as u32
             && placement.showCmd != SW_SHOWMINIMIZED.0 as u32;
@@ -976,12 +970,7 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
         _ => (from_win(placement.rcNormalPosition), "normal"),
     };
     let window = to_workspace(window_for(target, measured, border(hwnd)));
-    placement.rcNormalPosition = to_win(window);
-    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-    // SAFETY: plain call; `placement` outlives it.
-    unsafe { SetWindowPlacement(hwnd, &placement) }
-        .map_err(|e| format!("SetWindowPlacement: {e}"))?;
+    set_place(hwnd, placement, window, SW_SHOWNOACTIVATE.0 as u32)?;
     Ok(Covered {
         frame: target,
         back,
@@ -1003,12 +992,39 @@ pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
 }
 
 fn place(hwnd: HWND, back: Bounds, show: u32) -> Result<(), String> {
-    let mut placement = placement_of(hwnd)?;
-    placement.rcNormalPosition = to_win(back);
-    placement.showCmd = show;
-    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    set_place(hwnd, placement_of(hwnd)?, back, show)
+}
+
+/// Its normal place `at` (workspace coordinates), shown as `show`; `was`: its placement until now.
+fn set_place(hwnd: HWND, was: WINDOWPLACEMENT, at: Bounds, show: u32) -> Result<(), String> {
+    let placement = WINDOWPLACEMENT {
+        rcNormalPosition: to_win(at),
+        showCmd: show,
+        // Posted to the window's thread: a busy or hung app never holds up wingspan.
+        flags: was.flags | WPF_ASYNCWINDOWPLACEMENT,
+        ..was
+    };
     // SAFETY: plain call; `placement` outlives it.
-    unsafe { SetWindowPlacement(hwnd, &placement) }.map_err(|e| format!("SetWindowPlacement: {e}"))
+    unsafe { SetWindowPlacement(hwnd, &placement) }
+        .map_err(|e| format!("SetWindowPlacement: {e}"))?;
+    let was_normal =
+        was.showCmd != SW_SHOWMAXIMIZED.0 as u32 && was.showCmd != SW_SHOWMINIMIZED.0 as u32;
+    if told_twice(was_normal, show == SW_SHOWNOACTIVATE.0 as u32) {
+        let to = to_screen(at);
+        // SAFETY: plain call, posted right behind the placement; a window already there stays as it is.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND::default(),
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        };
+    }
+    Ok(())
 }
 
 fn placement_of(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
