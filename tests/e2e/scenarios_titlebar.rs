@@ -600,6 +600,8 @@ pub fn titlebar_minimized_and_back_at_once_stays_hidden(ctx: &Ctx) -> Result<(),
         ensure!(w.was_busy(), "set-up: it was not busy at that point");
         Ok(())
     })?;
+    // Its own process may not take the front; the taskbar button gives it.
+    w.activate_hidden();
     wait_for(TIMEOUT, || hidden(&w, height))
         .and_then(|()| holds(OBSERVE, || hidden(&w, height)))
         .map_err(|e| format!("{e}; {:?}", caption_lines(&w, "letgo")))?;
