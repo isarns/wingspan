@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 use wingspan::anim::{BACKDROP_CLASS, GUARD_SLACK, OVERLAY_CLASS, WATCHDOG};
-use wingspan::decide::OPEN_GRACE;
+use wingspan::decide::{FILL_SETTLE, OPEN_GRACE};
 use wingspan::motion::{DURATION_MS, LEAVE_MS, SLIDE_MS};
 
 use crate::checks::*;
@@ -2582,7 +2582,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         };
         if let Some(why) = miss {
             drop(b);
-            undo(&a);
+            undo(&a)?;
             return Ok(Err(why));
         }
         // A's enter ends as ever: full screen on its space, tracked.
@@ -2615,7 +2615,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         if let Err(e) = alone {
             if b_late {
                 drop(b);
-                undo(&a);
+                undo(&a)?;
                 return Ok(Err(late(format!("was not left alone ({e})"))));
             }
             return Err(format!("B: {e}"));
@@ -2635,7 +2635,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         let Some((grace_ms, grace)) = at(&grace_prefix) else {
             if b_late {
                 drop(b);
-                undo(&a);
+                undo(&a)?;
                 return Ok(Err(late("was not judged by it".to_owned())));
             }
             return Err(format!(
@@ -2666,7 +2666,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
         let turn = FIRST_SIGHT.as_millis() + u128::from(grace_ms.saturating_sub(began_ms));
         if turn <= (OPEN_GRACE + SIGHT_LAG).as_millis() {
             drop(b);
-            undo(&a);
+            undo(&a)?;
             return Ok(Err(format!(
                 "B's turn came only {turn} ms or more after B opened, not surely after wingspan's grace of {} ms: a build that judged the grace by the turn would pass too",
                 OPEN_GRACE.as_millis()
@@ -2678,7 +2678,7 @@ pub fn open_maximized_during_animation_fills(ctx: &Ctx) -> Result<(), String> {
             "on A's space"
         };
         drop(b);
-        undo(&a);
+        undo(&a)?;
         wait_for(TIMEOUT, || at_start(&s)).map_err(|e| format!("A left: {e}"))?;
         Ok(Ok(format!(
             "B maximized itself {b_after} ms after it began to show, while A's enter held the turn; its turn came {turn} ms or more after B opened; filled {b_where}; by the grace: {grace}"
@@ -2868,7 +2868,7 @@ fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, Stri
         None
     };
     if let Some(why) = miss {
-        return Ok(Err(give_up(why, a, [b, b2])));
+        return Ok(Err(give_up(why, a, [b, b2])?));
     }
     // A's enter animates: its turn lasts till the animation is over, and all that came waits.
     let asked = format!("anim: asked {a_id} ");
@@ -2879,7 +2879,7 @@ fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, Stri
             "A's enter was not animated, so nothing held the turn: {:?}",
             about(&a_id)
         );
-        return Ok(Err(give_up(why, a, [b, b2])));
+        return Ok(Err(give_up(why, a, [b, b2])?));
     }
     full_screen_joined(a).map_err(|e| format!("A: {e}"))?;
     let opened = |id: &str| {
@@ -2918,7 +2918,7 @@ fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, Stri
         let why = format!(
             "B's turn spanned less than the grace ({b_line}): its events were not all held up behind A's enter"
         );
-        return Ok(Err(give_up(why, a, [b, b2])));
+        return Ok(Err(give_up(why, a, [b, b2])?));
     }
     // B2: shown, then maximized by hand past its grace; held up too, it is no opening window.
     let b2_id = log_id(&b2);
@@ -2928,7 +2928,7 @@ fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, Stri
             let why = format!(
                 "B2's turn spanned less than the grace ({line}): its events were not all held up behind A's enter"
             );
-            return Ok(Err(give_up(why, a, [b, b2])));
+            return Ok(Err(give_up(why, a, [b, b2])?));
         }
         return Err(format!(
             "{timing}, all while wingspan was paused ({paused_ms} ms); wingspan judged B2 as opening by a move before its maximize ({line}), so it filled a maximize by hand; B2's lines: {:?}",
@@ -2989,10 +2989,10 @@ fn left_maximized(w: &TestWindow) -> Result<(), String> {
 }
 
 /// A missed try: its windows closed, A out of maximized or full screen ([`undo`]).
-fn give_up(why: String, a: &TestWindow, windows: [TestWindow; 2]) -> String {
+fn give_up(why: String, a: &TestWindow, windows: [TestWindow; 2]) -> Result<String, String> {
     drop(windows);
-    undo(a);
-    why
+    undo(a)?;
+    Ok(why)
 }
 
 /// Paused from before C shows till before C is maximized by hand: that maximize is entered.
@@ -3046,13 +3046,32 @@ fn hand_maximize_after_pause(
     Ok(Ok(c))
 }
 
-/// Out of wherever it is: restored if maximized, left if full screen.
-fn undo(w: &TestWindow) {
-    if w.is_maximized() {
-        restore_by_api(w);
-    } else if covers(w.frame(), w.monitor()) {
-        leave_by_api(w);
+/// Out of wherever it is: restored if maximized, left if full screen; again if its enter covered it after that.
+fn undo(w: &TestWindow) -> Result<(), String> {
+    const TRIES: u32 = 3;
+    let out = || {
+        ensure!(!w.is_maximized(), "the window is still maximized");
+        ensure!(
+            !covers(w.frame(), w.monitor()),
+            "it still covers its screen"
+        );
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        Ok(())
+    };
+    let mut last = Ok(());
+    for _ in 0..TRIES {
+        if w.is_minimized() || w.is_maximized() {
+            restore_by_api(w);
+        } else if covers(w.frame(), w.monitor()) {
+            leave_by_api(w);
+        }
+        last = wait_for(TIMEOUT, out).and_then(|()| holds(FILL_SETTLE, out));
+        if last.is_ok() {
+            break;
+        }
     }
+    last.map_err(|e| format!("undone {TRIES} times: {e}"))
 }
 
 pub const SLIDE: &str = "animation = slide\n";
