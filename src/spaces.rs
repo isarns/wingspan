@@ -2734,20 +2734,20 @@ fn look_around() {
     look_at_minimized();
 }
 
-/// The screens as last read, or not: until they are read again nobody knows what covers or stands where. Back as they were, a change still waiting has moved windows all the same.
+/// The screens as last read, or not: until they are read again nobody knows what covers or stands where. Back as they were, a change not read yet has moved windows all the same.
 pub(crate) fn screens_stale() -> bool {
     let screens = enumerate().0;
     let now = places(&screens);
-    let (stale, waiting, refit) = with(|s| {
+    let (stale, waiting) = with(|s| {
         let waiting = s.timers.contains(&DISPLAY_TIMER);
-        (now != s.places, waiting, s.refit)
+        (s.refit || now != s.places, waiting)
     })
     .unwrap_or_default();
     // Disconnected, they are not read: the reconnect brings a display change of its own.
     if stale && !waiting && !disconnected(&screens) {
         display_changed(true);
     }
-    stale || (waiting && refit)
+    stale
 }
 
 /// Each screen's place and scaling: a change of either moves windows.
