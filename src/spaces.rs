@@ -33,9 +33,10 @@ use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
     Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_maximized_rect,
     at_old_size, away_after, carried, covers, frame_to_window, is_console, may_request_focus,
-    shell_gone, view_late,
+    no_answer, shell_gone, view_late,
 };
 use crate::desktops;
+use crate::explorer;
 use crate::fill;
 use crate::hooks::Registry;
 use crate::keys;
@@ -124,6 +125,8 @@ struct State {
     cloaked: Vec<Hwnd>,
     /// Hides refused for a late view, with when the first was refused.
     retry: Vec<(Hwnd, Instant)>,
+    /// Hides Explorer did not answer: in `cloaked` too, as it may still make them.
+    doubtful: Vec<Hwnd>,
     /// Hides given up on: they stay shown on their hidden space till it is shown.
     given_up: Vec<Hwnd>,
     /// What the last change hid, and when.
@@ -208,6 +211,7 @@ pub(crate) fn start(window: HWND) -> Result<(), String> {
         full: Vec::new(),
         cloaked: Vec::new(),
         retry: Vec::new(),
+        doubtful: Vec::new(),
         given_up: Vec::new(),
         left: Vec::new(),
         just_hidden: (Vec::new(), None),
@@ -789,6 +793,17 @@ impl State {
         (hide, show)
     }
 
+    /// A hide Explorer did not answer and did not make is made again; one to show now is shown by its uncloak.
+    fn settle_doubts(&mut self) {
+        let hidden = self.layout.hidden();
+        for h in std::mem::take(&mut self.doubtful) {
+            if hidden.contains(&h) && !is_shell_cloaked(handle(h)) {
+                self.cloaked.retain(|&x| x != h);
+                self.retry.push((h, Instant::now()));
+            }
+        }
+    }
+
     /// Every window hidden by wingspan or about to be, and every full screen with its old place.
     fn entries(&self) -> Vec<Entry> {
         let full: Vec<(Hwnd, Bounds)> = self.full.iter().map(|f| (f.hwnd, f.back)).collect();
@@ -832,15 +847,14 @@ impl State {
 
 /// Connects on need, and again once if the shell went away (Explorer restarted).
 fn set_cloak(shell: &mut Option<Shell>, hwnd: HWND, hidden: bool) -> Result<(), Failed> {
-    let refused = |text: String| Failed { code: 0, text };
     let current = match shell.take() {
         Some(current) => current,
-        None => Shell::connect().map_err(refused)?,
+        None => Shell::try_connect()?,
     };
     let mut done = current.set_cloak(hwnd, hidden);
     let current = match &done {
         Err(e) if shell_gone(e.code) => {
-            let again = Shell::connect().map_err(refused)?;
+            let again = Shell::try_connect()?;
             done = again.set_cloak(hwnd, hidden);
             again
         }
@@ -891,7 +905,10 @@ fn uncloak(h: Hwnd) -> bool {
                         e.text
                     );
                 }
-                // Its app may never show it: after 30 s only now and then.
+                // Its app may never show it: after 30 s only now and then. A silent Explorer will.
+                if no_answer(e.code) {
+                    s.refused = None;
+                }
                 let since = *s.refused.get_or_insert_with(Instant::now);
                 let every = if s.retry.is_empty() && since.elapsed() >= SHELL_RETRY_FOR {
                     SHELL_RETRY_LATER
@@ -937,6 +954,13 @@ fn cloak(h: Hwnd) {
             s.set_timer(RETRY_TIMER, RETRY_EVERY);
             false
         }
+        Err(e) if no_answer(e.code) => {
+            s.cloaked.push(h);
+            s.doubtful.push(h);
+            s.retry.retain(|&(x, _)| x != h);
+            s.set_timer(RETRY_TIMER, RETRY_EVERY);
+            false
+        }
         Err(_) => {
             s.given_up.push(h);
             false
@@ -949,7 +973,12 @@ fn cloak(h: Hwnd) {
     if let Err(e) = done
         && !view_late(e.code)
     {
-        log!("cloak failed {}: {}; left shown", id(h), e.text);
+        let then = if no_answer(e.code) {
+            "tried again"
+        } else {
+            "left shown"
+        };
+        log!("cloak failed {}: {}; {then}", id(h), e.text);
     }
 }
 
@@ -1899,25 +1928,28 @@ pub(crate) fn primary() -> Option<ScreenId> {
     with(|s| s.primary.clone())
 }
 
-/// Ruling 8: old Windows desktops become spaces, then go; the Windows desktops left (0: winvd does not answer).
-pub(crate) fn migrate() -> usize {
+/// Ruling 8: old Windows desktops become spaces, then go; returns those left (0: winvd does not answer), `Err` if Explorer stopped answering: nothing hidden yet, but some windows may be on this desktop already.
+pub(crate) fn migrate() -> Result<usize, String> {
     let found = desktops::old_desktops();
     let here = desktops::current().ok();
     with(|s| s.desktop = here);
     let count = || desktops::api_ok().map_or(0, |n| n as usize);
     let skipped = |e: &str| {
+        if explorer::silent() {
+            return Err(e.to_owned());
+        }
         log!("migrate: skipped: {e}");
-        count()
+        Ok(count())
     };
     let (old, at) = match found {
         Ok(found) => found,
         Err(e) => return skipped(&e),
     };
     let (Some(here), true) = (here, old.len() > 1) else {
-        return old.len();
+        return Ok(old.len());
     };
     let Some(ids) = with(|s| s.screens.iter().map(|x| x.id.clone()).collect::<Vec<_>>()) else {
-        return old.len();
+        return Ok(old.len());
     };
     let folded = fold(&old, at, &ids);
     // Every winvd step that can skip comes before the first cloak: an error here hides nothing.
@@ -1929,7 +1961,7 @@ pub(crate) fn migrate() -> usize {
     }
     // Hidden at once (journal, then cloak), so a folded-in window barely shows.
     let Some(before) = with(|s| std::mem::replace(&mut s.layout, folded.layout)) else {
-        return old.len();
+        return Ok(old.len());
     };
     let all = Change {
         changed: ids,
@@ -1937,7 +1969,7 @@ pub(crate) fn migrate() -> usize {
     };
     if let Err(e) = apply(before, all, FocusRule::Keep, How::Instant) {
         log!("migrate: skipped: {e:?}");
-        return old.len();
+        return Ok(old.len());
     }
     // Covered while hidden; one not maximized after all, or refused, goes to the normal space it came from (P37).
     let mut full = Vec::new();
@@ -2010,11 +2042,11 @@ pub(crate) fn migrate() -> usize {
     match removed {
         Ok(n) => {
             log!("migrate: removed {n} desktops");
-            1
+            Ok(1)
         }
         Err(e) => {
             log!("migrate: removed 0 desktops: {e}");
-            count()
+            Ok(count())
         }
     }
 }
@@ -2273,8 +2305,15 @@ fn screens_changed() {
 
 /// Failed uncloaks, then hides refused for a late view: those tried every 250 ms for a second, then left shown.
 fn retry_hides() {
+    // The timer comes again.
+    if explorer::silent() {
+        return;
+    }
     // After a shell restart its show-all shows them.
     let skip = is_away() || with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(true);
+    if !skip {
+        with(State::settle_doubts);
+    }
     let stuck = if skip { Vec::new() } else { left_hidden() };
     let tried = stuck.len();
     let refused = stuck.into_iter().filter(|&h| !uncloak(h)).count();
@@ -2288,7 +2327,7 @@ fn retry_hides() {
             s.refused = None;
         }
         if s.retry.is_empty() {
-            if !refused {
+            if !refused && s.doubtful.is_empty() {
                 s.kill_timer(RETRY_TIMER);
             }
             return Some(Vec::new());

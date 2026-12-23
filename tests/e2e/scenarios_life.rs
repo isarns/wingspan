@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SendMessageW, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION,
 };
 use windows::core::GUID;
-use wingspan::decide::own_desktop_name;
+use wingspan::decide::{FILL_SETTLE, own_desktop_name};
 use wingspan::layout::{Entry, Hidden};
 use wingspan::settings::Animation;
 
@@ -997,9 +997,13 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
     let picture = if installed < readies[0] {
         wait_for(TIMEOUT, || {
             let lines = log_lines();
+            let next = lines[installed..]
+                .iter()
+                .skip(1)
+                .find(|l| l.starts_with("tray: "));
             ensure!(
-                lines.get(installed + 1).map(String::as_str) == Some("tray: icon problem"),
-                "want `tray: icon problem` straight after `tray: installed`: {lines:?}"
+                next.map(String::as_str) == Some("tray: icon problem"),
+                "want `tray: icon problem` next from the tray after `tray: installed`: {lines:?}"
             );
             ensure!(
                 lines
@@ -1049,6 +1053,12 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     let shell = ShellDown::kill()?;
     let app = App::start_idle(&ctx.app);
     let pid = app.pid();
+    ensure!(
+        wait_until(TIMEOUT, || !lines_starting("tray: not installed: ")
+            .is_empty()),
+        "no `tray: not installed: …` line: {:?}",
+        log_lines()
+    );
     let took = app.quit();
     ensure!(
         took < QUIT_WITHIN,
@@ -1075,6 +1085,107 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
         "want `started`, `idle: …`, the tray's two lines, the window gone, `quit` and nothing else (the keeper's line aside): {lines:?}"
     );
     note(shell.start()?.to_string());
+    finish(&s)
+}
+
+/// How long wingspan's thread may be held up at a time while Explorer hangs.
+const HELD_UP: Duration = Duration::from_secs(4);
+
+/// Every thread of the shell's Explorer paused; it goes on when this is dropped.
+fn hang_explorer() -> Result<Suspended, String> {
+    Suspended::process(shell_pid().ok_or("set-up: no taskbar")?)
+}
+
+/// Whether wingspan's thread handles a message at once.
+fn answers(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    // SAFETY: a message with no pointers, with a timeout.
+    unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            None,
+        )
+    }
+    .0 != 0
+}
+
+/// It says it is idle and answers while Explorer hangs; then it is ready and has its icon.
+pub fn starts_while_explorer_hangs(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let paused = hang_explorer()?;
+    let app = App::start_idle(&ctx.app);
+    let window = app.window()?;
+    let answered = wait_until(HELD_UP, || answers(window));
+    let hung = paused.resume()?;
+    ensure!(
+        answered,
+        "wingspan did not answer while Explorer hung for {} ms: {:?}",
+        hung.as_millis(),
+        log_lines()
+    );
+    let cancelled = lines_starting("explorer: no answer in ");
+    ensure!(
+        cancelled.iter().any(|l| l.ends_with("cancelled: yes")),
+        "want an `explorer: no answer in … cancelled: yes` line: {:?}",
+        log_lines()
+    );
+    for line in ["ready:", "tray: installed"] {
+        ensure!(
+            wait_until(CATCH_UP, || !lines_starting(line).is_empty()),
+            "no `{line}` line once Explorer went on: {:?}",
+            log_lines()
+        );
+    }
+    note(format!("Explorer hung {} ms", hung.as_millis()));
+    finish(&s)
+}
+
+/// A leave, then an enter, while Explorer hangs: wingspan goes on; the windows follow once it answers.
+pub fn works_while_explorer_hangs(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let window = app.window()?;
+    let s = Start::now();
+    let other = TestWindow::open("e2e beside a hang");
+    let w = TestWindow::open("e2e full screen in a hang");
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    std::thread::sleep(2 * FILL_SETTLE);
+    let through = |what: &str, act: &dyn Fn()| {
+        let before = lines_starting("explorer: no answer in ").len();
+        let paused = hang_explorer()?;
+        act();
+        let silent = wait_until(HELD_UP, || {
+            lines_starting("explorer: no answer in ").len() > before
+        });
+        let answered = wait_until(HELD_UP, || answers(window));
+        let hung = paused.resume()?.as_millis();
+        ensure!(
+            silent && answered,
+            "{what}, Explorer hung for {hung} ms: call cancelled {silent}, wingspan answered {answered}: {:?}",
+            log_lines()
+        );
+        Ok(())
+    };
+    through("left", &|| leave_by_api(&w))?;
+    wait_for(TIMEOUT, || left_full_screen(&w, old).map(|_| ()))
+        .map_err(|e| format!("left in a hang: {e}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || !is_cloaked(other.hwnd())),
+        "the other window stayed hidden: {:?}",
+        log_lines()
+    );
+    std::thread::sleep(2 * FILL_SETTLE);
+    through("entered", &|| maximize_by_api(&w))?;
+    wait_for(TIMEOUT, || full_screen(&w).map(|_| ()))
+        .map_err(|e| format!("entered in a hang: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
     finish(&s)
 }
 

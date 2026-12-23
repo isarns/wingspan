@@ -1039,6 +1039,15 @@ pub fn shell_gone(code: i32) -> bool {
     )
 }
 
+/// `RPC_E_CALL_CANCELED`: [`crate::explorer`] cancelled the call, or made none.
+pub const NO_ANSWER: i32 = 0x8001_0002_u32 as i32;
+
+/// Explorer did not answer in time: it may still do what the call asked.
+pub fn no_answer(code: i32) -> bool {
+    const RPC_S_CALL_CANCELLED: i32 = 0x8007_071A_u32 as i32;
+    matches!(code, NO_ANSWER | RPC_S_CALL_CANCELLED)
+}
+
 /// The window class of a Store app's frame, which `ApplicationFrameHost.exe` owns.
 pub const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
 
@@ -3708,6 +3717,14 @@ mod tests {
         }
         assert!(!shell_gone(0x8002_802Bu32 as i32));
         assert!(!shell_gone(0));
+        // Cancelled: nobody knows whether Explorer still does it, and the connection stays.
+        for code in [0x8001_0002u32, 0x8007_071A] {
+            assert!(no_answer(code as i32), "{code:#x}");
+            assert!(!shell_gone(code as i32), "{code:#x}");
+            assert!(!view_late(code as i32), "{code:#x}");
+        }
+        assert!(!no_answer(0x8002_802Bu32 as i32));
+        assert!(!no_answer(0x8007_06BAu32 as i32));
     }
 
     #[test]

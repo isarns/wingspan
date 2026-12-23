@@ -709,6 +709,8 @@ mod driver {
             starts_while_explorer_is_down,
         ),
         ("quit_while_idle_is_clean", quit_while_idle_is_clean),
+        ("starts_while_explorer_hangs", starts_while_explorer_hangs),
+        ("works_while_explorer_hangs", works_while_explorer_hangs),
         ("tray_icon_is_registered", tray_icon_is_registered),
         ("keyboard_select_opens_menu", keyboard_select_opens_menu),
         (
@@ -2698,7 +2700,7 @@ mod driver {
             if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
                 panic!("wingspan started idle: {idle}");
             }
-            // It handles window events only after the tray's answer, and a busy Explorer takes seconds.
+            // A busy Explorer takes seconds over the icon, and many scenarios use it.
             let tray = |l: &String| {
                 l.starts_with("tray: installed") || l.starts_with("tray: not installed")
             };

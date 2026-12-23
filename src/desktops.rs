@@ -20,10 +20,11 @@ use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_N
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsZoomed,
 };
-use windows::core::{GUID, HSTRING, PWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, PWSTR};
 
 use crate::arrange::UNNAMED;
 use crate::decide;
+use crate::explorer;
 use crate::layout::{Hwnd, OldDesktop};
 use crate::settings;
 use crate::spaces;
@@ -42,7 +43,9 @@ impl StepError {
             winvd::Error::ClassNotRegistered
             | winvd::Error::RpcServerNotAvailable
             | winvd::Error::ComObjectNotConnected => true,
-            winvd::Error::ComError(code) => decide::shell_starting(code.0),
+            winvd::Error::ComError(code) => {
+                decide::shell_starting(code.0) || decide::no_answer(code.0)
+            }
             _ => false,
         }
     }
@@ -54,28 +57,28 @@ impl std::fmt::Display for StepError {
     }
 }
 
-fn step<T>(name: &'static str, result: winvd::Result<T>) -> Result<T, StepError> {
-    result.map_err(|error| StepError { step: name, error })
+fn step<T>(name: &'static str, call: impl FnOnce() -> winvd::Result<T>) -> Result<T, StepError> {
+    explorer::ask(call)
+        .unwrap_or_else(|| Err(winvd::Error::ComError(HRESULT(decide::NO_ANSWER))))
+        .map_err(|error| StepError { step: name, error })
 }
 
 /// Every desktop, left to right, with its name (empty if unreadable).
 fn named_desktops() -> Result<Vec<(GUID, String)>, StepError> {
-    step(
-        "list desktops",
+    step("list desktops", || {
         winvd::get_desktops().and_then(|all| {
             all.iter()
                 .map(|d| Ok((d.get_id()?, d.get_name().unwrap_or_default())))
                 .collect()
-        }),
-    )
+        })
+    })
 }
 
 /// The desktop on screen now.
 pub fn current() -> Result<GUID, String> {
-    step(
-        "current desktop",
-        winvd::get_current_desktop().and_then(|d| d.get_id()),
-    )
+    step("current desktop", || {
+        winvd::get_current_desktop().and_then(|d| d.get_id())
+    })
     .map_err(|e| e.to_string())
 }
 
@@ -117,7 +120,7 @@ pub fn old_desktops() -> Result<(Vec<OldDesktop>, usize), String> {
             continue;
         };
         let elsewhere = d != at;
-        if (!elsewhere && !spaces::counted(hwnd, false)) || (elsewhere && pinned(hwnd)) {
+        if (!elsewhere && !spaces::counted(hwnd, false)) || (elsewhere && pinned(hwnd)?) {
             continue;
         }
         let screen = spaces::screen_of(hwnd).unwrap_or_else(|| primary.clone());
@@ -130,24 +133,27 @@ pub fn old_desktops() -> Result<(Vec<OldDesktop>, usize), String> {
 
 /// The desktop a window is on; `None` if it has none (no view); an `Err` if Explorer is away.
 fn desktop_of(hwnd: HWND) -> Result<Option<GUID>, String> {
-    match step(
-        "desktop of a window",
-        winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id()),
-    ) {
+    match step("desktop of a window", || {
+        winvd::get_desktop_by_window(hwnd).and_then(|d| d.get_id())
+    }) {
         Ok(id) => Ok(Some(id)),
         Err(e) if e.shell_away() => Err(e.to_string()),
         Err(_) => Ok(None),
     }
 }
 
-/// Shown on every desktop: it belongs to none of them.
-fn pinned(hwnd: HWND) -> bool {
-    winvd::is_pinned_window(hwnd).unwrap_or(false) || winvd::is_pinned_app(hwnd).unwrap_or(false)
+/// Shown on every desktop: it belongs to none of them. `Err` if Explorer does not answer.
+fn pinned(hwnd: HWND) -> Result<bool, String> {
+    step("pinned", || {
+        Ok(winvd::is_pinned_window(hwnd).unwrap_or(false)
+            || winvd::is_pinned_app(hwnd).unwrap_or(false))
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// To `here`, the desktop on screen.
 pub fn move_here(hwnd: HWND, here: GUID) -> Result<(), String> {
-    step("move here", winvd::move_window_to_desktop(here, &hwnd)).map_err(|e| e.to_string())
+    step("move here", || winvd::move_window_to_desktop(here, &hwnd)).map_err(|e| e.to_string())
 }
 
 /// Every desktop but `keep`, whatever is left on them going to `keep`; how many went.
@@ -155,7 +161,7 @@ pub fn remove_others(keep: GUID) -> Result<usize, String> {
     let desktops = named_desktops().map_err(|e| e.to_string())?;
     let mut removed = 0;
     for (id, _) in desktops.into_iter().filter(|(id, _)| *id != keep) {
-        step("remove", winvd::remove_desktop(id, keep)).map_err(|e| e.to_string())?;
+        step("remove", || winvd::remove_desktop(id, keep)).map_err(|e| e.to_string())?;
         removed += 1;
     }
     Ok(removed)
@@ -164,12 +170,12 @@ pub fn remove_others(keep: GUID) -> Result<usize, String> {
 /// Whether the window is on `desktop` (pinned ones are on all); `None` if winvd cannot say.
 pub fn is_on(hwnd: HWND, desktop: GUID) -> Option<bool> {
     let on = desktop_of(hwnd).ok()??;
-    Some(on == desktop || pinned(hwnd))
+    Some(on == desktop || pinned(hwnd).ok()?)
 }
 
 /// Whether the virtual-desktop API answers; `Ok` carries the desktop count.
 pub fn api_ok() -> Result<u32, String> {
-    winvd::get_desktop_count().map_err(|e| format!("{e:?}"))
+    step("count", winvd::get_desktop_count).map_err(|e| format!("{:?}", e.error))
 }
 
 /// The app's name for the log, which never holds a window's title.

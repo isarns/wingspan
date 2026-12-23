@@ -34,6 +34,7 @@ use crate::decide::{
     was_maximized_after,
 };
 use crate::desktops;
+use crate::explorer;
 use crate::fill;
 use crate::layout::{By, Causes};
 use crate::log;
@@ -280,7 +281,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// The probe's timer; ids share our window (settings reload 2, tray 4, updater 6).
+/// The probe's timer; ids share our window (settings reload 2, updater 6).
 pub(crate) const PROBE_TIMER: usize = 3;
 pub(crate) const WATCHDOG_TIMER: usize = 5;
 /// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
@@ -297,6 +298,8 @@ const LAND_RETRY: Duration = Duration::from_millis(100);
 
 /// How often wingspan looks at the shell again while idle, or while waiting for Explorer.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
+/// Once a taskbar is back: a fresh Explorer's cloak answers 2 to 3 s later (m8-gates G6).
+const PROBE_SOON: Duration = Duration::from_secs(3);
 
 /// This thread must run a message loop; `window` passes `watch`'s `WM_TIMER`s to [`on_timer`].
 pub fn start(window: HWND, at_login: bool) {
@@ -304,13 +307,19 @@ pub fn start(window: HWND, at_login: bool) {
         s.timer_window = window;
         s.at_login = at_login;
     });
+    explorer::guard_this_thread();
     exclusive(|| {
         if let Some(why) = begin().err() {
             // Once: the looks that find it still so say nothing.
             log!("idle: {why}");
             tray::set_state(TrayState::Unavailable);
             arm_keys();
-            start_probe();
+            // A busy Explorer, at sign-in say, answers soon.
+            start_probe(if explorer::silent() {
+                PROBE_SOON
+            } else {
+                PROBE_EVERY
+            });
         }
     });
 }
@@ -320,7 +329,7 @@ fn begin() -> Result<(), String> {
     let window = STATE.with_borrow(|s| s.timer_window);
     spaces::start(window).map_err(|e| format!("shell cloak unavailable: {e}"))?;
     spaces::replay_journal();
-    let count = spaces::migrate();
+    let count = spaces::migrate().inspect_err(|_| spaces::stop())?;
     spaces::record_existing();
     record_existing(STATE.with_borrow(|s| s.at_login));
     if let Err(e) = hook() {
@@ -654,12 +663,9 @@ fn on_watchdog_timer() {
     }
 }
 
-fn start_probe() {
-    let (window, set) = STATE.with_borrow(|s| (s.timer_window, s.probe_set));
-    if set {
-        return;
-    }
-    let ms = PROBE_EVERY.as_millis() as u32;
+fn start_probe(every: Duration) {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let ms = every.as_millis() as u32;
     // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
     let set = unsafe { SetTimer(window, PROBE_TIMER, ms, None) } != 0;
     if !set {
@@ -797,6 +803,8 @@ fn on_probe_timer() {
     }
     exclusive(|| match STATE.with_borrow(|s| s.phase) {
         Phase::Idle => {
+            // Nothing else to do meanwhile: it may take its time.
+            explorer::fresh();
             if begin().is_ok() {
                 stop_probe();
             }
@@ -1025,8 +1033,14 @@ pub fn show_all(why: &'static str) {
 
 /// `TaskbarCreated`: in its turn, `spaces` looks whether Explorer restarted.
 pub fn taskbar_created() {
-    if STATE.with_borrow(|s| s.phase == Phase::Ready) {
-        errand(Errand::Taskbar);
+    explorer::fresh();
+    match STATE.with_borrow(|s| s.phase) {
+        Phase::Ready => errand(Errand::Taskbar),
+        Phase::Idle => {
+            start_probe(PROBE_SOON);
+            on_probe_timer();
+        }
+        Phase::Stopped => {}
     }
 }
 

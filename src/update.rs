@@ -558,7 +558,7 @@ mod glue {
     /// Posted bare (news waits in [`NEWS`]); `WM_APP + 1..5` are taken (the overlay has `+ 4`).
     pub const WM_UPDATE: u32 = WM_APP + 6;
 
-    /// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings reload 2, the tray 4.
+    /// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings reload 2.
     pub const UPDATE_TIMER: usize = 6;
 
     /// So the start (and a sign-in) is not slowed by it.

@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
@@ -19,23 +21,25 @@ use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW, ShellExecuteW,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuRadioItem, CreatePopupMenu, DestroyIcon,
-    DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, KillTimer,
-    LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MSGFLT_ALLOW, PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SPI_GETHIGHCONTRAST,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetMenuDefaultItem,
-    SetTimer, SystemParametersInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, LoadIconW,
+    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
+    PostMessageW, RegisterWindowMessageW, SM_MENUDROPALIGNMENT, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetMenuDefaultItem,
+    SystemParametersInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
     TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
 pub use crate::look::TrayState;
 
+use crate::icon::{Icon, Job, RETRY_EVERY, Refused, Step};
 use crate::look::{self, Picture};
 use crate::settings::{self, Animation, Settings};
 use crate::update::{self, Version};
@@ -52,13 +56,11 @@ pub use crate::look::{
     CMD_START_AT_LOGIN, CMD_UPDATE,
 };
 
-/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, settings 2, the updater 6.
-pub const RETRY_TIMER: usize = 4;
+/// How long a quit waits for the icon's thread: Explorer may be slow to drop the icon.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
-pub const RETRY_EVERY: Duration = Duration::from_secs(5);
-
-/// About a minute's worth; after that only `TaskbarCreated` brings the icon back.
-pub const RETRIES: u32 = 12;
+/// Explorer took `NOTIFYICON_VERSION_4`: how clicks are reported.
+static VERSION_4: AtomicBool = AtomicBool::new(false);
 
 /// uxtheme's `SetPreferredAppMode` (export 135) values; none has a published name.
 const APP_MODE_DEFAULT: i32 = 0;
@@ -67,29 +69,20 @@ const FORCE_LIGHT: i32 = 3;
 
 #[derive(Default)]
 struct Tray {
-    /// wingspan's window: owns the icon and the menu.
-    window: HWND,
     /// The message Explorer broadcasts when it makes the taskbar (again).
     taskbar_created: u32,
-    installed: bool,
-    /// Explorer took `NOTIFYICON_VERSION_4`: how clicks are reported.
-    version_4: bool,
-    /// To destroy when replaced or removed; `None` while it is Windows' shared stock icon.
-    picture: Option<HICON>,
-    /// The picture asked of Explorer when the icon was added or last changed.
-    shown: Option<Picture>,
+    /// The icon's thread; `None` before [`install`], after [`remove`], or if it could not start.
+    icon: Option<(Sender<Job>, Receiver<()>)>,
     /// What the tooltip says (none set yet: `Running`'s).
     state: Option<TrayState>,
     menu_open: bool,
-    /// Tries left on [`RETRY_TIMER`] while it runs (`None`: it does not).
-    retries_left: Option<u32>,
 }
 
 thread_local! {
     static TRAY: RefCell<Tray> = RefCell::new(Tray::default());
 }
 
-/// `window`'s procedure must pass messages to [`handle`] first; a failure is logged and retried.
+/// `window`'s procedure must pass messages to [`handle`] first; returns at once ([`work`]).
 pub fn install(window: HWND) {
     // SAFETY: a static, NUL-terminated name.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -99,10 +92,7 @@ pub fn install(window: HWND) {
             windows::core::Error::from_win32()
         );
     }
-    TRAY.with_borrow_mut(|t| {
-        t.window = window;
-        t.taskbar_created = taskbar_created;
-    });
+    TRAY.with_borrow_mut(|t| t.taskbar_created = taskbar_created);
     // Explorer runs as the user: a wingspan running as administrator would not get these otherwise.
     let elevated = crate::desktops::runs_elevated();
     for message in [taskbar_created, WM_TRAY] {
@@ -115,143 +105,205 @@ pub fn install(window: HWND) {
             log!("tray: cannot let message {message:#x} through: {e}");
         }
     }
-    if let Err(e) = add() {
-        not_added(&e);
-    }
-}
-
-/// Retries quietly: adding an icon can time out while the shell is busy, with no `TaskbarCreated`.
-fn not_added(error: &str) {
-    log!(
-        "tray: not installed: {error}; trying again every {} s for a minute, and when the taskbar comes back",
-        RETRY_EVERY.as_secs()
+    let state = TRAY.with_borrow(|t| t.state);
+    let icon = Icon::new(
+        state.unwrap_or(TrayState::Running),
+        wanted(state),
+        Instant::now(),
     );
-    let window = TRAY.with_borrow(|t| t.window);
-    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
-    let set = unsafe { SetTimer(window, RETRY_TIMER, RETRY_EVERY.as_millis() as u32, None) } != 0;
-    if !set {
-        log!(
-            "tray: no timer to try again: {}; only when the taskbar comes back",
-            windows::core::Error::from_win32()
-        );
-    }
-    TRAY.with_borrow_mut(|t| t.retries_left = set.then_some(RETRIES));
-}
-
-fn stop_retry() {
-    let (window, running) = TRAY.with_borrow_mut(|t| (t.window, t.retries_left.take().is_some()));
-    if running {
-        // SAFETY: a timer this thread set on its own window.
-        let _ = unsafe { KillTimer(window, RETRY_TIMER) };
+    let (jobs, received) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    // A window handle is only a number; it is not sent as a pointer.
+    let window = window.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("tray".to_owned())
+        .spawn(move || {
+            work(HWND(window as *mut _), icon, &received);
+            let _ = finished.send(());
+        });
+    match spawned {
+        Ok(_) => TRAY.with_borrow_mut(|t| t.icon = Some((jobs, done))),
+        Err(e) => log!("tray: not installed: no thread for it: {e}"),
     }
 }
 
-/// A `WM_TIMER` still on its way after the timer stopped does nothing.
-fn on_retry_timer() {
-    let left = TRAY.with_borrow_mut(|t| {
-        let left = t.retries_left.as_mut()?;
-        *left = left.saturating_sub(1);
-        Some(*left)
-    });
-    let Some(left) = left else {
-        return;
-    };
-    if TRAY.with_borrow(|t| t.installed) {
-        stop_retry();
-        return;
-    }
-    match add() {
-        Ok(()) => stop_retry(),
-        Err(e) if left == 0 => {
-            stop_retry();
-            log!(
-                "tray: still not installed after a minute: {e}; trying again when the taskbar comes back"
-            );
+/// False if there is no thread for the icon.
+fn send(job: Job) -> bool {
+    TRAY.with_borrow(|t| {
+        t.icon
+            .as_ref()
+            .is_some_and(|(jobs, _)| jobs.send(job).is_ok())
+    })
+}
+
+/// The icon's thread: every `Shell_NotifyIcon` call, each of which waits for Explorer (11 to 18 s seen).
+fn work(window: HWND, mut icon: Icon, jobs: &Receiver<Job>) {
+    let mut picture = None;
+    loop {
+        while let Ok(job) = jobs.try_recv() {
+            icon.take(job, Instant::now());
         }
-        Err(_) => {}
+        let step = icon.next(Instant::now());
+        let got = match step {
+            Step::Wait(None) => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Step::Wait(Some(wait)) => jobs.recv_timeout(wait),
+            Step::End => break,
+            _ => {
+                let answer = ask(window, &icon, &step, &mut picture);
+                let refused = icon.done(&step, answer.is_ok(), Instant::now());
+                if let Err(e) = answer {
+                    log_refusal(&step, refused, &e);
+                }
+                continue;
+            }
+        };
+        match got {
+            Ok(job) => icon.take(job, Instant::now()),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    for text in icon.unsent() {
+        log!("tray: cannot notify {text:?}: the icon is not there");
+    }
+    drop_picture(picture);
+}
+
+fn log_refusal(step: &Step, refused: Option<Refused>, error: &str) {
+    match (step, refused) {
+        (Step::Add, Some(Refused::First)) => log!(
+            "tray: not installed: {error}; trying again every {} s for a minute, and when the taskbar comes back",
+            RETRY_EVERY.as_secs()
+        ),
+        (Step::Add, Some(Refused::Last)) => log!(
+            "tray: still not installed after a minute: {error}; trying again when the taskbar comes back"
+        ),
+        (Step::Tooltip, Some(Refused::First)) => log!("tray: cannot change the tooltip: {error}"),
+        (Step::Picture, Some(Refused::First)) => log!("tray: cannot change the icon: {error}"),
+        (Step::Notify(text), _) => log!("tray: cannot notify {text:?}: {error}"),
+        (Step::Remove, _) => log!("tray: cannot remove the icon: {error}"),
+        _ => {}
     }
 }
 
-/// For the end: wingspan quits, or the session ends.
-pub fn remove() {
-    flyout::close();
-    stop_retry();
-    let (window, installed, picture) =
-        TRAY.with_borrow_mut(|t| (t.window, std::mem::take(&mut t.installed), t.picture.take()));
-    // SAFETY: the data outlives the call.
-    if installed && !unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(window)) }.as_bool() {
-        log!(
-            "tray: cannot remove the icon: {}",
-            windows::core::Error::from_win32()
-        );
+/// `held` is the picture shown now, to destroy when it is replaced (`None`: Windows' shared stock icon).
+fn ask(window: HWND, icon: &Icon, step: &Step, held: &mut Option<HICON>) -> Result<(), String> {
+    let mut data = icon_data(window);
+    match step {
+        Step::Check | Step::Tooltip => {
+            data.uFlags = NIF_TIP | NIF_SHOWTIP;
+            copy_text(&mut data.szTip, icon.state().tooltip());
+            tell(NIM_MODIFY, &data)
+        }
+        Step::Add => {
+            data.uFlags = NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+            data.uCallbackMessage = WM_TRAY;
+            copy_text(&mut data.szTip, icon.state().tooltip());
+            // One this window may still have there goes first; none there just fails.
+            let _ = tell(NIM_DELETE, &icon_data(window));
+            let exact = show_picture(NIM_ADD, &mut data, icon.picture(), held)?;
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let version_4 = tell(NIM_SETVERSION, &data);
+            VERSION_4.store(version_4.is_ok(), Ordering::Relaxed);
+            if let Err(e) = version_4 {
+                log!("tray: no version 4 of the icon's messages: {e}; using the old ones");
+            }
+            log!("tray: installed");
+            if exact && icon.picture() != Picture::Working {
+                log!("tray: icon {}", icon.picture().word());
+            }
+            Ok(())
+        }
+        Step::Picture => {
+            data.uFlags = NIF_SHOWTIP;
+            if show_picture(NIM_MODIFY, &mut data, icon.picture(), held)? {
+                log!("tray: icon {}", icon.picture().word());
+            }
+            Ok(())
+        }
+        Step::Notify(text) => {
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_INFO;
+            copy_text(&mut data.szInfoTitle, "wingspan");
+            copy_text(&mut data.szInfo, text);
+            tell(NIM_MODIFY, &data)?;
+            log!("tray: notify {text:?}");
+            Ok(())
+        }
+        Step::Remove => tell(NIM_DELETE, &data),
+        Step::Wait(_) | Step::End => Ok(()),
     }
+}
+
+fn tell(what: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> Result<(), String> {
+    // SAFETY: the data outlives the call.
+    if unsafe { Shell_NotifyIconW(what, data) }.as_bool() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Shell_NotifyIcon: {}",
+            windows::core::Error::from_win32()
+        ))
+    }
+}
+
+/// True if it is the picture asked for, not a stand-in.
+fn show_picture(
+    what: NOTIFY_ICON_MESSAGE,
+    data: &mut NOTIFYICONDATAW,
+    want: Picture,
+    held: &mut Option<HICON>,
+) -> Result<bool, String> {
+    let loaded = picture(want);
+    let ours = loaded.owned.then_some(loaded.icon);
+    data.uFlags |= NIF_ICON;
+    data.hIcon = loaded.icon;
+    if let Err(e) = tell(what, data) {
+        drop_picture(ours);
+        return Err(e);
+    }
+    drop_picture(std::mem::replace(held, ours));
+    Ok(loaded.exact)
+}
+
+fn drop_picture(picture: Option<HICON>) {
     if let Some(picture) = picture {
         // SAFETY: an icon this module loaded and no longer uses.
         let _ = unsafe { DestroyIcon(picture) };
     }
 }
 
-/// Logs `tray: tooltip "…"` when it changes; the picture follows.
-pub fn set_state(state: TrayState) {
-    let changed = TRAY.with_borrow_mut(|t| {
-        (t.state != Some(state)).then(|| {
-            t.state = Some(state);
-            (t.window, t.installed)
-        })
-    });
-    let Some((window, installed)) = changed else {
+/// For the end: wingspan quits, or the session ends; [`STOP_WAIT`] at most.
+pub fn remove() {
+    flyout::close();
+    let Some((jobs, done)) = TRAY.with_borrow_mut(|t| t.icon.take()) else {
         return;
     };
-    log!("tray: tooltip {:?}", state.tooltip());
-    if installed {
-        let mut data = icon_data(window);
-        data.uFlags = NIF_TIP | NIF_SHOWTIP;
-        copy_text(&mut data.szTip, state.tooltip());
-        // SAFETY: the data outlives the call.
-        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-            log!(
-                "tray: cannot change the tooltip: {}",
-                windows::core::Error::from_win32()
-            );
-        }
+    let _ = jobs.send(Job::Quit);
+    if let Err(RecvTimeoutError::Timeout) = done.recv_timeout(STOP_WAIT) {
+        log!(
+            "tray: Explorer did not take the icon out within {} s",
+            STOP_WAIT.as_secs()
+        );
     }
-    refresh_picture();
+}
+
+/// Logs `tray: tooltip "…"` when it changes; the picture follows.
+pub fn set_state(state: TrayState) {
+    if TRAY.with_borrow_mut(|t| t.state.replace(state)) != Some(state) {
+        log!("tray: tooltip {:?}", state.tooltip());
+        refresh_picture();
+    }
 }
 
 /// Swaps the icon's picture if the state or an offered update asks for another; logs `tray: icon …`.
 pub fn refresh_picture() {
-    let (window, installed, shown, state) =
-        TRAY.with_borrow(|t| (t.window, t.installed, t.shown, t.state));
-    let want = wanted(state);
-    // Not there: `add` shows the right one.
-    if !installed || shown == Some(want) {
-        return;
-    }
-    let loaded = picture(want);
-    let mut data = icon_data(window);
-    data.uFlags = NIF_ICON | NIF_SHOWTIP;
-    data.hIcon = loaded.icon;
-    // SAFETY: the data outlives the call.
-    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-        let error = windows::core::Error::from_win32();
-        if loaded.owned {
-            // SAFETY: the icon just loaded, used by nothing.
-            let _ = unsafe { DestroyIcon(loaded.icon) };
-        }
-        log!("tray: cannot change the icon: {error}");
-        return;
-    }
-    let old = TRAY.with_borrow_mut(|t| {
-        t.shown = Some(want);
-        std::mem::replace(&mut t.picture, loaded.owned.then_some(loaded.icon))
-    });
-    if let Some(old) = old {
-        // SAFETY: the icon's earlier picture, no longer shown.
-        let _ = unsafe { DestroyIcon(old) };
-    }
-    if loaded.exact {
-        log!("tray: icon {}", want.word());
-    }
+    let state = TRAY.with_borrow(|t| t.state);
+    // No thread yet: `install` starts it with the right one.
+    send(Job::Look(
+        state.unwrap_or(TrayState::Running),
+        wanted(state),
+    ));
 }
 
 /// Desktops unavailable: the flyout says so under its header.
@@ -267,26 +319,10 @@ fn wanted(state: Option<TrayState>) -> Picture {
     )
 }
 
-/// A toast on Windows 11, titled `wingspan`; logs `tray: notify "…"` or why it could not.
+/// A toast on Windows 11, titled `wingspan`, once the icon is in; logs `tray: notify "…"` or why it could not.
 pub fn notify(text: &str) {
-    let (window, installed) = TRAY.with_borrow(|t| (t.window, t.installed));
-    if !installed {
+    if !send(Job::Notify(text.to_owned())) {
         log!("tray: cannot notify {text:?}: the icon is not there");
-        return;
-    }
-    let mut data = icon_data(window);
-    data.uFlags = NIF_INFO;
-    data.dwInfoFlags = NIIF_INFO;
-    copy_text(&mut data.szInfoTitle, "wingspan");
-    copy_text(&mut data.szInfo, text);
-    // SAFETY: the data outlives the call.
-    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-        log!("tray: notify {text:?}");
-    } else {
-        log!(
-            "tray: cannot notify {text:?}: {}",
-            windows::core::Error::from_win32()
-        );
     }
 }
 
@@ -294,10 +330,6 @@ pub fn notify(text: &str) {
 pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     if msg == WM_TRAY {
         clicked(window, wparam, lparam);
-        return true;
-    }
-    if msg == WM_TIMER && wparam.0 == RETRY_TIMER {
-        on_retry_timer();
         return true;
     }
     if msg == WM_COMMAND {
@@ -308,87 +340,12 @@ pub fn handle(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     let taskbar_created = TRAY.with_borrow(|t| t.taskbar_created);
     if taskbar_created != 0 && msg == taskbar_created {
-        // A retry may have added it to this taskbar already; a new Explorer knows nothing of it.
-        if TRAY.with_borrow(|t| t.installed) && still_there() {
-            // A picture change that failed meanwhile is tried again.
-            refresh_picture();
-        } else {
-            match add() {
-                Ok(()) => stop_retry(),
-                Err(e) => not_added(&e),
-            }
-        }
-        // A new Explorer's cloaks know nothing of wingspan's: `spaces` shows every window.
+        // Hidden windows first: a new Explorer's cloaks know nothing of wingspan's.
         watch::taskbar_created();
+        send(Job::Taskbar);
         return true;
     }
     false
-}
-
-/// Changing the icon (to the tooltip it has) works only if Explorer knows it.
-fn still_there() -> bool {
-    let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
-    let mut data = icon_data(window);
-    data.uFlags = NIF_TIP | NIF_SHOWTIP;
-    copy_text(
-        &mut data.szTip,
-        state.unwrap_or(TrayState::Running).tooltip(),
-    );
-    // SAFETY: the data outlives the call.
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
-}
-
-/// Takes out one this window may still have there first, and asks for version 4 click messages.
-fn add() -> Result<(), String> {
-    let (window, state) = TRAY.with_borrow(|t| (t.window, t.state));
-    let want = wanted(state);
-    let loaded = picture(want);
-    let mut data = icon_data(window);
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    data.uCallbackMessage = WM_TRAY;
-    data.hIcon = loaded.icon;
-    copy_text(
-        &mut data.szTip,
-        state.unwrap_or(TrayState::Running).tooltip(),
-    );
-    // SAFETY: the data outlives each call; deleting an icon that is not there just fails.
-    let added = unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
-        Shell_NotifyIconW(NIM_ADD, &data).as_bool()
-    };
-    if !added {
-        let error = windows::core::Error::from_win32();
-        if loaded.owned {
-            // SAFETY: the icon just loaded, used by nothing.
-            let _ = unsafe { DestroyIcon(loaded.icon) };
-        }
-        TRAY.with_borrow_mut(|t| t.installed = false);
-        return Err(format!("Shell_NotifyIcon add: {error}"));
-    }
-    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    // SAFETY: as above.
-    let version_4 = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool();
-    if !version_4 {
-        log!(
-            "tray: no version 4 of the icon's messages: {}; using the old ones",
-            windows::core::Error::from_win32()
-        );
-    }
-    let old = TRAY.with_borrow_mut(|t| {
-        t.installed = true;
-        t.version_4 = version_4;
-        t.shown = Some(want);
-        std::mem::replace(&mut t.picture, loaded.owned.then_some(loaded.icon))
-    });
-    if let Some(old) = old {
-        // SAFETY: the icon's earlier picture, no longer shown.
-        let _ = unsafe { DestroyIcon(old) };
-    }
-    log!("tray: installed");
-    if loaded.exact && want != Picture::Working {
-        log!("tray: icon {}", want.word());
-    }
-    Ok(())
 }
 
 fn icon_data(window: HWND) -> NOTIFYICONDATAW {
@@ -477,8 +434,7 @@ fn copy_text(field: &mut [u16], text: &str) {
 /// A left click opens the flyout (the menu if it cannot); a right click or the keyboard the menu.
 fn clicked(window: HWND, wparam: WPARAM, lparam: LPARAM) {
     let event = (lparam.0 & 0xFFFF) as u32;
-    let version_4 = TRAY.with_borrow(|t| t.version_4);
-    let (at, left) = if version_4 {
+    let (at, left) = if VERSION_4.load(Ordering::Relaxed) {
         let left = match event {
             NIN_SELECT => true,
             WM_CONTEXTMENU => false,

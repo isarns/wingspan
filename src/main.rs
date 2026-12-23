@@ -118,7 +118,7 @@ fn run() -> u32 {
         }
         log!("hand-over: not done; this copy carries on");
     }
-    // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
+    // Rule 7's start or idle till the API answers (PRD section 4); the tray's thread waits for Explorer.
     let code = match window::run(|window| {
         // A crash's leftover marks go before anything can hide a taskbar.
         taskbar::start(window);
@@ -129,9 +129,9 @@ fn run() -> u32 {
         fill::start(window);
         keys::start(window);
         overview::start(window);
-        watch::start(window, login);
-        // Before any cloak: the first comes with a window event, after this returns.
+        // Before any cloak: folding old desktops in hides windows already.
         keeper::start(window);
+        watch::start(window, login);
         taskview::start(window);
         tray::install(window);
         update::start(window);
@@ -377,7 +377,7 @@ mod window {
         if wingspan::arrival::handle(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
-        // The tray's clicks, commands, new taskbar, retry timer; the first-run question's answer.
+        // The tray's clicks, commands, new taskbar; the first-run question's answer.
         if wingspan::tray::handle(hwnd, msg, wparam, lparam)
             || wingspan::autostart::handle(hwnd, msg, wparam)
         {

@@ -52,7 +52,6 @@ const _: () = assert!(distinct(&[
     crate::taskview::TIMER,
     crate::titlebar::SETTLE_TIMER,
     crate::titlebar::TITLEBAR_TIMER,
-    crate::tray::RETRY_TIMER,
     crate::update::UPDATE_TIMER,
     crate::watch::HIT_TIMER,
     crate::watch::LAND_TIMER,

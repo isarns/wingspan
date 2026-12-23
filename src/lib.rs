@@ -11,6 +11,7 @@ pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
 pub mod dock;
+pub mod explorer;
 pub mod expose;
 #[cfg(windows)]
 pub mod fill;
@@ -19,6 +20,7 @@ pub mod flyout;
 pub mod hooks;
 #[cfg(windows)]
 pub mod http;
+pub mod icon;
 pub mod ids;
 #[cfg(windows)]
 pub mod keeper;
