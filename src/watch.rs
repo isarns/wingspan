@@ -708,7 +708,7 @@ pub fn on_timer(id: usize) {
         // In its turn; busy, the timer just comes again (each repeats till `spaces` kills it).
         _ => {
             exclusive(|| {
-                if id == spaces::DISPLAY_TIMER {
+                if id == spaces::DISPLAY_TIMER && spaces::screens_stale() {
                     // A hidden bar whose window was rescaled comes back first: `spaces` fits the window again.
                     titlebar::on_display_change();
                 }

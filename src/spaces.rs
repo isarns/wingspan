@@ -2467,7 +2467,8 @@ fn screens_changed() {
         for (old, new) in &renamed {
             s.layout.rename_screen(old, new);
         }
-        s.places = places(&screens);
+        let now = places(&screens);
+        let moved = std::mem::replace(&mut s.places, now) != s.places;
         let same = std::mem::replace(&mut s.screens, screens) == s.screens;
         let (mut change, ended) = s.layout.set_screens(&ids, &s.primary.clone());
         change
@@ -2486,9 +2487,9 @@ fn screens_changed() {
             .partition(|f| ended.contains(&f.hwnd));
         s.full = kept;
         let count = (!same).then_some(ids.len());
-        Some((before, change, ended, renamed, count))
+        Some((before, change, ended, renamed, count, moved))
     });
-    let Some(Some((before, change, ended, renamed, count))) = found else {
+    let Some(Some((before, change, ended, renamed, count, moved))) = found else {
         return;
     };
     for f in &ended {
@@ -2508,7 +2509,10 @@ fn screens_changed() {
     for f in &ended {
         to_old_size(handle(f.hwnd), f.back);
     }
-    fit_full_screens();
+    // Another work area alone leaves them as they are.
+    if moved {
+        fit_full_screens();
+    }
     look_around();
 }
 
