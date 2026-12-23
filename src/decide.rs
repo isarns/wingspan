@@ -100,7 +100,8 @@ pub fn decide(facts: Facts) -> Action {
     }
     if gone {
         Action::Leave
-    } else if minimized || fullscreen {
+    } else if minimized || (fullscreen && (maximized || !moved_screen)) {
+        // Captionless, it fills any screen it is on: sent to another, it is not on its space's screen.
         Action::Nothing
     } else if maximized {
         // Soon after the enter with no press, the app fights it; seen maximized before, it is no new maximize.
@@ -3285,6 +3286,11 @@ mod tests {
                 ..TRACKED
             },
             Facts {
+                moved_screen: true,
+                fullscreen: true,
+                ..TRACKED
+            }, // captionless (F11, video), filling the other screen
+            Facts {
                 covering: false,
                 just_entered: true,
                 ..TRACKED
@@ -3950,8 +3956,7 @@ mod tests {
                         && !f.gone
                         && !f.maximized
                         && !f.minimized
-                        && !f.fullscreen
-                        && (f.moved_screen || (!f.covering && !f.landing)),
+                        && (f.moved_screen || (!f.fullscreen && !f.covering && !f.landing)),
                     "{f:?}"
                 ),
                 Action::Nothing => {}

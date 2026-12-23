@@ -60,6 +60,8 @@ mod scenarios_rules;
 #[cfg(windows)]
 mod scenarios_scaling;
 #[cfg(windows)]
+mod scenarios_screens;
+#[cfg(windows)]
 mod scenarios_spaces;
 #[cfg(windows)]
 mod scenarios_taskbar;
@@ -109,6 +111,7 @@ mod driver {
     use crate::scenarios_overview::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_scaling::*;
+    use crate::scenarios_screens::*;
     use crate::scenarios_spaces::*;
     use crate::scenarios_taskbar::*;
     use crate::scenarios_titlebar::*;
@@ -263,6 +266,14 @@ mod driver {
         ),
         ("two_screens_switch_alone", two_screens_switch_alone),
         ("full_screen_on_left_screen", full_screen_on_left_screen),
+        (
+            "resolution_change_fits_full_screens",
+            resolution_change_fits_full_screens,
+        ),
+        (
+            "window_sent_beside_a_full_screen_is_listed_there",
+            window_sent_beside_a_full_screen_is_listed_there,
+        ),
         (
             "background_maximize_is_ignored",
             background_maximize_is_ignored,

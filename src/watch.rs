@@ -42,6 +42,7 @@ use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::overview;
 use crate::settings::{self, Animation, Settings};
 use crate::spaces::{self, How, Why};
+use crate::titlebar;
 use crate::tray::{self, TrayState};
 use crate::triggers::{self, Chord, word};
 
@@ -696,6 +697,10 @@ pub fn on_timer(id: usize) {
         // In its turn; busy, the timer just comes again (each repeats till `spaces` kills it).
         _ => {
             exclusive(|| {
+                if id == spaces::DISPLAY_TIMER {
+                    // A hidden bar whose window was rescaled comes back first: `spaces` fits the window again.
+                    titlebar::on_display_change();
+                }
                 spaces::on_timer(id);
             });
         }
@@ -789,7 +794,7 @@ fn on_hit_timer() {
     }
 }
 
-/// `WM_DISPLAYCHANGE`: the screens are read again once they settle (ruling 15).
+/// Screens, their scaling or work areas changed: they are read again once they settle (ruling 15).
 pub fn display_changed() {
     if STATE.with_borrow(|s| s.phase == Phase::Ready) {
         spaces::display_changed();
@@ -1540,8 +1545,8 @@ fn handle(hwnd: HWND, seen: Seen) {
         now = shown_again(hwnd, now, destroyed);
         action = decide(facts(hwnd, &known, &now, opening, seen.first));
     }
-    if action == Action::Forget && fill::in_move_size(hwnd) {
-        // Dragged or resized: decided once let go (`EVENT_SYSTEM_MOVESIZEEND`).
+    if action == Action::Forget && (fill::in_move_size(hwnd) || spaces::screens_stale()) {
+        // Dragged or resized: decided once let go (`EVENT_SYSTEM_MOVESIZEEND`); moved with its screen: once that is read again.
         action = Action::Nothing;
     }
     if matches!(action, Action::Leave | Action::Forget) && !now.gone {
@@ -1549,7 +1554,7 @@ fn handle(hwnd: HWND, seen: Seen) {
         thread::sleep(RESTORE_SETTLE);
         now = shown_again(hwnd, read_known(hwnd, destroyed, &known), destroyed);
         action = decide(facts(hwnd, &known, &now, opening, seen.first));
-        if action == Action::Forget && fill::in_move_size(hwnd) {
+        if action == Action::Forget && (fill::in_move_size(hwnd) || spaces::screens_stale()) {
             action = Action::Nothing;
         }
     }

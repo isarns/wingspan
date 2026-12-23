@@ -305,9 +305,9 @@ mod window {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+        PostQuitMessage, RegisterClassW, SPI_SETWORKAREA, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+        WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
     };
     use windows::core::w;
 
@@ -488,6 +488,14 @@ mod window {
                 wingspan::overview::close_now("display");
                 wingspan::titlebar::on_display_change();
                 wingspan::watch::display_changed();
+                // SAFETY: default handling, as for every other message.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            // A scaling change moves windows too, and need not come with a display change.
+            WM_SETTINGCHANGE | WM_DPICHANGED => {
+                if msg == WM_DPICHANGED || wparam.0 as u32 == SPI_SETWORKAREA.0 {
+                    wingspan::watch::display_changed();
+                }
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }

@@ -401,7 +401,7 @@ pub fn recover() {
     }
 }
 
-/// Screens changed: a caption whose screen changed, or that got a screen above or below it, comes back.
+/// Screens changed: a caption whose screen or scaling changed, or that got a screen above or below it, comes back.
 pub fn on_display_change() {
     let all = screens();
     let keys: Vec<isize> = STATE.with_borrow(|s| s.held.iter().map(|h| h.hwnd).collect());
@@ -416,7 +416,10 @@ pub fn on_display_change() {
             Caption::System { height } => alone_vertically(held.monitor, height, &all),
             Caption::Own => true,
         };
-        if screen == Some(held.monitor) && alone {
+        // SAFETY: plain query; 0 for a stale handle.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let rescaled = dpi != 0 && dpi != held.dpi;
+        if screen == Some(held.monitor) && alone && !rescaled {
             // A display change restarts the count; placed again if the client moved.
             update(key, |h| {
                 h.tries = 0;

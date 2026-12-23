@@ -1,5 +1,6 @@
 //! The pure model of spaces: per screen an ordered list of spaces; no Windows types.
 
+use crate::arrival::normal_space;
 use crate::decide::Bounds;
 use crate::triggers::Chord;
 
@@ -13,6 +14,23 @@ pub struct ScreenId(pub String);
 /// Never reused while wingspan runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceId(pub u64);
+
+/// While a session is disconnected Windows shows one stand-in screen, by this undocumented name (Qt's Windows plugin goes by it too): nothing is known of the real ones.
+pub fn disconnected(screens: &[Screen]) -> bool {
+    matches!(screens, [only] if only.id.0 == "WinDisc")
+}
+
+/// `(old name, new name)` of a screen that came back under another: at the same place, or the only one before and now.
+pub fn renamed(old: &[Screen], now: &[Screen]) -> Vec<(ScreenId, ScreenId)> {
+    let only = old.len() == 1 && now.len() == 1;
+    let missing = |x: &Screen, among: &[Screen]| among.iter().all(|y| y.id != x.id);
+    let gone = old.iter().filter(|x| missing(x, now));
+    gone.filter_map(|x| {
+        let same = |y: &&Screen| missing(y, old) && (only || y.monitor == x.monitor);
+        Some((x.id.clone(), now.iter().find(same)?.id.clone()))
+    })
+    .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -101,6 +119,18 @@ pub struct Change {
     pub shown: Vec<(ScreenId, SpaceId)>,
     /// Screens whose list changed.
     pub changed: Vec<ScreenId>,
+}
+
+impl Change {
+    /// `then`, made right after it, too.
+    pub fn absorb(&mut self, then: Change) {
+        self.uncloak.extend(then.uncloak);
+        self.cloak.extend(then.cloak);
+        self.shown.extend(then.shown);
+        for screen in &then.changed {
+            push_once(&mut self.changed, screen);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,6 +427,22 @@ impl Layout {
         Ok(change)
     }
 
+    /// Now standing on `screen`: in the space it shows; never in a full screen's, but in the normal space nearest that, shown if the window is `in_front`.
+    pub fn arrive(
+        &mut self,
+        hwnd: Hwnd,
+        screen: &ScreenId,
+        in_front: bool,
+    ) -> Result<Change, SpacesError> {
+        let strip = self.strip(screen).ok_or(SpacesError::NoScreen)?;
+        let space = normal_space(&strip.spaces, strip.shown).ok_or(SpacesError::NoSpace)?;
+        let mut change = self.move_window(hwnd, screen, space)?;
+        if in_front {
+            change.absorb(self.show(screen, space)?);
+        }
+        Ok(change)
+    }
+
     pub fn new_space(&mut self, screen: &ScreenId) -> Result<SpaceId, SpacesError> {
         let i = self.strip_pos(screen).ok_or(SpacesError::NoScreen)?;
         let id = self.fresh_id();
@@ -455,7 +501,14 @@ impl Layout {
         Ok(())
     }
 
-    /// Screens now attached; a gone screen's windows join `fallback`'s shown space. Returns ended full screens.
+    /// Its spaces stay as they are.
+    pub fn rename_screen(&mut self, old: &ScreenId, new: &ScreenId) {
+        if let Some(i) = self.strip_pos(old) {
+            self.strips[i].screen = new.clone();
+        }
+    }
+
+    /// Screens now attached; a gone screen's windows join `fallback`'s shown space, or behind a full screen the normal one nearest it. Returns ended full screens.
     pub fn set_screens(&mut self, now: &[ScreenId], fallback: &ScreenId) -> (Change, Vec<Hwnd>) {
         let mut old = std::mem::take(&mut self.strips);
         let mut kept = Vec::new();
@@ -493,13 +546,19 @@ impl Layout {
                 .index(gone.shown)
                 .map(|p| gone.spaces[p].windows.clone());
             let strip = &mut self.strips[t];
-            let at = strip.shown_index();
+            let shown = strip.shown_index();
+            let at = match strip.spaces[shown].kind {
+                Kind::Normal => shown,
+                Kind::FullScreen(_) => strip.normal_left_of(shown).unwrap_or(shown),
+            };
             for space in gone.spaces {
                 for h in space.windows {
                     let was_visible = visible.as_ref().is_some_and(|v| v.contains(&h));
                     strip.spaces[at].windows.push(h);
-                    if !was_visible {
+                    if at == shown && !was_visible {
                         change.uncloak.push(h);
+                    } else if at != shown && was_visible {
+                        change.cloak.push(h);
                     }
                 }
             }
@@ -1879,6 +1938,103 @@ mod tests {
         assert_eq!(l.space_of(9).map(|x| x.0), Some(s(1)));
         assert!(change.cloak.is_empty());
         assert!(l.strip(&s(2)).is_none());
+    }
+
+    #[test]
+    fn a_window_sent_to_a_screen_is_listed_there() {
+        let mut l = two();
+        for h in [1, 2, 3] {
+            l.add_window(h, &s(1));
+        }
+        l.arrive(1, &s(2), false).unwrap();
+        assert_eq!(l.space_of(1).map(|x| x.0), Some(s(2)));
+        // The other screen shows a full screen: behind it, or shown with the window in front.
+        let normal = l.strip(&s(2)).unwrap().spaces[0].id;
+        l.add_window(9, &s(2));
+        let (full, _) = l.enter_full_screen(9).unwrap();
+        let change = l.arrive(2, &s(2), false).unwrap();
+        assert_eq!(l.space_of(2), Some((s(2), normal)));
+        assert_eq!(l.strip(&s(2)).unwrap().shown, full);
+        assert!(change.shown.is_empty());
+        assert!(l.hidden().contains(&2));
+        let change = l.arrive(3, &s(2), true).unwrap();
+        assert_eq!(l.space_of(3), Some((s(2), normal)));
+        assert_eq!(change.shown, vec![(s(2), normal)]);
+        assert_eq!(change.changed, vec![s(1), s(2)]);
+        assert_eq!(l.hidden(), vec![9]);
+    }
+
+    #[test]
+    fn a_gone_screens_windows_never_join_a_full_screen_space() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let (full, _) = l.enter_full_screen(1).unwrap();
+        let home = l.strip(&s(1)).unwrap().spaces[0].id;
+        l.add_window(8, &s(2));
+        l.add_window(9, &s(2));
+        l.enter_full_screen(9).unwrap();
+        let (_, ended) = l.set_screens(&[s(1)], &s(1));
+        assert_eq!(ended, vec![9]);
+        assert_eq!(l.space_of(8), Some((s(1), home)));
+        assert_eq!(l.space_of(9), Some((s(1), home)));
+        assert_eq!(l.strip(&s(1)).unwrap().shown, full);
+        let mut hidden = l.hidden();
+        hidden.sort_unstable();
+        assert_eq!(hidden, vec![2, 8, 9]);
+    }
+
+    fn at(name: u8, left: i32, width: i32) -> Screen {
+        let monitor = Bounds {
+            left,
+            top: 0,
+            right: left + width,
+            bottom: 1080,
+        };
+        Screen {
+            id: s(name),
+            monitor,
+            work: monitor,
+        }
+    }
+
+    #[test]
+    fn a_renamed_screen_keeps_its_spaces() {
+        let old = [at(1, 0, 1920), at(2, 1920, 1920)];
+        let now = [at(1, 0, 1920), at(3, 1920, 1920)];
+        assert_eq!(renamed(&old, &now), vec![(s(2), s(3))]);
+        // Gone, or another screen added elsewhere: no rename.
+        assert_eq!(renamed(&old, &old[..1]), vec![]);
+        assert_eq!(renamed(&old, &[at(1, 0, 1920), at(3, 1920, 2560)]), vec![]);
+        // The names swapped: both are still there.
+        assert_eq!(renamed(&old, &[at(2, 0, 1920), at(1, 1920, 1920)]), vec![]);
+        // A remote session of another size.
+        assert_eq!(
+            renamed(&[at(1, 0, 1920)], &[at(5, 0, 1280)]),
+            vec![(s(1), s(5))]
+        );
+
+        let mut l = two();
+        l.add_window(9, &s(2));
+        l.enter_full_screen(9).unwrap();
+        let before = l.strip(&s(2)).unwrap().spaces.clone();
+        l.rename_screen(&s(2), &s(3));
+        let (_, ended) = l.set_screens(&[s(1), s(3)], &s(1));
+        assert!(ended.is_empty());
+        assert_eq!(l.strip(&s(3)).unwrap().spaces, before);
+        assert_eq!(l.space_of(9).map(|x| x.0), Some(s(3)));
+    }
+
+    #[test]
+    fn a_disconnected_session_shows_one_stand_in_screen() {
+        let stand_in = Screen {
+            id: ScreenId("WinDisc".into()),
+            ..at(1, 0, 1024)
+        };
+        assert!(disconnected(std::slice::from_ref(&stand_in)));
+        assert!(!disconnected(&[at(1, 0, 1920)]));
+        assert!(!disconnected(&[stand_in, at(1, 0, 1920)]));
+        assert!(!disconnected(&[]));
     }
 
     #[test]

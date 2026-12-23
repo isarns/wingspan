@@ -19,11 +19,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
     ChangeDisplaySettingsExW, ClientToScreen, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DM_POSITION, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayMonitors,
-    EnumDisplaySettingsW, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
-    ReleaseDC, ScreenToClient,
+    DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, DeleteObject, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_MODE, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsW, FillRect,
+    GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
+    ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1932,6 +1933,80 @@ fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// A screen at a smaller resolution, not saved anywhere; back as it was on drop.
+pub struct Smaller {
+    device: String,
+    was: DEVMODEW,
+    pub rect: RECT,
+}
+
+impl Smaller {
+    /// The largest mode narrower and lower than now; returns once Windows lists the screen so.
+    pub fn set(device: &str) -> Result<Smaller, String> {
+        let name = HSTRING::from(device);
+        let mode = |which| {
+            let mut mode = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            // SAFETY: plain query; `name` and `mode` outlive it.
+            unsafe { EnumDisplaySettingsW(&name, which, &mut mode) }
+                .as_bool()
+                .then_some(mode)
+        };
+        let was = mode(ENUM_CURRENT_SETTINGS).ok_or("set-up: no current display mode")?;
+        let smaller = (0..)
+            .map_while(|n| mode(ENUM_DISPLAY_SETTINGS_MODE(n)))
+            .filter(|m| {
+                m.dmBitsPerPel == was.dmBitsPerPel
+                    && m.dmPelsWidth < was.dmPelsWidth
+                    && m.dmPelsHeight < was.dmPelsHeight
+            })
+            .max_by_key(|m| m.dmPelsWidth * m.dmPelsHeight)
+            .ok_or("set-up: the screen has no smaller mode")?;
+        let mut changed = Smaller {
+            device: device.to_owned(),
+            was,
+            rect: RECT::default(),
+        };
+        changed.rect = changed.apply(&smaller)?;
+        Ok(changed)
+    }
+
+    /// The screen's rectangle once it has `mode`'s size.
+    fn apply(&self, mode: &DEVMODEW) -> Result<RECT, String> {
+        let name = HSTRING::from(self.device.as_str());
+        let mut mode = *mode;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        // SAFETY: plain call; `name` and `mode` outlive it.
+        let done = unsafe {
+            ChangeDisplaySettingsExW(&name, Some(&mode), HWND::default(), CDS_TYPE(0), None)
+        };
+        let want = (mode.dmPelsWidth as i32, mode.dmPelsHeight as i32);
+        ensure!(
+            done == DISP_CHANGE_SUCCESSFUL,
+            "set-up: {} to {want:?}: ChangeDisplaySettingsExW gave {}",
+            self.device,
+            done.0
+        );
+        wait_for(TIMEOUT, || {
+            let now = screens().into_iter().find(|s| s.device == self.device);
+            now.map(|s| s.rect)
+                .filter(|r| (r.right - r.left, r.bottom - r.top) == want)
+                .ok_or_else(|| format!("{} is not {want:?}: {:?}", self.device, screens()))
+        })
+    }
+}
+
+impl Drop for Smaller {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        if let Err(e) = self.apply(&self.was) {
+            note(format!("put the resolution back: {e}"));
+        }
+    }
 }
 
 /// For a helper window whose program has another name; made once per run under the scratch folder.
