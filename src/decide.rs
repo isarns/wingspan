@@ -372,7 +372,7 @@ pub enum Settle {
     Done,
     /// Asked for, not yet seen normal.
     Landing,
-    /// Seen normal once: the next other frame DWM reports is where it settled.
+    /// Seen normal once: it settles at its target or its own steps short of it, else where its time runs out.
     Corrected,
 }
 
@@ -400,17 +400,20 @@ pub fn settle_step(
         here,
         correct,
     };
-    // Never corrected: only a frame its own steps explain is where it settled, not one it was moved to.
+    // Only a frame its own steps explain is where it settled, not one it was moved to.
     let uncorrected = settled.is_none_or(|at| at == target);
     let stepped = frame != target && steps_short(frame, target);
     match settle {
         Settle::Done => step(Settle::Done, false, false),
         // It had landed in time: a resize this late is no step of its Fill.
         Settle::Corrected if late => step(Settle::Done, false, false),
-        _ if over => step(Settle::Done, uncorrected && stepped, false),
+        _ if over => step(Settle::Done, stepped, false),
         Settle::Landing => step(Settle::Corrected, true, frame != target),
         Settle::Corrected if settled == Some(frame) => step(Settle::Corrected, false, false),
-        Settle::Corrected => step(Settle::Done, !uncorrected || stepped, false),
+        Settle::Corrected if uncorrected => step(Settle::Done, stepped, false),
+        Settle::Corrected if stepped || frame == target => step(Settle::Done, true, false),
+        // Its app may take it through frames of its own before the correction lands.
+        Settle::Corrected => step(Settle::Corrected, true, false),
     }
 }
 
@@ -3001,6 +3004,42 @@ mod tests {
             settle_step(Settle::Landing, None, stepped, target, true, true),
             settle_to(Settle::Done, true, false)
         );
+        // Two frames of its own before the one correction lands: only then is it settled.
+        let (first, guessed) = (rect(-8, -8, 1032, 728), rect(-8, 0, 1028, 728));
+        let own = settle_step(
+            Settle::Corrected,
+            Some(first),
+            guessed,
+            target,
+            false,
+            false,
+        );
+        assert_eq!(own, settle_to(Settle::Corrected, true, false));
+        let landed = |frame| {
+            settle_step(
+                Settle::Corrected,
+                Some(guessed),
+                frame,
+                target,
+                false,
+                false,
+            )
+        };
+        assert_eq!(landed(stepped), settle_to(Settle::Done, true, false));
+        assert_eq!(landed(target), settle_to(Settle::Done, true, false));
+        // Landed in time, seen late.
+        let late = settle_step(
+            Settle::Corrected,
+            Some(guessed),
+            stepped,
+            target,
+            true,
+            false,
+        );
+        assert_eq!(late, settle_to(Settle::Done, true, false));
+        // Of a fixed size: where it is when its time is up.
+        let fixed = rect(0, 0, 800, 600);
+        assert_eq!(landed(fixed), settle_to(Settle::Corrected, true, false));
         // Snapped, moved or sized since it landed: that is no longer its Fill.
         for elsewhere in [
             rect(0, 0, 512, 720),
