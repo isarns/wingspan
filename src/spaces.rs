@@ -2111,6 +2111,9 @@ pub(crate) fn migrate() -> Result<usize, String> {
         Ok(found) => found,
         Err(e) => return skipped(&e),
     };
+    if here.is_none() && explorer::silent() {
+        return Err("current desktop: Explorer does not answer".to_owned());
+    }
     let (Some(here), true) = (here, old.len() > 1) else {
         return Ok(old.len());
     };
