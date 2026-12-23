@@ -49,7 +49,7 @@ fn old_size_on(w: &TestWindow, size: (i32, i32), screen: RECT) -> Result<(), Str
     Ok(())
 }
 
-fn minimized(w: &TestWindow) -> Result<(), String> {
+pub fn minimized(w: &TestWindow) -> Result<(), String> {
     w.minimize();
     ensure!(
         wait_until(TIMEOUT, || w.is_minimized()),

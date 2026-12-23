@@ -429,22 +429,29 @@ pub fn show_all(why: &str) {
         }
     };
     let now = Instant::now();
+    let mut maximized: Vec<Hwnd> = Vec::new();
     for &(h, back) in &ended {
         // Shown first, then sized: a window resized while hidden repaints late (m8-gates G3).
         match fill::maximize_back(handle(h), back) {
-            Ok(()) => log!("leave {} reason=show-all", id(h)),
+            Ok(done) => {
+                maximized.extend(done.then_some(h));
+                log!("leave {} reason=show-all", id(h));
+            }
             Err(e) => log!("leave {} reason=show-all: {e}", id(h)),
         }
     }
     with(|s| {
         s.full.clear();
-        s.maximized.extend(ended.iter().map(|&(h, _)| (h, now)));
+        s.maximized.extend(maximized.iter().map(|&h| (h, now)));
         s.write_journal()
             .unwrap_or_else(|e| log!("spaces: journal: {e}"));
     });
-    put_foreground_back(foreground, &ended);
+    put_foreground_back(foreground, &maximized);
     arm_keys();
-    log!("show all: {why}: {shown} shown, {} maximized", ended.len());
+    log!(
+        "show all: {why}: {shown} shown, {} maximized",
+        maximized.len()
+    );
 }
 
 /// Called on the main thread after the state is consistent, in subscription order.
@@ -1284,7 +1291,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
 /// A failed enter's cover undone: maximized again if it was, else at its old place (P4).
 fn uncover(hwnd: HWND, covered: &fill::Covered) {
     let _ = if covered.maximized {
-        fill::maximize_back(hwnd, covered.back)
+        fill::maximize_back(hwnd, covered.back).map(|_| ())
     } else {
         fill::put_back(hwnd, covered.back)
     };
@@ -1973,9 +1980,9 @@ pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
         done.shown += usize::from(showed);
         let mut full = e.full;
         if let Some(back) = e.full
-            && fill::maximize_back(hwnd, back).is_ok()
+            && let Ok(maximized) = fill::maximize_back(hwnd, back)
         {
-            done.maximized.push(e.hwnd);
+            done.maximized.extend(maximized.then_some(e.hwnd));
             full = None;
         }
         if refused {
@@ -2292,8 +2299,9 @@ fn forget(h: Hwnd) {
     }) {
         log!("away: forget {}: {e:?}", id(h));
     }
-    if let Some(f) = full {
-        let _ = fill::maximize_back(handle(h), f.back);
+    if let Some(f) = full
+        && fill::maximize_back(handle(h), f.back) == Ok(true)
+    {
         with(|s| s.maximized.push((h, Instant::now())));
     }
     log!("away: forgot {} (on another Windows desktop)", id(h));
@@ -2936,11 +2944,11 @@ fn move_across(hwnd: HWND, from: &ScreenId, to: &ScreenId) {
 }
 
 /// Show-all's maximizes may take the foreground: once they landed (or 300 ms) it goes back.
-fn put_foreground_back(foreground: HWND, maximized: &[(Hwnd, Bounds)]) {
+fn put_foreground_back(foreground: HWND, maximized: &[Hwnd]) {
     if maximized.is_empty() {
         return;
     }
-    wait_maximized(&maximized.iter().map(|&(h, _)| h).collect::<Vec<_>>());
+    wait_maximized(maximized);
     // SAFETY: plain queries.
     let (now, there) = unsafe { (GetForegroundWindow(), IsWindow(foreground).as_bool()) };
     if now != foreground && there {

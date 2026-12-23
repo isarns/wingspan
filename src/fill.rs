@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION,
-    IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    IsIconic, IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYDOUBLECLK, SM_CYDRAG, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED,
     SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOSENDCHANGING, SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW, SetTimer,
@@ -981,9 +981,13 @@ pub fn restore_to(hwnd: HWND, back: Bounds) -> Result<(), String> {
     place(hwnd, back, SW_SHOWMINNOACTIVE.0 as u32)
 }
 
-/// Maximized, restoring to `back` (show-all, the start's replay).
-pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
-    place(hwnd, back, SW_MAXIMIZE.0 as u32)
+/// Maximized, restoring to `back` (show-all, the start's replay); a minimized one stays minimized (`false`).
+pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<bool, String> {
+    // SAFETY: plain query.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return restore_to(hwnd, back).map(|()| false);
+    }
+    place(hwnd, back, SW_MAXIMIZE.0 as u32).map(|()| true)
 }
 
 fn place(hwnd: HWND, back: Bounds, show: u32) -> Result<(), String> {

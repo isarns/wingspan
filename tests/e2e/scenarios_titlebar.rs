@@ -25,7 +25,7 @@ use crate::scenarios_anim::WindowsAnimation;
 use crate::scenarios_apps::{CHROME, CONSOLE, WPF, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
 use crate::scenarios_life::{
-    QUIT_WITHIN, keeper_started, lines_starting, maximized_back, shown_maximized,
+    QUIT_WITHIN, journal_shown, keeper_started, lines_starting, maximized_back, shown_maximized,
 };
 use crate::scenarios_tray::{open_menu, shown_menu};
 use crate::windows::*;
@@ -1029,15 +1029,16 @@ pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), St
     .map_err(|e| format!("set-up: {e}"))?;
     app.kill();
     let _app = App::start_again(&ctx.app);
-    // Through its placement, before M8's replay maximizes the full screen back (P14).
+    // Through its placement, before M8's replay gives the full screen its old place (P14).
     ensure!(
         wait_until(TIMEOUT, || !caption_lines(&w, "recover").is_empty()),
         "no `caption recover` line after the restart: {:?}",
         logged("caption", &log_id(&w))
     );
-    // M8's replay maximizes it after the recover, asynchronously: restored only after that.
-    wait_for(TIMEOUT, || {
-        ensure!(w.is_maximized(), "M8's replay did not maximize it");
+    // The replay comes after the recover, and leaves it minimized.
+    wait_for(TIMEOUT, || journal_shown().map(|_| ()))?;
+    holds(OBSERVE, || {
+        ensure!(w.is_minimized(), "the window is no longer minimized");
         Ok(())
     })
     .map_err(|e| format!("after the restart: {e}"))?;

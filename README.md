@@ -71,7 +71,7 @@ What does not take a window full screen:
 - A maximize while Explorer is restarting.
 - A window that belongs to another window on the same screen, such as a dialog with a maximize button. It goes back to where it was.
 
-**Quit** in the tray shows every hidden window. Windows that were full screen come back maximized; restore one for its old size. An update, signing out and shutting down do the same, so you can see the save prompts of hidden apps.
+**Quit** in the tray shows every hidden window. Windows that were full screen come back maximized; restore one for its old size. A minimized one stays minimized. An update, signing out and shutting down do the same, so you can see the save prompts of hidden apps.
 
 If wingspan crashes or is killed, a second small wingspan process, the keeper, shows the windows instead (Task Manager lists two `wingspan.exe`). wingspan writes down which windows it hides before it hides them, in `%LOCALAPPDATA%\wingspan\cloaked.txt`, so the next start can show them too. When Explorer restarts, wingspan shows every window and carries on with one space per screen.
 
@@ -115,7 +115,7 @@ Click the wingspan icon for its settings panel. Right-click it, or pick it with 
 | **Updates** ▸ **Check now** | Checks at once and says what it found. |
 | **Update to vX.Y.Z…** | Shown only when a newer version is out. Downloads, checks and installs it. |
 | **Open log** | Opens the log in your editor. |
-| **Show all windows** | Shows every hidden window and leaves one space per screen. Full-screen windows become maximized. wingspan keeps running. |
+| **Show all windows** | Shows every hidden window and leaves one space per screen. Full-screen windows become maximized; a minimized one stays minimized. wingspan keeps running. |
 | **Quit wingspan** | Shows every window, as above, and exits. |
 
 The panel and the menu are dark when the taskbar is (Windows mode, under Settings → Personalization → Colors).

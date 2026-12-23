@@ -730,6 +730,14 @@ mod driver {
             "keeper_shows_windows_after_kill",
             keeper_shows_windows_after_kill,
         ),
+        (
+            "quit_leaves_a_minimized_full_screen_minimized",
+            quit_leaves_a_minimized_full_screen_minimized,
+        ),
+        (
+            "keeper_leaves_a_minimized_full_screen_minimized",
+            keeper_leaves_a_minimized_full_screen_minimized,
+        ),
         ("keeper_is_started_again", keeper_is_started_again),
         (
             "keeper_ends_with_a_clean_quit",

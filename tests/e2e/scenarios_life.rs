@@ -20,6 +20,7 @@ use crate::input::{move_to, win_ctrl};
 use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
 use crate::scenarios_rules::*;
+use crate::scenarios_screens::minimized;
 use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, open_menu};
 use crate::windows::*;
 
@@ -1424,6 +1425,52 @@ pub fn keeper_shows_windows_after_kill(ctx: &Ctx) -> Result<(), String> {
         "shown {} ms after the kill; {said}",
         took.as_millis()
     ));
+    finish(&s)
+}
+
+/// `w` stayed minimized; restored, it is back at `old`, neither maximized nor full screen.
+fn stays_minimized(w: &TestWindow, old: RECT) -> Result<(), String> {
+    holds(OBSERVE, || {
+        ensure!(w.is_minimized(), "it is no longer minimized");
+        Ok(())
+    })?;
+    w.restore();
+    settles(|| {
+        ensure!(!w.is_minimized(), "it does not restore");
+        ensure!(!w.is_maximized(), "it restores maximized");
+        let rect = w.rect();
+        ensure!(near(rect, old), "it restores to {rect:?}, want {old:?}");
+        Ok(())
+    })
+}
+
+/// A quit leaves a minimized full screen minimized; it restores to its old place.
+pub fn quit_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let w = TestWindow::open("e2e minimized quit");
+    let old = w.rect();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    minimized(&w)?;
+    app.quit();
+    stays_minimized(&w, old).map_err(|e| format!("after the quit: {e}"))?;
+    finish(&s)
+}
+
+/// The keeper does the same after a kill.
+pub fn keeper_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let w = TestWindow::open("e2e minimized kill");
+    let old = w.rect();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    minimized(&w)?;
+    app.kill();
+    keeper_done(keeper)?;
+    stays_minimized(&w, old).map_err(|e| format!("after the kill: {e}"))?;
     finish(&s)
 }
 
