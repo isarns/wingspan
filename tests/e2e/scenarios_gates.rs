@@ -38,6 +38,7 @@ use wingspan::explorer;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_core::snap_left;
 use crate::scenarios_life::{ShellDown, hang_explorer, run_elevated};
 use crate::windows::*;
 
@@ -1729,6 +1730,26 @@ pub fn gate_late_calls_in_order(_ctx: &Ctx) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+/// G13: what Windows itself does at double-clicks on the title of a snapped window, no wingspan running.
+pub fn gate_double_click_on_a_snapped_window(_ctx: &Ctx) -> Result<(), String> {
+    let w = TestWindow::open("Gate snapped");
+    let state = |when: &str| {
+        thread::sleep(Duration::from_secs(1));
+        let how = if w.is_maximized() { ", maximized" } else { "" };
+        note(format!("{when}: {}{how}", rect_text(w.frame())));
+    };
+    state("opened");
+    for round in 1..=2 {
+        snap_left(&w)?;
+        state(&format!("round {round}, snapped"));
+        for click in ["first", "second"] {
+            w.double_click_title();
+            state(&format!("round {round}, {click} double-click"));
+        }
+    }
+    Ok(())
 }
 
 /// G7: an owned window when its owner is hidden; does it have a view of its own?

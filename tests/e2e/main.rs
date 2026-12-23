@@ -1239,6 +1239,10 @@ mod driver {
         ("gate_other_process_uncloaks", gate_other_process_uncloaks),
         ("gate_explorer_restart", gate_explorer_restart),
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
+        (
+            "gate_double_click_on_a_snapped_window",
+            gate_double_click_on_a_snapped_window,
+        ),
         ("gate_cancelled_hide", gate_cancelled_hide),
         ("gate_late_calls_in_order", gate_late_calls_in_order),
         (

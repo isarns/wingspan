@@ -1029,7 +1029,7 @@ pub fn fill_with_top_appbar(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// Snapped to the left half by `Win+Left`, Snap Assist closed.
-fn snap_left(w: &TestWindow) -> Result<(), String> {
+pub fn snap_left(w: &TestWindow) -> Result<(), String> {
     ensure!(
         foreground() == w.hwnd(),
         "set-up: the window is not in front (foreground: {})",
