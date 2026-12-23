@@ -17,7 +17,7 @@ mod windows_glue {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumThreadWindows, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, IDYES, IsWindowVisible,
-        KillTimer, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, PostMessageW,
+        KillTimer, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_YESNO, MessageBoxW, PostMessageW,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, WM_APP, WM_CLOSE,
         WS_EX_TOPMOST,
     };
@@ -48,13 +48,14 @@ mod windows_glue {
             .spawn(move || {
                 // SAFETY: a thread timer; the box's modal loop runs `on_tick` on this thread.
                 let timer = unsafe { SetTimer(HWND::default(), 0, 50, Some(on_tick)) };
+                // Not MB_TOPMOST: it does nothing without the right to the foreground (measured).
                 // SAFETY: plain calls; the strings outlive them; an ownerless box on this thread.
                 let answer = unsafe {
                     MessageBoxW(
                         HWND::default(),
                         &HSTRING::from(QUESTION),
                         &HSTRING::from(QUESTION_TITLE),
-                        MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST,
+                        MB_YESNO | MB_SETFOREGROUND | MB_SYSTEMMODAL,
                     )
                 };
                 // SAFETY: the timer set above, stopped once.
@@ -82,7 +83,7 @@ mod windows_glue {
         }
     }
 
-    /// MB_TOPMOST alone left the question under the window in front (measured): set it here.
+    /// Something may take the question off the top while it is open: put back here.
     unsafe extern "system" fn on_tick(_: HWND, _: u32, _: usize, _: u32) {
         // SAFETY: plain call; `topmost` runs on this thread.
         let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(topmost), LPARAM(0)) };
