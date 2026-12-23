@@ -38,6 +38,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_NamePropertyId,
 };
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_ESCAPE, VK_F11,
     VK_LWIN, VK_UP,
@@ -1574,6 +1577,15 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
+    /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
+    pub dpi: Option<Dpi>,
+}
+
+/// `--dpi`: how much its app knows about scaling, less than the driver's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dpi {
+    Unaware,
+    System,
 }
 
 /// `--custom-frame`, in this helper process.
@@ -1781,6 +1793,179 @@ unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayPath {
+    adapter: [u32; 2],
+    source: u32,
+    rest: [u32; 15],
+}
+
+#[repr(C)]
+struct DisplayQuery {
+    kind: i32,
+    size: u32,
+    adapter: [u32; 2],
+    source: u32,
+}
+
+#[repr(C)]
+struct SourceName {
+    query: DisplayQuery,
+    device: [u16; 32],
+}
+
+/// Steps from the screen's recommended scaling.
+#[repr(C)]
+struct ScaleSteps {
+    query: DisplayQuery,
+    least: i32,
+    now: i32,
+    most: i32,
+}
+
+#[repr(C)]
+struct SetScale {
+    query: DisplayQuery,
+    step: i32,
+}
+
+// The calls Settings changes a screen's scaling with (kinds -3 and -4 are not documented).
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDisplayConfigBufferSizes(flags: u32, paths: *mut u32, modes: *mut u32) -> i32;
+    fn QueryDisplayConfig(
+        flags: u32,
+        paths: *mut u32,
+        path: *mut DisplayPath,
+        modes: *mut u32,
+        mode: *mut [u64; 8],
+        topology: *mut u32,
+    ) -> i32;
+    fn DisplayConfigGetDeviceInfo(query: *mut DisplayQuery) -> i32;
+    fn DisplayConfigSetDeviceInfo(query: *mut DisplayQuery) -> i32;
+}
+
+/// Windows' scalings, in percent; a [`ScaleSteps`] counts along them.
+const SCALES: [i32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+fn display_query<T>(path: &DisplayPath, kind: i32) -> DisplayQuery {
+    DisplayQuery {
+        kind,
+        size: size_of::<T>() as u32,
+        adapter: path.adapter,
+        source: path.source,
+    }
+}
+
+fn display_path(device: &str) -> Result<DisplayPath, String> {
+    const ACTIVE: u32 = 2;
+    let (mut paths, mut modes) = (0, 0);
+    // SAFETY: Windows writes at most the counts it is given, into vectors that long; `name` outlives its query.
+    unsafe {
+        let sizes = GetDisplayConfigBufferSizes(ACTIVE, &mut paths, &mut modes);
+        ensure!(sizes == 0, "GetDisplayConfigBufferSizes: {sizes}");
+        let mut path = vec![DisplayPath::default(); paths as usize];
+        let mut mode = vec![[0u64; 8]; modes as usize];
+        let read = QueryDisplayConfig(
+            ACTIVE,
+            &mut paths,
+            path.as_mut_ptr(),
+            &mut modes,
+            mode.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        ensure!(read == 0, "QueryDisplayConfig: {read}");
+        path.truncate(paths as usize);
+        path.into_iter()
+            .find(|p| {
+                let mut name = SourceName {
+                    query: display_query::<SourceName>(p, 1),
+                    device: [0; 32],
+                };
+                DisplayConfigGetDeviceInfo(&raw mut name.query) == 0
+                    && String::from_utf16_lossy(&name.device).trim_end_matches('\0') == device
+            })
+            .ok_or_else(|| format!("no active screen {device}"))
+    }
+}
+
+/// A screen's scaling now and the most it offers, in percent.
+pub fn scaling(device: &str) -> Result<(i32, i32), String> {
+    let path = display_path(device)?;
+    let mut steps = ScaleSteps {
+        query: display_query::<ScaleSteps>(&path, -3),
+        least: 0,
+        now: 0,
+        most: 0,
+    };
+    // SAFETY: `steps` is as long as its query says and outlives the call.
+    let read = unsafe { DisplayConfigGetDeviceInfo(&raw mut steps.query) };
+    ensure!(read == 0, "scaling of {device}: {read}");
+    let percent = |step: i32| {
+        SCALES
+            .get((step - steps.least) as usize)
+            .copied()
+            .ok_or_else(|| format!("scaling of {device}: step {step} from {}", steps.least))
+    };
+    Ok((
+        percent(steps.now.clamp(steps.least, steps.most))?,
+        percent(steps.most)?,
+    ))
+}
+
+fn set_scaling(device: &str, percent: i32) -> Result<(), String> {
+    let path = display_path(device)?;
+    let mut steps = ScaleSteps {
+        query: display_query::<ScaleSteps>(&path, -3),
+        least: 0,
+        now: 0,
+        most: 0,
+    };
+    let at = SCALES.iter().position(|&s| s == percent);
+    let at = at.ok_or_else(|| format!("{percent} % is no scaling of Windows'"))? as i32;
+    // SAFETY: both are as long as their queries say and outlive the calls.
+    let set = unsafe {
+        let read = DisplayConfigGetDeviceInfo(&raw mut steps.query);
+        ensure!(read == 0, "scaling of {device}: {read}");
+        let mut to = SetScale {
+            query: display_query::<SetScale>(&path, -4),
+            step: at + steps.least,
+        };
+        DisplayConfigSetDeviceInfo(&raw mut to.query)
+    };
+    ensure!(set == 0, "set {device} to {percent} %: {set}");
+    Ok(())
+}
+
+/// A screen's scaling changed as Settings does; the old one again when dropped, even in a panic.
+pub struct Scaled {
+    device: String,
+    was: i32,
+}
+
+impl Scaled {
+    pub fn to(device: &str, percent: i32) -> Result<Scaled, String> {
+        let (was, _) = scaling(device)?;
+        let scaled = Scaled {
+            device: device.to_owned(),
+            was,
+        };
+        if was != percent {
+            set_scaling(device, percent)?;
+        }
+        Ok(scaled)
+    }
+}
+
+impl Drop for Scaled {
+    fn drop(&mut self) {
+        if let Err(e) = set_scaling(&self.device, self.was) {
+            println!("e2e: {e}");
+        }
+    }
+}
+
 /// A whole process paused, as a stalled guest holds it; resumed when dropped, even in a panic.
 pub struct Suspended {
     /// `None` once resumed.
@@ -1955,6 +2140,15 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
         SW_SHOWNORMAL
     };
     let owner = HWND(flags.owned_by.unwrap_or(0) as *mut _);
+    if let Some(dpi) = flags.dpi {
+        // SAFETY: plain call for this thread, before its window, which takes it on.
+        unsafe {
+            SetThreadDpiAwarenessContext(match dpi {
+                Dpi::Unaware => DPI_AWARENESS_CONTEXT_UNAWARE,
+                Dpi::System => DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+            })
+        };
+    }
     match create_window_of(TEST_CLASS, title, show, owner) {
         Ok(hwnd) => {
             if flags.custom_frame || flags.size_step.is_some() {

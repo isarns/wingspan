@@ -52,6 +52,8 @@ mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
+mod scenarios_scaling;
+#[cfg(windows)]
 mod scenarios_spaces;
 #[cfg(windows)]
 mod scenarios_tray;
@@ -92,12 +94,13 @@ mod driver {
     use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
+    use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -307,6 +310,10 @@ mod driver {
         (
             "cover_undone_twice_ends_full_screen",
             cover_undone_twice_ends_full_screen,
+        ),
+        (
+            "scaled_windows_beside_another_scaling",
+            scaled_windows_beside_another_scaling,
         ),
         (
             "own_resize_right_after_enter_stands",
@@ -944,6 +951,14 @@ mod driver {
                         .parse()
                         .map_err(|_| format!("--max-size needs pixels, not {px:?}"))?;
                     options.helper.max_size = Some(px);
+                }
+                "--dpi" => {
+                    let dpi = value(&mut args, "--dpi", "unaware or system")?;
+                    options.helper.dpi = match dpi.as_str() {
+                        "unaware" => Some(Dpi::Unaware),
+                        "system" => Some(Dpi::System),
+                        _ => return Err(format!("--dpi: not {dpi:?}")),
+                    };
                 }
                 "--no-activate" => options.helper.no_activate = true,
                 "--popup" => options.helper.popup = true,
