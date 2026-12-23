@@ -386,13 +386,14 @@ pub struct SettleStep {
     pub correct: bool,
 }
 
-/// Seen normal at `frame`, `settled` noted before; `over`: its time to settle is up.
+/// Seen normal at `frame`, `settled` noted before; `over`: its time to settle is up; `late`: what brought this look came after that.
 pub fn settle_step(
     settle: Settle,
     settled: Option<Bounds>,
     frame: Bounds,
     target: Bounds,
     over: bool,
+    late: bool,
 ) -> SettleStep {
     let step = |settle, here, correct| SettleStep {
         settle,
@@ -404,6 +405,8 @@ pub fn settle_step(
     let stepped = frame != target && steps_short(frame, target);
     match settle {
         Settle::Done => step(Settle::Done, false, false),
+        // It had landed in time: a resize this late is no step of its Fill.
+        Settle::Corrected if late => step(Settle::Done, false, false),
         _ if over => step(Settle::Done, uncorrected && stepped, false),
         Settle::Landing => step(Settle::Corrected, true, frame != target),
         Settle::Corrected if settled == Some(frame) => step(Settle::Corrected, false, false),
@@ -2936,7 +2939,7 @@ mod tests {
     #[test]
     fn settle_step_corrects_any_frame_off_target_once_and_in_time() {
         let target = rect(0, 0, 1024, 720);
-        let landing = |frame, over| settle_step(Settle::Landing, None, frame, target, over);
+        let landing = |frame, over| settle_step(Settle::Landing, None, frame, target, over, over);
         // A pixel off (border guess 8, real 7) is corrected too: exact, as the owner's Mac.
         for off in [
             rect(-8, 0, 1032, 728),
@@ -2950,7 +2953,8 @@ mod tests {
             );
             assert!(!landing(off, true).correct, "too late for {off:?}");
             // The same frame: the correction is still on its way. The next other one is where it settled.
-            let corrected = |frame| settle_step(Settle::Corrected, Some(off), frame, target, false);
+            let corrected =
+                |frame| settle_step(Settle::Corrected, Some(off), frame, target, false, false);
             assert_eq!(corrected(off), settle_to(Settle::Corrected, false, false));
             assert_eq!(corrected(target), settle_to(Settle::Done, true, false));
         }
@@ -2962,19 +2966,28 @@ mod tests {
         let target = rect(0, 0, 1024, 720);
         let stepped = rect(0, 0, 1022, 714);
         // Seen in the middle of its restore, at the maximized frame: not where it settled yet.
-        let first = settle_step(Settle::Landing, None, target, target, false);
+        let first = settle_step(Settle::Landing, None, target, target, false, false);
         assert_eq!(first, settle_to(Settle::Corrected, true, false));
-        let next = |frame, over| settle_step(Settle::Corrected, Some(target), frame, target, over);
+        let look = |frame, over, late| {
+            settle_step(Settle::Corrected, Some(target), frame, target, over, late)
+        };
+        let next = |frame, over| look(frame, over, false);
         assert_eq!(
             next(target, false),
             settle_to(Settle::Corrected, false, false)
         );
         assert_eq!(next(stepped, false), settle_to(Settle::Done, true, false));
+        // Seen late, wingspan held up, but it happened in time.
         assert_eq!(next(stepped, true), settle_to(Settle::Done, true, false));
         assert_eq!(next(target, true), settle_to(Settle::Done, false, false));
+        // Sized to just short of the work area long after it landed, by a tool say: not its Fill's step.
+        assert_eq!(
+            look(stepped, true, true),
+            settle_to(Settle::Done, false, false)
+        );
         // First seen normal once its time is up.
         assert_eq!(
-            settle_step(Settle::Landing, None, stepped, target, true),
+            settle_step(Settle::Landing, None, stepped, target, true, true),
             settle_to(Settle::Done, true, false)
         );
         // Snapped, moved or sized since it landed: that is no longer its Fill.
@@ -2990,7 +3003,7 @@ mod tests {
                     "{elsewhere:?} over={over}"
                 );
             }
-            assert!(!settle_step(Settle::Landing, None, elsewhere, target, true).here);
+            assert!(!settle_step(Settle::Landing, None, elsewhere, target, true, true).here);
         }
     }
 

@@ -1952,7 +1952,8 @@ fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant
         return;
     }
     let age = filled_at.elapsed();
-    let over = happened.saturating_duration_since(filled_at) >= FILL_SETTLE || age >= SETTLE_CAP;
+    let late = happened.saturating_duration_since(filled_at) >= FILL_SETTLE;
+    let over = late || age >= SETTLE_CAP;
     if full || now.gone || now.minimized || now.fullscreen {
         known.settle = Settle::Done;
         return;
@@ -1977,6 +1978,7 @@ fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant
         bounds(frame),
         bounds(target),
         over,
+        late,
     );
     known.settle = step.settle;
     if step.here {
