@@ -255,6 +255,8 @@ pub(crate) fn stop() {
             let _ = unsafe { KillTimer(window, timer) };
         }
     }
+    // Never released: that asks Explorer too, and waits for it with no time limit.
+    std::mem::forget(with(|s| s.shell.take()));
     STATE.set(None);
 }
 
