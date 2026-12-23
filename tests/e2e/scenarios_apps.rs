@@ -74,6 +74,17 @@ pub(crate) const CHROME: RealApp = RealApp {
     exe: "chrome.exe",
 };
 
+/// Chrome with a page of one colour.
+pub(crate) const CHROME_MAGENTA: RealApp = RealApp {
+    args: &[
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--new-window",
+        "data:text/html,<body style=background:magenta>",
+    ],
+    ..CHROME
+};
+
 /// A Windows Forms window as a script or a small tool makes one: nothing set but its title.
 const WINDOWS_FORMS: RealApp = RealApp {
     name: "a Windows Forms window",

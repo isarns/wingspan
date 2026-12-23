@@ -601,7 +601,7 @@ pub fn is_start_menu(window: HWND) -> bool {
 
 const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 
-/// Chromium's window class, which wingspan does not animate (see `wingspan::motion::grows_stale`).
+/// Chromium's window class.
 pub const CHROMIUM_CLASS: PCWSTR = w!("Chrome_WidgetWin_1");
 
 /// A maximize within [`OPEN_GRACE`] counts as opening; wingspan may see a window 300 ms late.

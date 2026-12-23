@@ -38,7 +38,7 @@ use crate::explorer;
 use crate::fill;
 use crate::layout::{By, Causes};
 use crate::log;
-use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
+use crate::motion::{self, Effect, Event, Rect, Stage, Watchdog};
 use crate::overview;
 use crate::settings::{self, Animation, Settings};
 use crate::spaces::{self, How, Why};
@@ -2130,25 +2130,12 @@ pub fn animates() -> bool {
 fn start_enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Option<Asked> {
     let key = hwnd.0 as isize;
     let animator = animator_for_action()?;
-    let class = anim::class_of(hwnd);
-    match motion::skip(anim::windows_animates(), &class) {
-        None => {}
-        Some(skip @ Skip::WindowsStill(_)) => {
-            log!(
-                "anim: skipped hwnd={key:#x} us={}: {}; instant",
-                log::micros(),
-                skip.reason()
-            );
-            return None;
-        }
-        Some(skip @ Skip::Stale) => {
-            log!(
-                "anim: skipped hwnd={key:#x} us={} class={class}: {}; instant",
-                log::micros(),
-                skip.reason()
-            );
-            return None;
-        }
+    if let Some(why) = motion::windows_still(anim::windows_animates()) {
+        log!(
+            "anim: skipped hwnd={key:#x} us={}: {why}; instant",
+            log::micros()
+        );
+        return None;
     }
     let asked = enter_place(hwnd, known.frames.restored)
         .and_then(|place| animator.enter(hwnd, place, event_at, spaces::enter_slide(hwnd)));

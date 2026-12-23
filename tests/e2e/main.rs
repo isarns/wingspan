@@ -868,10 +868,8 @@ mod driver {
             enter_then_leave_back_to_back,
         ),
         ("no_start_rect_goes_instant", no_start_rect_goes_instant),
-        (
-            "chromium_window_is_not_animated",
-            chromium_window_is_not_animated,
-        ),
+        ("chrome_draws_while_it_grows", chrome_draws_while_it_grows),
+        ("chromium_window_grows", chromium_window_grows),
         (
             "windows_animations_off_goes_instant",
             windows_animations_off_goes_instant,

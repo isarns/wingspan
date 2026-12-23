@@ -134,7 +134,7 @@ If more than one applies, the amber badge shows first, then grey, then the green
 
 - **Off** (the default): the switch is instant.
 - **Slide:** the old space slides out and the new one slides in, only on the screen that switches. It is wingspan's own slide, made of live pictures of the windows.
-- **Mac-style:** the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) for Chromium-based browsers such as Edge and Chrome and for Electron apps, whose picture goes stale during the move. It is also skipped whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
+- **Mac-style:** the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
 
 Both need **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, every switch is instant, and a hidden title bar shows and hides at once. A switch is also instant when the slide's picture is not ready within a second.
 
@@ -279,7 +279,7 @@ builds it and prints its path (`Executable tests/e2e/main.rs (…\e2e-<hash>.exe
 - `--animation off|slide|mac` sets the animation for every scenario that does not set its own (default `off`).
 - `--fresh-explorer` restarts Explorer before the first scenario and after any scenario that showed the Mac-style overlay; `--patience <n>` waits n times longer for each outcome, on a slow machine.
 - The update scenarios need `--fixtures <folder>`, made by [`tests/update-fixtures.sh`](tests/update-fixtures.sh) (on macOS, with minisign and cargo-xwin). `elevated_window_is_left_alone` needs a scheduled task `ws-elevated` that runs `C:\ws\elevated.cmd` as administrator.
-- `fill_chrome_by_title_double_click` needs Google Chrome installed for all users.
+- The scenarios with `chrome` in their name need Google Chrome installed for all users.
 - The scenarios with two screens, such as `two_screens_switch_alone`, need a second screen to the left of the main one.
 - The `gate_` scenarios test Windows itself, not wingspan: whether its cloak hides each kind of window, and what the taskbar, `Alt+Tab` and Task View do with a hidden one. They run only when `--only` names them (`--only gate_`).
 

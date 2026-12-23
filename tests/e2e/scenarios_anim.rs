@@ -33,7 +33,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::frames::Frames;
 use crate::input::{click_at, move_to, win_ctrl};
-use crate::scenarios_apps::open_notepad;
+use crate::scenarios_apps::{CHROME_MAGENTA, open, open_notepad};
 use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
 use crate::scenarios_life::*;
@@ -2107,35 +2107,88 @@ pub fn no_start_rect_goes_instant(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-pub fn chromium_window_is_not_animated(ctx: &Ctx) -> Result<(), String> {
+/// By its class alone a Chromium window is like any other: it grows.
+pub fn chromium_window_grows(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let w = TestWindow::open_chromium("e2e chromium");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let ran = set_up_tries(&s, || {
+        let round = enter_round(&w, &s, &id, restored, true)?;
+        let t = round.only("enter")?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        ran_its_course(t, &round.lines, "full", &round.events, overlay, w.hwnd()).map(Ok)
+    })?;
+    note(ran);
+    drop(w);
+    finish(&s)
+}
+
+/// The page every pixel of which [`chrome_draws_while_it_grows`] knows.
+const MAGENTA: [u8; 3] = [255, 0, 255];
+
+/// Google Chrome goes on drawing under the overlay: its page's middle never shows anything else on the way.
+pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let _overlay = overlay(&app)?;
-    let w = TestWindow::open_chromium("e2e chromium");
+    let (w, _closes) = open(&CHROME_MAGENTA)?;
     let id = log_id(&w);
-    if foreground() != w.hwnd() {
-        w.activate();
-    }
-    let old = w.frame();
-    let since = log_lines().len();
-    maximize_by_api(&w);
-    full_screen(&w)?;
-    let lines = log_lines().split_off(since);
-    let about: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.starts_with("anim:") && l.split(' ').any(|word| word == id))
-        .collect();
+    let (restored, monitor) = (w.frame(), w.monitor());
+    // In the page before, during and after; the other is reached by the grow only.
+    let middle = centre(restored);
+    let far = (monitor.right - 60, monitor.bottom - 60);
     ensure!(
-        about.len() == 1
-            && about[0].starts_with(&format!("anim: skipped {id} "))
-            && about[0].contains("class=Chrome_WidgetWin_1:")
-            && about[0].ends_with("; instant"),
-        "want one `anim: skipped … class=Chrome_WidgetWin_1: …; instant` line and no animation: {about:?}"
+        wait_until(TIMEOUT, || pixel(middle.x, middle.y) == MAGENTA),
+        "set-up: the page is not magenta: {:?}",
+        pixel(middle.x, middle.y)
     );
-    note(about[0]);
-    leave_by_api(&w);
-    left_full_screen(&w, old).map_err(|e| format!("after the leave: {e}"))?;
-    drop(w);
+    set_up_tries(&s, || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let looking = thread::spawn(move || {
+            let started = Instant::now();
+            let mut seen: Vec<Pixels> = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                let now = (pixel(middle.x, middle.y), pixel(far.0, far.1));
+                if seen.last().is_none_or(|&(_, a, b)| (a, b) != now) {
+                    seen.push((started.elapsed().as_millis(), now.0, now.1));
+                }
+            }
+            seen
+        });
+        let since = log_lines().len();
+        maximize_by_api(&w);
+        let done = full_screen(&w).and_then(|_| all_over(&id, since));
+        stop.store(true, Ordering::Relaxed);
+        let seen = looking.join().unwrap_or_default();
+        let all = done?;
+        leave_by_api(&w);
+        left_full_screen(&w, restored).map_err(|e| format!("after the leave: {e}"))?;
+        all_over(&id, since)?;
+        let [t] = &all[..] else {
+            return Err(format!("want one enter animation: {all:?}"));
+        };
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        note(format!("(ms, middle, bottom right): {seen:?}"));
+        ensure!(
+            seen.iter().all(|&(_, middle, _)| middle == MAGENTA),
+            "the middle of the page showed something else: {seen:?}"
+        );
+        ensure!(
+            seen.last().is_some_and(|&(_, _, far)| far == MAGENTA),
+            "the page does not reach the bottom right once it is full screen: {seen:?}"
+        );
+        Ok(Ok(()))
+    })?;
     finish(&s)
 }
 
