@@ -1297,6 +1297,10 @@ mod driver {
         ),
         ("titlebar_no_hook_refuses", titlebar_no_hook_refuses),
         (
+            "titlebar_minimized_and_back_at_once_stays_hidden",
+            titlebar_minimized_and_back_at_once_stays_hidden,
+        ),
+        (
             "titlebar_minimized_then_hidden_stays_hidden",
             titlebar_minimized_then_hidden_stays_hidden,
         ),

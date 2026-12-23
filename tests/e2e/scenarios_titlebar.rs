@@ -577,6 +577,31 @@ pub fn titlebar_no_hook_refuses(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Minimized and restored at once, over and over: read halfway, at its icon's place, it was not moved by the user.
+pub fn titlebar_minimized_and_back_at_once_stays_hidden(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e titlebar minimized and back");
+    let old = w.frame();
+    let height = hide_caption(&w)?;
+    let id = log_id(&w);
+    for round in 1..=20 {
+        let before = logged("minimized", &id).len();
+        w.minimize();
+        wait_until(TIMEOUT, || logged("minimized", &id).len() > before);
+        thread::sleep(Duration::from_millis(round * 5));
+        w.restore();
+        wait_for(TIMEOUT, || hidden(&w, height))
+            .map_err(|e| format!("round {round}: {e}; {:?}", caption_lines(&w, "letgo")))?;
+    }
+    let let_go = caption_lines(&w, "letgo");
+    ensure!(let_go.is_empty(), "taken for moved: {let_go:?}");
+    full_screen(&w)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    finish(&s)
+}
+
 /// Finding 1: a minimized window an app then hides (to the tray) stays hidden.
 pub fn titlebar_minimized_then_hidden_stays_hidden(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
