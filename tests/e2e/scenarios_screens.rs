@@ -69,7 +69,7 @@ pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
     a.activate();
     maximize_by_api(&a);
     full_screen(&a)?;
-    b.activate();
+    b.activate_hidden();
     wait_for(TIMEOUT, || in_front(&b, &[&a])).map_err(|e| format!("set-up: {e}"))?;
     maximize_by_api(&b);
     full_screen(&b)?;
@@ -89,7 +89,7 @@ pub fn resolution_change_fits_full_screens(ctx: &Ctx) -> Result<(), String> {
         .map_err(|e| format!("back, later: {e}"))?;
     leave_by_api(&b);
     left_full_screen_except(&b, b_old, &[&a])?;
-    a.activate();
+    a.activate_hidden();
     wait_for(TIMEOUT, || in_front(&a, &[&b]))?;
     leave_by_api(&a);
     left_full_screen(&a, a_old)?;

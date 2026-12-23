@@ -1192,9 +1192,15 @@ pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
             screens()
         );
         let back = wait_for(TIMEOUT, || caption_line(&w, "uncover", "reason=display"));
-        // Wrong only if it lasts: hidden again 500 ms after the last change, once placed.
-        let again = wait_for(TIMEOUT, || hidden(&w, height))
-            .and_then(|()| holds(OBSERVE, || hidden(&w, height)));
+        // Wrong only if it lasts: hidden again 500 ms after the last change, and again if Windows then places the window itself.
+        let stays = || {
+            wait_for(TIMEOUT, || hidden(&w, height))?;
+            holds(OBSERVE, || hidden(&w, height))
+        };
+        let again = stays().or_else(|e| {
+            note(format!("in view once more: {e}"));
+            stays()
+        });
         let read = read() - before;
         leave_by_api(&w);
         left_full_screen(&w, old)?;

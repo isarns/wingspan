@@ -1946,25 +1946,66 @@ fn save_mode(device: &str, mode: &DEVMODEW) -> Result<(), String> {
     Ok(())
 }
 
+/// Every screen as it is now; back so on drop, also one Windows took off when another changed.
+struct ScreensBack {
+    screens: Vec<Screen>,
+    modes: Vec<(String, DEVMODEW)>,
+}
+
+impl ScreensBack {
+    fn now() -> Result<ScreensBack, String> {
+        let screens = screens();
+        let modes = screens
+            .iter()
+            .map(|s| {
+                let mut mode = display_mode(&s.device, ENUM_CURRENT_SETTINGS)
+                    .ok_or_else(|| format!("set-up: {}: no current settings", s.device))?;
+                mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                Ok((s.device.clone(), mode))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(ScreensBack { screens, modes })
+    }
+
+    fn mode(&self, device: &str) -> Result<DEVMODEW, String> {
+        let found = self.modes.iter().find(|(d, _)| d == device);
+        found
+            .map(|(_, mode)| *mode)
+            .ok_or_else(|| format!("set-up: no screen {device}"))
+    }
+}
+
+impl Drop for ScreensBack {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        let mut back = Ok(());
+        for (device, mode) in &self.modes {
+            back = back.and(save_mode(device, mode).map_err(|e| format!("{device}: {e}")));
+        }
+        let back = back.and_then(|()| {
+            wait_for(TIMEOUT, || {
+                let now = screens();
+                ensure!(now == self.screens, "{now:?}, want {:?}", self.screens);
+                Ok(())
+            })
+        });
+        if let Err(e) = back {
+            note(format!("put the screens back: {e}"));
+        }
+    }
+}
+
 /// A screen taken off the desktop, as if unplugged; back on drop. After a killed driver: Win+P, Extend.
 pub struct Unplugged {
-    was: DEVMODEW,
-    before: Vec<Screen>,
-    device: String,
+    _back: ScreensBack,
 }
 
 impl Unplugged {
     /// Returns once Windows no longer lists the screen.
     pub fn take(device: &str) -> Result<Unplugged, String> {
-        let was = display_mode(device, ENUM_CURRENT_SETTINGS)
-            .ok_or_else(|| format!("set-up: {device}: no current settings"))?;
-        let gone = Unplugged {
-            was,
-            before: screens(),
-            device: device.to_owned(),
-        };
+        let back = ScreensBack::now()?;
         // Windows 11 ignores the documented `DM_POSITION` alone: it takes no size only from the size's own fields.
-        let mut off = was;
+        let mut off = back.mode(device)?;
         off.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
         (off.dmPelsWidth, off.dmPelsHeight) = (0, 0);
         save_mode(device, &off).map_err(|e| format!("set-up: detach {device}: {e}"))?;
@@ -1976,43 +2017,24 @@ impl Unplugged {
             );
             Ok(())
         })?;
-        Ok(gone)
+        Ok(Unplugged { _back: back })
     }
 }
 
-impl Drop for Unplugged {
-    fn drop(&mut self) {
-        // Never panics: this may run while unwinding.
-        let mut was = self.was;
-        was.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        let back = save_mode(&self.device, &was).and_then(|()| {
-            wait_for(TIMEOUT, || {
-                let now = screens();
-                ensure!(now == self.before, "{now:?}, want {:?}", self.before);
-                Ok(())
-            })
-        });
-        if let Err(e) = back {
-            note(format!("attach {} again: {e}", self.device));
-        }
-    }
-}
-
-/// A screen at another resolution, not saved anywhere; back as it was on drop.
+/// A screen at another resolution, back as it was on drop. Saved: a VM's guest agent undoes one that is not.
 pub struct Resized {
-    device: String,
-    was: DEVMODEW,
     pub rect: RECT,
+    _back: ScreensBack,
 }
 
 impl Resized {
     /// The largest mode narrower and lower than now, else the smallest one wider and higher; returns once Windows lists the screen so.
     pub fn set(device: &str) -> Result<Resized, String> {
-        let mode = |which| display_mode(device, which);
-        let was = mode(ENUM_CURRENT_SETTINGS).ok_or("set-up: no current display mode")?;
+        let back = ScreensBack::now()?;
+        let was = back.mode(device)?;
         let area = |m: &DEVMODEW| m.dmPelsWidth * m.dmPelsHeight;
         let (smaller, larger): (Vec<_>, Vec<_>) = (0..)
-            .map_while(|n| mode(ENUM_DISPLAY_SETTINGS_MODE(n)))
+            .map_while(|n| display_mode(device, ENUM_DISPLAY_SETTINGS_MODE(n)))
             .filter(|m| {
                 let wider = m.dmPelsWidth.cmp(&was.dmPelsWidth);
                 m.dmBitsPerPel == was.dmBitsPerPel
@@ -2022,47 +2044,17 @@ impl Resized {
             .partition(|m| m.dmPelsWidth < was.dmPelsWidth);
         let other = smaller.into_iter().max_by_key(area);
         let other = other.or_else(|| larger.into_iter().min_by_key(area));
-        let other = other.ok_or("set-up: the screen has no other mode")?;
-        let mut changed = Resized {
-            device: device.to_owned(),
-            was,
-            rect: RECT::default(),
-        };
-        changed.rect = changed.apply(&other)?;
-        Ok(changed)
-    }
-
-    /// The screen's rectangle once it has `mode`'s size.
-    fn apply(&self, mode: &DEVMODEW) -> Result<RECT, String> {
-        let name = HSTRING::from(self.device.as_str());
-        let mut mode = *mode;
-        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        // SAFETY: plain call; `name` and `mode` outlive it.
-        let done = unsafe {
-            ChangeDisplaySettingsExW(&name, Some(&mode), HWND::default(), CDS_TYPE(0), None)
-        };
-        let want = (mode.dmPelsWidth as i32, mode.dmPelsHeight as i32);
-        ensure!(
-            done == DISP_CHANGE_SUCCESSFUL,
-            "set-up: {} to {want:?}: ChangeDisplaySettingsExW gave {}",
-            self.device,
-            done.0
-        );
-        wait_for(TIMEOUT, || {
-            let now = screens().into_iter().find(|s| s.device == self.device);
+        let mut other = other.ok_or("set-up: the screen has no other mode")?;
+        other.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        let want = (other.dmPelsWidth as i32, other.dmPelsHeight as i32);
+        save_mode(device, &other).map_err(|e| format!("set-up: {device} to {want:?}: {e}"))?;
+        let rect = wait_for(TIMEOUT, || {
+            let now = screens().into_iter().find(|s| s.device == device);
             now.map(|s| s.rect)
                 .filter(|r| (r.right - r.left, r.bottom - r.top) == want)
-                .ok_or_else(|| format!("{} is not {want:?}: {:?}", self.device, screens()))
-        })
-    }
-}
-
-impl Drop for Resized {
-    fn drop(&mut self) {
-        // Never panics: this may run while unwinding.
-        if let Err(e) = self.apply(&self.was) {
-            note(format!("put the resolution back: {e}"));
-        }
+                .ok_or_else(|| format!("{device} is not {want:?}: {:?}", screens()))
+        })?;
+        Ok(Resized { rect, _back: back })
     }
 }
 
