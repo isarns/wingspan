@@ -2525,13 +2525,18 @@ fn move_across(hwnd: HWND, from: &ScreenId, to: &ScreenId) {
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
     let to = carried(frame, old, new, style & WS_THICKFRAME.0 != 0);
     let at = frame_to_window(to, window, frame);
-    let (width, height) = (at.right - at.left, at.bottom - at.top);
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    if (width, height) == (window.right - window.left, window.bottom - window.top) {
+    if (at.right - at.left, at.bottom - at.top)
+        == (window.right - window.left, window.bottom - window.top)
+    {
         flags |= SWP_NOSIZE;
     }
-    // SAFETY: plain call, posted to the window's thread.
-    let _ = unsafe { SetWindowPos(hwnd, HWND::default(), at.left, at.top, width, height, flags) };
+    let place = |at: Bounds| {
+        let (width, height) = (at.right - at.left, at.bottom - at.top);
+        // SAFETY: plain call, posted to the window's thread.
+        unsafe { SetWindowPos(hwnd, HWND::default(), at.left, at.top, width, height, flags) }
+    };
+    let _ = fill::in_its_pixels(hwnd, at, place).unwrap_or_else(|| place(at));
 }
 
 /// Show-all's maximizes may take the foreground: once they landed (or 300 ms) it goes back.
