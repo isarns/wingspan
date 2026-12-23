@@ -204,7 +204,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - Windows of programs running as administrator never go full screen and are never filled. So the taskbar is not hidden for them, and a new window of theirs opens on top of a full-screen window.
 - A window whose app refuses a bigger size never goes full screen: it goes back to its old place and size.
 - On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
-- A window tool that fills the whole work area by keyboard within about a second after full screen starts or ends is overridden once (`undone hwnd=…` in the log). Use it again after that.
+- A window tool that fills the whole work area by keyboard does not end full screen at first: wingspan covers the screen again, up to three times per full screen (`caption again hwnd=…` in the log). The fourth time it shows the title bar and stops (`reason=fights`), and the next fill ends full screen. Within about a second after full screen starts or ends, a fill can also be overridden once with `undone hwnd=…` in the log. Leave full screen first, then use the tool.
 - While a window running as administrator is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
 - If Windows refuses to hide a window, it stays visible (`cloak failed` in the log).
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
