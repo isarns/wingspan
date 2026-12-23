@@ -1486,23 +1486,32 @@ fn after_change() {
 }
 
 fn place(hwnd: HWND, to: Bounds, flags: SET_WINDOW_POS_FLAGS) -> Result<(), String> {
-    // SAFETY: plain call; posted to the window's thread, never waited on.
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND::default(),
-            to.left,
-            to.top,
-            to.right - to.left,
-            to.bottom - to.top,
-            flags,
-        )
-    }
-    .map_err(|e| format!("SetWindowPos: {e}"))
+    let place = |to: Bounds| {
+        // SAFETY: plain call; posted to the window's thread, never waited on.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND::default(),
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top,
+                flags,
+            )
+        }
+    };
+    fill::in_its_pixels(hwnd, to, place)
+        .unwrap_or_else(|| place(to))
+        .map_err(|e| format!("SetWindowPos: {e}"))
 }
 
 /// Its restore rect becomes `to`; minimized, maximized or hidden, it stays so.
 fn restore_rect(hwnd: HWND, to: Bounds) -> Result<(), String> {
+    let set = |to| set_restore_rect(hwnd, to);
+    fill::in_its_pixels(hwnd, to, set).unwrap_or_else(|| set(to))
+}
+
+fn set_restore_rect(hwnd: HWND, to: Bounds) -> Result<(), String> {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()

@@ -1040,7 +1040,7 @@ fn move_window(hwnd: HWND, to: Bounds) -> windows::core::Result<()> {
 }
 
 /// `f` with `at` in the own pixels of a window that Windows scales (else `None`): in ours each corner takes the scale of the screen it is on.
-fn in_its_pixels<T>(hwnd: HWND, at: Bounds, f: impl FnOnce(Bounds) -> T) -> Option<T> {
+pub fn in_its_pixels<T>(hwnd: HWND, at: Bounds, f: impl FnOnce(Bounds) -> T) -> Option<T> {
     // SAFETY: plain query; the RECT outlives it.
     let screen = unsafe { MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST) };
     let (ours, its) = scaled(hwnd, screen)?;
