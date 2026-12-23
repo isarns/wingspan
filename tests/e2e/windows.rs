@@ -19,12 +19,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
     ChangeDisplaySettingsExW, ClientToScreen, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, DeleteObject, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_MODE, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsW, FillRect,
-    GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
-    ScreenToClient,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, DeleteObject,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EndPaint, EnumDisplayMonitors,
+    EnumDisplaySettingsW, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ReleaseDC, ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1976,7 +1976,7 @@ impl Drop for Unplugged {
     fn drop(&mut self) {
         // Never panics: this may run while unwinding.
         let mut was = self.was;
-        was.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        was.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
         let back = save_mode(&self.device, &was).and_then(|()| {
             wait_for(TIMEOUT, || {
                 let now = screens();
@@ -2024,7 +2024,7 @@ impl Smaller {
     fn apply(&self, mode: &DEVMODEW) -> Result<RECT, String> {
         let name = HSTRING::from(self.device.as_str());
         let mut mode = *mode;
-        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
         // SAFETY: plain call; `name` and `mode` outlive it.
         let done = unsafe {
             ChangeDisplaySettingsExW(&name, Some(&mode), HWND::default(), CDS_TYPE(0), None)
