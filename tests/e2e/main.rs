@@ -995,6 +995,10 @@ mod driver {
             "taskbar_hides_under_file_explorer",
             taskbar_hides_under_file_explorer,
         ),
+        (
+            "taskbar_hides_under_calculator",
+            taskbar_hides_under_calculator,
+        ),
         ("taskbar_hides_under_chrome", taskbar_hides_under_chrome),
         (
             "taskbar_gives_notepad_its_property_back",

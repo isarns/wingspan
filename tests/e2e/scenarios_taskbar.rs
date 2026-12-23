@@ -19,7 +19,9 @@ use wingspan::dock::{DWELL, HIDE_AFTER, Marked, parse_journal};
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_apps::{CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open};
+use crate::scenarios_apps::{
+    CALCULATOR, CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open,
+};
 use crate::scenarios_life::{
     keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
 };
@@ -1079,6 +1081,10 @@ pub fn taskbar_hides_under_notepad(ctx: &Ctx) -> Result<(), String> {
 
 pub fn taskbar_hides_under_file_explorer(ctx: &Ctx) -> Result<(), String> {
     real_app_hides(ctx, &EXPLORER, 1)
+}
+
+pub fn taskbar_hides_under_calculator(ctx: &Ctx) -> Result<(), String> {
+    real_app_hides(ctx, &CALCULATOR, 0)
 }
 
 pub fn taskbar_hides_under_chrome(ctx: &Ctx) -> Result<(), String> {

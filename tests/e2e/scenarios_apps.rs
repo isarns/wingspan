@@ -52,6 +52,15 @@ pub(crate) const EXPLORER: RealApp = RealApp {
     exe: "explorer.exe",
 };
 
+/// A Store app: its window belongs to the frame host.
+pub(crate) const CALCULATOR: RealApp = RealApp {
+    name: "Calculator",
+    program: "calc.exe",
+    args: &[],
+    class: "ApplicationFrameWindow",
+    exe: "ApplicationFrameHost.exe",
+};
+
 pub(crate) const CHROME: RealApp = RealApp {
     name: "Google Chrome",
     program: r"C:\Program Files\Google\Chrome\Application\chrome.exe",
