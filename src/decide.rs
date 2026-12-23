@@ -588,20 +588,16 @@ pub fn past_drag_rect(press: (i32, i32), at: (i32, i32), width: i32, height: i32
         || at.1.abs_diff(press.1) > (height / 2).unsigned_abs()
 }
 
-/// The first drag move came within `wait` ms of the press (tick times, which wrap).
-pub fn drag_in_time(pressed_ms: u32, moved_ms: u32, wait: u32) -> bool {
-    moved_ms.wrapping_sub(pressed_ms) <= wait
-}
-
-/// A caption press, not maximized, enabled (Windows moves it), its thread not yet in its move loop.
+/// A caption press still held, not maximized, enabled (Windows moves it), its thread not yet in its move loop, however long the first move took.
 pub fn may_drag_away(
     caption: Option<bool>,
+    held: bool,
     zoomed: bool,
     enabled: bool,
     looping: Option<bool>,
 ) -> bool {
     // A loop running already (a held press) puts the full size back at its next move (C21).
-    caption == Some(true) && !zoomed && enabled && looping == Some(false)
+    caption == Some(true) && held && !zoomed && enabled && looping == Some(false)
 }
 
 /// The frame and window rect for a drag from `press` (M7.1-R1); `None`: leave the window as it is.
@@ -1650,28 +1646,23 @@ mod tests {
     }
 
     #[test]
-    fn drag_in_time_is_within_the_wait_on_the_tick_clock() {
-        assert!(drag_in_time(1000, 1000, 500));
-        assert!(drag_in_time(1000, 1500, 500));
-        assert!(!drag_in_time(1000, 1501, 500));
-        // Across the wrap of the 49.7-day tick count.
-        assert!(drag_in_time(u32::MAX - 100, 200, 500));
-        assert!(!drag_in_time(u32::MAX - 100, 400, 500));
-    }
-
-    #[test]
     fn may_drag_away_only_a_caption_press_before_the_move_loop() {
-        assert!(may_drag_away(Some(true), false, true, Some(false)));
+        let may = |caption, zoomed, enabled, looping| {
+            may_drag_away(caption, true, zoomed, enabled, looping)
+        };
+        assert!(may(Some(true), false, true, Some(false)));
         // Not yet answered, or not the caption: unknown means nothing (C2).
-        assert!(!may_drag_away(None, false, true, Some(false)));
-        assert!(!may_drag_away(Some(false), false, true, Some(false)));
+        assert!(!may(None, false, true, Some(false)));
+        assert!(!may(Some(false), false, true, Some(false)));
         // Maximized meanwhile: Windows' own drag gives it back.
-        assert!(!may_drag_away(Some(true), true, true, Some(false)));
+        assert!(!may(Some(true), true, true, Some(false)));
         // Disabled by its modal dialog: Windows will not move it, so it would shrink in place.
-        assert!(!may_drag_away(Some(true), false, false, Some(false)));
+        assert!(!may(Some(true), false, false, Some(false)));
         // A held press: the loop runs already and would undo the resize (C21).
-        assert!(!may_drag_away(Some(true), false, true, Some(true)));
-        assert!(!may_drag_away(Some(true), false, true, None));
+        assert!(!may(Some(true), false, true, Some(true)));
+        assert!(!may(Some(true), false, true, None));
+        // Let go unseen (another desktop had the input): this move is no drag.
+        assert!(!may_drag_away(Some(true), false, false, true, Some(false)));
     }
 
     /// A plain window filled to a 1024 × 720 work area: 7 px borders left, right and bottom.

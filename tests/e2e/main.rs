@@ -244,6 +244,10 @@ mod driver {
             "fill_drag_away_held_press_moves_as_before",
             fill_drag_away_held_press_moves_as_before,
         ),
+        (
+            "fill_drag_away_late_first_move",
+            fill_drag_away_late_first_move,
+        ),
         ("fill_drag_away_slow_start", fill_drag_away_slow_start),
         (
             "fill_click_with_tiny_move_keeps_it_filled",

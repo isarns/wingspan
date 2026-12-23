@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXDRAG};
 use wingspan::decide::drag_away;
 
@@ -636,6 +637,39 @@ pub fn fill_drag_away_held_press_moves_as_before(ctx: &Ctx) -> Result<(), String
         }
     })?;
     rests(&s, &d, 0)?;
+    finish(&s)
+}
+
+/// Its app busy as it is pressed: the first move comes past the double-click time, yet before Windows' move loop.
+pub fn fill_drag_away_late_first_move(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, before) = open_filled(&s, "e2e drag away late")?;
+    // SAFETY: plain query.
+    let wait = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+    let d = set_up_tries(&s, || {
+        let press = w.caption_point();
+        let looping = Cell::new(false);
+        // Windows' own wait starts once the app takes the press, this much later.
+        w.freeze(wait * 4 / 5);
+        let dragged = drag_title(
+            &w,
+            press,
+            &away_path(press, AWAY),
+            size(before),
+            wait + Duration::from_millis(100),
+            || {
+                looping.set(w.in_move_loop());
+                ensure!(!looping.get(), "its move loop runs before the first move");
+                Ok(())
+            },
+        );
+        match dragged {
+            Err(why) if looping.get() => Ok(Err(why)),
+            dragged => dragged.map(Ok),
+        }
+    })?;
+    rests(&s, &d, 1)?;
     finish(&s)
 }
 

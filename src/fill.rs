@@ -22,29 +22,31 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
     SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION,
     IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER,
-    SendMessageCallbackW, SendMessageTimeoutW, SetTimer, SetWindowPlacement, SetWindowPos,
-    SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP,
-    WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
-    WTS_SESSION_UNLOCK, WindowFromPoint,
+    SM_CYDOUBLECLK, SM_CYDRAG, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING,
+    SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW, SetTimer, SetWindowPlacement,
+    SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
 use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, border_from_maximized,
-    covers, drag_away_rects, drag_in_time, fill_plan, frame_before, frame_to_window, gesture_on,
-    hit_pending_on, hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button,
-    on_one_scale, pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed,
-    resolve, standard_frame, told_twice, window_for, within_a_pixel,
+    covers, drag_away_rects, fill_plan, frame_before, frame_to_window, gesture_on, hit_pending_on,
+    hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
+    pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
+    standard_frame, told_twice, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -131,12 +133,8 @@ struct Press {
     /// The root window pressed on.
     window: HWND,
     at: POINT,
-    /// The press's tick time (`MSLLHOOKSTRUCT::time`).
-    at_ms: u32,
     /// `SM_CXDRAG` and `SM_CYDRAG` at the press.
     drag: (i32, i32),
-    /// The double-click time: about when Windows' click-or-drag wait ends by itself.
-    wait: u32,
     /// Its hit-test's answer: `Some(true)` caption; `None` none yet.
     caption: Option<bool>,
 }
@@ -512,7 +510,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     if !first.is_some_and(|first| is_double_click(first, click, limit, width, height)) {
         // A double-click's second press is Windows' maximize, never a drag-away.
         if is_armed(window) {
-            pressed_armed(under, window, at, event.time);
+            pressed_armed(under, window, at);
         }
         return;
     }
@@ -534,23 +532,16 @@ fn is_armed(window: HWND) -> bool {
 }
 
 /// Only noted, and its hit-test asked: nothing changes unless it becomes a drag ([`moved`]).
-fn pressed_armed(under: HWND, window: HWND, at: POINT, at_ms: u32) {
+fn pressed_armed(under: HWND, window: HWND, at: POINT) {
     let ticket = next_ticket();
     // SAFETY: plain queries.
-    let (drag, wait) = unsafe {
-        (
-            (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)),
-            GetDoubleClickTime(),
-        )
-    };
+    let drag = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     // Before the ask: a send that fails is answered at once.
     PRESSED_ARMED.set(Some(Press {
         ticket,
         window,
         at,
-        at_ms,
         drag,
-        wait,
         caption: None,
     }));
     ask_caption(ticket, under, window, at, Ask::Press);
@@ -764,21 +755,27 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     }
     // Once per press, whatever comes of it.
     PRESSED_ARMED.set(None);
-    // Late: Windows' wait is over (a held press, C21), or the button was let go unseen (UAC).
-    if press.caption != Some(true) || !drag_in_time(press.at_ms, event.time, press.wait) {
+    if press.caption != Some(true) {
         return;
     }
     let window = press.window;
     // SAFETY: plain queries.
-    let (zoomed, enabled) = unsafe {
+    let (held, zoomed, enabled) = unsafe {
+        // The physical button that is the left one now.
+        let left = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
         (
+            GetAsyncKeyState(i32::from(left.0)) < 0,
             IsZoomed(window).as_bool(),
             IsWindowEnabled(window).as_bool(),
         )
     };
     let looping = move_loop(window).map(|on| on == Some(window));
     // Not taken: still filled, it stays armed (a modal dialog's owner, a held press).
-    if !may_drag_away(press.caption, zoomed, enabled, looping) {
+    if !may_drag_away(press.caption, held, zoomed, enabled, looping) {
         return;
     }
     let mut rect = RECT::default();
