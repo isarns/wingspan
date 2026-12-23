@@ -168,6 +168,8 @@ struct State {
     /// wingspan's window: its message loop gets the timers.
     timer_window: HWND,
     probe_set: bool,
+    /// When a taskbar last came up ([`taskbar_created`]).
+    taskbar_at: Option<Instant>,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
     /// Apps seen in front or maximized, most recent first (see [`recent_apps`]).
@@ -316,12 +318,7 @@ pub fn start(window: HWND, at_login: bool) {
             log!("idle: {why}");
             tray::set_state(TrayState::Unavailable);
             arm_keys();
-            // A busy Explorer, at sign-in say, answers soon.
-            start_probe(if explorer::silent() {
-                PROBE_SOON
-            } else {
-                PROBE_EVERY
-            });
+            start_probe(probe_every());
         }
     });
 }
@@ -665,6 +662,19 @@ fn on_watchdog_timer() {
     }
 }
 
+/// Soon while Explorer is busy, at sign-in say, or new; else it lacks what wingspan needs.
+fn probe_every() -> Duration {
+    let new = STATE.with_borrow(|s| {
+        s.taskbar_at
+            .is_some_and(|at| at.elapsed() < spaces::SHELL_RETRY_FOR)
+    });
+    if new || explorer::silent() {
+        PROBE_SOON
+    } else {
+        PROBE_EVERY
+    }
+}
+
 fn start_probe(every: Duration) {
     let window = STATE.with_borrow(|s| s.timer_window);
     let ms = every.as_millis() as u32;
@@ -805,13 +815,10 @@ fn on_probe_timer() {
         return;
     }
     exclusive(|| match STATE.with_borrow(|s| s.phase) {
-        Phase::Idle => {
-            // Nothing else to do meanwhile: it may take its time.
-            explorer::fresh();
-            if begin().is_ok() {
-                stop_probe();
-            }
-        }
+        Phase::Idle => match begin() {
+            Ok(()) => stop_probe(),
+            Err(_) => start_probe(probe_every()),
+        },
         Phase::Ready | Phase::Stopped => stop_probe(),
     });
 }
@@ -1044,6 +1051,7 @@ pub fn show_all(why: &'static str) {
 /// `TaskbarCreated`: in its turn, `spaces` looks whether Explorer restarted.
 pub fn taskbar_created() {
     explorer::fresh();
+    STATE.with_borrow_mut(|s| s.taskbar_at = Some(Instant::now()));
     match STATE.with_borrow(|s| s.phase) {
         Phase::Ready => errand(Errand::Taskbar),
         Phase::Idle => {
