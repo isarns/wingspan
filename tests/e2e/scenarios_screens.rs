@@ -34,10 +34,10 @@ fn fits(w: &TestWindow, screen: RECT) -> Result<(), String> {
     Ok(())
 }
 
-/// Back at `size` on `screen`, its title bar in view.
+/// Back at `size` (its own rect's: the invisible border differs by scaling) on `screen`, its title bar in view.
 fn old_size_on(w: &TestWindow, size: (i32, i32), screen: RECT) -> Result<(), String> {
     let frame = w.frame();
-    let now = size_of_rect(frame);
+    let now = size_of_rect(w.rect());
     ensure!(
         now.0.abs_diff(size.0) <= 1
             && now.1.abs_diff(size.1) <= 1
@@ -45,7 +45,7 @@ fn old_size_on(w: &TestWindow, size: (i32, i32), screen: RECT) -> Result<(), Str
             && screen_of(w.hwnd()).is_some_and(|on| on.rect == screen),
         "{} is at {}, want {size:?} on the primary, its title bar in view",
         named(w.hwnd()),
-        rect_text(frame)
+        rect_text(w.rect())
     );
     Ok(())
 }
@@ -218,7 +218,7 @@ pub fn unplugged_screen_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> R
     let h = TestWindow::open("e2e unplugged in use");
     let w = TestWindow::open("e2e unplugged minimized");
     let left = on_left_screen(&w)?;
-    let size = size_of_rect(w.frame());
+    let size = size_of_rect(w.rect());
     w.activate();
     maximize_by_api(&w);
     full_screen(&w)?;
@@ -265,8 +265,8 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
         },
     );
     on_left_screen(&o)?;
-    let size = size_of_rect(a.frame());
-    let size_owned = size_of_rect(o.frame());
+    let size = size_of_rect(a.rect());
+    let size_owned = size_of_rect(o.rect());
     for w in [&a, &o] {
         w.activate_hidden();
         wait_for(TIMEOUT, || in_front(w, &[])).map_err(|e| format!("set-up: {e}"))?;
