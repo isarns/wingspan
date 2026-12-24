@@ -1685,6 +1685,12 @@ impl TestWindow {
             let mut point = None;
             wait_until(TIMEOUT, || {
                 point = spots.into_iter().map(on_screen).find(uncovered);
+                if point.is_none() {
+                    // On a desktop in use a window in front covers it: raised as by its taskbar button.
+                    send_empty_input();
+                    // SAFETY: plain call; a refusal leaves the foreground as it was.
+                    let _ = unsafe { SetForegroundWindow(self.hwnd) };
+                }
                 point.is_some()
             });
             let Some(point) = point else {
