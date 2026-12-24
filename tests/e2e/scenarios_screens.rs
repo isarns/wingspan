@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LEFT, VK_LWIN, VK_RIGHT, VK_SHIFT,
 };
-use wingspan::decide::FILL_SETTLE;
+use wingspan::decide::{FILL_SETTLE, GOING};
 
 use crate::checks::*;
 use crate::driver::*;
@@ -229,6 +229,8 @@ pub fn unplugged_screen_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> R
         wait_until(TIMEOUT, || !logged("minimized", &log_id(&w)).is_empty()),
         "set-up: wingspan did not see the window minimized"
     );
+    // Minimized within this of the unplug, it counts as minimized by Windows.
+    std::thread::sleep(GOING + GOING / 2);
     h.activate();
     wait_for(TIMEOUT, || in_front(&h, &[])).map_err(|e| format!("set-up: {e}"))?;
     {
