@@ -1451,10 +1451,11 @@ pub(crate) fn uncloaked(hwnd: HWND) {
     with(|s| s.expected.retain(|&(x, _)| x != raw(hwnd)));
 }
 
-/// Still so: shown by someone else, or in front.
-fn holds(by: By, hwnd: HWND) -> bool {
+/// Still so: `member`, which wingspan hid, shown by someone else, or `hwnd` in front.
+fn holds(by: By, hwnd: HWND, member: Hwnd) -> bool {
     match by {
-        By::Uncloak => !is_shell_cloaked(hwnd),
+        // Not `hwnd`: an owned window is hidden a moment after its owner.
+        By::Uncloak => !is_shell_cloaked(handle(member)),
         // SAFETY: plain query.
         By::Foreground => hwnd == unsafe { GetForegroundWindow() },
     }
@@ -1559,9 +1560,9 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
     let h = raw(hwnd);
     let hid = with(|s| {
         let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
-        !ours && s.hid(hwnd).is_some()
+        s.hid(hwnd).filter(|_| !ours)
     });
-    if hid != Some(true) || !holds(by, hwnd) {
+    if !hid.flatten().is_some_and(|member| holds(by, hwnd, member)) {
         return false;
     }
     // SAFETY: plain query.
@@ -1581,37 +1582,44 @@ pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
 /// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
 pub(crate) fn follow(hwnd: HWND, told: Causes) {
     // Looked at again: wingspan may have shown or hidden it meanwhile (no loop).
-    let Some(by) = told.first(|by| holds(by, hwnd)) else {
+    let Some(member) = with(|s| s.hid(hwnd)).flatten() else {
+        return;
+    };
+    let Some(by) = told.first(|by| holds(by, hwnd, member)) else {
         return;
     };
     if is_away() {
         return;
     }
     let target = with(|s| {
-        let member = s.hid(hwnd)?;
         let expected: Vec<Hwnd> = s.expected.iter().map(|&(x, _)| x).collect();
         crate::layout::follow(&s.layout, member, &expected)
     });
     let Some(Some((screen, space))) = target else {
         return;
     };
-    let h = raw(hwnd);
+    // An owned window shown with its owner tells of the owner.
+    let h = match by {
+        By::Uncloak => member,
+        By::Foreground => raw(hwnd),
+    };
     // Ruling 4: the shell uncloaks the owner of a dialog that comes in front; the focus stays on the dialog.
     // SAFETY: plain queries; a handle that is no window has no owner.
     let front = unsafe { GetForegroundWindow() };
-    let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == hwnd)
+    let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == handle(h))
         && crate::layout::stays(space_of(raw(front)).as_ref(), &screen, space);
     let just_hidden = with(|s| {
         let (hidden, at) = &s.just_hidden;
         hidden.contains(&h) && at.is_some_and(|at| at.elapsed() < LATE_SHOW)
     });
-    if by.late(just_hidden == Some(true), front == hwnd || dialog) {
+    let in_front = front == handle(h) || front == hwnd || dialog;
+    if by.late(just_hidden == Some(true), in_front) {
         log!("hide again {}: a late Explorer showed it", id(h));
         with(|s| s.cloaked.retain(|&x| x != h));
         cloak(h);
         return;
     }
-    let focus = if dialog { raw(front) } else { h };
+    let focus = if in_front { raw(front) } else { h };
     let say = |focused: &Option<Result<Focused, String>>| {
         log!("follow {} by={}{}", id(h), by.word(), note(focused));
     };

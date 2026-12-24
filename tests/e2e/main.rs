@@ -392,6 +392,10 @@ mod driver {
             window_shown_late_is_hidden_again,
         ),
         ("keys_there_and_back_at_once", keys_there_and_back_at_once),
+        (
+            "hidden_helper_told_late_moves_nothing",
+            hidden_helper_told_late_moves_nothing,
+        ),
         ("windows_desktop_away", windows_desktop_away),
         (
             "window_moved_to_other_desktop_is_shown",

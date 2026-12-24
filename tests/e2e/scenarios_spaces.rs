@@ -3,14 +3,18 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, RECT, TRUE};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CLOAKED, EVENT_SYSTEM_FOREGROUND, SW_SHOWNORMAL,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    FindWindowExW, GW_OWNER, GetWindow, OBJID_WINDOW, SW_SHOWNORMAL,
 };
-use wingspan::cloak::Shell;
+use windows::core::{PCWSTR, w};
+use wingspan::cloak::{Shell, is_shell_cloaked};
 use wingspan::layout::{Entry, Hidden};
 use wingspan::look::CMD_ENABLED;
 
@@ -707,6 +711,50 @@ pub fn keys_there_and_back_at_once(ctx: &Ctx) -> Result<(), String> {
     .map_err(|e| format!("right, then left: {e}"))?;
     a.close();
     finish(&s)
+}
+
+/// Windows gives each window an "IME" window it owns, hidden a moment after it: told of one that does not read as hidden by the shell yet (its app's own cloak here), no screen moves.
+pub fn hidden_helper_told_late_moves_nothing(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e helper home");
+    let mut a = TestWindow::open("e2e helper A");
+    let (device, _, space_a) = home_and_full(&h, &a)?;
+    let helper = ime_of(h.hwnd()).ok_or("set-up: home has no IME window")?;
+    let on: BOOL = TRUE;
+    // SAFETY: `on` outlives the call; the window is this process's own.
+    unsafe { DwmSetWindowAttribute(helper, DWMWA_CLOAK, (&raw const on).cast(), 4) }
+        .map_err(|e| format!("set-up: the helper's cloak: {e}"))?;
+    ensure!(
+        is_cloaked(h.hwnd()) && !is_shell_cloaked(helper),
+        "set-up: home hidden, its helper not by the shell alone"
+    );
+    notify(EVENT_OBJECT_UNCLOAKED, helper);
+    holds(OBSERVE, || {
+        shows(&device, space_a)?;
+        in_front(&a, &[&h])
+    })?;
+    let lines = log_lines().into_iter();
+    let follows: Vec<String> = lines.filter(|l| l.starts_with("follow ")).collect();
+    ensure!(follows.is_empty(), "a switch of its own: {follows:?}");
+    a.close();
+    finish(&s)
+}
+
+/// As Windows tells it to every listener.
+fn notify(event: u32, window: HWND) {
+    // SAFETY: plain call; listeners get the event with no pointers.
+    unsafe { NotifyWinEvent(event, window, OBJID_WINDOW.0, CHILDID_SELF as i32) };
+}
+
+fn ime_of(owner: HWND) -> Option<HWND> {
+    let next = |after: HWND| {
+        // SAFETY: plain query; a window gone meanwhile ends the walk.
+        unsafe { FindWindowExW(HWND::default(), after, w!("IME"), PCWSTR::null()) }.ok()
+    };
+    // SAFETY: plain query.
+    let owned = |h: &HWND| unsafe { GetWindow(*h, GW_OWNER) }.is_ok_and(|o| o == owner);
+    std::iter::successors(next(HWND::default()), |&h| next(h)).find(owned)
 }
 
 /// S13: the overlay never takes the foreground, so the keyboard hook still hears the keys.
