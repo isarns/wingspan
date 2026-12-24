@@ -321,6 +321,22 @@ pub fn slide_offsets(width: i32, p: f64, toward_right: bool) -> (i32, i32) {
     }
 }
 
+/// An overlay, as the choice for the next animation sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    /// The screen its last animation was on, or that it is kept for.
+    pub screen: Option<Rect>,
+    pub up: bool,
+    /// The number of its last animation; 0: none yet.
+    pub asked: u64,
+}
+
+/// The overlay for an animation on `screen`: that screen's, else one that is down and of no screen yet, else the one used longest ago.
+pub fn overlay_for(slots: &[Slot], screen: Rect) -> Option<usize> {
+    let rank = |s: &Slot| (s.screen != Some(screen), s.up, s.screen.is_some(), s.asked);
+    (0..slots.len()).min_by_key(|&i| rank(&slots[i]))
+}
+
 /// Enter: asked, moved, switched, over; leave (a freeze-frame): asked, switched, over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -976,6 +992,36 @@ mod tests {
         // The leave's home space is part way in when it first shows; the enter's old space is still home.
         assert_eq!(Curve::Out.at(Duration::ZERO), 0.0);
         assert!((Curve::In.at(Duration::ZERO) - 0.43).abs() < 1e-9);
+    }
+
+    #[test]
+    fn each_screen_slides_on_its_own_overlay() {
+        let screen = |left: i32| Rect {
+            left,
+            top: 0,
+            right: left + 1024,
+            bottom: 720,
+        };
+        let (primary, left, right) = (screen(0), screen(-1024), screen(1024));
+        let slot = |screen, up, asked| Slot { screen, up, asked };
+        // Its own one, also while it is up: only that screen's animation is cut.
+        let two = [slot(Some(primary), true, 7), slot(Some(left), true, 8)];
+        assert_eq!(overlay_for(&two, primary), Some(0));
+        assert_eq!(overlay_for(&two, left), Some(1));
+        // The first one is kept for the primary; the other screen takes the free one, whichever slides first.
+        let fresh = [slot(Some(primary), false, 0), slot(None, false, 0)];
+        assert_eq!(overlay_for(&fresh, left), Some(1));
+        assert_eq!(overlay_for(&fresh, primary), Some(0));
+        // A screen that moved: one that is down, used longest ago.
+        let used = [
+            slot(Some(primary), true, 3),
+            slot(Some(left), false, 9),
+            slot(Some(screen(5000)), false, 4),
+        ];
+        assert_eq!(overlay_for(&used, right), Some(2));
+        // Every one up (a screen just plugged in): the oldest gives way.
+        assert_eq!(overlay_for(&two, right), Some(0));
+        assert_eq!(overlay_for(&[], primary), None);
     }
 
     #[test]

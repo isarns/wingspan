@@ -145,7 +145,7 @@ Notes:
 **Hard rules:**
 
 - A failure anywhere in the animation skips it and does the instant path. So does one that is not on screen within a second. Once it is on screen, each part of it (the grow, a leave's still picture, the slide) is gone within a second on top of its own length, whatever happens.
-- Only the monitor that switches is animated. The others do not switch.
+- Only the monitor that switches is animated. The others do not switch. Each screen has an overlay and an animation thread of its own, so two screens slide at the same time; a new animation ends only the one on its own screen.
 - **The owner judges, from the PC.** They send screen recordings of each test build; compare them with the Mac recording frame by frame.
 
 **Slide, how (M8):** the overlay comes up showing the old space, the windows are hidden and shown beneath it, then the old space slides out and the new one in on the Mac's measured curve (417 ms; 500 ms on a Mac-style leave). `Slide` uses it for the keys, for following a window, and for enter, leave and close. A full screen that ends because its window was moved or resized, and **Show all windows**, are instant in every mode. `Mac-style` uses it for the keys (`Win+↓` too), for following a window and for a close, runs the grow over it on enter, and slides home back in on leave. If the overlay is not up within a second, the switch is instant. With Windows' animation effects off, every switch is instant.

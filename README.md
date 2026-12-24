@@ -211,7 +211,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
 - `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
 - A window dragged to the side edge of the screen does not go to the next space, and one pushed past the top does not open Mission Control, as they do on a Mac. Hold it and press `Win+Ctrl+←/→`, or open Mission Control first and drag its card.
-- Only one slide runs at a time. If a second screen switches meanwhile, the first slide jumps to its end.
+- With **Mac-style**, a switch on one screen waits while a window on another screen is still growing to full screen.
 - On a full-screen space the taskbar pops in at once; a Mac slides the Dock in.
 - With **Automatically hide the taskbar** on, wingspan leaves the taskbar to Windows, which slides it in as it always does instead of the pop-in.
 - After Start or a jump list opened from the taskbar on a full-screen space closes, the taskbar stays up until you click back into the full-screen window, because the taskbar still has the focus.

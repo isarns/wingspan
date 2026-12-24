@@ -1015,6 +1015,7 @@ mod driver {
             slide_not_for_a_minimized_full_screen,
         ),
         ("slide_covers_one_screen_only", slide_covers_one_screen_only),
+        ("two_screens_slide_at_once", two_screens_slide_at_once),
         (
             "kill_during_slide_leaves_nothing",
             kill_during_slide_leaves_nothing,
