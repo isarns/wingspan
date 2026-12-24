@@ -588,6 +588,40 @@ pub fn second_full_screen_goes_right_of_shown(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A window picked two spaces away brings its space right after the one shown; the keys leave the order.
+pub fn picked_window_brings_its_space_beside(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e order home");
+    let mut a = TestWindow::open("e2e order A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || in_front(&h, &[&a])).map_err(|e| format!("set-up: {e}"))?;
+    let mut b = TestWindow::open("e2e order B");
+    maximize_by_api(&b);
+    let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    win_ctrl(VK_LEFT);
+    let is = |second, third, shown| {
+        strip_is(
+            &device,
+            &Strip {
+                spaces: vec![(home, false), (second, true), (third, true)],
+                shown,
+            },
+        )
+    };
+    is(space_b, space_a, home).map_err(|e| format!("by the keys: {e}"))?;
+    a.activate_hidden();
+    followed(&device, space_a, &a, &[&h, &b])?;
+    is(space_a, space_b, space_a).map_err(|e| format!("A picked: {e}"))?;
+    win_ctrl(VK_RIGHT);
+    is(space_a, space_b, space_b).map_err(|e| format!("by the keys again: {e}"))?;
+    b.close();
+    a.close();
+    finish(&s)
+}
+
 /// No window is the foreground when it is cloaked; after each switch the focus is on the shown space.
 pub fn focus_moves_off_before_cloak(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

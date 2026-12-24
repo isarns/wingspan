@@ -637,6 +637,10 @@ mod driver {
         ("follow_mission_control", follow_mission_control),
         ("follow_activation", follow_activation),
         (
+            "picked_window_brings_its_space_beside",
+            picked_window_brings_its_space_beside,
+        ),
+        (
             "second_full_screen_goes_right_of_shown",
             second_full_screen_goes_right_of_shown,
         ),

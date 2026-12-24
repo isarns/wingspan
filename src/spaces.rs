@@ -1874,7 +1874,7 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
         Some(true) => How::Instant,
         _ => How::Slide,
     };
-    let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
+    let done = change(|l| l.show_picked(&screen, space)).and_then(|(before, change)| {
         apply_then(
             before,
             change,

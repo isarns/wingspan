@@ -385,6 +385,24 @@ impl Layout {
         })
     }
 
+    /// As [`Layout::show`], for a window picked there: its space goes right after the one shown, unless beside it already or a full screen would come first.
+    pub fn show_picked(
+        &mut self,
+        screen: &ScreenId,
+        space: SpaceId,
+    ) -> Result<Change, SpacesError> {
+        let strip = self.strip(screen).ok_or(SpacesError::NoScreen)?;
+        let at = strip.index(space).ok_or(SpacesError::NoSpace)?;
+        let from = strip.shown_index();
+        let after = if at > from { from + 1 } else { from };
+        let moved = at.abs_diff(from) > 1 && self.move_space(screen, space, after).is_ok();
+        let mut change = self.show(screen, space)?;
+        if moved {
+            push_once(&mut change.changed, screen);
+        }
+        Ok(change)
+    }
+
     /// As [`Layout::show`], to a normal space, with a window held by its title bar taken along from any space shown: held over `screen`, it may still be listed on another.
     pub fn show_with(
         &mut self,
@@ -1204,6 +1222,45 @@ mod tests {
         assert_eq!(ids(&l, &s(1)), vec![n1, n2]);
         assert_eq!(way(&entered, &l, full, n2), Some(Step::Right));
         assert_eq!(way(&l, &l, n2, n1), Some(Step::Left));
+    }
+
+    #[test]
+    fn a_picked_window_brings_its_space_beside_the_one_shown() {
+        let mut l = Layout::new(&[s(1)]);
+        let a = l.strip(&s(1)).unwrap().shown;
+        let [b, c, d] = [0; 3].map(|_| l.new_space(&s(1)).unwrap());
+        let change = l.show_picked(&s(1), d).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![a, d, b, c]);
+        assert_eq!(change.shown, vec![(s(1), d)]);
+        assert_eq!(change.changed, vec![s(1)]);
+        // Beside it on either side already: nothing moves.
+        assert_eq!(l.show_picked(&s(1), a).unwrap().changed, vec![]);
+        l.show_picked(&s(1), d).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![a, d, b, c]);
+        // From the left it lands right after the space shown too, the first one as well.
+        l.show(&s(1), c).unwrap();
+        l.show_picked(&s(1), a).unwrap();
+        assert_eq!(ids(&l, &s(1)), vec![d, b, c, a]);
+        assert_eq!(l.show_picked(&s(1), a), Ok(Change::default()));
+        assert_eq!(l.show_picked(&s(1), SpaceId(99)), Err(SpacesError::NoSpace));
+    }
+
+    #[test]
+    fn a_picked_first_space_stays_first_before_a_full_screen() {
+        let mut l = Layout::new(&[s(1)]);
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let first = l.strip(&s(1)).unwrap().shown;
+        let (one, _) = l.enter_full_screen(1).unwrap();
+        let (two, _) = l.enter_full_screen(2).unwrap();
+        let order = ids(&l, &s(1));
+        assert_eq!(order[0], first);
+        l.show(&s(1), order[2]).unwrap();
+        let change = l.show_picked(&s(1), first).unwrap();
+        assert_eq!(ids(&l, &s(1)), order);
+        assert_eq!(change.shown, vec![(s(1), first)]);
+        assert_eq!(change.changed, vec![]);
+        assert!(order.contains(&one) && order.contains(&two));
     }
 
     #[test]
