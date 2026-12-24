@@ -282,17 +282,18 @@ pub fn still_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> b
     within_a_pixel(window, monitor) && !has_caption
 }
 
-/// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor.
+/// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor. `captioned` as it was filled, it has given its title bar up since: its app's own full screen.
 pub fn seen_fullscreen(
     fullscreen: bool,
     flag: bool,
+    captioned: bool,
     frame: Option<Bounds>,
     target: Option<Bounds>,
     settled: Option<Bounds>,
 ) -> bool {
     let filled_there =
         frame.is_some() && target.is_some_and(|target| filled_still(flag, frame, target, settled));
-    fullscreen && !filled_there
+    fullscreen && (captioned || !filled_there)
 }
 
 /// How long a window covers its screen by itself before it gets a space: one that does for a moment gets none.
@@ -4220,19 +4221,22 @@ mod tests {
     fn a_window_filled_to_a_taskbar_less_monitor_is_not_fullscreen() {
         let m = Some(MONITOR);
         let off = Some(Bounds { left: 2, ..MONITOR });
-        // (fullscreen by its look, flag, frame, target, settled)
-        assert!(!seen_fullscreen(false, true, m, m, None));
-        assert!(seen_fullscreen(true, false, m, m, None)); // never filled: its look counts
-        assert!(!seen_fullscreen(true, true, m, m, None)); // where its Fill put it
+        // (fullscreen by its look, flag, a caption as it was filled, frame, target, settled)
+        assert!(!seen_fullscreen(false, true, false, m, m, None));
+        assert!(seen_fullscreen(true, false, false, m, m, None)); // never filled: its look counts
+        assert!(!seen_fullscreen(true, true, false, m, m, None)); // where its Fill put it
         let a_pixel_off = Some(Bounds {
             right: 1023,
             ..MONITOR
         });
-        assert!(!seen_fullscreen(true, true, m, a_pixel_off, None));
-        assert!(!seen_fullscreen(true, true, m, off, m)); // where its Fill settled
-        assert!(seen_fullscreen(true, true, m, off, None)); // elsewhere: the app's own
-        assert!(seen_fullscreen(true, true, None, m, None)); // DWM silent: cannot tell
-        assert!(seen_fullscreen(true, true, m, None, None)); // no Fill to be filled by
+        assert!(!seen_fullscreen(true, true, false, m, a_pixel_off, None));
+        assert!(!seen_fullscreen(true, true, false, m, off, m)); // where its Fill settled
+        assert!(seen_fullscreen(true, true, false, m, off, None)); // elsewhere: the app's own
+        assert!(seen_fullscreen(true, true, false, None, m, None)); // DWM silent: cannot tell
+        assert!(seen_fullscreen(true, true, false, m, None, None)); // no Fill to be filled by
+        // It had a title bar as it was filled and has none now: its app's video or F11, on the same rectangle.
+        assert!(seen_fullscreen(true, true, true, m, m, None));
+        assert!(!seen_fullscreen(false, true, true, m, m, None)); // still has it: filled
     }
 
     #[test]

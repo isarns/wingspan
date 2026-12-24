@@ -67,6 +67,8 @@ struct WindowState {
     filled_at: Option<Instant>,
     /// The frame its last Fill asked for; kept (stale) once the flag clears: "filled" is `filled_now`.
     fill_target: Option<Rect>,
+    /// It had a title bar as wingspan last filled it ([`seen_fullscreen`]).
+    fill_captioned: bool,
     /// How far its last Fill has settled ([`settle_fill`]).
     settle: Settle,
     /// wingspan filled it and has not seen it elsewhere since (M7.1-R6): a Fill puts it back.
@@ -96,6 +98,7 @@ impl WindowState {
             filled: None,
             filled_at: None,
             fill_target: None,
+            fill_captioned: false,
             settle: Settle::Done,
             filled_now: false,
             fill_settled: None,
@@ -1427,6 +1430,7 @@ fn read_known(hwnd: HWND, destroyed: bool, known: &WindowState) -> Now {
         now.fullscreen = seen_fullscreen(
             true,
             known.filled_now,
+            known.fill_captioned,
             anim::frame_bounds(hwnd).map(fill::bounds),
             known.fill_target.map(fill::bounds),
             known.fill_settled.map(fill::bounds),
@@ -2075,6 +2079,7 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
             known.fill_target = settle;
+            known.fill_captioned = has_caption(hwnd);
             known.settle = if settle.is_some() {
                 Settle::Landing
             } else {
@@ -2267,6 +2272,7 @@ fn record(pending: Pending) {
                 filled: known.filled,
                 filled_at: known.filled_at,
                 fill_target: known.fill_target,
+                fill_captioned: known.fill_captioned,
                 settle: known.settle,
                 filled_now,
                 fill_settled: known.fill_settled,
@@ -2480,7 +2486,7 @@ fn looks(hwnd: HWND, rule: fn(Bounds, Bounds, bool) -> bool) -> bool {
         ..Default::default()
     };
     // SAFETY: plain queries; `rect` and `monitor` outlive the calls.
-    let style = unsafe {
+    unsafe {
         let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
         if handle.is_invalid()
             || GetWindowRect(hwnd, &mut rect).is_err()
@@ -2488,16 +2494,20 @@ fn looks(hwnd: HWND, rule: fn(Bounds, Bounds, bool) -> bool) -> bool {
         {
             return false;
         }
-        GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
-    };
+    }
     let bounds = |r: RECT| Bounds {
         left: r.left,
         top: r.top,
         right: r.right,
         bottom: r.bottom,
     };
-    let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
-    rule(bounds(rect), bounds(monitor.rcMonitor), has_caption)
+    rule(bounds(rect), bounds(monitor.rcMonitor), has_caption(hwnd))
+}
+
+fn has_caption(hwnd: HWND) -> bool {
+    // SAFETY: plain query; a stale handle reads as no caption.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0
 }
 
 /// For a minimized window: whether it will come back maximized.

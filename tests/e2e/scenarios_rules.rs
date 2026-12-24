@@ -350,6 +350,45 @@ pub fn own_full_screen_gets_a_space_while_it_lasts(ctx: &Ctx) -> Result<(), Stri
     finish(&s)
 }
 
+/// Filled where the taskbar hides by itself, its Fill and its own full screen are one rectangle: F11 gets a space all the same, and it is still filled after.
+pub fn filled_window_full_screen_by_itself_gets_a_space(ctx: &Ctx) -> Result<(), String> {
+    let _hiding = AutoHide::primary()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let w = TestWindow::open_helper(
+        "e2e filled fullscreen",
+        &Helper {
+            flags: &["--fullscreen-toggle"],
+            ..Helper::default()
+        },
+    );
+    let (before, id) = (w.frame(), log_id(&w));
+    ensure!(
+        w.work_area() == w.monitor(),
+        "set-up: the work area {:?} is not the whole screen",
+        w.work_area()
+    );
+    w.double_click_title();
+    filled(&s, &w, w.work_area())?;
+    let at = w.frame();
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space(&w, &h))?;
+    w.press_f11();
+    wait_for(TIMEOUT, || {
+        left_by(&id, "own")?;
+        own_space_gone(&w, &h, at)
+    })
+    .map_err(|e| format!("ended: {e}"))?;
+    w.double_click_title();
+    wait_for(TIMEOUT, || {
+        ensure!(w.frame() == before, "still at {:?}", w.frame());
+        Ok(())
+    })
+    .map_err(|e| format!("its old size: {e}"))?;
+    finish(&s)
+}
+
 /// A borderless window that opens over its whole screen (a game, a slide show): its own space, gone as it closes.
 pub fn borderless_window_opened_full_screen_gets_a_space(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);

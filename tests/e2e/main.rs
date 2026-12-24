@@ -711,6 +711,10 @@ mod driver {
             own_full_screen_gets_a_space_while_it_lasts,
         ),
         (
+            "filled_window_full_screen_by_itself_gets_a_space",
+            filled_window_full_screen_by_itself_gets_a_space,
+        ),
+        (
             "borderless_window_opened_full_screen_gets_a_space",
             borderless_window_opened_full_screen_gets_a_space,
         ),
