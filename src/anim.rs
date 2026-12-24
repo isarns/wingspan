@@ -1023,16 +1023,8 @@ impl Running {
     /// How far what it shows is from the window beneath: more than a pixel is a jump as it goes; `?` if that is gone.
     fn off(&self) -> String {
         let (Kind::Enter { frames, .. } | Kind::Leave { frames, .. }) = &self.kind;
-        let there = frame_bounds(HWND(self.source as *mut _));
-        // A title bar above the screen is not seen.
-        let seen = there.map(|r| Rect {
-            top: if self.hides && matches!(self.kind, Kind::Enter { .. }) {
-                r.top + caption_height(self.source, r)
-            } else {
-                r.top
-            },
-            ..r
-        });
+        let gone = self.kind.caption_gone(self.hides);
+        let seen = seen(self.source, self.monitor, gone);
         seen.zip(frames.last()).map_or_else(
             || "?".to_owned(),
             |(at, &drawn)| motion::off(at, drawn).to_string(),
@@ -2281,12 +2273,24 @@ fn window_rect(window: isize) -> Option<Rect> {
 
 /// The part of `window`'s thumbnail to draw ([`motion::shown_part`]), `gone` of its title bar left out; `None`: all of it, or it is gone.
 fn shown_part(window: isize, monitor: Rect, gone: f64, cut: bool) -> Option<Rect> {
+    let (frame, full, caption) = look(window, monitor, gone)?;
+    motion::shown_part(window_rect(window)?, frame, monitor, full, caption, cut)
+}
+
+/// What is seen of `window` now, `gone` of its title bar left out; `None` if it is gone.
+fn seen(window: isize, monitor: Rect, gone: f64) -> Option<Rect> {
+    let (frame, full, caption) = look(window, monitor, gone)?;
+    Some(motion::seen(frame, monitor, full, caption))
+}
+
+/// Its frame, whether it is maximized or covers `monitor`, and the rows `gone` of its title bar comes to.
+fn look(window: isize, monitor: Rect, gone: f64) -> Option<(Rect, bool, i32)> {
     let hwnd = HWND(window as *mut _);
     let frame = frame_bounds(hwnd)?;
     // SAFETY: plain query.
     let full = unsafe { IsZoomed(hwnd) }.as_bool() || covers(bounds(frame), bounds(monitor));
     let caption = (f64::from(caption_height(window, frame)) * gone).round() as i32;
-    motion::shown_part(window_rect(window)?, frame, monitor, full, caption, cut)
+    Some((frame, full, caption))
 }
 
 /// From the top of what is seen of it to its client area.

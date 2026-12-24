@@ -60,20 +60,13 @@ impl Rect {
     }
 }
 
-/// The part of its thumbnail to ask for so that a window at `window`, drawn at `frame`, shows what is seen of it, without `caption` rows of its title bar: `full` (maximized or covering `monitor`), nothing past the screen. `None`: all of it, as DWM draws it unasked, `cut` never having been set; a part counts from `window` (measured), all of it is `frame`.
-pub fn shown_part(
-    window: Rect,
-    frame: Rect,
-    monitor: Rect,
-    full: bool,
-    caption: i32,
-    cut: bool,
-) -> Option<Rect> {
+/// What is seen of a window drawn at `frame`, without `caption` rows of its title bar: `full` (maximized or covering `monitor`), nothing past the screen.
+pub fn seen(frame: Rect, monitor: Rect, full: bool, caption: i32) -> Rect {
     let below = Rect {
         top: frame.top + caption,
         ..frame
     };
-    let seen = if full {
+    if full {
         Rect {
             left: below.left.max(monitor.left),
             top: below.top.max(monitor.top),
@@ -82,7 +75,19 @@ pub fn shown_part(
         }
     } else {
         below
-    };
+    }
+}
+
+/// The part of its thumbnail to ask for so that a window at `window`, drawn at `frame`, shows what is [`seen`] of it. `None`: all of it, as DWM draws it unasked, `cut` never having been set; a part counts from `window` (measured), all of it is `frame`.
+pub fn shown_part(
+    window: Rect,
+    frame: Rect,
+    monitor: Rect,
+    full: bool,
+    caption: i32,
+    cut: bool,
+) -> Option<Rect> {
+    let seen = seen(frame, monitor, full, caption);
     (cut || seen != frame).then(|| seen.relative_to(window))
 }
 
@@ -1121,6 +1126,23 @@ mod tests {
         let end = Rect { top: -45, ..TO };
         assert_eq!(off(TO, TO), 0);
         assert_eq!(off(TO, end), (TO.top + 45).abs());
+        // Measured: full screen, its frame 2 px past the screen at three sides, its title bar above it.
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let frame = Rect {
+            left: -2,
+            top: -45,
+            right: 3842,
+            bottom: 2162,
+        };
+        assert_eq!(off(seen(frame, monitor, true, 45), monitor), 0);
+        // Its title bar still on the screen is a jump to come.
+        let shown = Rect { top: 0, ..frame };
+        assert_eq!(off(seen(shown, monitor, true, 45), monitor), 45);
     }
 
     #[test]
