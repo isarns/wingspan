@@ -165,6 +165,22 @@ pub fn titlebar_conceals_system_caption(ctx: &Ctx) -> Result<(), String> {
         lines.len() == 1,
         "want one `caption conceal … {want}` line: {lines:?}"
     );
+    // While the enter's picture is still over it: gone after that, the whole window jumps up in sight.
+    let id = log_id(&w);
+    let at = |start: &str| {
+        let start = format!("{start} {id} ");
+        log_lines().iter().position(|l| l.starts_with(&start))
+    };
+    if at("anim: asked").is_some() {
+        let over = wait_for(TIMEOUT, || {
+            at("anim: enter done").ok_or_else(|| "the enter's animation is not over".to_owned())
+        })?;
+        ensure!(
+            at("caption conceal").is_some_and(|hid| hid < over),
+            "the title bar went after the enter's animation: {:?}",
+            &log_lines()[over.saturating_sub(5)..]
+        );
+    }
     ensure!(
         foreground() == w.hwnd(),
         "the window lost the foreground (foreground: {})",
