@@ -72,13 +72,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
     SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME,
-    WS_EX_LEFTSCROLLBAR, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL,
-    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VSCROLL, WindowFromPoint,
+    TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
+    WS_EX_DLGMODALFRAME, WS_EX_LEFTSCROLLBAR, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_HSCROLL, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VSCROLL,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::{OPEN_GRACE, REVEAL_DWELL, SLIDE};
@@ -2085,7 +2086,7 @@ pub struct HelperFlags {
     pub show_maximized: bool,
     /// `--maximize-after-ms <n>`: takes the foreground as it shows, maximizes itself `n` ms later.
     pub maximize_after: Option<Duration>,
-    /// `--fullscreen-toggle`: F11 toggles the window's fullscreen (see [`toggle_fullscreen`]).
+    /// `--fullscreen-toggle`: F11 toggles the window's fullscreen (see [`toggle_fullscreen`], [`behind`]).
     pub fullscreen_toggle: bool,
     /// `--self-activate`: an elevated helper the driver cannot send input to; self-focus, close.
     pub self_activate: bool,
@@ -3177,6 +3178,34 @@ fn open_later(first: HWND, timer: usize) {
 /// While fullscreen: its style, rectangle, and whether it was maximized before.
 static BEFORE_FULLSCREEN: Mutex<Option<(isize, RECT, bool)>> = Mutex::new(None);
 
+/// As Chromium (`OnBackgroundFullscreen`): fullscreen, it gives up its bottom pixel row while another window has the focus.
+fn behind(hwnd: HWND, inactive: bool) {
+    let fullscreen = BEFORE_FULLSCREEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: calls on this thread's own window; `info` outlives them.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if fullscreen && GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let m = info.rcMonitor;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                m.left,
+                m.top,
+                m.right - m.left,
+                m.bottom - m.top - i32::from(inactive),
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
 /// Maximized: restored, frameless, monitor-sized (only rule 5 keeps it); restored: maximized popup.
 fn toggle_fullscreen(hwnd: HWND) {
     let saved = BEFORE_FULLSCREEN
@@ -3628,6 +3657,9 @@ extern "system" fn test_window_proc(
     {
         toggle_fullscreen(hwnd);
         return LRESULT(0);
+    }
+    if msg == WM_ACTIVATE && FULLSCREEN_TOGGLE.load(Ordering::Relaxed) {
+        behind(hwnd, wparam.0 as u32 & 0xFFFF == WA_INACTIVE);
     }
     if msg == WM_LBUTTONDOWN {
         // SAFETY: a property of this thread's own window; the value is a count, not a handle.

@@ -32,8 +32,8 @@ use crate::decide::{
     OWN_SETTLE, OwnFacts, OwnStep, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
     at_maximized_rect, correctable, covers, decide, earliest, filled_after, is_fullscreen,
     is_shell_cover, just_filled, maximize_unheard, maximized_late, opening_at, own_step,
-    pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing,
-    takes_space, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_fullscreen,
+    still_landing, takes_space, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
@@ -1752,12 +1752,13 @@ fn own_full(hwnd: HWND, known: Option<&WindowState>, destroyed: bool) -> bool {
             let seen = own.map(|o| (o.since.elapsed(), o.tried));
             (seen, own.is_some_and(|o| o.screen != here))
         });
+        let covers = now.fullscreen || (tracked || seen.is_some()) && looks(hwnd, still_fullscreen);
         own_step(OwnFacts {
             tracked,
             listed: spaces::space_of(key).is_some(),
             gone: now.gone,
             minimized: now.minimized,
-            covers: now.fullscreen && !(now.maximized && no_taskbar(hwnd)),
+            covers: covers && !(now.maximized && no_taskbar(hwnd)),
             moved_screen: if tracked {
                 found_moved_screen(hwnd)
             } else {
@@ -2451,6 +2452,11 @@ fn counts(hwnd: HWND) -> bool {
 }
 
 pub(crate) fn fullscreen(hwnd: HWND) -> bool {
+    looks(hwnd, is_fullscreen)
+}
+
+/// `rule` ([`is_fullscreen`], [`still_fullscreen`]) of its rect, its monitor and whether it has a caption.
+fn looks(hwnd: HWND, rule: fn(Bounds, Bounds, bool) -> bool) -> bool {
     let mut rect = RECT::default();
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -2474,7 +2480,7 @@ pub(crate) fn fullscreen(hwnd: HWND) -> bool {
         bottom: r.bottom,
     };
     let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
-    is_fullscreen(bounds(rect), bounds(monitor.rcMonitor), has_caption)
+    rule(bounds(rect), bounds(monitor.rcMonitor), has_caption)
 }
 
 /// For a minimized window: whether it will come back maximized.
