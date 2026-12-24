@@ -1050,6 +1050,10 @@ mod driver {
             kill_during_slide_leaves_nothing,
         ),
         (
+            "own_full_screen_ended_mid_slide",
+            own_full_screen_ended_mid_slide,
+        ),
+        (
             "slide_setting_slides_one_screen",
             slide_setting_slides_one_screen,
         ),

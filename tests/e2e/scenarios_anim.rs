@@ -35,7 +35,7 @@ use crate::scenarios_apps::{CHROME_BLINKING, open, open_notepad};
 use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
 use crate::scenarios_life::*;
-use crate::scenarios_rules::GRACE_MARGIN;
+use crate::scenarios_rules::{GRACE_MARGIN, own_space, own_space_gone};
 use crate::scenarios_spaces::{home_and_full, home_of, in_front, keys_lines, shows};
 use crate::windows::*;
 
@@ -4426,6 +4426,64 @@ pub fn slide_setting_slides_one_screen(ctx: &Ctx) -> Result<(), String> {
     );
     note(format!("{story}; {ran}"));
     finish(&s)
+}
+
+/// An app's own full screen ended while the switch to it still slides: that slide goes with it, not at its end with a jump.
+pub fn own_full_screen_ended_mid_slide(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(SLIDE));
+    overlay(&app)?;
+    slides_over(app.pid())?;
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let w = TestWindow::open_helper(
+        "e2e fullscreen mid slide",
+        &Helper {
+            flags: &["--fullscreen-toggle"],
+            ..Helper::default()
+        },
+    );
+    let (old, id) = (w.frame(), log_id(&w));
+    for round in 1..=3 {
+        w.press_f11();
+        wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("round {round}: {e}"))?;
+        move_to(centre(primary_screen().rect));
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || in_front(&h, &[&w]))
+            .map_err(|e| format!("round {round}, home: {e}"))?;
+        // The slide home is over: the next one is the only one that can be running.
+        thread::sleep(Duration::from_millis(2 * u64::from(SLIDE_MS)));
+        let mark = log_lines().len();
+        win_ctrl(VK_RIGHT);
+        wait_until(TIMEOUT, || foreground() == w.hwnd());
+        w.press_f11();
+        wait_for(TIMEOUT, || {
+            left_by(&id, "own")?;
+            own_space_gone(&w, &h, old)
+        })
+        .map_err(|e| format!("round {round}, ended: {e}"))?;
+        let mut end = None;
+        wait_until(TIMEOUT, || {
+            end = log_lines()
+                .into_iter()
+                .skip(mark)
+                .find(|l| l.starts_with("anim: slide done ") || l.starts_with("anim: slide cut "));
+            end.is_some()
+        });
+        let end = end.ok_or_else(|| format!("round {round}: no slide ended"))?;
+        if end.starts_with("anim: slide cut ") {
+            note(format!("round {round}: {end}"));
+            return finish(&s);
+        }
+        let off = field(&end, "off").and_then(|v| v.parse::<u64>().ok());
+        ensure!(
+            off.is_some_and(|off| off <= 1),
+            "round {round}: the slide ran on after its full screen had ended, then jumped: {end}"
+        );
+        note(format!(
+            "round {round}: too slow, the slide was over: {end}"
+        ));
+    }
+    Err("set-up: full screen never ended while the slide ran".to_owned())
 }
 
 /// `animation = mac`: the grow runs over the home space sliding away over black, then ends as the instant enter.
