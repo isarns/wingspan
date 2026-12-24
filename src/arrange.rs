@@ -16,6 +16,8 @@ pub const TILE_W_DIP: i32 = 160;
 pub const TILE_H_DIP: i32 = 40;
 /// A preview's height as a share of the work area's height.
 pub const PREVIEW_SHARE: f32 = 0.12;
+/// What the log calls a window whose program is not known.
+pub const UNNAMED: &str = "unnamed";
 /// A collapsed label's width (a click target).
 const LABEL_WIDTH_DIP: i32 = 96;
 
@@ -52,6 +54,16 @@ pub struct ScreenView {
     pub scale: f32,
     pub spaces: Vec<SpaceView>,
     pub shown: usize,
+}
+
+impl ScreenView {
+    /// What its overview covers: the work area, so the taskbar stays usable; the whole screen while it shows a full-screen space, whose window has the taskbar behind it.
+    pub fn covered(&self) -> Rect {
+        match self.spaces.get(self.shown).map(|s| s.kind) {
+            Some(Kind::FullScreen(_)) => self.monitor,
+            _ => self.work,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +211,15 @@ pub fn spread(area: Rect, frames: &[Rect], gap: i32) -> Vec<Rect> {
 
 /// The Mac's names: "Desktop" when it is the only desktop, else "Desktop 1, 2, …" with a full-screen space named for its app.
 pub fn space_labels(spaces: &[SpaceView]) -> Vec<String> {
+    labels_by(spaces, |w| &w.app)
+}
+
+/// [`space_labels`] for the log: a window whose program is unknown may go by its title, which the log never holds.
+pub fn logged_labels(spaces: &[SpaceView]) -> Vec<String> {
+    labels_by(spaces, |w| if w.exe.is_empty() { UNNAMED } else { &w.app })
+}
+
+fn labels_by(spaces: &[SpaceView], name: impl Fn(&WindowView) -> &str) -> Vec<String> {
     let desktops = spaces.iter().filter(|s| s.kind == Kind::Normal).count();
     let mut number = 0;
     spaces
@@ -217,7 +238,7 @@ pub fn space_labels(spaces: &[SpaceView]) -> Vec<String> {
                 .iter()
                 .find(|w| w.hwnd == hwnd)
                 .or(space.windows.first())
-                .map_or_else(|| "Full Screen".to_string(), |w| w.app.clone()),
+                .map_or_else(|| "Full Screen".to_string(), |w| name(w).to_owned()),
         })
         .collect()
 }
@@ -534,7 +555,7 @@ pub(crate) mod tests {
             frame: r(0, 0, 100, 100),
             title: String::new(),
             app: app.into(),
-            exe: String::new(),
+            exe: format!("{app}.exe"),
             minimized: false,
         };
         SpaceView {

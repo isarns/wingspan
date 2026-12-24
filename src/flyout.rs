@@ -1115,10 +1115,10 @@ fn on_key(vk: VIRTUAL_KEY, repeat: bool) {
         _ => return,
     };
     let Some((window, stops, step)) = with(|f| {
-        f.keyboard = true;
+        let ring = std::mem::replace(&mut f.keyboard, true);
         let stops = look::stops(&f.panel);
         let at = look::focus_index(&stops, f.focus);
-        let step = look::on_key(&stops, at, key, f.panel.animation);
+        let step = look::on_key(&stops, at, ring, key, f.panel.animation);
         (f.window, stops, step)
     }) else {
         return;

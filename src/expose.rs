@@ -140,8 +140,8 @@ pub struct ScreenLayout {
     /// One list per bar preview, back to front ([`minis`]), filled only while the bar is expanded.
     pub minis: Vec<Vec<Mini>>,
     pub tiles: Vec<(isize, Rect)>,
-    /// The screen's work area, which its overview covers.
-    pub work: Rect,
+    /// What its overview covers ([`ScreenView::covered`]).
+    pub covered: Rect,
     /// DPI / 96.
     pub scale: f32,
 }
@@ -526,7 +526,7 @@ impl Overview {
         Some(BarLine {
             expanded: self.expanded(screen),
             shown: view.shown,
-            labels: arrange::space_labels(&view.spaces),
+            labels: arrange::logged_labels(&view.spaces),
             ids: view.spaces.iter().map(|s| s.id).collect(),
             previews: bar.previews.clone(),
             plus: bar.plus,
@@ -575,7 +575,7 @@ impl Overview {
             scene.ring = Some(at);
             let title = self.window(hwnd).map(|w| w.title.clone());
             let title = title.filter(|t| !t.is_empty());
-            scene.title = title.map(|t| (title_band(at, layout.work, layout.scale), t));
+            scene.title = title.map(|t| (title_band(at, layout.covered, layout.scale), t));
         }
         scene.tiles = layout
             .tiles
@@ -610,7 +610,7 @@ impl Overview {
         };
         let screens = self.layouts.iter().enumerate();
         screens
-            .min_by_key(|(_, l)| distance(l.work))
+            .min_by_key(|(_, l)| distance(l.covered))
             .map(|(i, _)| i)
     }
 
@@ -693,8 +693,8 @@ impl Overview {
             return false;
         };
         let near_top = matches!(self.press, Press::Card { .. })
-            && contains(l.work, x, y)
-            && y < l.work.top + 2 * dip(STRIP_DIP, l.scale);
+            && contains(l.covered, x, y)
+            && y < l.covered.top + 2 * dip(STRIP_DIP, l.scale);
         contains(bar.strip, x, y) || near_top || (self.expanded[i] && self.dragging())
     }
 
@@ -1040,7 +1040,7 @@ fn lay_out(mode: Mode, screen: &ScreenView, expanded: bool) -> ScreenLayout {
         area,
         cards,
         tiles: minimized.iter().map(|w| w.hwnd).zip(tiles).collect(),
-        work,
+        covered: screen.covered(),
         scale,
     }
 }
@@ -1136,7 +1136,7 @@ pub fn hit(
     let (screen, l) = layouts
         .iter()
         .enumerate()
-        .find(|(_, l)| contains(l.work, x, y))?;
+        .find(|(_, l)| contains(l.covered, x, y))?;
     let on = |a: &Rect| contains(*a, x, y);
     if let Some(bar) = &l.bar {
         let button = close_buttons.iter().find(|&&(s, space)| {
@@ -1348,9 +1348,9 @@ pub fn card_text(device: &str, hwnd: isize, at: Rect) -> String {
     format!("card screen={device} hwnd={hwnd:#x} at={}", rect_text(at))
 }
 
-/// What the pointer coming onto a card logs: `hover hwnd=<0x…> title="<title>"`.
-pub fn hover_text(hwnd: isize, title: &str) -> String {
-    format!("hover hwnd={hwnd:#x} title=\"{title}\"")
+/// What the pointer coming onto a card logs: `hover hwnd=<0x…>`.
+pub fn hover_text(hwnd: isize) -> String {
+    format!("hover hwnd={hwnd:#x}")
 }
 
 /// What Quick Look logs: `enlarge hwnd=<0x…> at=<rect>`.
@@ -1806,7 +1806,7 @@ mod tests {
         let mut o = Overview::open(Mode::Mission, snap);
         start_drag(&mut o, hwnd);
         let screen = screen_of_target(target);
-        let work = o.layouts()[screen].work;
+        let work = o.layouts()[screen].covered;
         let mut asks = o.step(Input::Move(
             (work.left + work.right) / 2,
             work.top + STRIP_DIP,
@@ -2255,7 +2255,7 @@ mod tests {
         let mut o = Overview::open(Mode::AppWindows, two_screens());
         o.step(Input::Key(Key::Right));
         assert_eq!(o.selected(), Some(1));
-        let (card, work) = (o.layouts()[0].cards[0].1, o.layouts()[0].work);
+        let (card, work) = (o.layouts()[0].cards[0].1, o.layouts()[0].covered);
         let scene = o.scene(0);
         assert_eq!(scene.ring, Some(card));
         let band = title_band(card, work, 1.0);
@@ -2401,12 +2401,36 @@ mod tests {
                 space: 0
             })
         );
-        let corner = (l.work.left + 1, l.work.bottom - 1);
+        let corner = (l.covered.left + 1, l.covered.bottom - 1);
         assert_eq!(
             hit(o.layouts(), &[], corner.0, corner.1),
             Some(Target::Wallpaper { screen: 0 })
         );
         assert_eq!(hit(o.layouts(), &[], 0, 2000), None);
+    }
+
+    #[test]
+    fn a_full_screen_space_is_covered_whole() {
+        let snap = with_spaces(two_screens(), 0, &[full(7, 70, "App")]);
+        let (work, monitor) = (snap.screens[0].work, snap.screens[0].monitor);
+        let mut o = Overview::open(Mode::Mission, snap.clone());
+        let taskbar = (work.left + 5, monitor.bottom - 1);
+        assert_eq!(o.layouts()[0].covered, work);
+        assert_eq!(hit(o.layouts(), &[], taskbar.0, taskbar.1), None);
+        let bar = o.layouts()[0].bar.clone();
+        // Another space shown behind the open overview: it covers more, and the bar stays put.
+        let mut full_shown = snap.clone();
+        full_shown.screens[0].shown = 1;
+        o.step(Input::Snapshot(full_shown));
+        assert_eq!(o.layouts()[0].covered, monitor);
+        assert_eq!(o.layouts()[0].bar, bar);
+        assert_eq!(
+            hit(o.layouts(), &[], taskbar.0, taskbar.1),
+            Some(Target::Wallpaper { screen: 0 })
+        );
+        assert_eq!(o.layouts()[1].covered, snap.screens[1].work);
+        o.step(Input::Snapshot(snap));
+        assert_eq!(o.layouts()[0].covered, work);
     }
 
     #[test]
@@ -2624,6 +2648,16 @@ mod tests {
         assert_eq!(of(1), [Source::Desktop]);
         assert_eq!(l.minis[1][0].at, previews[1]);
         assert!(o.layouts()[1].minis.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn the_log_never_holds_a_title() {
+        // A Store app's frame with no program in it yet goes by its title on screen.
+        let mut unnamed = full(8, 9, "Letter to Ann");
+        unnamed.windows[0].exe = String::new();
+        let o = Overview::open(Mode::Mission, with_spaces(two_screens(), 1, &[unnamed]));
+        assert_eq!(o.scene(1).labels[1].1, "Letter to Ann");
+        assert_eq!(o.bar_line(1).unwrap().labels, ["Desktop", "unnamed"]);
     }
 
     #[test]
@@ -3060,7 +3094,7 @@ mod tests {
         let card = o.layouts()[0].cards[0].1;
         let scene = o.scene(0);
         assert_eq!(scene.ring, Some(card));
-        let band = title_band(card, o.layouts()[0].work, 1.0);
+        let band = title_band(card, o.layouts()[0].covered, 1.0);
         assert_eq!(scene.title, Some((band, "window 1".to_owned())));
         assert!(o.scene(1).ring.is_none() && o.scene(1).title.is_none());
         start_drag(&mut o, 1);
@@ -3270,10 +3304,7 @@ mod tests {
             cards_text(r"\\.\DISPLAY1", 0),
             r"cards screen=\\.\DISPLAY1 n=0"
         );
-        assert_eq!(
-            hover_text(0x2a, "e2e hover"),
-            r#"hover hwnd=0x2a title="e2e hover""#
-        );
+        assert_eq!(hover_text(0x2a), "hover hwnd=0x2a");
         assert_eq!(
             enlarge_text(0x2a, r(10, 20, 630, 500)),
             "enlarge hwnd=0x2a at=10,20,630,500"

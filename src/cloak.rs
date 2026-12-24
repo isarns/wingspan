@@ -10,6 +10,9 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+use crate::decide::NO_ANSWER;
+use crate::explorer;
+
 const CLSID_IMMERSIVE_SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
 const IID_VIEW_COLLECTION: GUID = GUID::from_u128(0x1841C6D7_4F9D_42C0_AF41_8747538F10E5);
 /// `IApplicationViewCollection::GetViewForHwnd` (3 `IUnknown` + 3 before it).
@@ -24,6 +27,9 @@ pub struct Shell {
     collection: IUnknown,
 }
 
+/// A window's view in the shell (`IApplicationView`).
+pub struct View(IUnknown);
+
 /// `this` must be a live COM object whose vtable has more than `index` entries.
 unsafe fn slot(this: *mut c_void, index: usize) -> *const c_void {
     unsafe { *(*(this as *const *const *const c_void)).add(index) }
@@ -31,6 +37,21 @@ unsafe fn slot(this: *mut c_void, index: usize) -> *const c_void {
 
 impl Shell {
     pub fn connect() -> Result<Shell, String> {
+        Shell::try_connect().map_err(|f| f.text)
+    }
+
+    /// [`Shell::connect`] with the shell's code.
+    pub(crate) fn try_connect() -> Result<Shell, Failed> {
+        explorer::ask(Shell::connect_now).unwrap_or_else(|| Err(Failed::unasked()))
+    }
+
+    fn connect_now() -> Result<Shell, Failed> {
+        let failed = |what: &'static str| {
+            move |e: windows::core::Error| Failed {
+                code: e.code().0,
+                text: format!("{what}: {e}"),
+            }
+        };
         // SAFETY: plain call; the cookie is kept for the life of the process on purpose.
         MTA.call_once(|| {
             let _ = unsafe { CoIncrementMTAUsage() };
@@ -39,7 +60,7 @@ impl Shell {
         unsafe {
             let provider: IServiceProvider =
                 CoCreateInstance(&CLSID_IMMERSIVE_SHELL, None, CLSCTX_LOCAL_SERVER)
-                    .map_err(|e| format!("ImmersiveShell: {e}"))?;
+                    .map_err(failed("ImmersiveShell"))?;
             let mut out = std::ptr::null_mut();
             (Interface::vtable(&provider).QueryService)(
                 provider.as_raw(),
@@ -48,7 +69,7 @@ impl Shell {
                 &mut out,
             )
             .ok()
-            .map_err(|e| format!("view collection: {e}"))?;
+            .map_err(failed("view collection"))?;
             Ok(Shell {
                 collection: IUnknown::from_raw(out),
             })
@@ -56,24 +77,25 @@ impl Shell {
     }
 
     pub fn hide(&self, hwnd: HWND) -> Result<(), String> {
-        self.cloak(hwnd, 2).map_err(|f| f.text)
+        self.set_cloak(hwnd, true).map_err(|f| f.text)
     }
 
     pub fn show(&self, hwnd: HWND) -> Result<(), String> {
-        self.cloak(hwnd, 0).map_err(|f| f.text)
+        self.set_cloak(hwnd, false).map_err(|f| f.text)
     }
 
     /// [`Shell::hide`] or [`Shell::show`] with the shell's code, for retry and reconnect decisions.
     pub fn set_cloak(&self, hwnd: HWND, hidden: bool) -> Result<(), Failed> {
-        self.cloak(hwnd, if hidden { 2 } else { 0 })
+        explorer::ask(|| self.view(hwnd)?.set_cloak(hidden))
+            .unwrap_or_else(|| Err(Failed::unasked()))
     }
 
-    fn cloak(&self, hwnd: HWND, flags: i32) -> Result<(), Failed> {
-        type View = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
-        type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
-        // SAFETY: slots fixed by the shell's interfaces (spike, 25H2/26H2); `out` checked before use.
+    /// With no time limit of its own.
+    pub fn view(&self, hwnd: HWND) -> Result<View, Failed> {
+        type Get = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
+        // SAFETY: a slot fixed by the shell's interface (spike, 25H2/26H2); `out` checked before use.
         unsafe {
-            let get: View = std::mem::transmute(slot(self.collection.as_raw(), GET_VIEW_FOR_HWND));
+            let get: Get = std::mem::transmute(slot(self.collection.as_raw(), GET_VIEW_FOR_HWND));
             let mut out = std::ptr::null_mut();
             let found = get(self.collection.as_raw(), hwnd, &mut out);
             if found.is_err() || out.is_null() {
@@ -82,14 +104,24 @@ impl Shell {
                     text: format!("no view: {found:?}"),
                 });
             }
-            let view = IUnknown::from_raw(out);
-            let set: Cloak = std::mem::transmute(slot(view.as_raw(), SET_CLOAK));
-            let done = set(view.as_raw(), 1, flags);
-            done.ok().map_err(|e| Failed {
-                code: done.0,
-                text: format!("SetCloak: {e}"),
-            })
+            Ok(View(IUnknown::from_raw(out)))
         }
+    }
+}
+
+impl View {
+    /// With no time limit of its own.
+    pub fn set_cloak(&self, hidden: bool) -> Result<(), Failed> {
+        type Cloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
+        // SAFETY: a slot fixed by the shell's interface (spike, 25H2/26H2).
+        let done = unsafe {
+            let set: Cloak = std::mem::transmute(slot(self.0.as_raw(), SET_CLOAK));
+            set(self.0.as_raw(), 1, if hidden { 2 } else { 0 })
+        };
+        done.ok().map_err(|e| Failed {
+            code: done.0,
+            text: format!("SetCloak: {e}"),
+        })
     }
 }
 
@@ -98,6 +130,16 @@ impl Shell {
 pub struct Failed {
     pub code: i32,
     pub text: String,
+}
+
+impl Failed {
+    /// Explorer did not answer a moment ago: no call was made.
+    pub(crate) fn unasked() -> Failed {
+        Failed {
+            code: NO_ANSWER,
+            text: "Explorer does not answer".to_owned(),
+        }
+    }
 }
 
 /// `DWMWA_CLOAKED` reads `DWM_CLOAKED_SHELL`: the shell hides it (our cloak, or another desktop).

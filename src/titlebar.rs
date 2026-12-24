@@ -39,8 +39,8 @@ use crate::anim;
 use crate::decide::{
     Bar, Bounds, Caption, Concealment, Hover, PLACE_SETTLE, Placing, Pointer, SLIDE, Verdict,
     alone_vertically, bar, bottom_short, caption_of, changing_screen, contains, covers, frame_in,
-    fullscreen_window, hover, journal_text, lowered, moved_off, parse_journal, placed, recover_to,
-    slide_offset, top_edge, with_scroll_bars, within_a_pixel,
+    fullscreen_window, hover, journal_text, lowered, meets, moved_off, parse_journal, placed,
+    recover_to, slide_offset, top_edge, with_scroll_bars, within_a_pixel,
 };
 use crate::desktops;
 use crate::fill;
@@ -365,7 +365,7 @@ pub fn release_all() {
 
 /// After a crash, also from another process: each journaled window left as wingspan left it goes back.
 pub fn recover() {
-    // Ruling AD: a live run's journal is its own, never recovered (M8 may replay again after the start).
+    // Ruling AD: a live run's journal is its own, never recovered.
     if STATE.with_borrow(|s| !s.held.is_empty() || !s.watched.is_empty()) {
         return;
     }
@@ -401,7 +401,7 @@ pub fn recover() {
     }
 }
 
-/// Screens changed: a caption whose screen changed, or that got a screen above or below it, comes back.
+/// Screens changed: a caption whose screen or scaling changed, or that got a screen above or below it, comes back.
 pub fn on_display_change() {
     let all = screens();
     let keys: Vec<isize> = STATE.with_borrow(|s| s.held.iter().map(|h| h.hwnd).collect());
@@ -416,7 +416,10 @@ pub fn on_display_change() {
             Caption::System { height } => alone_vertically(held.monitor, height, &all),
             Caption::Own => true,
         };
-        if screen == Some(held.monitor) && alone {
+        // SAFETY: plain query; 0 for a stale handle.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let rescaled = dpi != 0 && dpi != held.dpi;
+        if screen == Some(held.monitor) && alone && !rescaled {
             // A display change restarts the count; placed again if the client moved.
             update(key, |h| {
                 h.tries = 0;
@@ -706,9 +709,9 @@ struct Place {
     monitor: Bounds,
 }
 
-/// `None` if a rect can't be read or the window kept moving: that move's event comes later.
+/// `None` if a rect can't be read, the window kept moving, or it stands on no screen, as a minimized one does till its restore is through: that move's event comes later.
 fn place_of(hwnd: HWND) -> Option<Place> {
-    (0..3).find_map(|_| {
+    let place = (0..3).find_map(|_| {
         let window = window_rect(hwnd)?;
         let client = with_scroll_bars(
             window,
@@ -724,7 +727,8 @@ fn place_of(hwnd: HWND) -> Option<Place> {
             frame,
             monitor,
         })
-    })
+    });
+    place.filter(|p| meets(p.frame, p.monitor))
 }
 
 /// The scaling of the screen at `monitor`; 0 if Windows does not say.
@@ -1113,7 +1117,7 @@ fn begin(key: isize, motion: Bar, now: Instant) {
         Bar::Reveal => (held.set.top, held.set.top + height),
         Bar::Conceal => (held.set.top + height, held.set.top),
     };
-    let planned = if watch::animates() {
+    let planned = if watch::animates() && anim::windows_animates().effects {
         SLIDE
     } else {
         Duration::ZERO

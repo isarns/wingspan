@@ -35,11 +35,11 @@ use windows::core::{PCWSTR, w};
 use crate::decide::{Bounds, STORE_FRAME_CLASS, bottom_edge_counts};
 use crate::dock::{self, Change, Marked, Reveal};
 use crate::layout::{Entry, Hwnd, ScreenId, SpacesEvent};
-use crate::{desktops, log, overview, spaces, titlebar, tray};
+use crate::{desktops, icon, log, overview, spaces, titlebar};
 
 /// The reveal poll, every [`dock::POLL`] while a screen is hidden (ids 91–99 are M9's).
 pub const REVEAL_TIMER: usize = 91;
-/// Marks again after an Explorer restart, every [`tray::RETRY_EVERY`], [`tray::RETRIES`] times.
+/// Marks again after an Explorer restart, every [`icon::RETRY_EVERY`], [`icon::RETRIES`] times.
 pub const REMARK_TIMER: usize = 92;
 
 /// How long [`stop`] waits for the worker.
@@ -137,9 +137,9 @@ fn follow(event: &SpacesEvent) {
     }
 }
 
-/// The process ends after these; after `"menu"` or `"shell restart"` the leaves give the taskbar back.
+/// Before a quit the worker ends too ([`dock::ends_after`]); otherwise the leaves give the taskbar back.
 fn at_show_all(why: &str) {
-    if matches!(why, "quit" | "session end" | "update") {
+    if dock::ends_after(why) {
         stop();
     }
 }
@@ -533,13 +533,13 @@ fn marks_again() {
         });
     }
     let (window, again) =
-        GLUE.with_borrow_mut(|g| (g.window, g.remarks_left.replace(tray::RETRIES).is_some()));
+        GLUE.with_borrow_mut(|g| (g.window, g.remarks_left.replace(icon::RETRIES).is_some()));
     // SAFETY: a window of this thread; the same id restarts the timer.
     let set = unsafe {
         SetTimer(
             window,
             REMARK_TIMER,
-            tray::RETRY_EVERY.as_millis() as u32,
+            icon::RETRY_EVERY.as_millis() as u32,
             None,
         )
     };

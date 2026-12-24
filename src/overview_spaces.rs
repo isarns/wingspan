@@ -95,13 +95,13 @@ fn run(call: Call) -> Result<(), SpacesError> {
             hwnd,
             screen,
             space,
-        } => spaces::move_window(moved_by(hwnd, &screen), &screen, space),
+        } => spaces::move_window(spaces::moved_by(hwnd, &screen), &screen, space),
         Call::NewSpace { screen, with } => {
             let made = spaces::new_space(&screen)?;
             let Some(hwnd) = with else {
                 return Ok(());
             };
-            let moved = spaces::move_window(moved_by(hwnd, &screen), &screen, made);
+            let moved = spaces::move_window(spaces::moved_by(hwnd, &screen), &screen, made);
             if moved.is_err() {
                 // No empty desktop left behind by a refused move.
                 let list = spaces::list(&screen);
@@ -117,18 +117,6 @@ fn run(call: Call) -> Result<(), SpacesError> {
         Call::MoveSpace { screen, space, to } => spaces::move_space(&screen, space, to),
         Call::LeaveFullScreen { hwnd } => spaces::leave_full_screen(hwnd, How::Instant),
     }
-}
-
-/// [`expose::drop_moves`], asked of `spaces`.
-fn moved_by(hwnd: Hwnd, to: &ScreenId) -> Hwnd {
-    let Some((on, _)) = spaces::space_of(hwnd) else {
-        return hwnd;
-    };
-    let owners: Vec<(Hwnd, ScreenId)> = spaces::listed_owners(HWND(hwnd as *mut _))
-        .into_iter()
-        .filter_map(|h| Some((h, spaces::space_of(h)?.0)))
-        .collect();
-    expose::drop_moves(hwnd, &on, to, &owners)
 }
 
 /// Un-minimized without waiting on its app, then given the foreground: the one change App windows makes itself; one restored meanwhile (say from the taskbar) keeps its state.

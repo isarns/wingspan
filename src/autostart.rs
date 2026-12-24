@@ -7,7 +7,7 @@ use crate::update::Version;
 mod change;
 mod question;
 
-pub use self::change::{OneAtATime, Turn};
+pub use self::change::{OneAtATime, Turn, failed_text, reason_first};
 #[cfg(windows)]
 pub use self::change::{WM_AUTOSTART_DONE, changing, follow_file, set_window, toggle};
 pub use self::question::{QUESTION, QUESTION_TITLE};
@@ -152,8 +152,8 @@ mod windows_glue {
     use super::change::{self, WM_AUTOSTART_DONE};
     use super::question::{self, WM_FIRST_RUN};
     use super::{
-        HANDOVER_ARG, Installed, RUN_KEY, RUN_NAME, installed_under, replace_because, run_value,
-        run_value_path, same_path, should_hand_over,
+        HANDOVER_ARG, Installed, RUN_KEY, RUN_NAME, installed_under, reason_first, replace_because,
+        run_value, run_value_path, same_path, should_hand_over,
     };
     use crate::{log, settings};
 
@@ -383,7 +383,8 @@ mod windows_glue {
         let folder = to
             .parent()
             .ok_or_else(|| format!("{} has no folder", to.display()))?;
-        fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+        fs::create_dir_all(folder)
+            .map_err(|e| reason_first(e, &format!("create {}", folder.display())))?;
         let mut name = to.file_name().unwrap_or_default().to_os_string();
         name.push(".new");
         let temp = to.with_file_name(name);
@@ -394,10 +395,10 @@ mod windows_glue {
             target.sync_all()
         })();
         let placed = copied
-            .map_err(|e| format!("copy {} to {}: {e}", from.display(), temp.display()))
+            .map_err(|e| reason_first(e, &format!("copy {} to {}", from.display(), temp.display())))
             .and_then(|()| {
                 retrying(|| fs::rename(&temp, to))
-                    .map_err(|e| format!("replace {}: {e}", to.display()))
+                    .map_err(|e| reason_first(e, &format!("replace {}", to.display())))
             });
         if placed.is_err() {
             let _ = fs::remove_file(&temp);

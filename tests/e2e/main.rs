@@ -60,6 +60,8 @@ mod scenarios_rules;
 #[cfg(windows)]
 mod scenarios_scaling;
 #[cfg(windows)]
+mod scenarios_screens;
+#[cfg(windows)]
 mod scenarios_spaces;
 #[cfg(windows)]
 mod scenarios_taskbar;
@@ -109,6 +111,7 @@ mod driver {
     use crate::scenarios_overview::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_scaling::*;
+    use crate::scenarios_screens::*;
     use crate::scenarios_spaces::*;
     use crate::scenarios_taskbar::*;
     use crate::scenarios_titlebar::*;
@@ -116,7 +119,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms> [--insist]] [--busy-in restore|leave|unminimize] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd> | --late-call <hwnd>|drop\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -168,6 +171,15 @@ mod driver {
         ),
         ("fill_with_left_appbar", fill_with_left_appbar),
         ("fill_with_top_appbar", fill_with_top_appbar),
+        ("moved_then_filled_goes_back", moved_then_filled_goes_back),
+        (
+            "snapped_moved_then_filled_goes_back",
+            snapped_moved_then_filled_goes_back,
+        ),
+        (
+            "snapped_window_fills_at_the_second_double_click",
+            snapped_window_fills_at_the_second_double_click,
+        ),
         (
             "full_screen_with_an_appbar_on_the_primary",
             full_screen_with_an_appbar_on_the_primary,
@@ -232,6 +244,10 @@ mod driver {
             "fill_drag_away_held_press_moves_as_before",
             fill_drag_away_held_press_moves_as_before,
         ),
+        (
+            "fill_drag_away_late_first_move",
+            fill_drag_away_late_first_move,
+        ),
         ("fill_drag_away_slow_start", fill_drag_away_slow_start),
         (
             "fill_click_with_tiny_move_keeps_it_filled",
@@ -264,6 +280,34 @@ mod driver {
         ("two_screens_switch_alone", two_screens_switch_alone),
         ("full_screen_on_left_screen", full_screen_on_left_screen),
         (
+            "resolution_change_fits_full_screens",
+            resolution_change_fits_full_screens,
+        ),
+        (
+            "resolution_there_and_back_while_held_up",
+            resolution_there_and_back_while_held_up,
+        ),
+        (
+            "minimized_full_screen_fits_a_changed_screen",
+            minimized_full_screen_fits_a_changed_screen,
+        ),
+        (
+            "unplugged_screen_hands_its_windows_over",
+            unplugged_screen_hands_its_windows_over,
+        ),
+        (
+            "unplugged_screen_leaves_a_minimized_full_screen_minimized",
+            unplugged_screen_leaves_a_minimized_full_screen_minimized,
+        ),
+        (
+            "keys_take_a_window_held_over_another_screen_along",
+            keys_take_a_window_held_over_another_screen_along,
+        ),
+        (
+            "window_sent_beside_a_full_screen_is_listed_there",
+            window_sent_beside_a_full_screen_is_listed_there,
+        ),
+        (
             "background_maximize_is_ignored",
             background_maximize_is_ignored,
         ),
@@ -294,6 +338,10 @@ mod driver {
         ("alt_tab_untouched", alt_tab_untouched),
         ("keys_hook_failure_falls_back", keys_hook_failure_falls_back),
         ("keys_hook_lost_is_set_again", keys_hook_lost_is_set_again),
+        (
+            "keys_given_back_while_wingspan_hangs",
+            keys_given_back_while_wingspan_hangs,
+        ),
         ("task_view_is_replaced", task_view_is_replaced),
         (
             "win_tab_without_hook_is_replaced",
@@ -384,6 +432,14 @@ mod driver {
         ("app_windows_tab_next_app", app_windows_tab_next_app),
         ("app_windows_minimized_row", app_windows_minimized_row),
         (
+            "keys_take_a_held_window_along",
+            keys_take_a_held_window_along,
+        ),
+        (
+            "keys_take_a_held_dialogs_owner_along",
+            keys_take_a_held_dialogs_owner_along,
+        ),
+        (
             "app_windows_switch_with_mission",
             app_windows_switch_with_mission,
         ),
@@ -400,6 +456,10 @@ mod driver {
             overview_real_fullscreen_space,
         ),
         (
+            "overview_covers_a_full_screen_space",
+            overview_covers_a_full_screen_space,
+        ),
+        (
             "bar_click_switches_real_space",
             bar_click_switches_real_space,
         ),
@@ -408,6 +468,10 @@ mod driver {
         (
             "win_ctrl_arrow_inside_overview",
             win_ctrl_arrow_inside_overview,
+        ),
+        (
+            "keys_inside_overview_to_a_minimized_full_screen",
+            keys_inside_overview_to_a_minimized_full_screen,
         ),
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
         (
@@ -526,12 +590,20 @@ mod driver {
             maximized_owned_popup_is_put_back,
         ),
         (
+            "owned_window_that_insists_stays_maximized",
+            owned_window_that_insists_stays_maximized,
+        ),
+        (
             "owner_moved_beside_its_full_screen_ends_it",
             owner_moved_beside_its_full_screen_ends_it,
         ),
         (
             "owner_moved_beside_its_full_screen_popup_ends_it",
             owner_moved_beside_its_full_screen_popup_ends_it,
+        ),
+        (
+            "owner_moved_beside_its_minimized_full_screen_leaves_it_minimized",
+            owner_moved_beside_its_minimized_full_screen_leaves_it_minimized,
         ),
         (
             "second_window_goes_with_its_main_window",
@@ -591,6 +663,34 @@ mod driver {
         ),
         ("keys_work_during_the_slide", keys_work_during_the_slide),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
+        (
+            "way_home_passes_a_minimized_full_screen",
+            way_home_passes_a_minimized_full_screen,
+        ),
+        (
+            "window_picked_beside_a_minimized_full_screen_brings_it_back",
+            window_picked_beside_a_minimized_full_screen_brings_it_back,
+        ),
+        (
+            "slow_full_screen_comes_back_behind_the_window_picked",
+            slow_full_screen_comes_back_behind_the_window_picked,
+        ),
+        (
+            "pinned_window_takes_no_focus_at_a_switch",
+            pinned_window_takes_no_focus_at_a_switch,
+        ),
+        (
+            "minimized_while_away_shows_home_on_return",
+            minimized_while_away_shows_home_on_return,
+        ),
+        (
+            "minimize_and_foreground_order",
+            minimize_and_foreground_order,
+        ),
+        (
+            "hung_minimized_full_screen_is_left_again",
+            hung_minimized_full_screen_is_left_again,
+        ),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (
             "transient_resize_keeps_full_screen",
@@ -636,6 +736,10 @@ mod driver {
             store_app_opens_maximized_excluded_stays,
         ),
         (
+            "keeper_leaves_a_closed_store_app_closed",
+            keeper_leaves_a_closed_store_app_closed,
+        ),
+        (
             "exclusion_applies_without_restart",
             exclusion_applies_without_restart,
         ),
@@ -670,6 +774,14 @@ mod driver {
             "keeper_shows_windows_after_kill",
             keeper_shows_windows_after_kill,
         ),
+        (
+            "quit_leaves_a_minimized_full_screen_minimized",
+            quit_leaves_a_minimized_full_screen_minimized,
+        ),
+        (
+            "keeper_leaves_a_minimized_full_screen_minimized",
+            keeper_leaves_a_minimized_full_screen_minimized,
+        ),
         ("keeper_is_started_again", keeper_is_started_again),
         (
             "keeper_ends_with_a_clean_quit",
@@ -701,6 +813,22 @@ mod driver {
             starts_while_explorer_is_down,
         ),
         ("quit_while_idle_is_clean", quit_while_idle_is_clean),
+        ("starts_while_explorer_hangs", starts_while_explorer_hangs),
+        ("works_while_explorer_hangs", works_while_explorer_hangs),
+        ("late_hide_is_undone", late_hide_is_undone),
+        (
+            "late_hide_after_a_kill_is_undone",
+            late_hide_after_a_kill_is_undone,
+        ),
+        (
+            "late_hide_after_a_quit_is_undone",
+            late_hide_after_a_quit_is_undone,
+        ),
+        (
+            "late_hide_after_a_new_start_is_undone",
+            late_hide_after_a_new_start_is_undone,
+        ),
+        ("slow_answer_is_no_silence", slow_answer_is_no_silence),
         ("tray_icon_is_registered", tray_icon_is_registered),
         ("keyboard_select_opens_menu", keyboard_select_opens_menu),
         (
@@ -754,6 +882,18 @@ mod driver {
         ("first_run_quit_while_asking", first_run_quit_while_asking),
         ("menu_toggles_start_at_login", menu_toggles_start_at_login),
         (
+            "menu_start_at_login_failure_is_told",
+            menu_start_at_login_failure_is_told,
+        ),
+        (
+            "first_run_yes_failure_is_told",
+            first_run_yes_failure_is_told,
+        ),
+        (
+            "first_run_yes_failure_over_an_older_one_is_told",
+            first_run_yes_failure_over_an_older_one_is_told,
+        ),
+        (
             "hand_edit_of_start_at_login_moves_run_value",
             hand_edit_of_start_at_login_moves_run_value,
         ),
@@ -790,6 +930,15 @@ mod driver {
             animated_leave_matches_instant,
         ),
         (
+            "overlay_survives_a_close_message",
+            overlay_survives_a_close_message,
+        ),
+        ("cut_leave_shows_no_black", cut_leave_shows_no_black),
+        (
+            "cut_leave_picture_never_comes_back",
+            cut_leave_picture_never_comes_back,
+        ),
+        (
             "overlay_is_click_through_and_not_in_alt_tab",
             overlay_is_click_through_and_not_in_alt_tab,
         ),
@@ -804,15 +953,14 @@ mod driver {
         ),
         ("close_during_animation", close_during_animation),
         ("leave_during_animation", leave_during_animation),
+        ("minimize_during_animation", minimize_during_animation),
         (
             "enter_then_leave_back_to_back",
             enter_then_leave_back_to_back,
         ),
         ("no_start_rect_goes_instant", no_start_rect_goes_instant),
-        (
-            "chromium_window_is_not_animated",
-            chromium_window_is_not_animated,
-        ),
+        ("chrome_draws_while_it_grows", chrome_draws_while_it_grows),
+        ("chromium_window_grows", chromium_window_grows),
         (
             "windows_animations_off_goes_instant",
             windows_animations_off_goes_instant,
@@ -848,6 +996,10 @@ mod driver {
             open_maximized_during_animation_fills,
         ),
         ("slide_by_keys_ends_on_target", slide_by_keys_ends_on_target),
+        (
+            "slide_not_for_a_minimized_full_screen",
+            slide_not_for_a_minimized_full_screen,
+        ),
         ("slide_covers_one_screen_only", slide_covers_one_screen_only),
         (
             "kill_during_slide_leaves_nothing",
@@ -876,6 +1028,7 @@ mod driver {
             "opens_maximized_while_held_up",
             opens_maximized_while_held_up,
         ),
+        ("hand_maximize_while_held_up", hand_maximize_while_held_up),
         ("check_finds_newer", check_finds_newer),
         ("check_up_to_date", check_up_to_date),
         ("check_no_releases", check_no_releases),
@@ -959,6 +1112,10 @@ mod driver {
             taskbar_returns_when_fullscreen_ends,
         ),
         (
+            "taskbar_hides_after_a_called_off_sign_out",
+            taskbar_hides_after_a_called_off_sign_out,
+        ),
+        (
             "taskbar_returns_when_fullscreen_window_closes",
             taskbar_returns_when_fullscreen_window_closes,
         ),
@@ -990,7 +1147,15 @@ mod driver {
             "taskbar_edge_quiet_under_mission_control",
             taskbar_edge_quiet_under_mission_control,
         ),
+        (
+            "taskbar_back_after_desktop_click_in_mission_control",
+            taskbar_back_after_desktop_click_in_mission_control,
+        ),
         ("taskbar_reveal_needs_dwell", taskbar_reveal_needs_dwell),
+        (
+            "taskbar_that_hides_itself_is_left_alone",
+            taskbar_that_hides_itself_is_left_alone,
+        ),
         (
             "taskbar_reveal_keeps_for_start",
             taskbar_reveal_keeps_for_start,
@@ -1049,6 +1214,14 @@ mod driver {
             arrival_same_app_gets_own_fullscreen,
         ),
         (
+            "arrival_in_front_a_moment_later_is_shown",
+            arrival_in_front_a_moment_later_is_shown,
+        ),
+        (
+            "arrival_same_app_fixed_size_stays",
+            arrival_same_app_fixed_size_stays,
+        ),
+        (
             "arrival_same_app_opened_maximized_gets_own_fullscreen",
             arrival_same_app_opened_maximized_gets_own_fullscreen,
         ),
@@ -1074,6 +1247,12 @@ mod driver {
         ("gate_other_process_uncloaks", gate_other_process_uncloaks),
         ("gate_explorer_restart", gate_explorer_restart),
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
+        (
+            "gate_double_click_on_a_snapped_window",
+            gate_double_click_on_a_snapped_window,
+        ),
+        ("gate_cancelled_hide", gate_cancelled_hide),
+        ("gate_late_calls_in_order", gate_late_calls_in_order),
         (
             "titlebar_conceals_system_caption",
             titlebar_conceals_system_caption,
@@ -1122,6 +1301,10 @@ mod driver {
         ),
         ("titlebar_no_hook_refuses", titlebar_no_hook_refuses),
         (
+            "titlebar_minimized_and_back_at_once_stays_hidden",
+            titlebar_minimized_and_back_at_once_stays_hidden,
+        ),
+        (
             "titlebar_minimized_then_hidden_stays_hidden",
             titlebar_minimized_then_hidden_stays_hidden,
         ),
@@ -1162,6 +1345,14 @@ mod driver {
             titlebar_fullscreen_kill_watchdog_uncovers,
         ),
         (
+            "titlebar_kill_with_busy_app_ends_maximized",
+            titlebar_kill_with_busy_app_ends_maximized,
+        ),
+        (
+            "titlebar_kill_without_hidden_windows_uncovers",
+            titlebar_kill_without_hidden_windows_uncovers,
+        ),
+        (
             "titlebar_fullscreen_show_all_uncovers",
             titlebar_fullscreen_show_all_uncovers,
         ),
@@ -1176,6 +1367,10 @@ mod driver {
         (
             "titlebar_screen_above_uncovers",
             titlebar_screen_above_uncovers,
+        ),
+        (
+            "titlebar_mode_flicker_hides_it_again",
+            titlebar_mode_flicker_hides_it_again,
         ),
         ("titlebar_reveals_at_top_edge", titlebar_reveals_at_top_edge),
         (
@@ -1199,6 +1394,10 @@ mod driver {
         (
             "titlebar_reveal_instant_when_animation_off",
             titlebar_reveal_instant_when_animation_off,
+        ),
+        (
+            "titlebar_reveal_instant_when_windows_effects_off",
+            titlebar_reveal_instant_when_windows_effects_off,
         ),
         (
             "titlebar_own_title_bar_ignores_top_edge",
@@ -1266,6 +1465,8 @@ mod driver {
         attach: Option<Attach>,
         /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
         cloak_hold: Option<isize>,
+        /// `--late-call <hwnd>|drop`: one call to the shell for the gates, then the end.
+        late_call: Option<String>,
         /// `--task-view-facts`: the Task View gate's diagnostic (no wingspan runs).
         facts: bool,
         fixtures: Option<PathBuf>,
@@ -1347,9 +1548,14 @@ mod driver {
                     let hwnd = value(&mut args, "--cloak-hold", "a window handle")?;
                     options.cloak_hold = Some(hwnd_value(&hwnd)?);
                 }
+                "--late-call" => {
+                    options.late_call =
+                        Some(value(&mut args, "--late-call", "a window handle or drop")?);
+                }
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--second-maximized" => options.helper.second_maximized = true,
+                "--second-fixed" => options.helper.second_fixed = true,
                 "--borderless" => options.helper.borderless = true,
                 "--frame" => {
                     let text = value(&mut args, "--frame", "<x>,<y>,<w>,<h>")?;
@@ -1468,10 +1674,11 @@ mod driver {
                     }
                 }
                 "--busy-in" => {
-                    let at = value(&mut args, "--busy-in", "restore or leave")?;
+                    let at = value(&mut args, "--busy-in", "restore, leave or unminimize")?;
                     options.helper.busy_in = match at.as_str() {
                         "restore" => Some(BusyIn::Restore),
                         "leave" => Some(BusyIn::Leave),
+                        "unminimize" => Some(BusyIn::Unminimize),
                         _ => return Err(format!("--busy-in: not {at:?}")),
                     };
                 }
@@ -1501,8 +1708,16 @@ mod driver {
                     };
                 }
                 "--no-activate" => options.helper.no_activate = true,
+                "--activate-after-ms" => {
+                    let ms = value(&mut args, "--activate-after-ms", "milliseconds")?;
+                    let ms = ms.parse().map_err(|_| {
+                        format!("--activate-after-ms needs milliseconds, not {ms:?}")
+                    })?;
+                    options.helper.activate_after = Some(Duration::from_millis(ms));
+                }
                 "--popup" => options.helper.popup = true,
                 "--empty" => options.helper.empty = true,
+                "--insist" => options.helper.insist = true,
                 "--list" => options.list = true,
                 "--task-view-facts" => options.facts = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
@@ -1640,6 +1855,9 @@ mod driver {
         }
         if let Some(hwnd) = options.cloak_hold {
             return cloak_hold(hwnd);
+        }
+        if let Some(what) = &options.late_call {
+            return late_call(what);
         }
         if let Some(what) = &options.post {
             return post_to_wingspan(what);
@@ -1851,7 +2069,7 @@ mod driver {
     }
 
     /// A window handle as printed (`0x…`) or in decimal.
-    fn hwnd_value(text: &str) -> Result<isize, String> {
+    pub fn hwnd_value(text: &str) -> Result<isize, String> {
         let parsed = match text.strip_prefix("0x") {
             Some(hex) => isize::from_str_radix(hex, 16),
             None => text.parse(),
@@ -1972,6 +2190,7 @@ mod driver {
         set_fill_hook_lost(false);
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
+        set_no_answer(None);
         set_no_keeper(false);
         set_no_keys_hook(false);
         set_keys_hook_lost(false);
@@ -2423,6 +2642,14 @@ mod driver {
         DIE_AFTER_CLOAK.store(n.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_NO_ANSWER=<n>` to the wingspans the scenario starts (0: none).
+    static NO_ANSWER_AT: AtomicU32 = AtomicU32::new(0);
+
+    /// Until the scenario ends: wingspan's `n`-th hide is not made, and counts as not answered by Explorer.
+    pub fn set_no_answer(n: Option<u32>) {
+        NO_ANSWER_AT.store(n.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// Gives `WINGSPAN_TEST_NO_KEEPER=1` to the wingspans the scenario starts ([`set_no_keeper`]).
     static NO_KEEPER: AtomicBool = AtomicBool::new(false);
 
@@ -2501,6 +2728,10 @@ mod driver {
         match DIE_AFTER_CLOAK.load(Ordering::Relaxed) {
             0 => command.env_remove("WINGSPAN_TEST_DIE_AFTER_CLOAK"),
             n => command.env("WINGSPAN_TEST_DIE_AFTER_CLOAK", n.to_string()),
+        };
+        match NO_ANSWER_AT.load(Ordering::Relaxed) {
+            0 => command.env_remove("WINGSPAN_TEST_NO_ANSWER"),
+            n => command.env("WINGSPAN_TEST_NO_ANSWER", n.to_string()),
         };
         if NO_KEEPER.load(Ordering::Relaxed) {
             command.env("WINGSPAN_TEST_NO_KEEPER", "1");
@@ -2649,7 +2880,7 @@ mod driver {
             if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
                 panic!("wingspan started idle: {idle}");
             }
-            // It handles window events only after the tray's answer, and a busy Explorer takes seconds.
+            // A busy Explorer takes seconds over the icon, and many scenarios use it.
             let tray = |l: &String| {
                 l.starts_with("tray: installed") || l.starts_with("tray: not installed")
             };

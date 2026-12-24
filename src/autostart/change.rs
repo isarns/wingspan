@@ -36,12 +36,29 @@ impl Drop for Turn {
     }
 }
 
+/// The notification after turning start at login `on` or off, as the menu, the panel or the first-run question asked, failed; `now`: it is on all the same, from before.
+pub fn failed_text(on: bool, now: bool, why: &str) -> String {
+    if on && now {
+        return format!("Start at login stays on from before, but could not be renewed: {why}");
+    }
+    format!(
+        "Could not turn {} start at login: {why}",
+        if on { "on" } else { "off" }
+    )
+}
+
+/// A failed step for [`failed_text`]: Windows' reason, then the step, as its paths can be longer than a notification.
+pub fn reason_first(why: impl std::fmt::Display, step: &str) -> String {
+    format!("{why} ({step})")
+}
+
 #[cfg(windows)]
 pub use self::windows_glue::*;
 
 #[cfg(windows)]
 mod windows_glue {
     use std::cell::Cell;
+    use std::sync::{Mutex, PoisonError};
     use std::thread;
     use std::time::Instant;
 
@@ -50,8 +67,8 @@ mod windows_glue {
 
     use super::super::question::quit_to_hand_over;
     use super::super::{disable, enable, file_differs, follow, is_enabled};
-    use super::OneAtATime;
-    use crate::{log, settings};
+    use super::{OneAtATime, failed_text};
+    use crate::{log, settings, tray};
 
     /// A background change of start at login is done; `wParam` is its [`Request`].
     pub const WM_AUTOSTART_DONE: u32 = WM_APP + 3;
@@ -86,6 +103,9 @@ mod windows_glue {
     }
 
     static CHANGE: OneAtATime = OneAtATime::new();
+
+    /// Whether the change just made was to turn it on, and why it failed; [`on_done`] takes it.
+    static FAILED: Mutex<Option<(bool, String)>> = Mutex::new(None);
 
     /// Call once wingspan's window exists, on its thread.
     pub fn set_window(window: HWND) {
@@ -130,7 +150,10 @@ mod windows_glue {
                             word(on),
                             began.elapsed().as_millis()
                         ),
-                        Err(e) => log!("start at login: cannot turn it {}: {e}", word(on)),
+                        Err(e) => {
+                            log!("start at login: cannot turn it {}: {e}", word(on));
+                            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((on, e));
+                        }
                     }
                 }
                 // Done: the answer below may ask for the next change.
@@ -147,12 +170,19 @@ mod windows_glue {
             });
         if let Err(e) = spawned {
             log!("start at login: no thread to change it: {e}");
+            if request != Request::File {
+                tray::notify(&failed_text(on, is_enabled(), &e.to_string()));
+            }
         }
     }
 
-    /// After a yes to the first-run question, quits to hand over (`question::quit_to_hand_over`).
+    /// After a yes to the first-run question that worked, quits to hand over (`question::quit_to_hand_over`).
     pub(in crate::autostart) fn on_done(window: HWND, code: usize) {
         let now = is_enabled();
+        let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((on, why)) = &failed {
+            tray::notify(&failed_text(*on, now, why));
+        }
         match Request::decode(code) {
             Some(Request::Menu) => settings::change(|s| {
                 s.start_at_login = now;
@@ -162,7 +192,8 @@ mod windows_glue {
                 if !now {
                     settings::change(|s| s.start_at_login = now);
                 }
-                quit_to_hand_over(window, now);
+                // Failed: no copy to hand over to, so this one goes on.
+                quit_to_hand_over(window, now && failed.is_none());
             }
             Some(Request::FirstRunNo) if now => settings::change(|s| s.start_at_login = now),
             _ => {}
@@ -190,6 +221,45 @@ mod tests {
         assert!(!CHANGE.taken(), "its turn ended");
         let next = CHANGE.take();
         assert!(next.is_some(), "the one before is done");
+    }
+
+    #[test]
+    fn a_failed_change_says_what_and_why() {
+        assert_eq!(
+            failed_text(true, false, "write the Run value: Access is denied."),
+            "Could not turn on start at login: write the Run value: Access is denied."
+        );
+        assert_eq!(
+            failed_text(false, true, "delete the Run value: Access is denied."),
+            "Could not turn off start at login: delete the Run value: Access is denied."
+        );
+    }
+
+    #[test]
+    fn a_failed_yes_over_an_older_one_says_it_stays_on() {
+        assert_eq!(
+            failed_text(true, true, "Access is denied. (replace wingspan.exe)"),
+            "Start at login stays on from before, but could not be renewed: Access is denied. (replace wingspan.exe)"
+        );
+    }
+
+    #[test]
+    fn long_paths_cut_no_reason_off_the_notification() {
+        let path = format!(
+            r"C:\Users\Ann Lee\{}wingspan.exe",
+            r"a long folder\".repeat(20)
+        );
+        let step = format!("copy {path} to {path}.new");
+        let text = failed_text(
+            true,
+            false,
+            &reason_first("Access is denied. (os error 5)", &step),
+        );
+        // What `tray::notify` keeps: `szInfo` without its NUL.
+        let shown: Vec<u16> = text.encode_utf16().take(255).collect();
+        let shown = String::from_utf16_lossy(&shown);
+        assert!(shown.contains("Access is denied. (os error 5)"), "{shown}");
+        assert!(text.contains(&step), "the log keeps the paths: {text}");
     }
 
     #[test]

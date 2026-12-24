@@ -25,12 +25,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GWL_EXSTYLE, GetClassNameW,
     GetWindowLongW, GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW,
     MA_ACTIVATE, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, RegisterClassW, SC_KEYMENU, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETDPISCALEDSIZE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -171,6 +171,7 @@ impl Drop for Thumb {
 
 /// One screen's windows; dropping it unregisters every thumbnail and destroys them all.
 pub struct ScreenWindows {
+    /// What they cover ([`ScreenWindows::span`]).
     work: Rect,
     backdrop: HWND,
     cards: HWND,
@@ -201,7 +202,7 @@ pub struct ScreenWindows {
     framed: Option<(bool, bool)>,
     /// Where each card, preview thumbnail, the opacity of the rest and the bar's drop are on their way to.
     motion: Motion,
-    /// Each card's rects (relative to the work area) drawn since the animation began.
+    /// Each card's rects (relative to what they cover) drawn since the animation began.
     trail: Vec<(isize, Vec<Rect>)>,
 }
 
@@ -266,6 +267,42 @@ impl ScreenWindows {
             .inspect_err(|e| log!("overview: no chrome: {e}"))
             .ok();
         Ok(made)
+    }
+
+    /// Its windows over `area` from now on (its screen shows a full-screen space, or no longer does).
+    pub fn span(&mut self, area: Rect) {
+        if area == self.work {
+            return;
+        }
+        self.work = area;
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        for window in [self.backdrop, self.cards] {
+            // SAFETY: windows of this thread.
+            let moved = unsafe {
+                SetWindowPos(
+                    window,
+                    HWND::default(),
+                    area.left,
+                    area.top,
+                    width,
+                    height,
+                    flags,
+                )
+            };
+            if let Err(e) = moved {
+                log!("overview: a window not resized: {e}");
+            }
+        }
+        if let (Some(thumb), Some(shell)) = (self.wallpaper, self.shell)
+            && let Err(e) = show(thumb, shell, Some(area), area.relative_to(area), 255)
+        {
+            log!("overview: wallpaper not resized: {e}");
+        }
+        if let Some(chrome) = &mut self.chrome {
+            chrome.cover(area);
+        }
+        self.scene = None;
     }
 
     /// The backdrop, then the cards window above it; neither takes the foreground.
@@ -661,7 +698,7 @@ impl ScreenWindows {
         }
     }
 
-    /// Each card shown here, where the motion has it at `now`, relative to the work area.
+    /// Each card shown here, where the motion has it at `now`, relative to what they cover.
     fn record(&mut self, now: u32) {
         let shown = self.shown_cards();
         for &(window, _) in &self.placed.0 {

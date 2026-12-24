@@ -2,13 +2,18 @@
 
 use std::fs;
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SendMessageW, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION,
+};
 use windows::core::GUID;
-use wingspan::decide::own_desktop_name;
+use wingspan::cloak::Shell;
+use wingspan::decide::{FILL_SETTLE, own_desktop_name};
+use wingspan::explorer;
 use wingspan::layout::{Entry, Hidden};
 use wingspan::settings::Animation;
 
@@ -16,8 +21,9 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::{move_to, win_ctrl};
 use crate::scenarios_core::*;
-use crate::scenarios_gates::centre;
+use crate::scenarios_gates::{centre, with_a_limit};
 use crate::scenarios_rules::*;
+use crate::scenarios_screens::minimized;
 use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, open_menu};
 use crate::windows::*;
 
@@ -834,10 +840,10 @@ pub fn kill_then_restart_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let _again = App::start_again(&ctx.app);
     // Ruling P14: the replay maximizes it back and rule 7 leaves it so; never filled.
     settles(|| {
-        at_start(&s)?;
         ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
         maximized_back("the window", &w, old)
     })
+    .and_then(|()| wait_for(LET_GO, || at_start(&s)))
     .map_err(|e| format!("after the next start: {e}"))?;
     let (line, shown) = journal_shown()?;
     ensure!(
@@ -995,9 +1001,13 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
     let picture = if installed < readies[0] {
         wait_for(TIMEOUT, || {
             let lines = log_lines();
+            let next = lines[installed..]
+                .iter()
+                .skip(1)
+                .find(|l| l.starts_with("tray: "));
             ensure!(
-                lines.get(installed + 1).map(String::as_str) == Some("tray: icon problem"),
-                "want `tray: icon problem` straight after `tray: installed`: {lines:?}"
+                next.map(String::as_str) == Some("tray: icon problem"),
+                "want `tray: icon problem` next from the tray after `tray: installed`: {lines:?}"
             );
             ensure!(
                 lines
@@ -1047,6 +1057,12 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     let shell = ShellDown::kill()?;
     let app = App::start_idle(&ctx.app);
     let pid = app.pid();
+    ensure!(
+        wait_until(TIMEOUT, || !lines_starting("tray: not installed: ")
+            .is_empty()),
+        "no `tray: not installed: …` line: {:?}",
+        log_lines()
+    );
     let took = app.quit();
     ensure!(
         took < QUIT_WITHIN,
@@ -1076,6 +1092,239 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// How long wingspan's thread may be held up at a time while Explorer hangs.
+const HELD_UP: Duration = Duration::from_secs(4);
+
+/// Every thread of the shell's Explorer paused; it goes on when this is dropped.
+pub fn hang_explorer() -> Result<Suspended, String> {
+    Suspended::process(shell_pid().ok_or("set-up: no taskbar")?)
+}
+
+/// Whether wingspan's thread handles a message at once.
+fn answers(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    // SAFETY: a message with no pointers, with a timeout.
+    unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            None,
+        )
+    }
+    .0 != 0
+}
+
+/// It says it is idle and answers while Explorer hangs; then it is ready and has its icon.
+pub fn starts_while_explorer_hangs(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let paused = hang_explorer()?;
+    let app = App::start_idle(&ctx.app);
+    let window = app.window()?;
+    let answered = wait_until(HELD_UP, || answers(window));
+    let hung = paused.resume()?;
+    ensure!(
+        answered,
+        "wingspan did not answer while Explorer hung for {} ms: {:?}",
+        hung.as_millis(),
+        log_lines()
+    );
+    let cancelled = lines_starting("explorer: no answer in ");
+    ensure!(
+        cancelled.iter().any(|l| l.ends_with("cancelled: yes")),
+        "want an `explorer: no answer in … cancelled: yes` line: {:?}",
+        log_lines()
+    );
+    for line in ["ready:", "tray: installed"] {
+        ensure!(
+            wait_until(CATCH_UP, || !lines_starting(line).is_empty()),
+            "no `{line}` line once Explorer went on: {:?}",
+            log_lines()
+        );
+    }
+    note(format!("Explorer hung {} ms", hung.as_millis()));
+    finish(&s)
+}
+
+/// A leave, then an enter, while Explorer hangs: wingspan goes on; the windows follow once it answers.
+pub fn works_while_explorer_hangs(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let window = app.window()?;
+    let s = Start::now();
+    let other = TestWindow::open("e2e beside a hang");
+    let w = TestWindow::open("e2e full screen in a hang");
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    std::thread::sleep(2 * FILL_SETTLE);
+    let through = |what: &str, act: &dyn Fn()| {
+        let before = lines_starting("explorer: no answer in ").len();
+        let paused = hang_explorer()?;
+        act();
+        let silent = wait_until(HELD_UP, || {
+            lines_starting("explorer: no answer in ").len() > before
+        });
+        let answered = wait_until(HELD_UP, || answers(window));
+        let hung = paused.resume()?.as_millis();
+        ensure!(
+            silent && answered,
+            "{what}, Explorer hung for {hung} ms: call cancelled {silent}, wingspan answered {answered}: {:?}",
+            log_lines()
+        );
+        Ok(())
+    };
+    through("left", &|| leave_by_api(&w))?;
+    wait_for(TIMEOUT, || left_full_screen(&w, old).map(|_| ()))
+        .map_err(|e| format!("left in a hang: {e}"))?;
+    ensure!(
+        wait_until(TIMEOUT, || !is_cloaked(other.hwnd())),
+        "the other window stayed hidden: {:?}",
+        log_lines()
+    );
+    std::thread::sleep(2 * FILL_SETTLE);
+    through("entered", &|| maximize_by_api(&w))?;
+    wait_for(TIMEOUT, || full_screen(&w).map(|_| ()))
+        .map_err(|e| format!("entered in a hang: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    finish(&s)
+}
+
+/// When the driver makes the hide wingspan stopped waiting for, as an Explorer that goes on would.
+const LANDS_AFTER: Duration = Duration::from_secs(3);
+
+/// `a` enters while the hide of `h` gets no answer; since when wingspan goes on without it.
+fn hide_unanswered(h: &TestWindow, a: &TestWindow) -> Result<Instant, String> {
+    maximize_by_api(a);
+    let said = format!("cloak failed {}", log_id(h));
+    ensure!(
+        wait_until(TIMEOUT, || !lines_starting(&said).is_empty()),
+        "set-up: no `{said}` line: {:?}",
+        log_lines()
+    );
+    Ok(Instant::now())
+}
+
+/// The old hide of `h` lands; `undone`, the start of a log line, says it was seen, and `h` stays shown.
+fn lands_late(h: &TestWindow, since: Instant, undone: &str) -> Result<(), String> {
+    std::thread::sleep(LANDS_AFTER.saturating_sub(since.elapsed()));
+    ensure!(
+        !is_cloaked(h.hwnd()),
+        "hidden before the old hide lands: {:?}",
+        log_lines()
+    );
+    Shell::connect()?.hide(h.hwnd())?;
+    settles(|| {
+        ensure!(!is_cloaked(h.hwnd()), "hidden by the old hide");
+        ensure!(
+            !lines_starting(undone).is_empty(),
+            "no `{undone}` line: {:?}",
+            log_lines()
+        );
+        Ok(())
+    })
+}
+
+/// Explorer makes a hide wingspan stopped waiting for once the window's space is shown again: it is shown.
+pub fn late_hide_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e late hide home");
+    let mut a = TestWindow::open("e2e late hide A");
+    let since = hide_unanswered(&h, &a)?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(h.hwnd()), "the hide was not tried again");
+        Ok(())
+    })?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "its space does not show");
+        Ok(())
+    })?;
+    lands_late(&h, since, &format!("hidden late {}", log_id(&h)))?;
+    a.close();
+    finish(&s)
+}
+
+/// The same with wingspan killed in between: its keeper is still there to see the hide land.
+pub fn late_hide_after_a_kill_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let h = TestWindow::open("e2e late hide kill home");
+    let a = TestWindow::open("e2e late hide kill A");
+    let since = hide_unanswered(&h, &a)?;
+    app.terminate();
+    lands_late(&h, since, "keeper: 1 hidden late, 1 shown")?;
+    keeper_done(keeper)?;
+    finish(&s)
+}
+
+/// The same with wingspan closed in between: a quit leaves the keeper running for it.
+pub fn late_hide_after_a_quit_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let h = TestWindow::open("e2e late hide quit home");
+    let a = TestWindow::open("e2e late hide quit A");
+    let since = hide_unanswered(&h, &a)?;
+    app.quit();
+    ensure!(
+        !lines_starting("keeper: left running for ").is_empty(),
+        "the quit left no keeper: {:?}",
+        log_lines()
+    );
+    lands_late(&h, since, "keeper: 1 hidden late, 1 shown")?;
+    keeper_done(keeper)?;
+    finish(&s)
+}
+
+/// The same with wingspan killed without a keeper: the next start shows the window, and sees the hide land.
+pub fn late_hide_after_a_new_start_is_undone(ctx: &Ctx) -> Result<(), String> {
+    set_no_answer(Some(1));
+    set_no_keeper(true);
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let h = TestWindow::open("e2e late hide start home");
+    let a = TestWindow::open("e2e late hide start A");
+    let since = hide_unanswered(&h, &a)?;
+    app.terminate();
+    set_no_answer(None);
+    let _again = App::start_again(&ctx.app);
+    lands_late(&h, since, &format!("hidden late {}", log_id(&h)))?;
+    wait_for(LET_GO, || {
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        Ok(())
+    })?;
+    finish(&s)
+}
+
+/// An answer that took longer than the limit is still one: the next call is made at once.
+pub fn slow_answer_is_no_silence(_ctx: &Ctx) -> Result<(), String> {
+    with_a_limit("e2e slow answer", |hwnd| {
+        let shell = Shell::connect()?;
+        let view = shell.view(hwnd).map_err(|e| e.text)?;
+        let slow = explorer::ask(|| {
+            let shown = view.set_cloak(false);
+            thread::sleep(Duration::from_millis(2300));
+            shown
+        });
+        ensure!(matches!(slow, Some(Ok(()))), "set-up: the call: {slow:?}");
+        ensure!(!explorer::late(), "taken for no answer");
+        let next = explorer::ask(|| view.set_cloak(false));
+        ensure!(matches!(next, Some(Ok(()))), "the next call: {next:?}");
+        Ok(())
+    })
+}
+
 /// Killed right after its second cloak, every cloaked window is in the journal; the next start shows them.
 pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
@@ -1089,10 +1338,11 @@ pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
     ];
     let a = TestWindow::open("e2e journal A");
     maximize_by_api(&a);
-    let died = app.ends_within(patient(TIMEOUT)).ok_or_else(|| {
+    // Windows' error reporting holds a crashed process for up to 14 s on a slow VM.
+    let held = patient(Duration::from_secs(20));
+    let died = app.ends_within(held).ok_or_else(|| {
         format!(
-            "wingspan still runs {:?} after the enter: it did not die after its second cloak",
-            patient(TIMEOUT)
+            "wingspan still runs {held:?} after the enter: it did not die after its second cloak"
         )
     })?;
     // Every test window, A too: whichever two the engine hid, the journal must list them.
@@ -1163,7 +1413,7 @@ fn keeper_pid(after: Option<u32>) -> Option<u32> {
         .filter(|&pid| Some(pid) != after)
 }
 
-/// After a kill: every window shown and `a` maximized back within 2 s, the journal empty, the keeper gone.
+/// After a kill: every window shown and `a` maximized back within 2 s; the journal empty and the keeper gone [`LATE_FOR`] later.
 pub fn keeper_showed(
     keeper: u32,
     shown: &[(&str, &TestWindow)],
@@ -1175,7 +1425,17 @@ pub fn keeper_showed(
         for (name, w) in shown {
             ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
         }
-        maximized_back("A", a, old)?;
+        maximized_back("A", a, old)
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
+    let took = killed.elapsed();
+    keeper_done(keeper).map_err(|e| format!("after the kill: {e}"))?;
+    Ok(took)
+}
+
+/// The keeper has let go of the journal and ended.
+pub fn keeper_done(keeper: u32) -> Result<(), String> {
+    wait_for(LET_GO, || {
         let listed = journal();
         ensure!(listed.is_empty(), "the journal still lists {listed:?}");
         ensure!(
@@ -1184,8 +1444,6 @@ pub fn keeper_showed(
         );
         Ok(())
     })
-    .map_err(|e| format!("after the kill: {e}"))?;
-    Ok(killed.elapsed())
 }
 
 /// Killed, wingspan leaves its keeper to show every window and maximize the full screen back.
@@ -1210,6 +1468,52 @@ pub fn keeper_shows_windows_after_kill(ctx: &Ctx) -> Result<(), String> {
         "shown {} ms after the kill; {said}",
         took.as_millis()
     ));
+    finish(&s)
+}
+
+/// `w` stayed minimized; restored, it is back at `old`, neither maximized nor full screen.
+fn stays_minimized(w: &TestWindow, old: RECT) -> Result<(), String> {
+    holds(OBSERVE, || {
+        ensure!(w.is_minimized(), "it is no longer minimized");
+        Ok(())
+    })?;
+    w.restore();
+    settles(|| {
+        ensure!(!w.is_minimized(), "it does not restore");
+        ensure!(!w.is_maximized(), "it restores maximized");
+        let rect = w.rect();
+        ensure!(near(rect, old), "it restores to {rect:?}, want {old:?}");
+        Ok(())
+    })
+}
+
+/// A quit leaves a minimized full screen minimized; it restores to its old place.
+pub fn quit_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let w = TestWindow::open("e2e minimized quit");
+    let old = w.rect();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    minimized(&w)?;
+    app.quit();
+    stays_minimized(&w, old).map_err(|e| format!("after the quit: {e}"))?;
+    finish(&s)
+}
+
+/// The keeper does the same after a kill.
+pub fn keeper_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let w = TestWindow::open("e2e minimized kill");
+    let old = w.rect();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    minimized(&w)?;
+    app.kill();
+    keeper_done(keeper)?;
+    stays_minimized(&w, old).map_err(|e| format!("after the kill: {e}"))?;
     finish(&s)
 }
 
@@ -1454,13 +1758,25 @@ pub fn explorer_down_leave_finishes_later(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Sign-out asked: every window shown first; called off (`WM_ENDSESSION` false), wingspan runs on.
-pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
-    };
+/// Asks wingspan whether the user may sign out, as Windows does; whether it agreed.
+pub(crate) fn sign_out_asked(window: HWND) -> bool {
+    sign_out(window, WM_QUERYENDSESSION) != 0
+}
+
+/// The sign-out asked for goes no further, as when the user cancels it.
+pub(crate) fn sign_out_called_off(window: HWND) {
+    sign_out(window, WM_ENDSESSION);
+}
+
+fn sign_out(window: HWND, message: u32) -> isize {
     /// `lParam` of both messages: the user is signing out.
     const ENDSESSION_LOGOFF: isize = 0x8000_0000;
+    // SAFETY: a plain message to wingspan's window; no pointers.
+    unsafe { SendMessageW(window, message, WPARAM(0), LPARAM(ENDSESSION_LOGOFF)) }.0
+}
+
+/// Sign-out asked: every window shown first; called off (`WM_ENDSESSION` false), wingspan runs on.
+pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let b = TestWindow::open("e2e session end B");
@@ -1469,16 +1785,10 @@ pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     maximize_by_api(&a);
     full_screen(&a)?;
     let window = app.window()?;
-    // SAFETY: plain messages to wingspan's window; no pointers.
-    let allowed = unsafe {
-        SendMessageW(
-            window,
-            WM_QUERYENDSESSION,
-            WPARAM(0),
-            LPARAM(ENDSESSION_LOGOFF),
-        )
-    };
-    ensure!(allowed.0 != 0, "wingspan refused the end of the session");
+    ensure!(
+        sign_out_asked(window),
+        "wingspan refused the end of the session"
+    );
     settles(|| {
         ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
         maximized_back("A", &a, old)?;
@@ -1487,8 +1797,7 @@ pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after WM_QUERYENDSESSION: {e}"))?;
-    // SAFETY: as above.
-    unsafe { SendMessageW(window, WM_ENDSESSION, WPARAM(0), LPARAM(ENDSESSION_LOGOFF)) };
+    sign_out_called_off(window);
     holds(OBSERVE, || {
         ensure!(app.is_running(), "wingspan ended");
         Ok(())

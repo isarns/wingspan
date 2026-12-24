@@ -5,13 +5,13 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_SHIFT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_LWIN, VK_RIGHT, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 use windows::core::{GUID, w};
-use wingspan::decide::{OPEN_GRACE, STORE_FRAME_CLASS, app_label};
+use wingspan::decide::{LATE_FOR, OPEN_GRACE, STORE_FRAME_CLASS, app_label};
 use wingspan::settings::RELOAD_EVERY;
 use wingspan::watch::RESTORE_SETTLE;
 
@@ -20,6 +20,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_anim::anim_lines;
 use crate::scenarios_core::*;
+use crate::scenarios_life::{keeper_done, keeper_started};
 use crate::windows::*;
 
 /// The file name the exclusion scenarios give a copy of the driver; listed with a lower-case ë.
@@ -98,26 +99,63 @@ pub fn new_desktop() -> Result<GUID, String> {
         .map_err(|e| format!("create a desktop: {e:?}"))
 }
 
+/// Minimized, home is shown and its space kept; it comes back to its space restored, or by the keys.
 pub fn minimize_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let screen = primary_screen();
     let h = TestWindow::open("e2e home");
     let w = TestWindow::open("e2e minimize");
     let old = w.frame();
     maximize_by_api(&w);
-    full_screen(&w)?;
-    w.minimize();
-    ensure!(
-        wait_until(TIMEOUT, || w.is_minimized()),
-        "set-up: the window did not minimize"
-    );
-    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("while minimized: {e}"))?;
+    let own = full_screen(&w)?;
+    let minimized = |how: &str| {
+        w.minimize();
+        ensure!(
+            wait_until(TIMEOUT, || w.is_minimized()),
+            "set-up: the window did not minimize ({how})"
+        );
+        let home_shown = || {
+            ensure!(w.is_minimized(), "the window is no longer minimized");
+            ensure!(!is_cloaked(h.hwnd()), "the home window is hidden");
+            let strip = strip_of(&screen.device);
+            ensure!(
+                strip
+                    .as_ref()
+                    .is_some_and(|x| x.shown != own && x.spaces.contains(&(own, true))),
+                "want home shown and the full-screen space {own} kept: {strip:?}"
+            );
+            let leaves = leave_lines(&log_id(&w));
+            ensure!(
+                leaves.is_empty(),
+                "wingspan let go of the window: {leaves:?}"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, home_shown)
+            .and_then(|()| holds(OBSERVE, home_shown))
+            .map_err(|e| format!("while minimized ({how}): {e}"))
+    };
+    minimized("then by the keys")?;
+    move_to(POINT {
+        x: (screen.rect.left + screen.rect.right) / 2,
+        y: (screen.rect.top + screen.rect.bottom) / 2,
+    });
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        ensure!(!w.is_minimized(), "the window is still minimized");
+        still_tracked(&w, &h)
+    })
+    .map_err(|e| format!("its space shown by the keys: {e}"))?;
+    minimized("then restored")?;
     w.restore();
     ensure!(
         wait_until(TIMEOUT, || !w.is_minimized()),
         "set-up: the window did not come back from minimized"
     );
-    holds(OBSERVE, || still_tracked(&w, &h)).map_err(|e| format!("back from minimized: {e}"))?;
+    wait_for(TIMEOUT, || still_tracked(&w, &h))
+        .and_then(|()| holds(OBSERVE, || still_tracked(&w, &h)))
+        .map_err(|e| format!("back from minimized: {e}"))?;
     if foreground() != w.hwnd() {
         w.activate();
     }
@@ -714,6 +752,56 @@ fn settings_frame() -> Option<HWND> {
     let frame = unsafe { FindWindowW(w!("ApplicationFrameWindow"), w!("Settings")) }.ok()?;
     // SAFETY: plain query.
     unsafe { IsWindowVisible(frame) }.as_bool().then_some(frame)
+}
+
+/// A Store app hidden at a kill, then closed as soon as the keeper has shown it: a frame Windows keeps does not come back empty.
+pub fn keeper_leaves_a_closed_store_app_closed(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let s = Start::now();
+    drop(SettingsClosed);
+    let _closed = SettingsClosed;
+    let a = TestWindow::open("e2e store frame A");
+    let frame = open_settings()?;
+    settings_app(frame)?;
+    // It takes the front itself, seconds later under emulation.
+    ensure!(
+        wait_until(TIMEOUT * 3, || foreground() == frame),
+        "set-up: Settings is not in the foreground (foreground: {})",
+        foreground_text()
+    );
+    a.activate_hidden();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    wait_for(TIMEOUT, || {
+        ensure!(is_cloaked(frame), "set-up: Settings is not hidden");
+        Ok(())
+    })?;
+    app.terminate();
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(frame), "Settings is not shown after the kill");
+        Ok(())
+    })?;
+    // SAFETY: plain query; a stale handle just answers no.
+    let in_view = || unsafe { IsWindowVisible(frame) }.as_bool() && !is_cloaked(frame);
+    // SAFETY: posting to a window that exists; no pointers.
+    let _ = unsafe { PostMessageW(frame, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    ensure!(
+        wait_until(TIMEOUT, || !in_view()),
+        "set-up: Settings did not close"
+    );
+    // SAFETY: plain query.
+    let kept = unsafe { IsWindow(frame) }.as_bool();
+    note(format!(
+        "closed: its frame is {}",
+        if kept { "kept" } else { "gone" }
+    ));
+    holds(LATE_FOR + OBSERVE, || {
+        ensure!(!in_view(), "the closed app's frame came back");
+        Ok(())
+    })?;
+    keeper_done(keeper)?;
+    finish(&s)
 }
 
 /// Closes the Settings app when dropped, whatever the scenario's outcome.

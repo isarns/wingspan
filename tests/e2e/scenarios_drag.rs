@@ -5,15 +5,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXDRAG};
 use wingspan::decide::drag_away;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_core::{
-    bounds, fill_story, filled, open_custom_frame, open_on_left_screen, unfilled,
-};
+use crate::scenarios_core::{bounds, fill_story, filled, open_custom_frame, open_on_left_screen};
 use crate::scenarios_life::lines_starting;
 use crate::windows::*;
 
@@ -641,6 +640,39 @@ pub fn fill_drag_away_held_press_moves_as_before(ctx: &Ctx) -> Result<(), String
     finish(&s)
 }
 
+/// Its app busy as it is pressed: the first move comes past the double-click time, yet before Windows' move loop.
+pub fn fill_drag_away_late_first_move(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, before) = open_filled(&s, "e2e drag away late")?;
+    // SAFETY: plain query.
+    let wait = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+    let d = set_up_tries(&s, || {
+        let press = w.caption_point();
+        let looping = Cell::new(false);
+        // Windows' own wait starts once the app takes the press, this much later.
+        w.freeze(wait * 4 / 5);
+        let dragged = drag_title(
+            &w,
+            press,
+            &away_path(press, AWAY),
+            size(before),
+            wait + Duration::from_millis(100),
+            || {
+                looping.set(w.in_move_loop());
+                ensure!(!looping.get(), "its move loop runs before the first move");
+                Ok(())
+            },
+        );
+        match dragged {
+            Err(why) if looping.get() => Ok(Err(why)),
+            dragged => dragged.map(Ok),
+        }
+    })?;
+    rests(&s, &d, 1)?;
+    finish(&s)
+}
+
 /// A slow start, 1 px at a time: the size still comes back before Windows' move loop starts.
 pub fn fill_drag_away_slow_start(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -708,12 +740,19 @@ pub fn fill_click_with_tiny_move_keeps_it_filled(ctx: &Ctx) -> Result<(), String
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let probe = TestWindow::open("e2e drag rectangle probe");
-    let limit = set_up_tries(&s, || {
-        Ok(click_limit(&probe)?
-            .ok_or("the probe saw a stall (a 1 px move, or no repeat)".to_owned()))
-    })?;
     // SAFETY: plain query.
     let half = unsafe { GetSystemMetrics(SM_CXDRAG) } / 2;
+    let past = half + 1;
+    let limit = set_up_tries(&s, || {
+        Ok(match click_limit(&probe)? {
+            Some(limit) if limit >= past => Ok(limit),
+            Some(limit) => Err(format!(
+                "Windows' move loop starts at {} px, so no click slips {past} px",
+                limit + 1
+            )),
+            None => Err("the probe saw a stall (a 1 px move, or no repeat)".to_owned()),
+        })
+    })?;
     note(format!(
         "Windows takes a move of up to {limit} px along x for a click (its move loop starts at {} px); half of SM_CXDRAG is {half} px",
         limit + 1
@@ -738,16 +777,6 @@ pub fn fill_click_with_tiny_move_keeps_it_filled(ctx: &Ctx) -> Result<(), String
         lines.is_empty(),
         "after a {half} px slip: drag-away lines {lines:?}, want none"
     );
-    let past = half + 1;
-    if limit < past {
-        note(format!(
-            "set-up: Windows' move loop starts at {} px here, so no click slips {past} px; that leg is skipped",
-            limit + 1
-        ));
-        w.double_click_title();
-        unfilled(&s, &w, before, 1).map_err(|e| format!("double-clicked after the slip: {e}"))?;
-        return finish(&s);
-    }
     // Where M7.1-R1 puts it for this press: Windows takes the slip for a click and moves nothing.
     let want = drag_away(
         bounds(filled_frame),

@@ -21,9 +21,12 @@ use wingspan::watch::RESTORE_SETTLE;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_anim::WindowsAnimation;
 use crate::scenarios_apps::{CHROME, CONSOLE, WPF, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
-use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_maximized};
+use crate::scenarios_life::{
+    QUIT_WITHIN, journal_shown, keeper_started, lines_starting, maximized_back, shown_maximized,
+};
 use crate::scenarios_tray::{open_menu, shown_menu};
 use crate::windows::*;
 
@@ -574,6 +577,47 @@ pub fn titlebar_no_hook_refuses(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Minimized and back, its app busy halfway: minimized no longer, but still at its icon's place. The user did not move it there.
+pub fn titlebar_minimized_and_back_at_once_stays_hidden(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut w = TestWindow::open_helper(
+        "e2e titlebar minimized and back",
+        &Helper {
+            flags: &["--busy-in", "unminimize"],
+            ..Helper::default()
+        },
+    );
+    let old = w.frame();
+    let height = hide_caption(&w)?;
+    w.minimize();
+    // wingspan is through with it, so that it looks while the app is busy.
+    let id = log_id(&w);
+    wait_for(TIMEOUT, || {
+        let seen = !logged("minimized", &id).is_empty();
+        ensure!(w.is_minimized() && seen, "the window did not minimize");
+        Ok(())
+    })?;
+    thread::sleep(OPEN_WAIT);
+    w.restore();
+    wait_for(TIMEOUT, || {
+        ensure!(w.was_busy(), "set-up: it was not busy at that point");
+        Ok(())
+    })?;
+    // Its own process may not take the front; the taskbar button gives it.
+    w.activate_hidden();
+    wait_for(TIMEOUT, || hidden(&w, height))
+        .and_then(|()| holds(OBSERVE, || hidden(&w, height)))
+        .map_err(|e| format!("{e}; {:?}", caption_lines(&w, "letgo")))?;
+    let let_go = caption_lines(&w, "letgo");
+    ensure!(let_go.is_empty(), "taken for moved: {let_go:?}");
+    full_screen(&w)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
+    w.close();
+    finish(&s)
+}
+
 /// Finding 1: a minimized window an app then hides (to the tray) stays hidden.
 pub fn titlebar_minimized_then_hidden_stays_hidden(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -855,7 +899,7 @@ pub fn titlebar_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Ruling Z2: killed with A's caption hidden, M8's keeper maximizes A back; `after_replay` → `recover` leaves its caption on screen.
+/// Ruling Z2: killed with A's caption hidden, M8's keeper puts A's caption back, then maximizes A.
 pub fn titlebar_fullscreen_kill_watchdog_uncovers(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
@@ -890,12 +934,73 @@ pub fn titlebar_fullscreen_kill_watchdog_uncovers(ctx: &Ctx) -> Result<(), Strin
     })
     .map_err(|e| format!("after the kill: {e}"))?;
     no_journal(&journal)?;
-    // Concern 3: whichever lands first, M8's maximize or `recover`'s put-back, the end is the same.
     note(format!(
         "{}; recover lines {:?}",
         lines_starting("keeper: ").join("; "),
         caption_lines(&a, "recover")
     ));
+    finish(&s)
+}
+
+/// Killed while A does not answer: A gets the keeper's put-back, then its maximize, and ends maximized at full size.
+pub fn titlebar_kill_with_busy_app_ends_maximized(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    keeper_started(None).map_err(|e| format!("set-up: {e}"))?;
+    let a = TestWindow::open("e2e titlebar keeper busy A");
+    let before = a.rect();
+    hide_caption(&a)?;
+    a.freeze(BUSY_FOR);
+    app.kill();
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !lines_starting("keeper: shown ").is_empty(),
+            "the keeper has not shown the windows"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        a.frozen(),
+        "set-up: the app woke before the keeper was done: {:?}",
+        lines_starting("keeper: ")
+    );
+    let whole = || {
+        maximized_back("A", &a, before)?;
+        caption_on_screen(&a)?;
+        let (frame, work) = (a.frame(), a.work_area());
+        ensure!(
+            near(frame, work),
+            "A is maximized at {frame:?}, want {work:?}"
+        );
+        Ok(())
+    };
+    wait_for(BUSY_FOR + TIMEOUT, whole).map_err(|e| format!("once the app woke: {e}"))?;
+    holds(OBSERVE, whole)?;
+    no_journal(&journal)?;
+    finish(&s)
+}
+
+/// Killed with no window in `cloaked.txt`: the keeper still puts the caption back.
+pub fn titlebar_kill_without_hidden_windows_uncovers(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let journal = journal_of(&app);
+    keeper_started(None).map_err(|e| format!("set-up: {e}"))?;
+    let a = TestWindow::open("e2e titlebar keeper alone A");
+    let before = a.rect();
+    hide_caption(&a)?;
+    let cloaked = journal_path().ok_or("set-up: no LOCALAPPDATA")?;
+    std::fs::write(&cloaked, "")
+        .map_err(|e| format!("set-up: empty {}: {e}", cloaked.display()))?;
+    app.kill();
+    settles(|| {
+        let now = a.rect();
+        ensure!(near(now, before), "A is at {now:?}, want {before:?}");
+        caption_on_screen(&a)
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
+    no_journal(&journal)?;
     finish(&s)
 }
 
@@ -965,15 +1070,16 @@ pub fn titlebar_minimized_kill_then_restart_uncovers(ctx: &Ctx) -> Result<(), St
     .map_err(|e| format!("set-up: {e}"))?;
     app.kill();
     let _app = App::start_again(&ctx.app);
-    // Through its placement, before M8's replay maximizes the full screen back (P14).
+    // Through its placement, before M8's replay gives the full screen its old place (P14).
     ensure!(
         wait_until(TIMEOUT, || !caption_lines(&w, "recover").is_empty()),
         "no `caption recover` line after the restart: {:?}",
         logged("caption", &log_id(&w))
     );
-    // M8's replay maximizes it after the recover, asynchronously: restored only after that.
-    wait_for(TIMEOUT, || {
-        ensure!(w.is_maximized(), "M8's replay did not maximize it");
+    // The replay comes after the recover, and leaves it minimized.
+    wait_for(TIMEOUT, || journal_shown().map(|_| ()))?;
+    holds(OBSERVE, || {
+        ensure!(w.is_minimized(), "the window is no longer minimized");
         Ok(())
     })
     .map_err(|e| format!("after the restart: {e}"))?;
@@ -1028,35 +1134,38 @@ pub fn titlebar_busy_app_quit_does_not_wait(ctx: &Ctx) -> Result<(), String> {
 pub fn titlebar_maximized_then_restored_shows_caption(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let mut w = TestWindow::open("e2e titlebar maximized");
-    let id = log_id(&w);
-    let clicked = Instant::now();
-    w.click_maximize_button();
-    // At once and with no press: within FILL_SETTLE of the enter, M8 takes it for the app and stays.
-    wait_for(TIMEOUT, || any_line(&w, "conceal"))?;
-    let late = clicked.elapsed();
-    maximize_by_api(&w);
-    wait_for(TIMEOUT, || {
-        if !leave_lines(&id).is_empty() {
-            return Ok(());
+    let mut w = set_up_tries(&s, || {
+        let mut w = TestWindow::open("e2e titlebar maximized");
+        let id = log_id(&w);
+        let clicked = Instant::now();
+        w.click_maximize_button();
+        // At once and with no press: within FILL_SETTLE of the enter, M8 takes it for the app and stays.
+        wait_for(TIMEOUT, || any_line(&w, "conceal"))?;
+        let late = clicked.elapsed();
+        maximize_by_api(&w);
+        wait_for(TIMEOUT, || {
+            if !leave_lines(&id).is_empty() {
+                return Ok(());
+            }
+            ensure!(w.is_maximized(), "the window is not maximized");
+            caption_line(&w, "uncover", "reason=maximized")
+        })?;
+        let leaves = leave_lines(&id);
+        if leaves.is_empty() {
+            return Ok(Ok(w));
         }
-        ensure!(w.is_maximized(), "the window is not maximized");
-        caption_line(&w, "uncover", "reason=maximized")
-    })?;
-    let leaves = leave_lines(&id);
-    if !leaves.is_empty() {
         // A busy VM: the conceal came so late that the maximize fell past FILL_SETTLE, a leave by M8's rule.
         ensure!(
             late + Duration::from_millis(300) >= FILL_SETTLE,
             "M8 took the maximize {} ms after the click for a leave: {leaves:?}",
             late.as_millis()
         );
-        note(format!(
-            "inconclusive: the caption was hidden {} ms after the click, too late for FILL_SETTLE",
+        w.close();
+        Ok(Err(format!(
+            "the caption was hidden {} ms after the click, too late for FILL_SETTLE",
             late.as_millis()
-        ));
-        return finish(&s);
-    }
+        )))
+    })?;
     restore_by_api(&w);
     settles(|| {
         ensure!(!w.is_maximized(), "the window did not restore");
@@ -1102,6 +1211,52 @@ pub fn titlebar_screen_above_uncovers(ctx: &Ctx) -> Result<(), String> {
         "the other screen is not back at {left_screen:?}: {left:?}"
     );
     w.close();
+    finish(&s)
+}
+
+/// Another resolution for a moment, over before wingspan reads the screens: the title bar it brought back is hidden again.
+pub fn titlebar_mode_flicker_hides_it_again(ctx: &Ctx) -> Result<(), String> {
+    let _one = one_screen()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let main = primary_screen();
+    set_up_tries(&s, || {
+        let w = TestWindow::open("e2e titlebar mode flicker");
+        let old = w.frame();
+        let height = hide_caption(&w)?;
+        let read = || lines_starting("spaces: screens changed").len();
+        let (before, asked) = (read(), Instant::now());
+        drop(Resized::set(&main.device)?);
+        let took = asked.elapsed().as_millis();
+        ensure!(
+            primary_screen().rect == main.rect,
+            "set-up: the resolution is not back: {:?}",
+            screens()
+        );
+        let back = wait_for(TIMEOUT, || caption_line(&w, "uncover", "reason=display"));
+        // Wrong only if it lasts: hidden again 500 ms after the last change, and again if Windows then places the window itself.
+        let stays = || {
+            wait_for(TIMEOUT, || hidden(&w, height))?;
+            holds(OBSERVE, || hidden(&w, height))
+        };
+        let again = stays().or_else(|e| {
+            note(format!("in view once more: {e}"));
+            stays()
+        });
+        let read = read() - before;
+        leave_by_api(&w);
+        left_full_screen(&w, old)?;
+        if let Err(e) = back {
+            return Ok(Err(format!("the title bar never came back: {e}")));
+        }
+        if read > 0 {
+            return Ok(Err(format!(
+                "wingspan read the resized screen, {took} ms for both changes"
+            )));
+        }
+        note(format!("both changes took {took} ms"));
+        again.map(Ok)
+    })?;
     finish(&s)
 }
 
@@ -1272,38 +1427,28 @@ pub fn titlebar_quick_touch_does_not_reveal(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&slide_settings()));
     let _park = Park;
     let s = Start::now();
-    let mut w = TestWindow::open("e2e titlebar quick touch");
-    let height = hide_caption(&w)?;
-    for tried in 1..=2 {
-        let before = caption_lines(&w, "reveal").len();
+    let (mut w, height) = set_up_tries(&s, || {
+        let mut w = TestWindow::open("e2e titlebar quick touch");
+        let height = hide_caption(&w)?;
         let touched = Instant::now();
         move_to(top_of(&w));
         thread::sleep(Duration::from_millis(100));
         move_to(middle_of(&w));
         let gap = touched.elapsed();
-        if gap < QUICK {
-            holds(Duration::from_secs(1), || {
-                hidden(&w, height)?;
-                let reveals = caption_lines(&w, "reveal");
-                ensure!(
-                    reveals.len() == before,
-                    "a touch of {} ms showed the bar: {reveals:?}",
-                    gap.as_millis()
-                );
-                Ok(())
-            })?;
-            break;
-        }
-        // Too slow to be a quick touch: the bar may show and hide again; tried once more.
-        thread::sleep(REVEAL_DWELL + SLIDE + HIDE_DELAY + SLIDE);
-        wait_for(HIDE_WITHIN, || hidden(&w, height))?;
-        if tried == 2 {
-            note(format!(
-                "inconclusive: the driver took {} ms (twice) for a touch of 100 ms",
+        if gap >= QUICK {
+            w.close();
+            return Ok(Err(format!(
+                "the driver took {} ms for a touch of 100 ms",
                 gap.as_millis()
-            ));
+            )));
         }
-    }
+        holds(Duration::from_secs(1), || {
+            hidden(&w, height)?;
+            none_of(&w, &["reveal"])
+        })
+        .map_err(|e| format!("a touch of {} ms showed the bar: {e}", gap.as_millis()))?;
+        Ok(Ok((w, height)))
+    })?;
     // The edge works in this run: the quick touch showing nothing means something.
     reveal(&w, height)?;
     w.close();
@@ -1458,9 +1603,21 @@ pub fn titlebar_each_screen_reveals_its_own(ctx: &Ctx) -> Result<(), String> {
 /// R9: with animation off the bar shows at once, in one move.
 pub fn titlebar_reveal_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start_with(&ctx.app, Some(&instant_settings()));
+    reveals_at_once("e2e titlebar instant")
+}
+
+/// With Windows' animation effects off too, whatever wingspan's own setting.
+pub fn titlebar_reveal_instant_when_windows_effects_off(ctx: &Ctx) -> Result<(), String> {
+    let windows = WindowsAnimation::hold()?;
+    windows.set((false, true))?;
+    let _app = App::start_with(&ctx.app, Some(&slide_settings()));
+    reveals_at_once("e2e titlebar effects off")
+}
+
+fn reveals_at_once(title: &str) -> Result<(), String> {
     let _park = Park;
     let s = Start::now();
-    let mut w = TestWindow::open("e2e titlebar instant");
+    let mut w = TestWindow::open(title);
     let height = hide_caption(&w)?;
     reveal(&w, height)?;
     let lines = caption_lines(&w, "reveal");

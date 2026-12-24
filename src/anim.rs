@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP,
-    WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WM_CLOSE, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -2141,7 +2141,8 @@ fn slide_line(slide: &Sliding, asked: Instant) -> String {
 extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_GETDPISCALEDSIZE => LRESULT(1),
-        WM_DPICHANGED => LRESULT(0),
+        // A plain `taskkill` closes every window: these live as long as their thread.
+        WM_DPICHANGED | WM_CLOSE => LRESULT(0),
         // SAFETY: default handling for every other message.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

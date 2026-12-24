@@ -118,7 +118,7 @@ fn run() -> u32 {
         }
         log!("hand-over: not done; this copy carries on");
     }
-    // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
+    // Rule 7's start or idle till the API answers (PRD section 4); the tray's thread waits for Explorer.
     let code = match window::run(|window| {
         // A crash's leftover marks go before anything can hide a taskbar.
         taskbar::start(window);
@@ -129,9 +129,9 @@ fn run() -> u32 {
         fill::start(window);
         keys::start(window);
         overview::start(window);
-        watch::start(window, login);
-        // Before any cloak: the first comes with a window event, after this returns.
+        // Before any cloak: folding old desktops in hides windows already.
         keeper::start(window);
+        watch::start(window, login);
         taskview::start(window);
         tray::install(window);
         update::start(window);
@@ -187,8 +187,6 @@ fn register_hooks() {
     });
     spaces::before_leave(titlebar::forget);
     spaces::before_show_all(|_| titlebar::release_all());
-    // At the start `titlebar::start` recovered already; this is for the keeper.
-    spaces::after_replay(|_| titlebar::recover());
     // Its reveal, hide, slide and bottom-pixel moves are never the user's.
     spaces::set_geometry_owner(titlebar::owns_geometry);
 }
@@ -307,9 +305,9 @@ mod window {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+        PostQuitMessage, RegisterClassW, SPI_SETWORKAREA, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+        WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
     };
     use windows::core::w;
 
@@ -379,7 +377,7 @@ mod window {
         if wingspan::arrival::handle(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
-        // The tray's clicks, commands, new taskbar, retry timer; the first-run question's answer.
+        // The tray's clicks, commands, new taskbar; the first-run question's answer.
         if wingspan::tray::handle(hwnd, msg, wparam, lparam)
             || wingspan::autostart::handle(hwnd, msg, wparam)
         {
@@ -489,7 +487,16 @@ mod window {
             WM_DISPLAYCHANGE => {
                 wingspan::overview::close_now("display");
                 wingspan::titlebar::on_display_change();
-                wingspan::watch::display_changed();
+                wingspan::watch::display_changed(true);
+                // SAFETY: default handling, as for every other message.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            // A scaling change moves windows too, and need not come with a display change.
+            WM_SETTINGCHANGE | WM_DPICHANGED => {
+                let scaled = msg == WM_DPICHANGED;
+                if scaled || wparam.0 as u32 == SPI_SETWORKAREA.0 {
+                    wingspan::watch::display_changed(scaled);
+                }
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
@@ -505,9 +512,12 @@ mod window {
             }
             // A chord the keyboard hook took.
             wingspan::keys::WM_KEYS => {
-                use wingspan::triggers::Chord;
+                use wingspan::triggers::{Chord, word};
                 wingspan::keys::read_one();
                 match Chord::from_wparam(wparam.0) {
+                    Some(chord) if wingspan::keys::came_too_late(false) => {
+                        wingspan::log!("keys: {} dropped: it waited too long", word(chord));
+                    }
                     Some(chord @ (Chord::Mission | Chord::AppWindows)) => {
                         wingspan::overview::toggle(chord, "keys");
                     }
@@ -521,9 +531,16 @@ mod window {
                 }
                 LRESULT(0)
             }
+            // The keyboard hook asks whether this thread still handles its messages.
+            wingspan::keys::WM_ASKED => {
+                wingspan::keys::answered();
+                LRESULT(0)
+            }
             wingspan::keys::WM_ROUTED => {
                 let key = wingspan::triggers::Routed::from_wparam(wparam.0);
-                wingspan::overview::on_key(key);
+                if !wingspan::keys::came_too_late(key.up) {
+                    wingspan::overview::on_key(key);
+                }
                 LRESULT(0)
             }
             // Alt+Tab went to Windows' switcher: the overview closes, and the pick decides the foreground.

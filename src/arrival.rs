@@ -27,10 +27,11 @@ pub enum Placement {
     OwnFullScreen,
 }
 
-/// A main window of another app leaves the full-screen space; the full-screen app's gets its own.
+/// A main window of another app leaves the full-screen space; the full-screen app's gets its own, a fixed-size one stays.
 pub fn place(a: Arrival) -> Placement {
     let main = !a.owned && !a.tool && !a.dialog && (a.caption || a.resizable);
-    if !(a.enabled && !a.excluded && a.fullscreen_shown && main) {
+    let fixed = a.same_app && !a.resizable;
+    if !(a.enabled && !a.excluded && a.fullscreen_shown && main) || fixed {
         Placement::Stay
     } else if a.same_app {
         Placement::OwnFullScreen
@@ -297,13 +298,16 @@ mod tests {
 
     #[test]
     fn the_full_screen_apps_new_main_window_gets_its_own_space() {
-        assert_eq!(
-            place(Arrival {
-                same_app: true,
-                ..MAIN
-            }),
-            Placement::OwnFullScreen
-        );
+        for caption in [true, false] {
+            assert_eq!(
+                place(Arrival {
+                    same_app: true,
+                    caption,
+                    ..MAIN
+                }),
+                Placement::OwnFullScreen
+            );
+        }
     }
 
     #[test]
@@ -350,6 +354,11 @@ mod tests {
                 resizable: false,
                 ..MAIN
             }, // a popup
+            Arrival {
+                resizable: false,
+                same_app: true,
+                ..MAIN
+            }, // the full-screen app's About or login window
         ] {
             assert_eq!(place(a), Placement::Stay, "{a:?}");
         }

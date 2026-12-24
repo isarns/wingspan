@@ -34,11 +34,14 @@ pub(crate) struct RealApp {
     exe: &'static str,
 }
 
+/// Written by [`open`]: Notepad else shows the file it had open last.
+const EMPTY_FILE: &str = r"C:\Users\Public\wingspan-e2e.txt";
+
 /// Its title bar is its own, and its window says it is never full screen.
 pub(crate) const NOTEPAD: RealApp = RealApp {
     name: "Notepad",
     program: "notepad.exe",
-    args: &[],
+    args: &[EMPTY_FILE],
     class: "Notepad",
     exe: "notepad.exe",
 };
@@ -72,6 +75,17 @@ pub(crate) const CHROME: RealApp = RealApp {
     ],
     class: "Chrome_WidgetWin_1",
     exe: "chrome.exe",
+};
+
+/// Chrome with a page all magenta, then all lime, 100 ms each.
+pub(crate) const CHROME_BLINKING: RealApp = RealApp {
+    args: &[
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--new-window",
+        "data:text/html,<style>body{animation:b .2s step-end infinite}@keyframes b{0%25{background:magenta}50%25{background:lime}}</style>",
+    ],
+    ..CHROME
 };
 
 /// A Windows Forms window as a script or a small tool makes one: nothing set but its title.
@@ -154,6 +168,9 @@ fn windows_of(app: &RealApp) -> Vec<HWND> {
 
 /// A new window of `app`, normal, at a known place on the primary screen, past its opening grace.
 pub(crate) fn open(app: &RealApp) -> Result<(TestWindow, Closes), String> {
+    if app.args.contains(&EMPTY_FILE) {
+        std::fs::write(EMPTY_FILE, "").map_err(|e| format!("set-up: {EMPTY_FILE}: {e}"))?;
+    }
     let before = windows_of(app);
     Command::new(app.program)
         .args(app.args)

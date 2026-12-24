@@ -181,11 +181,6 @@ pub fn cover_settled(switched: Duration, landed: Option<Duration>, left: Duratio
     left <= COVER_SPARE || landed.map_or(switched >= COVER_LANDS, |since| since >= COVER_FADES)
 }
 
-/// Chromium windows stop drawing while cloaked, so their thumbnail would show stale holes.
-pub fn grows_stale(class: &str) -> bool {
-    class.starts_with("Chrome_WidgetWin_")
-}
-
 /// The two settings that make Windows' maximize a jump when off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsAnimates {
@@ -195,40 +190,15 @@ pub struct WindowsAnimates {
     pub min_max: bool,
 }
 
-/// Why an enter with `animation = mac` is done the instant way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Skip {
-    /// Windows maximizes in one jump before we hear of it: a grow would show the window behind it.
-    WindowsStill(WindowsAnimates),
-    /// A Chromium window (see [`grows_stale`]).
-    Stale,
-}
-
-impl Skip {
-    /// For `anim: skipped …: <reason>; instant`, naming the setting that is off.
-    pub fn reason(self) -> &'static str {
-        match self {
-            Skip::WindowsStill(WindowsAnimates {
-                effects: false,
-                min_max: false,
-            }) => "Windows' animation effects and its minimize and maximize animation are off",
-            Skip::WindowsStill(WindowsAnimates { effects: false, .. }) => {
-                "Windows' animation effects are off"
-            }
-            Skip::WindowsStill(_) => "Windows' minimize and maximize animation is off",
-            Skip::Stale => "its thumbnail goes stale on its own desktop",
+/// The setting that is off, else `None`: Windows then maximizes in one jump before we hear of it, and a grow would show the window behind it.
+pub fn windows_still(windows: WindowsAnimates) -> Option<&'static str> {
+    match (windows.effects, windows.min_max) {
+        (true, true) => None,
+        (false, true) => Some("Windows' animation effects are off"),
+        (true, false) => Some("Windows' minimize and maximize animation is off"),
+        (false, false) => {
+            Some("Windows' animation effects and its minimize and maximize animation are off")
         }
-    }
-}
-
-/// `windows` is read at each enter, so a change applies at once.
-pub fn skip(windows: WindowsAnimates, class: &str) -> Option<Skip> {
-    if !windows.effects || !windows.min_max {
-        Some(Skip::WindowsStill(windows))
-    } else if grows_stale(class) {
-        Some(Skip::Stale)
-    } else {
-        None
     }
 }
 
@@ -870,70 +840,21 @@ mod tests {
     }
 
     #[test]
-    fn chromium_windows_are_left_out_of_the_grow() {
-        // Edge, Chrome, Electron apps; the number varies.
-        assert!(grows_stale("Chrome_WidgetWin_1"));
-        assert!(grows_stale("Chrome_WidgetWin_0"));
-        assert!(grows_stale("Chrome_WidgetWin_2"));
-        // Everything else grows: Notepad, File Explorer, Terminal, our own.
-        for class in [
-            "Notepad",
-            "CabinetWClass",
-            "CASCADIA_HOSTING_WINDOW_CLASS",
-            "wingspan-e2e",
-            "",
-            "chrome_widgetwin_1",
-            "Chrome_WidgetWin",
-            "MozillaWindowClass",
-        ] {
-            assert!(!grows_stale(class), "{class:?}");
-        }
-    }
-
-    fn windows(effects: bool, min_max: bool) -> WindowsAnimates {
-        WindowsAnimates { effects, min_max }
-    }
-
-    #[test]
-    fn an_enter_skips_the_grow_while_windows_does_not_animate() {
-        // Either animation off, or both: every window, whatever its class.
-        for off in [
-            windows(false, true),
-            windows(true, false),
-            windows(false, false),
-        ] {
-            for class in ["Notepad", "CabinetWClass", "Chrome_WidgetWin_1", ""] {
-                assert_eq!(
-                    skip(off, class),
-                    Some(Skip::WindowsStill(off)),
-                    "{off:?} {class:?}"
-                );
-            }
-        }
-        // Both on: only Chromium's windows skip it.
-        let on = windows(true, true);
-        assert_eq!(skip(on, "Chrome_WidgetWin_1"), Some(Skip::Stale));
-        assert_eq!(skip(on, "Notepad"), None);
-        assert_eq!(skip(on, "CASCADIA_HOSTING_WINDOW_CLASS"), None);
-    }
-
-    #[test]
-    fn a_skip_names_the_setting_that_is_off() {
+    fn an_enter_skips_the_grow_only_while_windows_does_not_animate() {
+        let still = |effects, min_max| windows_still(WindowsAnimates { effects, min_max });
+        // Both on: every window grows, Chromium's too.
+        assert_eq!(still(true, true), None);
         assert_eq!(
-            Skip::WindowsStill(windows(false, true)).reason(),
-            "Windows' animation effects are off"
+            still(false, true),
+            Some("Windows' animation effects are off")
         );
         assert_eq!(
-            Skip::WindowsStill(windows(true, false)).reason(),
-            "Windows' minimize and maximize animation is off"
+            still(true, false),
+            Some("Windows' minimize and maximize animation is off")
         );
         assert_eq!(
-            Skip::WindowsStill(windows(false, false)).reason(),
-            "Windows' animation effects and its minimize and maximize animation are off"
-        );
-        assert_eq!(
-            Skip::Stale.reason(),
-            "its thumbnail goes stale on its own desktop"
+            still(false, false),
+            Some("Windows' animation effects and its minimize and maximize animation are off")
         );
     }
 
