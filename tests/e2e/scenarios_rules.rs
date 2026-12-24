@@ -176,30 +176,36 @@ pub fn transient_resize_keeps_full_screen(ctx: &Ctx) -> Result<(), String> {
         full_screen(&w)?;
         let animated = anim_lines();
         let timing = w.shrink_and_cover();
-        if timing.restored < RESTORE_SETTLE && covers(w.frame(), w.monitor()) {
+        if timing.restored < RESTORE_SETTLE {
             return Ok(Ok((w, old, timing, animated)));
         }
         let why = format!(
-            "small for {} ms (want under {} ms; both steps {} ms), covering {}",
+            "small for {} ms (want under {} ms; both steps {} ms)",
             timing.restored.as_millis(),
             RESTORE_SETTLE.as_millis(),
-            timing.took.as_millis(),
-            covers(w.frame(), w.monitor())
+            timing.took.as_millis()
         );
         drop(w);
         Ok(Err(why))
     })?;
-    holds(OBSERVE, || {
+    let as_before = || {
         still_tracked(&w, &h)?;
         ensure!(!w.is_maximized(), "the window is maximized");
-        let frame = w.frame();
+        let (frame, client) = (w.frame(), w.client_on_screen());
         ensure!(
             covers(frame, w.monitor()),
             "the window's frame {frame:?} no longer covers its screen"
         );
+        ensure!(
+            client == w.monitor(),
+            "its title bar is on screen: client {client:?}"
+        );
         Ok(())
-    })
-    .map_err(|e| format!("after the shrink and cover: {e}"))?;
+    };
+    // Windows cuts the height the app asks for to about its screens' (max track), so wingspan has a last step to make.
+    wait_for(TIMEOUT, as_before)
+        .and_then(|()| holds(OBSERVE, as_before))
+        .map_err(|e| format!("after the shrink and cover: {e}"))?;
     no_new_animation(&animated).map_err(|e| format!("after the shrink and cover: {e}"))?;
     note(format!(
         "small for {} ms, both steps {} ms",

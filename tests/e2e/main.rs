@@ -64,6 +64,8 @@ mod scenarios_spaces;
 #[cfg(windows)]
 mod scenarios_taskbar;
 #[cfg(windows)]
+mod scenarios_titlebar;
+#[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
@@ -109,11 +111,12 @@ mod driver {
     use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
     use crate::scenarios_taskbar::*;
+    use crate::scenarios_titlebar::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -235,10 +238,6 @@ mod driver {
             fill_click_with_tiny_move_keeps_it_filled,
         ),
         ("console_full_screen_and_back", console_full_screen_and_back),
-        (
-            "console_drag_ends_full_screen",
-            console_drag_ends_full_screen,
-        ),
         (
             "windows_forms_full_screen_and_back",
             windows_forms_full_screen_and_back,
@@ -491,8 +490,12 @@ mod driver {
             undone_cover_of_an_owned_window_is_placed_again,
         ),
         (
-            "cover_undone_twice_ends_full_screen",
-            cover_undone_twice_ends_full_screen,
+            "cover_undone_twice_stays_full_screen",
+            cover_undone_twice_stays_full_screen,
+        ),
+        (
+            "cover_undone_every_time_ends_full_screen",
+            cover_undone_every_time_ends_full_screen,
         ),
         (
             "scaled_windows_beside_another_scaling",
@@ -972,6 +975,18 @@ mod driver {
             taskbar_reveal_on_left_screen,
         ),
         (
+            "taskbar_reveal_over_hidden_title_bar",
+            taskbar_reveal_over_hidden_title_bar,
+        ),
+        (
+            "taskbar_reveal_over_own_title_bar",
+            taskbar_reveal_over_own_title_bar,
+        ),
+        (
+            "taskbar_reveal_undone_when_fullscreen_goes",
+            taskbar_reveal_undone_when_fullscreen_goes,
+        ),
+        (
             "taskbar_edge_quiet_under_mission_control",
             taskbar_edge_quiet_under_mission_control,
         ),
@@ -1059,6 +1074,158 @@ mod driver {
         ("gate_other_process_uncloaks", gate_other_process_uncloaks),
         ("gate_explorer_restart", gate_explorer_restart),
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
+        (
+            "titlebar_conceals_system_caption",
+            titlebar_conceals_system_caption,
+        ),
+        (
+            "titlebar_conceals_menu_bar_too",
+            titlebar_conceals_menu_bar_too,
+        ),
+        ("titlebar_own_title_bar_stays", titlebar_own_title_bar_stays),
+        (
+            "titlebar_fullscreen_hides_caption",
+            titlebar_fullscreen_hides_caption,
+        ),
+        (
+            "titlebar_fullscreen_chrome_keeps_strip",
+            titlebar_fullscreen_chrome_keeps_strip,
+        ),
+        (
+            "titlebar_wpf_window_fills_its_screen",
+            titlebar_wpf_window_fills_its_screen,
+        ),
+        (
+            "titlebar_scroll_bars_stay_on_screen",
+            titlebar_scroll_bars_stay_on_screen,
+        ),
+        (
+            "titlebar_fullscreen_left_screen",
+            titlebar_fullscreen_left_screen,
+        ),
+        (
+            "titlebar_leave_while_hidden_is_back_exactly",
+            titlebar_leave_while_hidden_is_back_exactly,
+        ),
+        (
+            "titlebar_fullscreen_leave_is_back_exactly",
+            titlebar_fullscreen_leave_is_back_exactly,
+        ),
+        (
+            "titlebar_fight_leaves_caption_visible",
+            titlebar_fight_leaves_caption_visible,
+        ),
+        ("titlebar_snap_lets_go", titlebar_snap_lets_go),
+        (
+            "titlebar_hidden_window_comes_back_with_caption",
+            titlebar_hidden_window_comes_back_with_caption,
+        ),
+        ("titlebar_no_hook_refuses", titlebar_no_hook_refuses),
+        (
+            "titlebar_minimized_then_hidden_stays_hidden",
+            titlebar_minimized_then_hidden_stays_hidden,
+        ),
+        (
+            "titlebar_move_to_other_screen_lets_go",
+            titlebar_move_to_other_screen_lets_go,
+        ),
+        (
+            "titlebar_move_from_other_screen_lets_go",
+            titlebar_move_from_other_screen_lets_go,
+        ),
+        (
+            "titlebar_snap_then_unsnap_shows_caption",
+            titlebar_snap_then_unsnap_shows_caption,
+        ),
+        (
+            "titlebar_quick_snap_and_unsnap_keeps_full_screen",
+            titlebar_quick_snap_and_unsnap_keeps_full_screen,
+        ),
+        (
+            "titlebar_key_move_cancel_keeps_full_screen",
+            titlebar_key_move_cancel_keeps_full_screen,
+        ),
+        (
+            "titlebar_quit_uncovers_captions",
+            titlebar_quit_uncovers_captions,
+        ),
+        (
+            "titlebar_kill_then_restart_uncovers",
+            titlebar_kill_then_restart_uncovers,
+        ),
+        (
+            "titlebar_minimized_kill_then_restart_uncovers",
+            titlebar_minimized_kill_then_restart_uncovers,
+        ),
+        (
+            "titlebar_fullscreen_kill_watchdog_uncovers",
+            titlebar_fullscreen_kill_watchdog_uncovers,
+        ),
+        (
+            "titlebar_fullscreen_show_all_uncovers",
+            titlebar_fullscreen_show_all_uncovers,
+        ),
+        (
+            "titlebar_busy_app_quit_does_not_wait",
+            titlebar_busy_app_quit_does_not_wait,
+        ),
+        (
+            "titlebar_maximized_then_restored_shows_caption",
+            titlebar_maximized_then_restored_shows_caption,
+        ),
+        (
+            "titlebar_screen_above_uncovers",
+            titlebar_screen_above_uncovers,
+        ),
+        ("titlebar_reveals_at_top_edge", titlebar_reveals_at_top_edge),
+        (
+            "titlebar_quick_touch_does_not_reveal",
+            titlebar_quick_touch_does_not_reveal,
+        ),
+        (
+            "titlebar_hides_when_pointer_leaves",
+            titlebar_hides_when_pointer_leaves,
+        ),
+        (
+            "titlebar_stays_while_pointer_on_caption",
+            titlebar_stays_while_pointer_on_caption,
+        ),
+        ("titlebar_open_menu_keeps_it", titlebar_open_menu_keeps_it),
+        ("titlebar_menu_key_reveals", titlebar_menu_key_reveals),
+        (
+            "titlebar_each_screen_reveals_its_own",
+            titlebar_each_screen_reveals_its_own,
+        ),
+        (
+            "titlebar_reveal_instant_when_animation_off",
+            titlebar_reveal_instant_when_animation_off,
+        ),
+        (
+            "titlebar_own_title_bar_ignores_top_edge",
+            titlebar_own_title_bar_ignores_top_edge,
+        ),
+        (
+            "titlebar_pointer_already_at_top_reveals",
+            titlebar_pointer_already_at_top_reveals,
+        ),
+        ("titlebar_unseen_park_reveals", titlebar_unseen_park_reveals),
+        (
+            "titlebar_fullscreen_space_switch_conceals",
+            titlebar_fullscreen_space_switch_conceals,
+        ),
+        ("titlebar_drag_lets_go", titlebar_drag_lets_go),
+        (
+            "titlebar_console_drag_lets_go",
+            titlebar_console_drag_lets_go,
+        ),
+        (
+            "titlebar_minimize_from_revealed_bar",
+            titlebar_minimize_from_revealed_bar,
+        ),
+        (
+            "titlebar_context_menu_stays_hidden",
+            titlebar_context_menu_stays_hidden,
+        ),
     ];
 
     /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
@@ -1203,6 +1370,19 @@ mod driver {
                         }
                     }
                 }
+                "--menu" => options.helper.menu = true,
+                "--own-caption" => options.helper.own_caption = true,
+                "--scroll-bars" => {
+                    let side = value(&mut args, "--scroll-bars", "left or right")?;
+                    options.helper.scroll_bars = Some(match side.as_str() {
+                        "left" => Side::Left,
+                        "right" => Side::Right,
+                        _ => {
+                            return Err(format!("--scroll-bars needs left or right, not {side:?}"));
+                        }
+                    });
+                }
+                "--keep-on-screen" => options.helper.keep_on_screen = true,
                 "--maximize-after-ms" => {
                     let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
                     match ms.parse() {
@@ -2191,6 +2371,14 @@ mod driver {
     pub fn instant_settings() -> String {
         wingspan::settings::render(&Settings {
             animation: Animation::Off,
+            ..defaults()
+        })
+    }
+
+    /// [`defaults`] with `animation = slide`: the title bar slides, and M8's enter draws no overlay.
+    pub fn slide_settings() -> String {
+        wingspan::settings::render(&Settings {
+            animation: Animation::Slide,
             ..defaults()
         })
     }

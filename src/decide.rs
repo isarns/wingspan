@@ -1106,6 +1106,324 @@ pub fn update_allowed(own: Option<u32>) -> bool {
     own.is_some_and(|level| level <= MEDIUM)
 }
 
+/// Whether a window's title bar is the system's (with its height) or the app draws its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caption {
+    System { height: i32 },
+    Own,
+}
+
+/// The system caption (and any menu bar) is the client's top below the frame's, at least `min` tall.
+pub fn caption_of(frame: Bounds, client: Bounds, has_caption: bool, min: i32) -> Caption {
+    let height = client.top - frame.top;
+    if has_caption && height >= min {
+        Caption::System { height }
+    } else {
+        Caption::Own
+    }
+}
+
+/// `client` and the scroll bars of the window's own frame, on either side and below: up to its borders, as wide on both sides and below.
+pub fn with_scroll_bars(
+    window: Bounds,
+    client: Bounds,
+    vertical: bool,
+    horizontal: bool,
+) -> Bounds {
+    let border = (client.left - window.left).min(window.right - client.right);
+    let mut inside = client;
+    if vertical {
+        inside.left = window.left + border;
+        inside.right = window.right - border;
+    }
+    if horizontal {
+        inside.bottom = window.bottom - border;
+    }
+    inside
+}
+
+/// The window rect whose client area is `monitor`.
+pub fn fullscreen_window(monitor: Bounds, window: Bounds, client: Bounds) -> Bounds {
+    frame_to_window(monitor, window, client)
+}
+
+fn meets(a: Bounds, b: Bounds) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// No other screen touches the `height` strip above or below `monitor`, so a hidden caption can't land on one.
+pub fn alone_vertically(monitor: Bounds, height: i32, screens: &[Bounds]) -> bool {
+    let above = Bounds {
+        bottom: monitor.top,
+        top: monitor.top - height,
+        ..monitor
+    };
+    let below = Bounds {
+        top: monitor.bottom,
+        bottom: monitor.bottom + height,
+        ..monitor
+    };
+    !screens
+        .iter()
+        .any(|&s| s != monitor && (meets(s, above) || meets(s, below)))
+}
+
+/// `b` moved down by `by` pixels.
+pub fn lowered(b: Bounds, by: i32) -> Bounds {
+    Bounds {
+        top: b.top + by,
+        bottom: b.bottom + by,
+        ..b
+    }
+}
+
+/// A point in one word, for an atomic: `x` high, `y` low.
+pub fn pack_point(x: i32, y: i32) -> u64 {
+    u64::from(x as u32) << 32 | u64::from(y as u32)
+}
+
+pub fn unpack_point(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
+
+/// `b` with its bottom a pixel short when `short`: Explorer then shows that screen's taskbar (M9).
+pub fn bottom_short(b: Bounds, short: bool) -> Bounds {
+    Bounds {
+        bottom: b.bottom - i32::from(short),
+        ..b
+    }
+}
+
+/// Height in pixels of the strip at a monitor's top that reveals the bar.
+pub const TOP_EDGE: i32 = 2;
+
+/// The reveal strip along the top of `monitor`.
+pub fn top_edge(monitor: Bounds) -> Bounds {
+    bar(monitor, TOP_EDGE)
+}
+
+/// The `height`-tall strip along the top of `monitor`, where the bar shows.
+pub fn bar(monitor: Bounds, height: i32) -> Bounds {
+    Bounds {
+        bottom: monitor.top + height,
+        ..monitor
+    }
+}
+
+/// Whether the point is inside `b` (right and bottom exclusive).
+pub fn contains(b: Bounds, x: i32, y: i32) -> bool {
+    x >= b.left && x < b.right && y >= b.top && y < b.bottom
+}
+
+/// The frame overlaps at least 9/10 of the monitor's area; less means someone snapped or moved it.
+pub fn covers_most(frame: Bounds, monitor: Bounds) -> bool {
+    let w = i64::from(frame.right.min(monitor.right) - frame.left.max(monitor.left)).max(0);
+    let h = i64::from(frame.bottom.min(monitor.bottom) - frame.top.max(monitor.top)).max(0);
+    let area = i64::from(monitor.right - monitor.left) * i64::from(monitor.bottom - monitor.top);
+    w * h * 10 >= area * 9
+}
+
+/// Someone snapped or moved it off `held`; its app's own undo, at the maximized rect there, is no such move. `now`: the monitor and work area it is on.
+pub fn moved_off(frame: Bounds, held: Bounds, now: Option<(Bounds, Bounds)>) -> bool {
+    let undone = now.is_some_and(|(on, work)| on == held && at_maximized_rect(frame, work));
+    !undone && !covers_most(frame, held)
+}
+
+/// The widest invisible border a DWM frame leaves inside its window, at any scaling.
+const FRAME_INSET: i32 = 48;
+
+/// The visible frame of a window at `window`: DWM's, unless it is from before or after a move, then the window itself.
+pub fn frame_in(window: Bounds, frame: Option<Bounds>) -> Bounds {
+    let fits = |f: &Bounds| {
+        [
+            f.left - window.left,
+            f.top - window.top,
+            window.right - f.right,
+            window.bottom - f.bottom,
+        ]
+        .iter()
+        .all(|inset| (-1..=FRAME_INSET).contains(inset))
+    };
+    frame.filter(fits).unwrap_or(window)
+}
+
+/// A window got another scaling than it was held at, and not its held screen's: it is on its way to another screen.
+pub fn changing_screen(held_dpi: u32, dpi: u32, screen_dpi: u32) -> bool {
+    dpi != held_dpi && dpi != screen_dpi
+}
+
+/// How long the pointer rests at the top edge before the bar shows.
+pub const REVEAL_DWELL: Duration = Duration::from_millis(300);
+/// How long the pointer is away from the bar before it hides.
+pub const HIDE_DELAY: Duration = Duration::from_millis(300);
+/// How long the bar takes to slide in or out.
+pub const SLIDE: Duration = Duration::from_millis(200);
+
+/// Where the bar is in its show/hide cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    Hidden,
+    Waiting(Instant),
+    Shown,
+    Leaving(Instant),
+}
+
+/// What to do to the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bar {
+    Reveal,
+    Conceal,
+}
+
+/// What the pointer and the window are doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pointer {
+    pub inside: bool,
+    pub pressed: bool,
+    pub menu: bool,
+}
+
+/// The next hover state, and whether the bar must now show or hide.
+pub fn hover(state: Hover, pointer: Pointer, now: Instant) -> (Hover, Option<Bar>) {
+    let Pointer {
+        inside,
+        pressed,
+        menu,
+    } = pointer;
+    match state {
+        Hover::Hidden if menu => (Hover::Shown, Some(Bar::Reveal)),
+        Hover::Hidden if inside => (Hover::Waiting(now), None),
+        Hover::Hidden => (Hover::Hidden, None),
+        Hover::Waiting(_) if menu => (Hover::Shown, Some(Bar::Reveal)),
+        Hover::Waiting(_) if !inside => (Hover::Hidden, None),
+        Hover::Waiting(since) if now.saturating_duration_since(since) >= REVEAL_DWELL => {
+            (Hover::Shown, Some(Bar::Reveal))
+        }
+        Hover::Waiting(since) => (Hover::Waiting(since), None),
+        Hover::Shown if inside || pressed || menu => (Hover::Shown, None),
+        Hover::Shown => (Hover::Leaving(now), None),
+        Hover::Leaving(_) if inside || pressed || menu => (Hover::Shown, None),
+        Hover::Leaving(since) if now.saturating_duration_since(since) >= HIDE_DELAY => {
+            (Hover::Hidden, Some(Bar::Conceal))
+        }
+        Hover::Leaving(since) => (Hover::Leaving(since), None),
+    }
+}
+
+/// Pixels the slide has moved after `elapsed`: 0 to `height`, eased out.
+pub fn slide_offset(height: i32, elapsed: Duration) -> i32 {
+    let t = (elapsed.as_secs_f64() / SLIDE.as_secs_f64()).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    (f64::from(height) * eased).round() as i32
+}
+
+/// How long a placement gets to show before it is judged.
+pub const PLACE_SETTLE: Duration = Duration::from_millis(500);
+/// How many times an app that undoes a placement is asked again.
+pub const FIGHT_TRIES: u32 = 3;
+
+/// Whether a placement was asked for (and when) or has been seen to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placing {
+    Asked(Instant),
+    Placed,
+}
+
+/// What to do about a placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Fine,
+    Wait,
+    Again,
+    GiveUp,
+}
+
+/// Judges a placement: held, still settling, to be asked again, or given up on after `FIGHT_TRIES`.
+pub fn placed(state: Placing, matches: bool, tries: u32, now: Instant) -> (Placing, Verdict) {
+    if matches {
+        return (Placing::Placed, Verdict::Fine);
+    }
+    match state {
+        Placing::Asked(at) if now.saturating_duration_since(at) < PLACE_SETTLE => {
+            (state, Verdict::Wait)
+        }
+        _ if tries < FIGHT_TRIES => (Placing::Asked(now), Verdict::Again),
+        _ => (state, Verdict::GiveUp),
+    }
+}
+
+/// A hidden caption wingspan has recorded, so a later run can put the window back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Concealment {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub set: Bounds,
+    pub height: i32,
+    pub plain: Bounds,
+    pub back: Bounds,
+}
+
+/// One line per entry: 15 integers, in field order.
+pub fn journal_text(entries: &[Concealment]) -> String {
+    let mut text = String::new();
+    for e in entries {
+        let r = |b: Bounds| [b.left, b.top, b.right, b.bottom].map(i64::from);
+        let mut nums = vec![i64::try_from(e.hwnd).unwrap_or_default(), i64::from(e.pid)];
+        nums.extend(r(e.set));
+        nums.push(i64::from(e.height));
+        nums.extend(r(e.plain));
+        nums.extend(r(e.back));
+        let line: Vec<String> = nums.iter().map(i64::to_string).collect();
+        text.push_str(&line.join(" "));
+        text.push('\n');
+    }
+    text
+}
+
+/// The entries of a journal; a line that isn't exactly 15 fitting integers is skipped.
+pub fn parse_journal(text: &str) -> Vec<Concealment> {
+    text.lines().filter_map(parse_entry).collect()
+}
+
+fn parse_entry(line: &str) -> Option<Concealment> {
+    let n: Vec<i64> = line
+        .split_whitespace()
+        .map(|w| w.parse().ok())
+        .collect::<Option<_>>()?;
+    let n: [i64; 15] = n.try_into().ok()?;
+    let at = |i: usize| i32::try_from(n[i]).ok();
+    let b = |i: usize| {
+        Some(Bounds {
+            left: at(i)?,
+            top: at(i + 1)?,
+            right: at(i + 2)?,
+            bottom: at(i + 3)?,
+        })
+    };
+    Some(Concealment {
+        hwnd: isize::try_from(n[0]).ok()?,
+        pid: u32::try_from(n[1]).ok()?,
+        set: b(2)?,
+        height: at(6)?,
+        plain: b(7)?,
+        back: b(11)?,
+    })
+}
+
+/// Where to put a journaled window back, if it is still the same process's and still where wingspan left it.
+pub fn recover_to(
+    entry: &Concealment,
+    pid: u32,
+    window: Bounds,
+    frame_top: i32,
+    monitor_top: i32,
+) -> Option<Bounds> {
+    let left_here = within_a_pixel(window, entry.set)
+        || within_a_pixel(window, lowered(entry.set, entry.height))
+        || frame_top < monitor_top;
+    (pid == entry.pid && left_here).then_some(entry.back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3658,5 +3976,363 @@ mod tests {
             AfterClose::Nothing
         );
         assert_eq!(after_close("esc", None, None, true), AfterClose::Nothing);
+    }
+
+    const SCREEN: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1024,
+        bottom: 768,
+    };
+
+    #[test]
+    fn caption_of_tells_system_from_own() {
+        let frame = rect(100, 100, 900, 700);
+        assert_eq!(
+            caption_of(frame, rect(101, 131, 899, 699), true, 23),
+            Caption::System { height: 31 }
+        );
+        // A classic menu bar is part of it.
+        assert_eq!(
+            caption_of(frame, rect(101, 151, 899, 699), true, 23),
+            Caption::System { height: 51 }
+        );
+        // Chromium, WinUI, Explorer: the client starts at the top, or a pixel below.
+        assert_eq!(
+            caption_of(frame, rect(100, 100, 900, 700), true, 23),
+            Caption::Own
+        );
+        assert_eq!(
+            caption_of(frame, rect(101, 101, 899, 699), true, 23),
+            Caption::Own
+        );
+        // 150 %: 46 px against a 34 px caption; a 12 px border is no caption.
+        assert_eq!(
+            caption_of(frame, rect(101, 146, 899, 699), true, 34),
+            Caption::System { height: 46 }
+        );
+        assert_eq!(
+            caption_of(frame, rect(100, 112, 900, 700), true, 34),
+            Caption::Own
+        );
+        assert_eq!(
+            caption_of(frame, rect(101, 131, 899, 699), false, 23),
+            Caption::Own
+        );
+    }
+
+    #[test]
+    fn fullscreen_window_puts_the_client_on_the_monitor() {
+        let window = rect(92, 100, 908, 708);
+        let client = rect(100, 131, 900, 700);
+        assert_eq!(
+            fullscreen_window(SCREEN, window, client),
+            rect(-8, -31, 1032, 776)
+        );
+        assert_eq!(
+            fullscreen_window(rect(-1024, 0, 0, 768), window, client),
+            rect(-1032, -31, 8, 776)
+        );
+        let own = rect(0, 0, 800, 600);
+        assert_eq!(fullscreen_window(SCREEN, own, own), SCREEN);
+    }
+
+    #[test]
+    fn scroll_bars_count_as_the_client() {
+        let window = rect(92, 100, 908, 708);
+        let plain = rect(100, 131, 900, 700);
+        // A vertical one on the right or the left, a horizontal one below, both, none.
+        for (client, vertical, horizontal) in [
+            (rect(100, 131, 883, 700), true, false),
+            (rect(117, 131, 900, 700), true, false),
+            (rect(100, 131, 900, 683), false, true),
+            (rect(117, 131, 900, 683), true, true),
+            (plain, false, false),
+        ] {
+            let inside = with_scroll_bars(window, client, vertical, horizontal);
+            assert_eq!(inside, plain);
+        }
+        // Without one, an app's own uneven frame is left as it is.
+        let own = rect(92, 100, 900, 700);
+        assert_eq!(with_scroll_bars(window, own, false, false), own);
+    }
+
+    #[test]
+    fn a_screen_above_or_below_keeps_the_caption() {
+        let left = rect(-1024, 0, 0, 768);
+        assert!(alone_vertically(SCREEN, 31, &[SCREEN, left]));
+        assert!(!alone_vertically(
+            SCREEN,
+            31,
+            &[SCREEN, rect(0, -768, 1024, 0)]
+        ));
+        assert!(!alone_vertically(
+            SCREEN,
+            31,
+            &[SCREEN, rect(500, 768, 1500, 1536)]
+        ));
+        // Beside it but taller: not over the strip.
+        assert!(alone_vertically(
+            SCREEN,
+            31,
+            &[SCREEN, rect(1024, -200, 2048, 900)]
+        ));
+    }
+
+    #[test]
+    fn edges_bars_and_moves() {
+        assert_eq!(top_edge(SCREEN), rect(0, 0, 1024, 2));
+        assert_eq!(bar(SCREEN, 31), rect(0, 0, 1024, 31));
+        assert!(contains(top_edge(SCREEN), 0, 0) && contains(top_edge(SCREEN), 1023, 1));
+        assert!(!contains(top_edge(SCREEN), 1024, 0) && !contains(top_edge(SCREEN), 5, 2));
+        assert_eq!(
+            lowered(rect(-8, -31, 1032, 776), 31),
+            rect(-8, 0, 1032, 807)
+        );
+    }
+
+    #[test]
+    fn a_packed_point_comes_back_on_any_screen() {
+        for (x, y) in [
+            (0, 0),
+            (512, 0),
+            (-1024, 767),
+            (-1, -1),
+            (i32::MIN, i32::MAX),
+        ] {
+            assert_eq!(unpack_point(pack_point(x, y)), (x, y));
+        }
+    }
+
+    #[test]
+    fn the_bottom_goes_a_pixel_short_and_back() {
+        let set = rect(-8, -31, 1032, 776);
+        assert_eq!(bottom_short(set, true), rect(-8, -31, 1032, 775));
+        assert_eq!(bottom_short(set, false), set);
+        assert_eq!(bottom_short(SCREEN, true), rect(0, 0, 1024, 767));
+        // Shown: lowered by the caption, still a pixel short.
+        assert_eq!(lowered(bottom_short(set, true), 31), rect(-8, 0, 1032, 806));
+        assert_eq!(
+            fullscreen_window(bottom_short(SCREEN, true), set, SCREEN),
+            bottom_short(set, true)
+        );
+    }
+
+    #[test]
+    fn covers_most_lets_go_of_a_snapped_window() {
+        assert!(covers_most(rect(-8, -31, 1032, 776), SCREEN));
+        assert!(covers_most(rect(0, 0, 1000, 740), SCREEN)); // an app resized itself a little
+        assert!(!covers_most(rect(0, 0, 512, 768), SCREEN)); // Win+Left
+        assert!(!covers_most(rect(-1024, 0, 0, 768), SCREEN));
+    }
+
+    #[test]
+    fn the_maximized_rect_is_no_move_by_the_user() {
+        let work = rect(0, 0, 1024, 720);
+        let on = Some((SCREEN, work));
+        assert!(!moved_off(work, SCREEN, on));
+        assert!(!moved_off(rect(-8, -8, 1032, 728), SCREEN, on));
+        // 768 px at 175%: the taskbar takes 84 px, so the work area is under 9/10 of the screen.
+        let small = rect(0, 0, 1366, 768);
+        let work = rect(0, 0, 1366, 684);
+        assert!(!covers_most(work, small));
+        assert!(!moved_off(work, small, Some((small, work))));
+        assert!(!moved_off(
+            rect(-14, -14, 1380, 698),
+            small,
+            Some((small, work))
+        ));
+    }
+
+    #[test]
+    fn a_move_by_the_user_lets_go() {
+        let small = rect(0, 0, 1366, 768);
+        let work = rect(0, 0, 1366, 684);
+        for at in [
+            rect(0, 0, 683, 684),      // Win+Left
+            rect(0, 0, 1366, 342),     // the top half
+            rect(200, 100, 1000, 600), // an old size
+            rect(60, 40, 1426, 724),   // dragged at that size
+        ] {
+            assert!(moved_off(at, small, Some((small, work))), "{at:?}");
+        }
+        // The maximized rect of another screen.
+        let (left, left_work) = (rect(-1366, 0, 0, 768), rect(-1366, 0, 0, 684));
+        assert!(moved_off(left_work, small, Some((left, left_work))));
+        assert!(moved_off(work, small, None));
+    }
+
+    #[test]
+    fn a_frame_from_another_moment_is_not_the_windows() {
+        let old = rect(-8, -31, 1520, 827);
+        let new = rect(-1928, -31, 8, 1096);
+        let old_frame = rect(-1, -31, 1513, 820);
+        let new_frame = rect(-1922, -31, 2, 1088);
+        assert_eq!(frame_in(old, Some(old_frame)), old_frame);
+        assert_eq!(frame_in(new, Some(new_frame)), new_frame);
+        // Moved between the two reads, either way round.
+        assert_eq!(frame_in(new, Some(old_frame)), new);
+        assert_eq!(frame_in(old, Some(new_frame)), old);
+        // The same place, another height: the slide's last step.
+        assert_eq!(frame_in(old, Some(rect(-1, 0, 1513, 851))), old);
+        assert_eq!(frame_in(old, None), old);
+        assert_eq!(frame_in(old, Some(old)), old);
+    }
+
+    #[test]
+    fn a_window_is_changing_screen_while_its_scaling_is_neither() {
+        assert!(!changing_screen(96, 96, 96));
+        assert!(changing_screen(96, 144, 96)); // rescaled first, still over the old screen
+        assert!(changing_screen(144, 96, 144)); // the way back
+        assert!(!changing_screen(96, 144, 144)); // the user changed this screen's scaling
+        assert!(!changing_screen(96, 96, 144)); // an app that is not scaled per screen
+    }
+
+    #[test]
+    fn the_bar_shows_after_the_dwell_and_hides_after_the_delay() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let at = |inside| Pointer {
+            inside,
+            pressed: false,
+            menu: false,
+        };
+        assert_eq!(hover(Hover::Hidden, at(true), t), (Hover::Waiting(t), None));
+        assert_eq!(
+            hover(Hover::Waiting(t), at(true), t + ms(299)),
+            (Hover::Waiting(t), None)
+        );
+        assert_eq!(
+            hover(Hover::Waiting(t), at(true), t + ms(300)),
+            (Hover::Shown, Some(Bar::Reveal))
+        );
+        assert_eq!(hover(Hover::Shown, at(false), t), (Hover::Leaving(t), None));
+        assert_eq!(
+            hover(Hover::Leaving(t), at(false), t + ms(299)),
+            (Hover::Leaving(t), None)
+        );
+        assert_eq!(
+            hover(Hover::Leaving(t), at(false), t + ms(300)),
+            (Hover::Hidden, Some(Bar::Conceal))
+        );
+    }
+
+    #[test]
+    fn a_quick_touch_shows_nothing_and_coming_back_keeps_it() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let at = |inside| Pointer {
+            inside,
+            pressed: false,
+            menu: false,
+        };
+        assert_eq!(
+            hover(Hover::Waiting(t), at(false), t + ms(100)),
+            (Hover::Hidden, None)
+        );
+        assert_eq!(
+            hover(Hover::Leaving(t), at(true), t + ms(100)),
+            (Hover::Shown, None)
+        );
+    }
+
+    #[test]
+    fn a_press_or_a_menu_holds_the_bar_and_a_menu_shows_it() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let held = Pointer {
+            inside: false,
+            pressed: true,
+            menu: false,
+        };
+        let menu = Pointer {
+            inside: false,
+            pressed: false,
+            menu: true,
+        };
+        assert_eq!(hover(Hover::Shown, held, t), (Hover::Shown, None));
+        assert_eq!(
+            hover(Hover::Leaving(t), menu, t + ms(1000)),
+            (Hover::Shown, None)
+        );
+        assert_eq!(
+            hover(Hover::Hidden, menu, t),
+            (Hover::Shown, Some(Bar::Reveal))
+        );
+        assert_eq!(
+            hover(Hover::Waiting(t), menu, t + ms(10)),
+            (Hover::Shown, Some(Bar::Reveal))
+        );
+        // A press in the content shows nothing.
+        assert_eq!(hover(Hover::Hidden, held, t), (Hover::Hidden, None));
+    }
+
+    #[test]
+    fn the_slide_eases_from_start_to_end() {
+        assert_eq!(slide_offset(31, Duration::ZERO), 0);
+        assert_eq!(slide_offset(31, SLIDE), 31);
+        assert_eq!(slide_offset(31, Duration::from_secs(5)), 31);
+        assert!(slide_offset(31, SLIDE / 2) > 31 / 2);
+        let steps: Vec<i32> = (0..=20).map(|i| slide_offset(31, SLIDE * i / 20)).collect();
+        assert!(steps.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn placing_waits_then_tries_again_then_gives_up() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        assert_eq!(
+            placed(Placing::Asked(t), true, 0, t + ms(10)),
+            (Placing::Placed, Verdict::Fine)
+        );
+        assert_eq!(
+            placed(Placing::Asked(t), false, 0, t + ms(499)),
+            (Placing::Asked(t), Verdict::Wait)
+        );
+        assert_eq!(
+            placed(Placing::Asked(t), false, 0, t + ms(500)),
+            (Placing::Asked(t + ms(500)), Verdict::Again)
+        );
+        assert_eq!(
+            placed(Placing::Placed, false, 2, t),
+            (Placing::Asked(t), Verdict::Again)
+        );
+        assert_eq!(
+            placed(Placing::Placed, false, 3, t),
+            (Placing::Placed, Verdict::GiveUp)
+        );
+    }
+
+    #[test]
+    fn the_journal_reads_back_what_it_wrote() {
+        let e = Concealment {
+            hwnd: 0x1234,
+            pid: 77,
+            set: rect(-8, -31, 1032, 776),
+            height: 31,
+            plain: rect(-7, 0, 1031, 775),
+            back: rect(120, 90, 900, 610),
+        };
+        let both = [e, Concealment { hwnd: 9, ..e }];
+        let text = journal_text(&both);
+        assert_eq!(parse_journal(&text), both);
+        assert_eq!(parse_journal("garbage\n1 2 3\n"), vec![]);
+        assert_eq!(parse_journal(&format!("{text}12 77 -8")), both); // a torn last line
+    }
+
+    #[test]
+    fn recovery_puts_back_only_what_wingspan_left() {
+        let e = Concealment {
+            hwnd: 0x1234,
+            pid: 77,
+            set: rect(-8, -31, 1032, 776),
+            height: 31,
+            plain: rect(-7, 0, 1031, 775),
+            back: rect(120, 90, 900, 610),
+        };
+        assert_eq!(recover_to(&e, 77, e.set, -31, 0), Some(e.back));
+        assert_eq!(recover_to(&e, 77, lowered(e.set, 31), 0, 0), Some(e.back)); // revealed
+        assert_eq!(
+            recover_to(&e, 77, rect(0, -20, 900, 700), -20, 0),
+            Some(e.back)
+        ); // drifted, still above
+        assert_eq!(recover_to(&e, 78, e.set, -31, 0), None); // another process now
+        assert_eq!(recover_to(&e, 77, rect(10, 10, 500, 500), 10, 0), None); // placed on screen since
     }
 }

@@ -2185,8 +2185,9 @@ pub fn drag_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
     let (width, height) = size_of_rect(w.frame());
     maximize_by_api(&w);
     full_screen(&w)?;
-    let full = w.frame();
+    // Where the drag starts: with M11, after the caption point showed the caption.
     let from = w.caption_point();
+    let full = w.frame();
     let to = POINT {
         x: from.x + 200,
         y: from.y + 200,
@@ -2243,7 +2244,12 @@ pub fn full_screen_from_fill_is_not_dragged_away(ctx: &Ctx) -> Result<(), String
     let old = w.frame();
     w.click_maximize_button();
     full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
-    let full = w.frame();
+    // Ruling Z17: M11 lifts a hidden caption above M8's cover, which its client then fills.
+    let full = if w.frame().top < monitor.top {
+        w.client_on_screen()
+    } else {
+        w.frame()
+    };
     ensure!(
         near(full, old),
         "set-up: full screen at {}, not at the Fill's frame {}, so nothing to test",

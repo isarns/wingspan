@@ -215,7 +215,7 @@ fn store_name(hwnd: HWND) -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-fn class_name(hwnd: HWND) -> String {
+pub(crate) fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 256];
     // SAFETY: plain query into a buffer that outlives it.
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };

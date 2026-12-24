@@ -281,12 +281,12 @@ thread_local! {
 }
 
 /// The probe's timer; ids share our window (settings reload 2, tray 4, updater 6).
-const PROBE_TIMER: usize = 3;
-const WATCHDOG_TIMER: usize = 5;
+pub(crate) const PROBE_TIMER: usize = 3;
+pub(crate) const WATCHDOG_TIMER: usize = 5;
 /// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
-const HIT_TIMER: usize = 7;
+pub(crate) const HIT_TIMER: usize = 7;
 /// A full screen not landed is looked at again ([`look_later`]); in M8's range, 30 to 49.
-const LAND_TIMER: usize = 38;
+pub(crate) const LAND_TIMER: usize = 38;
 /// Past [`FILL_SETTLE`] for certain.
 const LAND_END: Duration = FILL_SETTLE.saturating_add(Duration::from_millis(50));
 /// A cover never seen to land may still wait in the app's queue: it is placed again only after this.
@@ -2060,6 +2060,11 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: In
         ),
         just_filled: just_filled(known.filled_at, fill::last_press(key), happened),
     }
+}
+
+/// Animation is not `off`: a hidden title bar slides in and out (M11, R9).
+pub fn animates() -> bool {
+    STATE.with_borrow(|s| s.settings.animation != Animation::Off)
 }
 
 /// Rule 1 with `animation = mac`: the grow from its last restored frame to its monitor; `None`: instant.

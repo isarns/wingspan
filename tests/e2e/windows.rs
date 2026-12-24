@@ -9,25 +9,28 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
-    WPARAM,
+    BOOL, COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT,
+    TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
     DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
-    EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC,
-    HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect,
-    MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
+    BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
+    ChangeDisplaySettingsExW, ClientToScreen, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+    DM_POSITION, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayMonitors,
+    EnumDisplaySettingsW, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ReleaseDC, ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY, RegGetValueW, RegSetKeyValueW,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     QueryFullProcessImageNameW,
@@ -37,9 +40,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
 };
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, STATE_SYSTEM_INVISIBLE, ShowScrollBar};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE, GetDpiForWindow,
+    GetSystemMetricsForDpi, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_ESCAPE, VK_F11,
@@ -50,30 +54,33 @@ use windows::Win32::UI::Shell::{
     ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_OBJECT_LOCATIONCHANGE, FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE,
-    GUITHREADINFO, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND,
-    InSendMessageEx, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION,
-    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    AllowSetForegroundWindow, AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetPropW, GetScrollBarInfo, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, InternalGetWindowText,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_POPUP, MF_STRING,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, OBJID_HSCROLL, OBJID_VSCROLL, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SB_BOTH, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SCROLLBARINFO, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SM_CXVSCROLL, SM_CYHSCROLL, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SendMessageW, SetCursorPos, SetForegroundWindow, SetMenu, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_DLGMODALFRAME,
+    WS_EX_LEFTSCROLLBAR, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
-use wingspan::decide::OPEN_GRACE;
+use wingspan::decide::{OPEN_GRACE, REVEAL_DWELL, SLIDE};
 
 use crate::checks::*;
 use crate::driver::note;
@@ -1153,8 +1160,73 @@ impl TestWindow {
             .is_null()
     }
 
+    /// Ruling AA: a caption above its screen (a full screen's, hidden) shown first, as on a Mac: the pointer rests at the top edge.
+    fn caption_shown(&self) {
+        let monitor = self.monitor();
+        // A full screen's caption goes up once it settled: first wingspan's word on it, `caption conceal` or `skip`.
+        if !self.is_maximized() && covers(self.frame(), monitor) {
+            let mut said = None;
+            if !wait_until(TIMEOUT, || {
+                said = self.caption_said();
+                said.is_some()
+            }) {
+                note(format!(
+                    "{:?}: full screen, but no `caption conceal` or `skip` line about it",
+                    self.title
+                ));
+            }
+            // A system caption's hide is asked before it lands: till it did, or something came after it.
+            if let Some((true, 0)) = said {
+                wait_until(Duration::from_secs(1), || {
+                    self.frame().top < monitor.top - 1
+                        || self.caption_said().is_some_and(|(_, after)| after > 0)
+                });
+            }
+        }
+        // An own title bar's borders may go a pixel past the edge.
+        if self.frame().top >= monitor.top - 1 {
+            return;
+        }
+        move_to(POINT {
+            x: (monitor.left + monitor.right) / 2,
+            y: monitor.top,
+        });
+        let at_top = || self.frame().top.abs_diff(monitor.top) <= 1;
+        if !wait_until(TIMEOUT + REVEAL_DWELL + SLIDE, at_top) {
+            panic!(
+                "{:?}: its caption above the screen did not show at the top edge (frame {:?})",
+                self.title,
+                self.frame()
+            );
+        }
+    }
+
+    /// Its `caption conceal`/`skip` since its last enter: (hid a system caption, caption lines after); `(false, 0)` never entered, `None` undecided.
+    fn caption_said(&self) -> Option<(bool, usize)> {
+        let id = log_id(self);
+        let about = |l: &String| l.split(' ').any(|t| t == id);
+        let lines = log_lines();
+        let Some(entered) = lines
+            .iter()
+            .rposition(|l| l.starts_with("enter ") && !l.starts_with("enter failed") && about(l))
+        else {
+            return Some((false, 0));
+        };
+        let caption: Vec<&String> = lines[entered..]
+            .iter()
+            .filter(|l| l.starts_with("caption ") && about(l))
+            .collect();
+        let at = caption
+            .iter()
+            .position(|l| l.starts_with("caption conceal ") || l.starts_with("caption skip "))?;
+        let system =
+            caption[at].starts_with("caption conceal ") && caption[at].contains(" height=");
+        Some((system, caption.len() - at - 1))
+    }
+
     /// A point on the caption clear of the icon, the title's start and the buttons.
     pub fn caption_point(&self) -> POINT {
+        self.caption_shown();
         if self.custom_frame() {
             let rect = self.rect();
             let point = POINT {
@@ -1176,6 +1248,7 @@ impl TestWindow {
 
     /// A point on the caption `fraction` of the way across the title bar, checked to be caption.
     pub fn caption_point_at(&self, fraction: f64) -> POINT {
+        self.caption_shown();
         let (bar, y) = if self.custom_frame() {
             let rect = self.rect();
             (rect, rect.top + CUSTOM_CAPTION / 2)
@@ -1217,8 +1290,27 @@ impl TestWindow {
         );
     }
 
+    /// The middle of the minimize button.
+    pub fn minimize_button(&self) -> POINT {
+        self.caption_shown();
+        let button = self.title_bar().rgrect[2];
+        let point = POINT {
+            x: (button.left + button.right) / 2,
+            y: (button.top + button.bottom) / 2,
+        };
+        // No hit-test, as for the maximize button.
+        self.expect_at(point, None, "minimize button");
+        point
+    }
+
     /// The middle of the maximize button.
     pub fn maximize_button(&self) -> POINT {
+        self.caption_shown();
+        self.maximize_button_now()
+    }
+
+    /// [`Self::maximize_button`] where it is now: no wait for a full screen's caption, for a press during the enter.
+    pub fn maximize_button_now(&self) -> POINT {
         let button = self.title_bar().rgrect[3];
         let point = POINT {
             x: (button.left + button.right) / 2,
@@ -1275,6 +1367,68 @@ impl TestWindow {
             )
         }
         .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
+    }
+
+    /// Its frame's own scroll bars that show, on screen.
+    pub fn scroll_bars(&self) -> Vec<RECT> {
+        let client = self.client_on_screen();
+        [(OBJID_VSCROLL, SM_CXVSCROLL), (OBJID_HSCROLL, SM_CYHSCROLL)]
+            .into_iter()
+            .filter_map(|(which, size)| {
+                let mut bar = SCROLLBARINFO {
+                    cbSize: size_of::<SCROLLBARINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: a window of this test; `bar` outlives the call.
+                unsafe { GetScrollBarInfo(self.hwnd, which, &mut bar) }.ok()?;
+                let mut at = bar.rcScrollBar;
+                // Windows gives it the primary screen's scaling: only the edge on the client is right.
+                // SAFETY: plain queries.
+                let size = unsafe { GetSystemMetricsForDpi(size, GetDpiForWindow(self.hwnd)) };
+                match which {
+                    OBJID_HSCROLL => at.bottom = at.top + size,
+                    _ if at.left < client.left => at.left = at.right - size,
+                    _ => at.right = at.left + size,
+                }
+                (bar.rgstate[0] & STATE_SYSTEM_INVISIBLE.0 == 0).then_some(at)
+            })
+            .collect()
+    }
+
+    /// Its frame's scroll bars come or go, as an app's do with what it shows.
+    pub fn show_scroll_bars(&self, on: bool) {
+        // SAFETY: a window of this test.
+        unsafe { ShowScrollBar(self.hwnd, SB_BOTH, on) }
+            .unwrap_or_else(|e| panic!("scroll bars of {:?}: {e}", self.title));
+    }
+
+    /// The client area, on screen.
+    pub fn client_on_screen(&self) -> RECT {
+        let mut client = RECT::default();
+        // SAFETY: a window of this test; `client` and `corners` outlive the calls.
+        unsafe {
+            GetClientRect(self.hwnd, &mut client)
+                .unwrap_or_else(|e| panic!("client rect of {:?}: {e}", self.title));
+            let mut corners = [
+                POINT {
+                    x: client.left,
+                    y: client.top,
+                },
+                POINT {
+                    x: client.right,
+                    y: client.bottom,
+                },
+            ];
+            for corner in &mut corners {
+                let _ = ClientToScreen(self.hwnd, corner);
+            }
+            RECT {
+                left: corners[0].x,
+                top: corners[0].y,
+                right: corners[1].x,
+                bottom: corners[1].y,
+            }
+        }
     }
 
     /// The middle of the client area, on screen.
@@ -1397,6 +1551,12 @@ impl TestWindow {
         unsafe { GetPropW(self.hwnd, UNDONE_PROP) }.0 as usize
     }
 
+    /// `GetTickCount` when it last did.
+    pub fn undone_at(&self) -> u32 {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, UNDONE_AT_PROP) }.0 as usize as u32
+    }
+
     /// A `--busy-in` helper says it was busy there.
     pub fn was_busy(&self) -> bool {
         // SAFETY: plain query; a window property is readable from any process.
@@ -1421,6 +1581,26 @@ impl TestWindow {
     pub fn sent_hit_tests(&self) -> usize {
         // SAFETY: plain query; a window property is readable from any process.
         unsafe { GetPropW(self.hwnd, SENT_HIT_TESTS_PROP) }.0 as usize
+    }
+
+    /// Its thread sleeps for `for_`, as a hung app; returns once it does.
+    pub fn freeze(&self, for_: Duration) {
+        let ms = usize::try_from(for_.as_millis()).unwrap_or(usize::MAX);
+        // SAFETY: posting to a window of this test.
+        unsafe { PostMessageW(self.hwnd, FREEZE, WPARAM(ms), LPARAM(0)) }
+            .unwrap_or_else(|e| panic!("freeze {:?}: {e}", self.title));
+        if !wait_until(TIMEOUT, || self.frozen()) {
+            panic!(
+                "freeze {:?}: its thread did not take the message",
+                self.title
+            );
+        }
+    }
+
+    /// Its thread still sleeps in [`TestWindow::freeze`].
+    pub fn frozen(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, FROZEN_PROP) }.0.is_null()
     }
 
     /// A `--remaximize-ms` helper says it maximized its window again.
@@ -1644,6 +1824,116 @@ pub fn overview_windows(class: PCWSTR) -> Vec<(HWND, RECT)> {
     found
 }
 
+/// The screen that is not primary, moved above the primary one; back where it was on drop.
+pub struct ScreenAbove {
+    device: String,
+    was: POINT,
+    width: i32,
+    height: i32,
+}
+
+impl ScreenAbove {
+    /// As `m8spike arrange`; returns once `EnumDisplayMonitors` shows the screen above.
+    pub fn arrange() -> Result<ScreenAbove, String> {
+        let primary = primary_screen();
+        let others: Vec<Screen> = screens()
+            .into_iter()
+            .filter(|s| s.rect != primary.rect)
+            .collect();
+        let [other] = &others[..] else {
+            return Err(format!(
+                "set-up: want one screen besides the primary one, found {others:?}"
+            ));
+        };
+        let r = other.rect;
+        ensure!(
+            r.right <= primary.rect.left,
+            "set-up: the other screen {} is at {r:?}, want it left of the primary one",
+            other.device
+        );
+        let height = r.bottom - r.top;
+        let above = ScreenAbove {
+            device: other.device.clone(),
+            was: POINT {
+                x: r.left,
+                y: r.top,
+            },
+            width: r.right - r.left,
+            height,
+        };
+        move_screen(&above.device, 0, -height)?;
+        wait_for(TIMEOUT, || above.shown_at(POINT { x: 0, y: -height }))?;
+        Ok(above)
+    }
+
+    /// The screen is listed at `at`, with its size.
+    fn shown_at(&self, at: POINT) -> Result<(), String> {
+        let want = RECT {
+            left: at.x,
+            top: at.y,
+            right: at.x + self.width,
+            bottom: at.y + self.height,
+        };
+        let now = screens();
+        ensure!(
+            now.iter()
+                .any(|s| s.device == self.device && s.rect == want),
+            "{} is not at {want:?}: {now:?}",
+            self.device
+        );
+        Ok(())
+    }
+}
+
+impl Drop for ScreenAbove {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        let back = move_screen(&self.device, self.was.x, self.was.y)
+            .and_then(|()| wait_for(TIMEOUT, || self.shown_at(self.was)));
+        if let Err(e) = back {
+            note(format!("put the screen back: {e}"));
+        }
+    }
+}
+
+/// `EnumDisplaySettingsW`, `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY | CDS_NORESET`, then one apply.
+fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
+    let name = HSTRING::from(device);
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: plain calls; `name` and `mode` outlive them.
+    unsafe {
+        ensure!(
+            EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool(),
+            "{device}: no current settings"
+        );
+        mode.dmFields = DM_POSITION;
+        mode.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
+        let staged = ChangeDisplaySettingsExW(
+            &name,
+            Some(&mode),
+            HWND::default(),
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            None,
+        );
+        ensure!(
+            staged == DISP_CHANGE_SUCCESSFUL,
+            "{device} to ({x}, {y}): ChangeDisplaySettingsExW gave {}",
+            staged.0
+        );
+        let applied =
+            ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None);
+        ensure!(
+            applied == DISP_CHANGE_SUCCESSFUL,
+            "{device} to ({x}, {y}): applying gave {}",
+            applied.0
+        );
+    }
+    Ok(())
+}
+
 /// For a helper window whose program has another name; made once per run under the scratch folder.
 pub fn renamed_driver(file_name: &str) -> std::path::PathBuf {
     let folder = crate::driver::scratch().join("helpers");
@@ -1703,6 +1993,14 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
+    /// `--menu`: a classic menu bar, "File" holding "Close"; a right-click opens a context menu.
+    pub menu: bool,
+    /// `--own-caption`: draws its own title bar in the client area, as Chromium does.
+    pub own_caption: bool,
+    /// `--scroll-bars left|right`: a vertical scroll bar on that side and a horizontal one, in its frame.
+    pub scroll_bars: Option<Side>,
+    /// `--keep-on-screen`: moves itself back down whenever its top goes above its screen.
+    pub keep_on_screen: bool,
     /// `--colour <RRGGBB>`: its client painted solid.
     pub colour: Option<u32>,
     /// `--hang-after-ms <n>`: takes the foreground as it shows; its thread sleeps [`HANG_FOR`] `n` ms later.
@@ -1728,6 +2026,13 @@ pub struct HelperFlags {
 pub enum Dpi {
     Unaware,
     System,
+}
+
+/// `--scroll-bars`: where the vertical one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
 }
 
 /// `--kind`: windows that are not an app's main window.
@@ -1837,11 +2142,23 @@ const BUSY_PROP: PCWSTR = w!("e2e-busy-in");
 static UNDO_COVER: AtomicI32 = AtomicI32::new(0);
 /// Where a `--undo-cover` helper says how many times it did.
 const UNDONE_PROP: PCWSTR = w!("e2e-undone");
-const UNDO_TIMER: usize = 8;
+/// Where it says when it last did ([`TestWindow::undone_at`]).
+const UNDONE_AT_PROP: PCWSTR = w!("e2e-undone-at");
 /// Once wingspan's own correcting move has landed.
 const UNDO_AFTER_MS: u32 = 200;
 /// `--max-size`, in this helper process (0: not given).
 static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
+
+/// `--own-caption`, in this helper process.
+static OWN_CAPTION: AtomicBool = AtomicBool::new(false);
+/// `--menu`, in this helper process: a right-click also opens a context menu.
+static MENU: AtomicBool = AtomicBool::new(false);
+/// The top client rows an `--own-caption` window drags by, as a title bar.
+const OWN_CAPTION_HEIGHT: i32 = 32;
+/// `--keep-on-screen`, in this helper process.
+static KEEP_ON_SCREEN: AtomicBool = AtomicBool::new(false);
+/// The `--menu` helper's "Close" command.
+const MENU_CLOSE: usize = 100;
 
 /// `--slow-double-click-ms`, in this helper process (0: not given).
 static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1852,6 +2169,8 @@ static REMAXIMIZE_MS: AtomicU64 = AtomicU64::new(0);
 static REMAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// Where a `--remaximize-ms` helper says it maximized again (non-zero: it did).
 const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
+/// Set while a test window's thread sleeps in [`TestWindow::freeze`].
+const FROZEN_PROP: PCWSTR = w!("e2e-frozen");
 /// Where a window of [`TestWindow::open_busy_after_maximize`] says it is busy no longer.
 const AWAKE_PROP: PCWSTR = w!("e2e-awake");
 /// How many left-button presses a test window's client area had.
@@ -1860,6 +2179,45 @@ const CLICKS_PROP: PCWSTR = w!("e2e-clicks");
 const KEYS_PROP: PCWSTR = w!("e2e-keys");
 /// Long enough for wingspan to pass over a hidden window's creation.
 const HIDDEN_FOR: Duration = Duration::from_millis(300);
+
+/// Constants that share a window: one used twice does not compile.
+macro_rules! distinct {
+    ($($(#[$doc:meta])* const $name:ident: $type:ty = $id:expr;)+) => {
+        $($(#[$doc])* const $name: $type = $id;)+
+        const _: () = assert!(wingspan::ids::distinct(&[$($name as usize),+]));
+    };
+}
+
+distinct! {
+    /// The helper's timers: foreground then maximize; with `--self-activate`, foreground then close.
+    const FOREGROUND_TIMER: usize = 1;
+    const MAXIMIZE_TIMER: usize = 2;
+    const SELF_ACTIVATE_TIMER: usize = 3;
+    const SELF_CLOSE_TIMER: usize = 4;
+    /// With `--borderless-after-ms`: drop the caption.
+    const BORDERLESS_TIMER: usize = 5;
+    const RESIZE_TIMER: usize = 6;
+    const MAXIMIZE_AGAIN_TIMER: usize = 7;
+    const UNDO_TIMER: usize = 8;
+    const OWNED_TIMER: usize = 9;
+    const SECOND_TIMER: usize = 10;
+    const HANG_TIMER: usize = 11;
+}
+
+distinct! {
+    /// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
+    const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
+    /// Posted by a `--remaximize-ms` helper to itself: maximize again.
+    const REMAXIMIZE: u32 = WM_APP + 3;
+    /// Result: both steps' µs in the high 32 bits, the small µs in the low 32 bits.
+    const SHRINK_AND_COVER: u32 = WM_APP + 4;
+    /// Posted to a test window: it takes the foreground itself, as a program activating itself would.
+    const TAKE_FOREGROUND: u32 = WM_APP + 5;
+    /// Posted by a `--keep-on-screen` helper to itself: its top back at its screen's top.
+    const PUT_ON_SCREEN: u32 = WM_APP + 6;
+    /// Posted: the window's thread sleeps `wParam` ms ([`TestWindow::freeze`]).
+    const FREEZE: u32 = WM_APP + 7;
+}
 
 /// `--maximize-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
@@ -1873,19 +2231,8 @@ const MOVED_UNTIL_PROP: PCWSTR = w!("e2e-moved-until-us");
 const NUDGE_EVERY: Duration = Duration::from_millis(100);
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
-/// The helper's timers: foreground then maximize; with `--self-activate`, foreground then close.
-const FOREGROUND_TIMER: usize = 1;
-const MAXIMIZE_TIMER: usize = 2;
-const SELF_ACTIVATE_TIMER: usize = 3;
-const SELF_CLOSE_TIMER: usize = 4;
-/// With `--borderless-after-ms`: drop the caption.
-const BORDERLESS_TIMER: usize = 5;
 /// Where a `--borderless-after-ms` helper says when it dropped its caption ([`say_since`]).
 const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
-const RESIZE_TIMER: usize = 6;
-const MAXIMIZE_AGAIN_TIMER: usize = 7;
-const OWNED_TIMER: usize = 9;
-const SECOND_TIMER: usize = 10;
 /// `--no-activate`, in this helper process: it never asks for the foreground.
 static NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
 /// `--second-maximized`, in this helper process.
@@ -1902,15 +2249,6 @@ const COLOUR_PROP: PCWSTR = w!("e2e-colour");
 const PAINTED: u32 = 1 << 24;
 /// A `--hang-after-ms` helper's thread sleeps this long: a hung app.
 pub const HANG_FOR: Duration = Duration::from_secs(60);
-const HANG_TIMER: usize = 11;
-/// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
-const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
-/// Posted by a `--remaximize-ms` helper to itself: maximize again.
-const REMAXIMIZE: u32 = WM_APP + 3;
-/// Result: both steps' µs in the high 32 bits, the small µs in the low 32 bits.
-const SHRINK_AND_COVER: u32 = WM_APP + 4;
-/// Posted to a test window: it takes the foreground itself, as a program activating itself would.
-const TAKE_FOREGROUND: u32 = WM_APP + 5;
 /// How long [`TestWindow::shrink_and_cover`] keeps the window small: well short of `RESTORE_SETTLE`.
 const RESIZED_PAUSE: Duration = Duration::from_millis(30);
 
@@ -2263,8 +2601,10 @@ fn undo_cover(hwnd: HWND) {
         return;
     };
     UNDO_COVER.fetch_sub(1, Ordering::Relaxed);
+    // SAFETY: plain query.
+    let at = unsafe { GetTickCount() };
     let (width, height) = (to.right - to.left, to.bottom - to.top);
-    // SAFETY: calls on this thread's own window; the property is a count, no handle.
+    // SAFETY: calls on this thread's own window; the properties are numbers, no handles.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -2275,6 +2615,8 @@ fn undo_cover(hwnd: HWND) {
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        // Before the count: whoever sees that has this one's time.
+        let _ = SetPropW(hwnd, UNDONE_AT_PROP, HANDLE(at as usize as *mut _));
         let times = GetPropW(hwnd, UNDONE_PROP).0 as usize + 1;
         let _ = SetPropW(hwnd, UNDONE_PROP, HANDLE(times as *mut _));
     }
@@ -2320,6 +2662,9 @@ fn busy_in(hwnd: HWND) {
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
+    OWN_CAPTION.store(flags.own_caption, Ordering::Relaxed);
+    MENU.store(flags.menu, Ordering::Relaxed);
+    KEEP_ON_SCREEN.store(flags.keep_on_screen, Ordering::Relaxed);
     if let Some(within) = flags.remaximize {
         REMAXIMIZE_MS.store(within.as_millis().max(1) as u64, Ordering::Relaxed);
     }
@@ -2372,6 +2717,25 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                 let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX).max(1);
                 // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                 unsafe { SetTimer(hwnd, BORDERLESS_TIMER, ms, None) };
+            }
+            if flags.menu
+                && let Err(e) = add_menu(hwnd)
+            {
+                println!("e2e --window: menu: {e}");
+            }
+            if flags.own_caption {
+                // SAFETY: a window of this thread; its frame is measured again with the new rule.
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
             }
             if let Some(rgb) = flags.colour {
                 // SAFETY: a property (a number, no handle) of this thread's window; then a repaint.
@@ -2546,6 +2910,36 @@ fn in_steps(hwnd: HWND, lparam: LPARAM, step: i32) {
         pos.cx -= pos.cx % step;
         pos.cy -= pos.cy % step;
     }
+}
+
+/// `--menu`: "File" with "Close" in it, as a classic app's menu bar.
+fn add_menu(hwnd: HWND) -> Result<(), String> {
+    // SAFETY: plain calls on this thread's own window; the window owns the menu from here on.
+    unsafe {
+        let bar = CreateMenu().map_err(|e| format!("CreateMenu: {e}"))?;
+        let file = CreatePopupMenu().map_err(|e| format!("CreatePopupMenu: {e}"))?;
+        AppendMenuW(file, MF_STRING, MENU_CLOSE, w!("&Close"))
+            .map_err(|e| format!("AppendMenuW Close: {e}"))?;
+        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("&File"))
+            .map_err(|e| format!("AppendMenuW File: {e}"))?;
+        SetMenu(hwnd, bar).map_err(|e| format!("SetMenu: {e}"))
+    }
+}
+
+/// The window's rect and its screen's, if Windows says.
+fn rect_and_screen(hwnd: HWND) -> Option<(RECT, RECT)> {
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries on this thread's own window; `rect` and `info` outlive them.
+    let read = unsafe {
+        GetWindowRect(hwnd, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                .as_bool()
+    };
+    read.then_some((rect, info.rcMonitor))
 }
 
 /// As wingspan: an empty mouse event first, since only the last input's sender gets the foreground.
@@ -2750,7 +3144,17 @@ fn create_helper_window(
         Some(Kind::Tool) => (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
         Some(Kind::Popup) => (WS_POPUP, plain),
         None if flags.borderless => (WS_POPUP, plain),
-        None => (WS_OVERLAPPEDWINDOW, plain),
+        None => match flags.scroll_bars {
+            Some(side) => (
+                WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL,
+                if side == Side::Left {
+                    WS_EX_LEFTSCROLLBAR
+                } else {
+                    plain
+                },
+            ),
+            None => (WS_OVERLAPPEDWINDOW, plain),
+        },
     };
     let popup = RECT {
         right: FIRST_PLACE.left + 300,
@@ -2914,8 +3318,10 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, MAXIMIZED_AGAIN_PROP);
             let _ = RemovePropW(hwnd, BUSY_PROP);
             let _ = RemovePropW(hwnd, UNDONE_PROP);
+            let _ = RemovePropW(hwnd, UNDONE_AT_PROP);
             let _ = RemovePropW(hwnd, KEYS_PROP);
             let _ = RemovePropW(hwnd, COLOUR_PROP);
+            let _ = RemovePropW(hwnd, FROZEN_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -2980,6 +3386,85 @@ extern "system" fn test_window_proc(
             let keys = GetPropW(hwnd, KEYS_PROP).0 as usize;
             let _ = SetPropW(hwnd, KEYS_PROP, HANDLE((keys + 1) as *mut _));
         }
+    }
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 && OWN_CAPTION.load(Ordering::Relaxed) {
+        // As Chromium: the frame's left, right and bottom stay; the client starts at the very top.
+        let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+        // SAFETY: with wParam TRUE, lParam points at this window's NCCALCSIZE_PARAMS for the call.
+        unsafe {
+            let top = (*params).rgrc[0].top;
+            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            (*params).rgrc[0].top = top;
+            return result;
+        }
+    }
+    if msg == WM_NCHITTEST && OWN_CAPTION.load(Ordering::Relaxed) {
+        // SAFETY: default handling first; then a plain conversion on this thread's own window.
+        unsafe {
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            let mut at = POINT {
+                x: i32::from((lparam.0 & 0xFFFF) as u16 as i16),
+                y: i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16),
+            };
+            let in_strip = ScreenToClient(hwnd, &mut at).as_bool() && at.y < OWN_CAPTION_HEIGHT;
+            if hit.0 == HTCLIENT as isize && in_strip {
+                return LRESULT(HTCAPTION as isize);
+            }
+            return hit;
+        }
+    }
+    if msg == WM_WINDOWPOSCHANGED
+        && KEEP_ON_SCREEN.load(Ordering::Relaxed)
+        && rect_and_screen(hwnd).is_some_and(|(rect, screen)| rect.top < screen.top)
+    {
+        // SAFETY: posting to this thread's own window, as an app laying itself out after a move.
+        let _ = unsafe { PostMessageW(hwnd, PUT_ON_SCREEN, WPARAM(0), LPARAM(0)) };
+    }
+    if msg == FREEZE {
+        // SAFETY: a property of this thread's own window; a flag (non-null), no handle.
+        let _ = unsafe { SetPropW(hwnd, FROZEN_PROP, HANDLE(std::ptr::dangling_mut())) };
+        // Nothing of this thread runs meanwhile: no message, no posted move.
+        thread::sleep(Duration::from_millis(wparam.0 as u64));
+        // SAFETY: as above.
+        let _ = unsafe { RemovePropW(hwnd, FROZEN_PROP) };
+        return LRESULT(0);
+    }
+    if msg == PUT_ON_SCREEN {
+        if let Some((rect, screen)) = rect_and_screen(hwnd)
+            && rect.top < screen.top
+        {
+            // SAFETY: a move of this thread's own window.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    rect.left,
+                    screen.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CONTEXTMENU && MENU.load(Ordering::Relaxed) {
+        // SAFETY: a menu of this thread, shown for its own window until chosen or escaped, then destroyed.
+        unsafe {
+            if let Ok(popup) = CreatePopupMenu() {
+                let _ = AppendMenuW(popup, MF_STRING, MENU_CLOSE + 1, w!("&Nothing"));
+                let x = i32::from((lparam.0 & 0xFFFF) as u16 as i16);
+                let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16);
+                let _ = TrackPopupMenu(popup, TPM_RIGHTBUTTON, x, y, 0, hwnd, None);
+                let _ = DestroyMenu(popup);
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_COMMAND && wparam.0 & 0xFFFF == MENU_CLOSE {
+        // SAFETY: posting to this thread's own window.
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        return LRESULT(0);
     }
     if msg == WM_KEYDOWN
         && wparam.0 == usize::from(VK_F11.0)

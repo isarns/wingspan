@@ -19,6 +19,7 @@ pub mod flyout;
 pub mod hooks;
 #[cfg(windows)]
 pub mod http;
+pub mod ids;
 #[cfg(windows)]
 pub mod keeper;
 #[cfg(windows)]
@@ -41,8 +42,12 @@ pub mod taskbar;
 #[cfg(windows)]
 pub mod taskview;
 #[cfg(windows)]
+pub mod titlebar;
+#[cfg(windows)]
 pub mod tray;
 pub mod triggers;
 pub mod update;
 #[cfg(windows)]
 pub mod watch;
+#[cfg(windows)]
+pub mod zones;
