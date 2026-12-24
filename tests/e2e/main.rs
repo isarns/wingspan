@@ -329,6 +329,7 @@ mod driver {
             "bar_names_a_store_app_as_start_does",
             bar_names_a_store_app_as_start_does,
         ),
+        ("taskbar_preview_gets_no_card", taskbar_preview_gets_no_card),
         ("bar_plus_adds_desktop", bar_plus_adds_desktop),
         (
             "bar_click_shows_space_and_closes",

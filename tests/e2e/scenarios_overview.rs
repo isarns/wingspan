@@ -43,6 +43,7 @@ use crate::frames::Frames;
 use crate::input::*;
 use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::open_on_left_screen;
+use crate::scenarios_gates::wait_for_button;
 use crate::scenarios_life::{ELEVATED_TITLE, run_elevated, show_all_line};
 use crate::scenarios_spaces::{self, home_and_full};
 use crate::scenarios_tray::{command, windows_light};
@@ -1336,6 +1337,33 @@ pub fn bar_names_a_store_app_as_start_does(ctx: &Ctx) -> Result<(), String> {
     close_with_esc()?;
     leave_full_screen(&w, old)?;
     drop(closes);
+    finish(&s)
+}
+
+/// The preview of the taskbar button the pointer rests on, shown as the overview opens, is Explorer's: only the window gets a card.
+pub fn taskbar_preview_gets_no_card(ctx: &Ctx) -> Result<(), String> {
+    let device = primary_screen().device;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e overview preview");
+    let button = centre(wait_for_button(&w)?);
+    // From off the taskbar: Windows opens a preview only for a pointer that comes to its button.
+    move_to(centre(w.work_area()));
+    thread::sleep(Duration::from_millis(500));
+    move_to(button);
+    let preview = |&(hwnd, _): &(HWND, RECT)| is_window_visible(hwnd) && !is_cloaked(hwnd);
+    wait_for(TIMEOUT, || {
+        let popups = overview_windows(w!("XamlExplorerHostIslandWindow"));
+        ensure!(
+            popups.iter().any(preview),
+            "set-up: no preview: {}",
+            shell_views_text()
+        );
+        Ok(())
+    })?;
+    open_overview()?;
+    cards_are(&device, &[&w])?;
+    close_with_esc()?;
     finish(&s)
 }
 

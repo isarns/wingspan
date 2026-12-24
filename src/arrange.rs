@@ -3,6 +3,7 @@
 use crate::decide::Bounds;
 use crate::layout::{Hwnd, Kind, Screen, Space, SpaceId};
 use crate::motion::Rect;
+use crate::triggers::TASK_VIEW_CLASS;
 
 pub const MAX_SPACES: usize = 16;
 pub const GAP_DIP: i32 = 24;
@@ -431,7 +432,7 @@ pub struct WindowFacts {
     pub shell: bool,
 }
 
-/// The shell's own top-level classes, never listed: the desktop's, the taskbars', and the core windows that host Start and search (which `spaces` never tracks).
+/// The shell's own top-level classes, never listed: the desktop's, the taskbars', the core windows that host Start and search (which `spaces` never tracks), and Explorer's popups (a taskbar button's preview).
 pub fn shell_class(class: &str) -> bool {
     [
         "Progman",
@@ -439,6 +440,7 @@ pub fn shell_class(class: &str) -> bool {
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
         "Windows.UI.Core.CoreWindow",
+        TASK_VIEW_CLASS,
     ]
     .contains(&class)
 }
@@ -821,6 +823,8 @@ pub(crate) mod tests {
             "Shell_SecondaryTrayWnd",
             // Start and search: `spaces` never tracks a top-level core window either.
             "Windows.UI.Core.CoreWindow",
+            // A taskbar button's preview, the size of its whole screen.
+            "XamlExplorerHostIslandWindow",
         ] {
             assert!(shell_class(class), "{class}");
         }
