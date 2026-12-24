@@ -10,9 +10,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_RBUTTON,
-    VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_UP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU,
+    VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -77,6 +77,22 @@ fn mouse_at(point: POINT, flags: MOUSE_EVENT_FLAGS) -> INPUT {
 /// As a user's mouse moves it (what makes a tooltip show).
 pub fn move_to(point: POINT) {
     send(&[mouse_at(point, MOUSE_EVENT_FLAGS(0))], "move");
+}
+
+/// [`move_to`] that never panics, for a clean-up; false if Windows refused it.
+pub fn try_move_to(point: POINT) -> bool {
+    try_send(&[mouse_at(point, MOUSE_EVENT_FLAGS(0))])
+}
+
+pub fn right_click_at(point: POINT) {
+    send(
+        &[
+            mouse_at(point, MOUSE_EVENT_FLAGS(0)),
+            mouse_at(point, MOUSEEVENTF_RIGHTDOWN),
+            mouse_at(point, MOUSEEVENTF_RIGHTUP),
+        ],
+        "right click",
+    );
 }
 
 pub fn click_at(point: POINT) {
@@ -255,9 +271,19 @@ pub fn type_text(text: &str) {
 
 /// One batch, released in reverse, so nothing can stay held down in between.
 pub fn chord(keys: &[VIRTUAL_KEY]) {
+    if !try_chord(keys) {
+        panic!(
+            "keys: SendInput refused (desktop locked?): {}",
+            windows::core::Error::from_win32()
+        );
+    }
+}
+
+/// [`chord`] that never panics, for a clean-up; false if Windows refused it.
+pub fn try_chord(keys: &[VIRTUAL_KEY]) -> bool {
     let mut inputs: Vec<INPUT> = keys.iter().map(|&k| key(k, false)).collect();
     inputs.extend(keys.iter().rev().map(|&k| key(k, true)));
-    send(&inputs, "keys");
+    try_send(&inputs)
 }
 
 /// `Win+Ctrl+<arrow>`, as one [`chord`].

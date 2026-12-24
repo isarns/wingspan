@@ -18,7 +18,9 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{arrival, fill, keys, log, overview, taskbar, taskview, tray, update, watch};
+    use wingspan::{
+        arrival, fill, keys, log, overview, taskbar, taskview, titlebar, tray, update, watch,
+    };
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -123,6 +125,7 @@ fn run() -> u32 {
         taskbar::recover();
         autostart::set_window(window);
         arrival::set_window(window);
+        titlebar::start(window);
         fill::start(window);
         keys::start(window);
         overview::start(window);
@@ -149,6 +152,7 @@ fn run() -> u32 {
     overview::stop();
     watch::stop();
     keys::stop();
+    titlebar::stop();
     fill::stop();
     // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
@@ -168,9 +172,25 @@ fn run() -> u32 {
 /// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
 #[cfg(windows)]
 fn register_hooks() {
+    use wingspan::layout::SpacesEvent;
+    use wingspan::{spaces, titlebar};
+
     // The taskbar and new windows follow `spaces`, by hooks only: worker and timers start with wingspan's window, which the keeper never makes; its `after_replay` unmarks a dead wingspan's marks.
     wingspan::taskbar::wire();
     wingspan::arrival::wire();
+    // M11: the title bar is hidden once a full screen settles, let go on its leave, back first in show-all.
+    spaces::subscribe(|event| {
+        if let SpacesEvent::FullScreenSettled { hwnd, back, .. } = event {
+            // A refusal is logged (`caption skip … reason=…`); the window stays at M8's rect.
+            let _ = titlebar::conceal(*hwnd, *back);
+        }
+    });
+    spaces::before_leave(titlebar::forget);
+    spaces::before_show_all(|_| titlebar::release_all());
+    // At the start `titlebar::start` recovered already; this is for the keeper.
+    spaces::after_replay(|_| titlebar::recover());
+    // Its reveal, hide, slide and bottom-pixel moves are never the user's.
+    spaces::set_geometry_owner(titlebar::owns_geometry);
 }
 
 /// A test build says so first (see `update`), then the version.
@@ -374,6 +394,8 @@ mod window {
                 if wingspan::update::puts_off_quit() {
                     return LRESULT(0);
                 }
+                // Every hidden caption back on screen first; it never waits, and again is a no-op.
+                wingspan::titlebar::release_all();
                 if wingspan::watch::shutdown() {
                     let handing_over = wingspan::update::hands_over_at_quit();
                     // Ended before a hand-over (it must not hold the old exe); kept if windows are still listed.
@@ -398,6 +420,8 @@ mod window {
             // Session end (rule 8): exit without clean-up; the next start cleans up (rule 7).
             WM_ENDSESSION if wparam.0 != 0 => {
                 wingspan::log!("session ends: exit without cleaning up");
+                // Hidden captions first: Restart Manager may close wingspan while the session goes on.
+                wingspan::titlebar::release_all();
                 // Except an update's swap: the old version goes back first, for the next sign-in.
                 wingspan::update::session_ends();
                 wingspan::watch::stop();
@@ -423,6 +447,21 @@ mod window {
                 wingspan::update::on_timer();
                 LRESULT(0)
             }
+            // M11's settle re-check (Ruling A).
+            WM_TIMER if wparam.0 == wingspan::titlebar::SETTLE_TIMER => {
+                wingspan::titlebar::on_settle();
+                LRESULT(0)
+            }
+            // M11's tick: the pointer at a hidden bar, and the slides.
+            WM_TIMER if wparam.0 == wingspan::titlebar::TITLEBAR_TIMER => {
+                wingspan::titlebar::on_timer();
+                LRESULT(0)
+            }
+            // The mouse hook saw the pointer cross a zone (`zones::at`).
+            wingspan::zones::WM_ZONE => {
+                wingspan::titlebar::on_zone(wparam, lparam);
+                LRESULT(0)
+            }
             wingspan::update::WM_UPDATE => {
                 wingspan::update::on_news();
                 wingspan::tray::refresh_picture();
@@ -446,9 +485,10 @@ mod window {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
             }
-            // Screens added, removed or moved: the overview's windows no longer fit them, so it closes first; `spaces` reads them again (ruling 15).
+            // Screens added, removed or moved: the overview closes, hidden captions next, then `spaces` reads them again (ruling 15).
             WM_DISPLAYCHANGE => {
                 wingspan::overview::close_now("display");
+                wingspan::titlebar::on_display_change();
                 wingspan::watch::display_changed();
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

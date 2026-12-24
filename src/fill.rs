@@ -190,6 +190,13 @@ pub fn stop() {
     }
 }
 
+/// The hook thread runs; without it no caption is hidden (M11, R10).
+pub fn hook_running() -> bool {
+    HOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 /// See [`crate::decide::trigger_for`].
 pub fn gesture(window: isize) -> Option<(Gesture, Instant)> {
     gesture_on(
@@ -455,6 +462,7 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: with HC_ACTION, `lparam` points at this event's MSLLHOOKSTRUCT.
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        crate::zones::at(wparam.0 as u32, event.pt.x, event.pt.y);
         match wparam.0 as u32 {
             WM_LBUTTONDOWN => pressed(event),
             WM_MOUSEMOVE => moved(event),
@@ -707,8 +715,8 @@ fn released(at: POINT) {
     }
 }
 
-/// The root window that the move or size loop of `hwnd`'s thread is on: `Some(None)` no loop; `None` not known.
-fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
+/// The menus, move loop and focus of `hwnd`'s thread; `None` if unread. Nothing is sent to the app.
+pub fn gui_info(hwnd: HWND) -> Option<GUITHREADINFO> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -724,9 +732,15 @@ fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
         };
         thread != 0 && GetGUIThreadInfo(asked, &mut gui).is_ok()
     };
+    known.then_some(gui)
+}
+
+/// The root window that the move or size loop of `hwnd`'s thread is on: `Some(None)` no loop; `None` not known.
+fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
+    let gui = gui_info(hwnd)?;
     let moving = gui.flags.0 & GUI_INMOVESIZE.0 != 0;
     // SAFETY: plain query.
-    known.then(|| moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
+    Some(moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
 }
 
 /// The armed press's hit-test answered; a later press has its own ticket, so this one is ignored.
@@ -1032,7 +1046,7 @@ fn move_window(hwnd: HWND, to: Bounds) -> windows::core::Result<()> {
 }
 
 /// `f` with `at` in the own pixels of a window that Windows scales (else `None`): in ours each corner takes the scale of the screen it is on.
-fn in_its_pixels<T>(hwnd: HWND, at: Bounds, f: impl FnOnce(Bounds) -> T) -> Option<T> {
+pub fn in_its_pixels<T>(hwnd: HWND, at: Bounds, f: impl FnOnce(Bounds) -> T) -> Option<T> {
     // SAFETY: plain query; the RECT outlives it.
     let screen = unsafe { MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST) };
     let (ours, its) = scaled(hwnd, screen)?;
@@ -1136,13 +1150,13 @@ fn workspace_offset(at: Bounds) -> (i32, i32) {
 }
 
 /// A `WINDOWPLACEMENT` rect on screen.
-fn to_screen(workspace: Bounds) -> Bounds {
+pub fn to_screen(workspace: Bounds) -> Bounds {
     let (dx, dy) = workspace_offset(workspace);
     shift(workspace, dx, dy)
 }
 
 /// A screen rect as `WINDOWPLACEMENT` wants it.
-fn to_workspace(screen: Bounds) -> Bounds {
+pub fn to_workspace(screen: Bounds) -> Bounds {
     let (dx, dy) = workspace_offset(screen);
     shift(screen, -dx, -dy)
 }
