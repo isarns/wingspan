@@ -719,6 +719,22 @@ mod driver {
             filled_window_full_screen_by_itself_gets_a_space,
         ),
         (
+            "filled_window_full_screen_by_maximizing_gets_a_space",
+            filled_window_full_screen_by_maximizing_gets_a_space,
+        ),
+        (
+            "full_screen_by_maximizing_without_a_taskbar_gets_a_space",
+            full_screen_by_maximizing_without_a_taskbar_gets_a_space,
+        ),
+        (
+            "captionless_app_without_a_taskbar_enters_and_leaves",
+            captionless_app_without_a_taskbar_enters_and_leaves,
+        ),
+        (
+            "full_screen_while_opening_is_not_filled",
+            full_screen_while_opening_is_not_filled,
+        ),
+        (
             "borderless_window_opened_full_screen_gets_a_space",
             borderless_window_opened_full_screen_gets_a_space,
         ),
@@ -734,6 +750,10 @@ mod driver {
         (
             "opens_maximized_then_borderless",
             opens_maximized_then_borderless,
+        ),
+        (
+            "opens_maximized_then_borderless_without_a_taskbar",
+            opens_maximized_then_borderless_without_a_taskbar,
         ),
         ("maximized_at_start_is_filled", maximized_at_start_is_filled),
         (

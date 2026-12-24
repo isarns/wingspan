@@ -145,3 +145,15 @@ impl Frames {
         }
     }
 }
+
+/// The first adapter is a real GPU; else Windows draws with the processor (its Basic Render Driver).
+pub fn has_gpu() -> windows::core::Result<bool> {
+    const BASIC_RENDER_DRIVER: (u32, u32) = (0x1414, 0x8C);
+    // SAFETY: COM calls on interfaces held here.
+    let desc = unsafe {
+        CreateDXGIFactory1::<IDXGIFactory1>()?
+            .EnumAdapters1(0)?
+            .GetDesc1()?
+    };
+    Ok((desc.VendorId, desc.DeviceId) != BASIC_RENDER_DRIVER)
+}

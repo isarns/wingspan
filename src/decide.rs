@@ -296,6 +296,19 @@ pub fn seen_fullscreen(
     fullscreen && (captioned || !filled_there)
 }
 
+/// Maximized where no taskbar takes room, a window without a title bar looks full screen: it is if it gave up the one it had (`captioned`), else that is how its app's maximize looks.
+pub fn plain_maximize(maximized: bool, no_taskbar: bool, captioned: bool) -> bool {
+    maximized && no_taskbar && !captioned
+}
+
+/// Whether a window had a title bar of Windows', kept from `before`: one dropped while `opening` is its app taking over its frame, not a full screen.
+pub fn captioned_after(before: bool, has_caption: bool, opening: bool) -> bool {
+    has_caption || (before && !opening)
+}
+
+/// Windows says maximized a moment before the window has grown: without a title bar, only its size then tells a full screen from a maximize. Waited for this long, as an app may be slow or refuse the size.
+pub const GROW_WAIT: Duration = Duration::from_millis(150);
+
 /// How long a window covers its screen by itself before it gets a space: one that does for a moment gets none.
 pub const OWN_SETTLE: Duration = Duration::from_millis(500);
 
@@ -4215,6 +4228,24 @@ mod tests {
             ..MONITOR
         };
         assert!(!is_fullscreen(work_area, MONITOR, false));
+    }
+
+    #[test]
+    fn without_a_taskbar_a_given_up_title_bar_tells_full_screen_from_a_maximize() {
+        // (maximized, no taskbar, it had a title bar)
+        assert!(plain_maximize(true, true, false)); // it never had one: its maximize button
+        assert!(!plain_maximize(true, true, true)); // given up: F11
+        assert!(!plain_maximize(true, false, false)); // a taskbar: its size tells
+        assert!(!plain_maximize(false, true, false)); // sized over the screen: full screen
+    }
+
+    #[test]
+    fn a_title_bar_dropped_while_opening_was_never_one() {
+        // (before, now, opening)
+        assert!(captioned_after(false, true, true));
+        assert!(captioned_after(true, false, false)); // F11, a video
+        assert!(!captioned_after(true, false, true)); // its app draws its own from now on
+        assert!(!captioned_after(false, false, false));
     }
 
     #[test]

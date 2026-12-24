@@ -863,63 +863,88 @@ fn black(c: [u8; 3]) -> bool {
     c.iter().all(|&x| x < 8)
 }
 
-/// When (ms), mid-screen, at the left.
+/// When (ms), and the two pixels then.
 type Pixels = (u128, [u8; 3], [u8; 3]);
 
-/// The screen's own pixels during a Mac-style leave: the window shrinks away from the left edge as home comes in there.
-struct LeaveLook {
+/// Two pixels of one row of a screen each time they change, frame by frame: asked of the screen in a loop, they hold the compositor up (200 ms a frame without a GPU).
+struct PixelLook {
+    started: Instant,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     seen: JoinHandle<Result<Vec<Pixels>, String>>,
 }
 
-impl LeaveLook {
-    /// Just below a maximized caption: mid-screen, and at the left, where home shows from the slide's first frame. Frame by frame: a pixel asked of the screen holds the compositor up (200 ms a frame without a GPU).
-    fn start(monitor: RECT) -> LeaveLook {
+impl PixelLook {
+    /// Row `y` at both `xs`, in screen coordinates. Returns once a first frame is seen.
+    fn start(monitor: RECT, y: i32, xs: [i32; 2]) -> PixelLook {
         use std::sync::atomic::{AtomicBool, Ordering};
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stopping = std::sync::Arc::clone(&stop);
         let (ready, looking) = mpsc::channel();
+        let started = Instant::now();
+        let xs = xs.map(|x| (x - monitor.left) as usize);
         let seen = thread::spawn(move || {
-            let frames = Frames::of(monitor, monitor.top + 42)
-                .map_err(|e| format!("set-up: no frames: {e}"))?;
-            let started = Instant::now();
+            let frames = Frames::of(monitor, y).map_err(|e| format!("set-up: no frames: {e}"))?;
             let mut seen: Vec<Pixels> = Vec::new();
             while !stopping.load(Ordering::Relaxed) {
                 let row = frames.next(4).map_err(|e| format!("frames: {e}"))?;
-                let Some(row) = row.filter(|row| !row.is_empty()) else {
+                let Some(row) = row.filter(|row| xs.iter().all(|&x| x < row.len())) else {
                     continue;
                 };
-                let at = |x: usize| [16, 8, 0].map(|s| (row[x] >> s) as u8);
-                let now = (at(row.len() / 2), at(row.len() / 5));
-                if seen.last().is_none_or(|&(_, a, b)| (a, b) != now) {
-                    seen.push((started.elapsed().as_millis(), now.0, now.1));
+                let [a, b] = xs.map(|x| [16, 8, 0].map(|s| (row[x] >> s) as u8));
+                if seen
+                    .last()
+                    .is_none_or(|&(_, was, and)| (was, and) != (a, b))
+                {
+                    seen.push((started.elapsed().as_millis(), a, b));
                 }
                 let _ = ready.send(());
             }
             Ok(seen)
         });
-        // The full-screen window is seen first. An error: it could not start, and says why at the stop.
+        // An error: it could not start, and says why at the stop.
         let _ = looking.recv_timeout(TIMEOUT);
-        LeaveLook { stop, seen }
+        PixelLook {
+            started,
+            stop,
+            seen,
+        }
     }
 
-    /// Home comes at the left with no black before it, and the window is still there mid-screen as it does.
-    fn stop(self) -> Result<(), String> {
+    fn stop(self) -> Result<Vec<Pixels>, String> {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let seen = self
-            .seen
+        self.seen
             .join()
-            .unwrap_or_else(|_| Err("the frame reader panicked".to_owned()))?;
+            .unwrap_or_else(|_| Err("the frame reader panicked".to_owned()))
+    }
+}
+
+/// The screen during a Mac-style leave: the window shrinks away from the left edge as home comes in there.
+struct LeaveLook(PixelLook);
+
+impl LeaveLook {
+    /// Just below a maximized caption: mid-screen, and at the left, where home shows from the slide's first frame.
+    fn start(monitor: RECT) -> LeaveLook {
+        let width = monitor.right - monitor.left;
+        let xs = [monitor.left + width / 2, monitor.left + width / 5];
+        LeaveLook(PixelLook::start(monitor, monitor.top + 42, xs))
+    }
+
+    /// Home comes at the left, and till then nothing is black, there or mid-screen.
+    fn stop(self) -> Result<(), String> {
+        let seen = self.0.stop()?;
         ensure!(
             seen.first().is_some_and(|&(_, a, b)| white(a) && white(b)),
             "set-up: the full-screen window's client is not white: {seen:?}"
         );
         let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2];
-        // Home's wallpaper at the left ends it: a leave the watchdog cuts shows black.
-        let before_home: Vec<_> = seen.iter().take_while(|&&(_, _, b)| grey(b)).collect();
+        // Home's wallpaper at the left: where it never comes, the frames show nothing of the leave.
+        let home = seen
+            .iter()
+            .position(|&(_, _, b)| !grey(b))
+            .ok_or_else(|| format!("home never came in at the left: {seen:?}"))?;
         ensure!(
-            !before_home.iter().any(|&&(_, _, b)| black(b)),
-            "black showed before home slid in: {seen:?}"
+            !seen[..=home].iter().any(|&(_, a, b)| black(a) || black(b)),
+            "black showed before home was there: {seen:?}"
         );
         Ok(())
     }
@@ -2174,8 +2199,6 @@ const GROW_SEEN: Duration = Duration::from_millis(250);
 
 /// Google Chrome goes on drawing under the overlay: its page changes colour during the grow too, and shows nothing else.
 pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
     let _overlay = overlay(&app)?;
@@ -2184,7 +2207,7 @@ pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
     let (restored, monitor) = (w.frame(), w.monitor());
     // In the page before, during and after; the other is reached by the grow only.
     let middle = centre(restored);
-    let far = (monitor.right - 60, monitor.bottom - 60);
+    let far = monitor.right - 60;
     for colour in BLINKS {
         ensure!(
             wait_until(TIMEOUT, || pixel(middle.x, middle.y) == colour),
@@ -2193,27 +2216,16 @@ pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
         );
     }
     let looked = set_up_tries_n(&s, CLOSE_TRIES, || {
-        let started = Instant::now();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let looking = thread::spawn(move || {
-            let mut seen: Vec<Pixels> = Vec::new();
-            while !stopping.load(Ordering::Relaxed) {
-                let now = (pixel(middle.x, middle.y), pixel(far.0, far.1));
-                if seen.last().is_none_or(|&(_, a, b)| (a, b) != now) {
-                    seen.push((started.elapsed().as_millis(), now.0, now.1));
-                }
-            }
-            seen
-        });
+        let look = PixelLook::start(monitor, middle.y, [middle.x, far]);
+        let started = look.started;
         let since = log_lines().len();
         maximize_by_api(&w);
         shown_since(&id, since);
         let shown = started.elapsed();
         let done = full_screen(&w).and_then(|_| all_over(&id, since));
-        stop.store(true, Ordering::Relaxed);
-        let seen = looking.join().unwrap_or_default();
+        let seen = look.stop();
         let all = done?;
+        let seen = seen?;
         leave_by_api(&w);
         left_full_screen(&w, restored).map_err(|e| format!("after the leave: {e}"))?;
         all_over(&id, since)?;
@@ -2252,10 +2264,10 @@ pub fn chrome_draws_while_it_grows(ctx: &Ctx) -> Result<(), String> {
         );
         ensure!(
             seen.last().is_some_and(|(_, _, far)| BLINKS.contains(far)),
-            "the page does not reach the bottom right once it is full screen: {seen:?}"
+            "the page does not reach the right once it is full screen: {seen:?}"
         );
         Ok(Ok(format!(
-            "from {start}, {changes} changes of colour in {during:?} ms; (ms, middle, bottom right): {seen:?}"
+            "from {start}, {changes} changes of colour in {during:?} ms; (ms, middle, right): {seen:?}"
         )))
     })?;
     note(looked);
@@ -4028,10 +4040,13 @@ fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32, curve_ms: u32) -> Result<St
     ))
 }
 
+/// The longest a slide may stand still where the processor draws the screen, as in the test VMs: about every second frame is late there, by up to 91 ms in 298 slides. With a GPU, 0 or 1 of about 100 is.
+const WORST_GAP_US: u64 = 150_000;
+
 /// A slide's last line may round its time down by under a frame.
 const RUN_MARGIN_MS: u64 = 17;
 
-/// Each slide in `lines` ran to its end (`anim: slide done`), at least half its frames on time, and left every window where it had shown it; `want` or more.
+/// Each slide in `lines` ran to its end (`anim: slide done`), smoothly for the machine it ran on, and left every window where it had shown it; `want` or more.
 fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
     let ups: Vec<&String> = lines
         .iter()
@@ -4042,6 +4057,7 @@ fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
         "{} `anim: slide layers=…` lines, want {want} or more: {lines:?}",
         ups.len()
     );
+    let has_gpu = crate::frames::has_gpu().map_err(|e| format!("set-up: no adapter: {e}"))?;
     let mut runs = Vec::new();
     for up in ups {
         let seq = field(up, "seq").unwrap_or("?");
@@ -4073,16 +4089,23 @@ fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
                 "slide seq={seq} does not say how it was drawn: {end}"
             ));
         };
-        // A real PC: 0 or 1 of about 100. The test VM draws without a GPU: up to 11 of 15.
-        ensure!(
-            late * 4 <= drawn * 3,
-            "slide seq={seq}: {late} of {drawn} frames came late: {end}"
-        );
+        let worst_us = number("worst_us").unwrap_or(0);
+        if has_gpu {
+            ensure!(
+                late * 10 <= drawn,
+                "slide seq={seq}: {late} of {drawn} frames came late: {end}"
+            );
+        } else {
+            ensure!(
+                worst_us <= WORST_GAP_US,
+                "slide seq={seq}: stood still for {} ms: {end}",
+                worst_us / 1000
+            );
+        }
         ensure!(
             off <= 1,
             "slide seq={seq}: a window jumped {off} px as the slide went: {end}"
         );
-        let worst_us = number("worst_us").unwrap_or(0);
         runs.push(format!(
             "seq={seq} frames={frames} run_ms={run_ms} late={late} worst_us={worst_us}"
         ));
