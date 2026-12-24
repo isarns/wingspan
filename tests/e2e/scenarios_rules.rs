@@ -459,6 +459,8 @@ pub fn full_screen_while_opening_is_not_filled(ctx: &Ctx) -> Result<(), String> 
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let h = TestWindow::open("e2e home");
+    // Used last before it: on a desktop in use the focus goes back to that one.
+    h.activate();
     for round in 1..=4 {
         let mut w = TestWindow::open_helper(
             &format!("e2e fullscreen at once {round}"),
@@ -483,6 +485,8 @@ pub fn borderless_window_opened_full_screen_gets_a_space(ctx: &Ctx) -> Result<()
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let h = TestWindow::open("e2e home");
+    // Used last before it: on a desktop in use the focus goes back to that one.
+    h.activate();
     let mut w = TestWindow::open_helper(
         "e2e borderless",
         &Helper {
