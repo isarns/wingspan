@@ -1143,6 +1143,8 @@ fn leave_round(
 ) -> Result<Round, String> {
     let _ = s;
     let _home = home_strip(w.monitor());
+    // Its title bar passes the row [`LeaveLook`] reads.
+    w.whiten_frame();
     w.activate();
     let set_up = log_lines().len();
     maximize_by_api(w);

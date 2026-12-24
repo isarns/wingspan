@@ -13,8 +13,9 @@ use windows::Win32::Foundation::{
     TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
-    DwmGetWindowAttribute,
+    DWM_CLOAKED_SHELL, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
@@ -1730,6 +1731,23 @@ impl TestWindow {
             )
             .unwrap_or_else(|e| panic!("paint {:?}: {e}", self.title));
             let _ = InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
+    /// Its title bar and border white, as its client is: a PC may be set to colour them, black too.
+    pub fn whiten_frame(&self) {
+        let white = COLORREF(0x00FF_FFFF);
+        for what in [DWMWA_CAPTION_COLOR, DWMWA_BORDER_COLOR] {
+            // SAFETY: an attribute of a window of this test; `white` outlives the call.
+            unsafe {
+                DwmSetWindowAttribute(
+                    self.hwnd,
+                    what,
+                    (&raw const white).cast(),
+                    size_of::<COLORREF>() as u32,
+                )
+            }
+            .unwrap_or_else(|e| panic!("whiten the frame of {:?}: {e}", self.title));
         }
     }
 
