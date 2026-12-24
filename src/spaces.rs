@@ -763,7 +763,7 @@ fn preview(op: impl FnOnce(&mut Layout) -> Result<Change, SpacesError>) -> Optio
     .flatten()
 }
 
-/// A space as a slide shows it: its windows on screen, back to front, at their rects now.
+/// A space as a slide shows it: its windows on screen, back to front, at their frames now, which is what a thumbnail shows.
 fn layer(windows: &[Hwnd], black: bool) -> anim::Layer {
     let mut shown: Vec<Hwnd> = windows
         .iter()
@@ -780,18 +780,7 @@ fn layer(windows: &[Hwnd], black: bool) -> anim::Layer {
     let windows = shown
         .into_iter()
         .rev()
-        .filter_map(|h| {
-            let mut r = RECT::default();
-            // SAFETY: plain query into a RECT that outlives it.
-            unsafe { GetWindowRect(handle(h), &mut r) }.ok()?;
-            let at = Bounds {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            };
-            Some((handle(h), at))
-        })
+        .filter_map(|h| Some((handle(h), fill::bounds(anim::frame_bounds(handle(h))?))))
         .collect();
     let backdrop = if black {
         anim::Backdrop::Black

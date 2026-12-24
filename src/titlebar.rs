@@ -177,6 +177,21 @@ pub fn stop() {
     }
 }
 
+/// Whether [`conceal`] will take a system caption off the screen, asked while the window is still maximized.
+pub fn will_hide(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    fill::hook_running()
+        && desktops::runs_above(hwnd).is_none()
+        && !STATE.with_borrow(|s| s.fought.contains(&key))
+        && measure(hwnd).is_some_and(|m| {
+            // Maximized, its top border is off the screen: less of it is seen than `SM_CYCAPTION` may say.
+            match caption_of(m.frame, m.client, m.has_caption, m.min / 2) {
+                Caption::System { height } => alone_vertically(m.monitor, height, &screens()),
+                Caption::Own => false,
+            }
+        })
+}
+
 /// Places the window so its client is its screen (a system caption goes above it), journaled first; `back` as M8's, in workspace coordinates.
 pub fn conceal(key: Hwnd, back: Bounds) -> Result<Caption, String> {
     let hwnd = HWND(key as *mut _);

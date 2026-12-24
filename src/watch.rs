@@ -1184,6 +1184,10 @@ fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
             flight.asked,
             &mut flight.button,
         ),
+        (Effect::Settle, Job::Enter) => {
+            settle_covered(hwnd);
+            return None;
+        }
         (Effect::GoHome, Job::Leave) => {
             spaces::end_full_screen(hwnd, Why::Toggle, How::Instant).is_ok()
         }
@@ -1950,6 +1954,17 @@ fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
     true
 }
 
+/// The enter's last placings, its title bar's among them, while its overlay hides them; what is not done then comes after, seen.
+fn settle_covered(hwnd: HWND) {
+    let look = || settle_full(hwnd, &read(hwnd, false), Instant::now());
+    if look() {
+        until(RESTORE_SETTLE, || {
+            look();
+            spaces::full_view(hwnd).is_none_or(|full| full.settled)
+        });
+    }
+}
+
 /// Its enter was done less than [`FILL_SETTLE`] ago, and no press on it came since it began.
 fn just_entered(hwnd: HWND, full: &spaces::FullView, happened: Instant) -> bool {
     happened.saturating_duration_since(full.done) < FILL_SETTLE && !pressed_since(hwnd, full)
@@ -2356,8 +2371,10 @@ fn start_enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Option<Ask
         );
         return None;
     }
-    let asked = enter_place(hwnd, known.frames.restored)
-        .and_then(|place| animator.enter(hwnd, place, event_at, spaces::enter_slide(hwnd)));
+    let asked = enter_place(hwnd, known.frames.restored).and_then(|place| {
+        let hides = titlebar::will_hide(hwnd);
+        animator.enter(hwnd, place, (event_at, hides), spaces::enter_slide(hwnd))
+    });
     match asked {
         Ok((seq, asked)) => {
             arm_watchdog(asked);
