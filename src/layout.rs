@@ -163,6 +163,70 @@ impl Strip {
     }
 }
 
+/// A screen that went, as it was: its spaces come back with it ([`Layout::bring_back`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    pub strip: Strip,
+    /// The space each of its windows is on for now.
+    at: Vec<(Hwnd, SpaceId)>,
+    /// `Layout::came_from` of its full screens.
+    came_from: Vec<(SpaceId, SpaceId)>,
+}
+
+impl Gone {
+    /// The screens of `were` that `now` has no more; one with nothing to bring back is left out.
+    pub fn all(were: &Layout, now: &Layout) -> Vec<Gone> {
+        let gone = were
+            .strips
+            .iter()
+            .filter(|x| now.strip(&x.screen).is_none());
+        gone.map(|strip| {
+            let windows = strip.spaces.iter().flat_map(|x| x.windows.iter().copied());
+            let from = were.came_from.iter().copied();
+            Gone {
+                strip: strip.clone(),
+                came_from: from.filter(|x| strip.index(x.0).is_some()).collect(),
+                at: windows
+                    .filter_map(|h| Some((h, now.space_of(h)?.1)))
+                    .collect(),
+            }
+        })
+        .filter(|x| x.strip.spaces.len() > 1 || !x.at.is_empty())
+        .collect()
+    }
+
+    /// Another screen went or came: a window still where it was put goes along with its space.
+    pub fn follow(&mut self, were: &Layout, now: &Layout) {
+        for (h, at) in &mut self.at {
+            let was = were.space_of(*h).map(|x| x.1);
+            if was == Some(*at)
+                && let Some((_, space)) = now.space_of(*h)
+            {
+                *at = space;
+            }
+        }
+    }
+
+    /// Closed, or home again: not this screen's any more.
+    pub fn forget(&mut self, hwnd: Hwnd) {
+        self.at.retain(|x| x.0 != hwnd);
+    }
+
+    /// Its windows that were not moved to another space since.
+    pub fn still(&self, now: &Layout) -> Vec<Hwnd> {
+        let there = |x: &&(Hwnd, SpaceId)| now.space_of(x.0).is_some_and(|on| on.1 == x.1);
+        self.at.iter().filter(there).map(|x| x.0).collect()
+    }
+
+    /// Its full screens, left to right.
+    pub fn full_screens(&self) -> impl Iterator<Item = (SpaceId, Hwnd)> {
+        self.strip.spaces.iter().filter_map(|x| match x.kind {
+            Kind::FullScreen(h) => Some((x.id, h)),
+            Kind::Normal => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Layout {
     strips: Vec<Strip>,
@@ -601,6 +665,66 @@ impl Layout {
             push_once(&mut change.changed, &strip.screen);
         }
         (change, ended)
+    }
+
+    /// `gone` is back as `screen`: its spaces as they were, with those of its windows that are `here`, the `full` ones full screen again. What is on that screen already stays: in the normal space nearest the one shown, or in a space at the end.
+    pub fn bring_back(
+        &mut self,
+        gone: &Gone,
+        screen: &ScreenId,
+        here: &[Hwnd],
+        full: &[Hwnd],
+    ) -> Result<Change, SpacesError> {
+        let i = self.strip_pos(screen).ok_or(SpacesError::NoScreen)?;
+        let mut spaces: Vec<Space> = Vec::new();
+        for space in &gone.strip.spaces {
+            let windows = space.windows.iter().copied();
+            let windows: Vec<Hwnd> = windows.filter(|h| here.contains(h)).collect();
+            let ends = match space.kind {
+                Kind::FullScreen(h) => !(windows.contains(&h) && full.contains(&h)),
+                Kind::Normal => false,
+            };
+            match spaces.iter_mut().rfind(|x| x.kind == Kind::Normal) {
+                Some(left) if ends => left.windows.extend(windows),
+                None if space.kind != Kind::Normal => return Err(SpacesError::FirstSpace),
+                _ => spaces.push(Space {
+                    id: space.id,
+                    kind: space.kind,
+                    windows,
+                }),
+            }
+        }
+        let home = gone.strip.shown_normal();
+        let has = |id: &SpaceId| spaces.iter().any(|x| x.id == *id);
+        let shown = Some(gone.strip.shown).filter(has).or(home);
+        let home = home.and_then(|id| spaces.iter().position(|x| x.id == id));
+        let (Some(shown), Some(home)) = (shown, home) else {
+            return Err(SpacesError::NoSpace);
+        };
+        let mut change = Change::default();
+        for space in &spaces {
+            for &h in &space.windows {
+                if let Some((from, _)) = self.remove_window(h) {
+                    push_once(&mut change.changed, &from);
+                }
+            }
+        }
+        push_once(&mut change.changed, screen);
+        let strip = &mut self.strips[i];
+        let first = strip.shown_index() == 0;
+        let mut there = std::mem::replace(&mut strip.spaces, spaces).into_iter();
+        let joins = there.next().map(|x| x.windows).unwrap_or_default();
+        strip.spaces[home].windows.extend(joins);
+        strip.spaces.extend(there);
+        let back = gone.came_from.iter().copied();
+        self.came_from
+            .extend(back.filter(|x| strip.index(x.0).is_some()));
+        // One the user went to there meanwhile stays shown.
+        if first {
+            strip.shown = shown;
+            change.shown.push((screen.clone(), shown));
+        }
+        Ok(change)
     }
 
     /// `(owned, owner)` listed on one screen in two spaces: the owned one, unless full screen, joins its owner's space.
@@ -1270,6 +1394,111 @@ mod tests {
         assert_eq!(change.shown, vec![(s(1), first)]);
         assert_eq!(change.changed, vec![]);
         assert!(order.contains(&one) && order.contains(&two));
+    }
+
+    /// Screen 2: home with 1, full screen 2 from the space on its right, that space with 3 (shown); screen 1: home with 9.
+    fn with_a_second_screen() -> Layout {
+        let mut l = two();
+        for h in [1, 2, 3] {
+            l.add_window(h, &s(2));
+        }
+        l.add_window(9, &s(1));
+        let other = l.new_space(&s(2)).unwrap();
+        l.move_window(3, &s(2), other).unwrap();
+        l.move_window(2, &s(2), other).unwrap();
+        l.show(&s(2), other).unwrap();
+        l.enter_full_screen(2).unwrap();
+        l.move_space(&s(2), other, 2).unwrap();
+        l.show(&s(2), other).unwrap();
+        l
+    }
+
+    /// Its screens are `now` from here on; the screens that went.
+    fn change_screens(l: &mut Layout, now: &[ScreenId], gone: &mut Vec<Gone>) {
+        let were = l.clone();
+        l.set_screens(now, &now[0]);
+        gone.iter_mut().for_each(|x| x.follow(&were, l));
+        gone.extend(Gone::all(&were, l));
+    }
+
+    #[test]
+    fn the_spaces_of_an_unplugged_screen_come_back_with_it() {
+        let mut l = with_a_second_screen();
+        let before = l.strip(&s(2)).unwrap().clone();
+        let mut gone = Vec::new();
+        change_screens(&mut l, &[s(1)], &mut gone);
+        assert_eq!(gone.len(), 1);
+        // All in view on the screen that is left.
+        assert_eq!(l.strip(&s(1)).unwrap().spaces.len(), 1);
+        assert_eq!(l.hidden(), vec![]);
+        // Back under another name.
+        change_screens(&mut l, &[s(1), s(3)], &mut gone);
+        let here = gone[0].still(&l);
+        assert_eq!(here, vec![1, 2, 3]);
+        let change = l.bring_back(&gone[0], &s(3), &here, &[2]).unwrap();
+        let strip = l.strip(&s(3)).unwrap();
+        assert_eq!(strip.spaces, before.spaces);
+        assert_eq!(strip.shown, before.shown);
+        assert_eq!(change.shown, vec![(s(3), before.shown)]);
+        assert_eq!(change.changed, vec![s(1), s(3)]);
+        assert_eq!(l.strip(&s(1)).unwrap().spaces[0].windows, vec![9]);
+        assert_eq!(l.full_screens(), vec![2]);
+        // A full screen goes back to the space it came from, not to the one on its left.
+        l.end_full_screen(2, false).unwrap();
+        assert_eq!(l.space_of(2), Some((s(3), before.spaces[2].id)));
+    }
+
+    #[test]
+    fn a_window_moved_closed_or_late_stays_out_of_what_comes_back() {
+        let mut l = with_a_second_screen();
+        let before = l.strip(&s(2)).unwrap().clone();
+        let mut gone = Vec::new();
+        change_screens(&mut l, &[s(1)], &mut gone);
+        // 1 went to another space by hand, 2 did not cover its screen again, 3 closed.
+        let own = l.new_space(&s(1)).unwrap();
+        l.move_window(1, &s(1), own).unwrap();
+        l.remove_window(3);
+        change_screens(&mut l, &[s(1), s(2)], &mut gone);
+        l.add_window(5, &s(2));
+        let here = gone[0].still(&l);
+        assert_eq!(here, vec![2]);
+        l.bring_back(&gone[0], &s(2), &here, &[]).unwrap();
+        let strip = l.strip(&s(2)).unwrap();
+        // 2 is in the normal space left of its own; what stood there already is in the space shown.
+        let found: Vec<_> = strip.spaces.iter().map(|x| (x.id, &x.windows)).collect();
+        let (home, other) = (before.spaces[0].id, before.spaces[2].id);
+        assert_eq!(found, vec![(home, &vec![2]), (other, &vec![5])]);
+        assert_eq!(strip.shown, other);
+        assert_eq!(l.space_of(1), Some((s(1), own)));
+        // Every window is on one space.
+        assert_eq!(l.space_of(9).unwrap().0, s(1));
+    }
+
+    #[test]
+    fn a_dock_with_two_screens_gives_each_its_own_back() {
+        let mut l = with_a_second_screen();
+        let (one, two) = (l.strips()[0].clone(), l.strips()[1].clone());
+        let mut gone = Vec::new();
+        // The laptop's own screen instead of both, then both again.
+        change_screens(&mut l, &[s(7)], &mut gone);
+        assert_eq!(l.strip(&s(7)).unwrap().spaces[0].windows.len(), 4);
+        change_screens(&mut l, &[s(1), s(2)], &mut gone);
+        for (screen, strip, full) in [(s(1), &one, vec![]), (s(2), &two, vec![2])] {
+            let at = gone.iter().position(|x| x.strip.screen == screen).unwrap();
+            let back = gone.remove(at);
+            let here = back.still(&l);
+            let were = l.clone();
+            l.bring_back(&back, &screen, &here, &full).unwrap();
+            for x in &mut gone {
+                here.iter().for_each(|&h| x.forget(h));
+                x.follow(&were, &l);
+            }
+            assert_eq!(l.strip(&screen).unwrap().spaces.len(), strip.spaces.len());
+        }
+        assert_eq!(l.strips(), [one, two]);
+        // The laptop's screen has none of them left to take.
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].still(&l), vec![]);
     }
 
     #[test]

@@ -233,6 +233,14 @@ pub fn at_old_size(old: Bounds, now: Bounds, work: Bounds) -> Bounds {
     }
 }
 
+/// Windows minimizes what stood on a screen that goes, when it goes; `since`: when the window was first seen minimized.
+pub const GOING: Duration = Duration::from_secs(1);
+
+/// Minimized by its screen's going, not before it by the user; `changing`: when the screens' change was first told.
+pub fn minimized_by_change(since: Option<Instant>, changing: Instant) -> bool {
+    since.is_none_or(|at| at + GOING >= changing)
+}
+
 /// `frame` taken from the work area `old` to `new` by their offset and kept inside; a resizable one is cut to `new`, as a Mac constrains a frame.
 pub fn carried(frame: Bounds, old: Bounds, new: Bounds, resizable: bool) -> Bounds {
     let (mut width, mut height) = (frame.right - frame.left, frame.bottom - frame.top);
@@ -2024,6 +2032,21 @@ mod tests {
             unsnapped(None, true, false, false, title, None, ms(40)),
             Unsnapped::No
         );
+    }
+
+    #[test]
+    fn only_a_minimize_by_the_going_screen_is_undone() {
+        let changing = Instant::now();
+        // Last seen not minimized, or minimized with the change or after it.
+        assert!(minimized_by_change(None, changing));
+        assert!(minimized_by_change(Some(changing), changing));
+        let early = changing.checked_sub(Duration::from_millis(300)).unwrap();
+        assert!(minimized_by_change(Some(early), changing));
+        let late = changing + Duration::from_millis(700);
+        assert!(minimized_by_change(Some(late), changing));
+        // The user had put it away.
+        let before = changing.checked_sub(Duration::from_secs(5)).unwrap();
+        assert!(!minimized_by_change(Some(before), changing));
     }
 
     #[test]
