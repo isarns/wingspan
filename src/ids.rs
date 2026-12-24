@@ -30,6 +30,7 @@ const _: () = assert!(distinct(&[
     crate::keys::WM_KEYS as usize,
     crate::keys::WM_ROUTED as usize,
     crate::overview::WM_OVERVIEW as usize,
+    crate::touchpad::WM_SWIPE as usize,
     crate::tray::WM_TRAY as usize,
     crate::update::WM_UPDATE as usize,
     crate::zones::WM_ZONE as usize,

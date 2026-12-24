@@ -19,7 +19,8 @@ fn run() -> u32 {
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
     use wingspan::{
-        arrival, fill, keys, log, overview, taskbar, taskview, titlebar, tray, update, watch,
+        arrival, fill, keys, log, overview, taskbar, taskview, titlebar, touchpad, tray, update,
+        watch,
     };
 
     // First: the keeper's replay runs the hooks too (P8).
@@ -129,6 +130,7 @@ fn run() -> u32 {
         fill::start(window);
         keys::start(window);
         overview::start(window);
+        touchpad::start(window);
         // Before any cloak: folding old desktops in hides windows already.
         keeper::start(window);
         watch::start(window, login);
@@ -151,6 +153,7 @@ fn run() -> u32 {
     taskview::stop();
     overview::stop();
     watch::stop();
+    touchpad::stop();
     keys::stop();
     titlebar::stop();
     fill::stop();
@@ -528,6 +531,21 @@ mod window {
                         | Chord::KeepFullScreen),
                     ) => wingspan::watch::on_chord(chord),
                     None => {}
+                }
+                LRESULT(0)
+            }
+            // A swipe on the touchpad that Windows leaves alone.
+            wingspan::touchpad::WM_SWIPE => {
+                use wingspan::{overview, touchpad, triggers::Chord, watch};
+                let way = touchpad::Way::from_wparam(wparam.0);
+                match way.and_then(|way| touchpad::asks(way, overview::open_mode())) {
+                    Some(chord) if wingspan::keys::came_too_late(false) => {
+                        let word = wingspan::triggers::word(chord);
+                        wingspan::log!("touchpad: {word} dropped: it waited too long");
+                    }
+                    Some(chord @ (Chord::SpaceLeft | Chord::SpaceRight)) => watch::on_chord(chord),
+                    Some(chord) if overview::armed() => overview::toggle(chord, "touchpad"),
+                    _ => {}
                 }
                 LRESULT(0)
             }

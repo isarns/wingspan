@@ -77,7 +77,7 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 
 ## Mission Control
 
-`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The swipe and the button show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows.
+`Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The button, and a swipe up that Windows acts on, show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows. To get every swipe as on a Mac, see [Mac-like setup](#mac-like-setup).
 
 - **Cards:** the windows on the space each screen shows, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of spaces. A normal space is called **Desktop** there, and a full-screen one has its app's name.
 - **Drag a card** to a desktop in the bar, to **+** for a new one, or to the other screen. On the same screen, a window that belongs to another window takes it along. A window larger than that screen is cut to fit it, as on a Mac.
@@ -174,7 +174,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **Hide the taskbar:** not needed for full screen, where wingspan hides it already. To hide it everywhere else too: Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**. wingspan then leaves the taskbar to Windows.
 - **Keys:** wingspan switches spaces with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
 - **Animation:** keep **Mac-style** in the tray, and **Animation effects** on under Settings → Accessibility → Visual effects.
-- **Swipe down:** on a precision touchpad, Windows' swipe down is its **Show desktop**. If you swipe down to leave Mission Control, as on a Mac, set the swipe down alone to **Nothing** in the touchpad's gesture settings. That is your choice: wingspan never changes it. Leave the swipe up as it is: it opens Mission Control.
+- **Touchpad swipes:** on a precision touchpad, set Settings → Bluetooth & devices → Touchpad → **Three-finger gestures** (or **Four-finger gestures**) → **Swipes** to **Nothing**. wingspan then takes them, as on a Mac: left and right go to the next space of the screen under the pointer, up opens Mission Control, down opens App Exposé, and the opposite swipe closes them again. Windows gives programs no documented way to hold back a swipe it acts on itself, so wingspan takes only those set to **Nothing**; with **Custom**, each direction set to **Nothing**. That is your choice: wingspan never changes it. While wingspan is paused, these swipes do nothing.
 
 ## Updates and privacy
 
@@ -199,7 +199,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 ## Known limits
 
-- Windows' touchpad swipe left or right and its own Task View work with Windows desktops, not with spaces. Task View does list hidden windows, and picking one goes to it.
+- A touchpad swipe that Windows acts on itself (its default) goes between apps or Windows desktops, not between spaces, until you set it to **Nothing** (see [Mac-like setup](#mac-like-setup)). Windows' own Task View works with Windows desktops too; it does list hidden windows, and picking one goes to it.
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
 - Windows of programs running as administrator never go full screen and are never filled. So the taskbar is not hidden for them, and a new window of theirs opens on top of a full-screen window.

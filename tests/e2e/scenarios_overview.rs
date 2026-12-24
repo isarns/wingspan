@@ -35,6 +35,7 @@ use wingspan::motion::{Rect, monotonic};
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
 use wingspan::settings::{Animation, Settings};
 use wingspan::taskview::{self, Facts};
+use wingspan::touchpad::{WM_SWIPE, Way};
 use wingspan::triggers;
 
 use crate::checks::*;
@@ -2880,6 +2881,47 @@ pub fn win_ctrl_arrow_inside_overview(ctx: &Ctx) -> Result<(), String> {
     nothing_held()?;
     a.close();
     finish(&s)
+}
+
+/// The touchpad's swipes from their message on (no touchpad can be faked): left and right switch the space under the pointer, up opens Mission Control and down App Exposé, each closed by the swipe back.
+pub fn touchpad_swipes(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e swipe home");
+    let a = TestWindow::open("e2e swipe A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    park(a.work_area());
+    swipe(Way::Right)?;
+    wait_for(TIMEOUT, || scenarios_spaces::shows(&device, home))
+        .map_err(|e| format!("fingers to the right: {e}"))?;
+    swipe(Way::Left)?;
+    wait_for(TIMEOUT, || scenarios_spaces::shows(&device, of_a))
+        .map_err(|e| format!("fingers to the left: {e}"))?;
+    swipe(Way::Right)?;
+    wait_for(TIMEOUT, || scenarios_spaces::shows(&device, home))?;
+    for (there, back) in [(Way::Up, Way::Down), (Way::Down, Way::Up)] {
+        overview_opened(|| swipe(there), true).map_err(|e| format!("{there:?}: {e}"))?;
+        let closes = close_lines().len();
+        // The same way again leaves it open.
+        swipe(there)?;
+        held()?;
+        ensure!(close_lines().len() == closes, "{there:?} twice closed it");
+        swipe(back)?;
+        closed("toggle", closes).map_err(|e| format!("{back:?}: {e}"))?;
+    }
+    swipe(Way::Left)?;
+    wait_for(TIMEOUT, || scenarios_spaces::in_front(&a, &[&h]))?;
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// As wingspan's touchpad thread tells it.
+fn swipe(way: Way) -> Result<(), String> {
+    let window = app_window().ok_or("no wingspan window")?;
+    // SAFETY: posting to wingspan's window; no pointers.
+    unsafe { PostMessageW(window, WM_SWIPE, WPARAM(way as usize), LPARAM(0)) }
+        .map_err(|e| format!("post {way:?}: {e}"))
 }
 
 /// `Win+Ctrl+→` in the open overview to a space whose full screen is minimized: it comes back, the overview stays open and the foreground where it was; after `Esc` the full screen has it.

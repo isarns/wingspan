@@ -243,7 +243,7 @@ fn rearm() {
     keys::arm(triggers::OVERVIEW_CHORDS, armed());
 }
 
-/// `by`: `keys` (wingspan's keyboard hook) or `task-view` (Task View replaced). Its own mode's chord closes the open overview, the other one switches it; App windows opens on the front app's windows.
+/// `by`: `keys` (wingspan's keyboard hook), `touchpad` (a swipe) or `task-view` (Task View replaced). Its own mode's chord closes the open overview, the other one switches it; App windows opens on the front app's windows.
 pub fn toggle(chord: Chord, by: &str) {
     log!("overview: asked chord={} by={by}", triggers::word(chord));
     let mode = match chord {
@@ -387,6 +387,11 @@ pub fn close_now(why: &str) {
 
 pub fn is_open() -> bool {
     OPEN.load(Ordering::SeqCst)
+}
+
+/// What the open overview shows.
+pub fn open_mode() -> Option<Mode> {
+    is_open().then(|| MAIN.with_borrow(|m| m.mode))
 }
 
 /// The spaces changed: the open overview gets a fresh snapshot, one for all the changes up to the next `WM_OVERVIEW`.

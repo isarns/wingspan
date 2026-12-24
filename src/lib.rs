@@ -45,6 +45,7 @@ pub mod taskbar;
 pub mod taskview;
 #[cfg(windows)]
 pub mod titlebar;
+pub mod touchpad;
 #[cfg(windows)]
 pub mod tray;
 pub mod triggers;
