@@ -26,7 +26,7 @@ use crate::scenarios_life::{
     keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
 };
 use crate::scenarios_overview::{close_with_esc, open_overview};
-use crate::taskbar::{shown, taskbar_on, topmost};
+use crate::taskbar::{on_top, shown, taskbar_on, topmost};
 use crate::windows::*;
 
 /// The full-screen app: a renamed copy of the driver, so its window is another app's, in its own process.
@@ -57,7 +57,13 @@ fn bars_text() -> String {
     screens()
         .iter()
         .map(|s| match taskbar_on(&s.device) {
-            Some(t) => format!("{} shown={} top={}", s.device, shown(&t), topmost(&t)),
+            Some(t) => format!(
+                "{} shown={} top={} over it={}",
+                s.device,
+                shown(&t),
+                topmost(&t),
+                on_top(&t).map(class_name).unwrap_or_default()
+            ),
             None => format!("{} no taskbar", s.device),
         })
         .collect::<Vec<_>>()
@@ -218,6 +224,10 @@ fn hidden_first(device: &str) -> Result<(), String> {
 }
 
 fn both_hold_shown(main: &Screen, side: &Screen) -> Result<(), String> {
+    // Windows brings a taskbar back a moment after a leave.
+    for s in [main, side] {
+        wait_shown(&s.device, "again")?;
+    }
     holds(OBSERVE, || {
         for s in [main, side] {
             ensure!(

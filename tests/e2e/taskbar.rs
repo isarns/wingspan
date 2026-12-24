@@ -133,21 +133,24 @@ fn monitor_of(hwnd: HWND) -> Option<Screen> {
 
 /// What the user sees on top in the middle of the taskbar (clipped to its monitor) is the taskbar.
 pub fn shown(t: &Taskbar) -> bool {
-    let Some(monitor) = monitor_of(t.hwnd) else {
-        return false;
-    };
+    on_top(t) == Some(t.hwnd)
+}
+
+/// The top-level window there; none if the taskbar is off its monitor.
+pub fn on_top(t: &Taskbar) -> Option<HWND> {
+    let monitor = monitor_of(t.hwnd)?;
     let (m, r) = (monitor.monitor, t.rect);
     let (left, top) = (r.left.max(m.left), r.top.max(m.top));
     let (right, bottom) = (r.right.min(m.right), r.bottom.min(m.bottom));
     if left >= right || top >= bottom {
-        return false;
+        return None;
     }
     let middle = POINT {
         x: (left + right) / 2,
         y: (top + bottom) / 2,
     };
     // SAFETY: plain queries.
-    unsafe { GetAncestor(WindowFromPoint(middle), GA_ROOT) == t.hwnd }
+    Some(unsafe { GetAncestor(WindowFromPoint(middle), GA_ROOT) })
 }
 
 pub fn topmost(t: &Taskbar) -> bool {
