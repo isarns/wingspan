@@ -116,10 +116,13 @@ pub struct Frames {
     pub place: Option<Bounds>,
 }
 
-/// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
+/// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, maximized only since `now`, or DWM does not say.
 fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
     let shown = !now.gone && !now.minimized && !now.fullscreen;
-    shown.then(|| anim::frame_bounds(hwnd)).flatten()
+    let frame = shown.then(|| anim::frame_bounds(hwnd)).flatten();
+    // Asked after the frame: Windows takes a maximized window's borders off it before it has grown.
+    // SAFETY: plain query; a stale handle just answers no.
+    frame.filter(|_| now.maximized || !unsafe { IsZoomed(hwnd) }.as_bool())
 }
 
 /// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`], `place` read before it.
@@ -1734,13 +1737,16 @@ fn handle(hwnd: HWND, seen: Seen) {
             let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
         Action::Nothing if tracked && pending.now.minimized => spaces::minimized(hwnd),
-        Action::Nothing if unsnapped == Unsnapped::Maximize => fill::maximize_unsnapped(hwnd),
         Action::Nothing | Action::Enter | Action::Leave | Action::Forget => {}
     }
     if spaces::is_full(key) {
         settle_full(hwnd, &read(hwnd, false), seen.first);
     }
     record(pending);
+    if unsnapped == Unsnapped::Maximize {
+        // Once its place is recorded: the one its next double-click brings back.
+        fill::maximize_unsnapped(hwnd);
+    }
 }
 
 /// The windows covering their screen by themselves whose try at a space is still to come.
