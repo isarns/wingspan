@@ -1,4 +1,5 @@
 //! E2e driver (`USAGE`): scenarios wait on outcomes, check with `ensure!` and end with `finish`.
+//! Do not start it hidden (`Start-Process -WindowStyle Hidden`): Windows then hides its first test window too.
 
 /// Fails the scenario with a formatted reason unless `cond` holds.
 #[cfg(windows)]
