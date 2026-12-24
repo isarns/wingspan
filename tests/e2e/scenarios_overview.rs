@@ -35,6 +35,7 @@ use wingspan::motion::{Rect, monotonic};
 use wingspan::overview::{BACKDROP_CLASS, CARDS_CLASS, CHROME_CLASS};
 use wingspan::settings::{Animation, Settings};
 use wingspan::taskview::{self, Facts};
+use wingspan::touchpad::{WM_SWIPE, Way};
 use wingspan::triggers;
 
 use crate::checks::*;
@@ -2882,6 +2883,47 @@ pub fn win_ctrl_arrow_inside_overview(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The touchpad's swipes from their message on (no touchpad can be faked): left and right switch the space under the pointer, up opens Mission Control and down App Exposé, each closed by the swipe back.
+pub fn touchpad_swipes(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e swipe home");
+    let a = TestWindow::open("e2e swipe A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    park(a.work_area());
+    swipe(Way::Right)?;
+    wait_for(TIMEOUT, || scenarios_spaces::shows(&device, home))
+        .map_err(|e| format!("fingers to the right: {e}"))?;
+    swipe(Way::Left)?;
+    wait_for(TIMEOUT, || scenarios_spaces::shows(&device, of_a))
+        .map_err(|e| format!("fingers to the left: {e}"))?;
+    swipe(Way::Right)?;
+    wait_for(TIMEOUT, || scenarios_spaces::shows(&device, home))?;
+    for (there, back) in [(Way::Up, Way::Down), (Way::Down, Way::Up)] {
+        overview_opened(|| swipe(there), true).map_err(|e| format!("{there:?}: {e}"))?;
+        let closes = close_lines().len();
+        // The same way again leaves it open.
+        swipe(there)?;
+        held()?;
+        ensure!(close_lines().len() == closes, "{there:?} twice closed it");
+        swipe(back)?;
+        closed("toggle", closes).map_err(|e| format!("{back:?}: {e}"))?;
+    }
+    swipe(Way::Left)?;
+    wait_for(TIMEOUT, || scenarios_spaces::in_front(&a, &[&h]))?;
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// As wingspan's touchpad thread tells it.
+fn swipe(way: Way) -> Result<(), String> {
+    let window = app_window().ok_or("no wingspan window")?;
+    // SAFETY: posting to wingspan's window; no pointers.
+    unsafe { PostMessageW(window, WM_SWIPE, WPARAM(way as usize), LPARAM(0)) }
+        .map_err(|e| format!("post {way:?}: {e}"))
+}
+
 /// `Win+Ctrl+→` in the open overview to a space whose full screen is minimized: it comes back, the overview stays open and the foreground where it was; after `Esc` the full screen has it.
 pub fn keys_inside_overview_to_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -4339,6 +4381,44 @@ pub fn app_windows_keys(ctx: &Ctx) -> Result<(), String> {
         hex(left.hwnd())
     ))?;
     finish(&s)
+}
+
+/// The hidden label a screen reader hears: the spaces and windows at open, then the arrows' pick; nothing after the close. Whether Narrator says it is for a person to hear.
+pub fn overview_is_said(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e said");
+    park(w.work_area());
+    open_overview()?;
+    let label = wait_for(TIMEOUT, || {
+        let labels = overview_windows(w!("Static")).into_iter().map(|l| l.0);
+        labels
+            .into_iter()
+            .find(|&l| window_title(l).starts_with("Mission Control. "))
+            .ok_or_else(|| "no label says Mission Control".to_owned())
+    })?;
+    let said = window_title(label);
+    ensure!(
+        said.contains("Spaces: Desktop") && said.contains("e2e said"),
+        "it says {said:?}"
+    );
+    // SAFETY: plain query.
+    let shown = unsafe { IsWindowVisible(label) }.as_bool();
+    ensure!(!shown, "the label shows");
+    press_for_overview(VK_RIGHT, "Right")?;
+    selected_is(&w)?;
+    says(label, "e2e said")?;
+    close_with_esc()?;
+    says(label, "")?;
+    finish(&s)
+}
+
+fn says(label: HWND, want: &str) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let said = window_title(label);
+        ensure!(said == want, "the label says {said:?}, want {want:?}");
+        Ok(())
+    })
 }
 
 /// Tab shows the next app's windows in a fresh layout, in the same overview windows.

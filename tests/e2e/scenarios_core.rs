@@ -1128,8 +1128,8 @@ pub fn snapped_moved_then_filled_goes_back(ctx: &Ctx) -> Result<(), String> {
     filled_after_an_unseen_move(ctx, true)
 }
 
-/// A double-click on a snapped window only ends the snap, as Windows does it (gate G13); the next one fills it, and one more brings that place back.
-pub fn snapped_window_fills_at_the_second_double_click(ctx: &Ctx) -> Result<(), String> {
+/// A double-click on a snapped window only ends the snap in Windows (gate G13): wingspan fills it, and the next one brings back its place from before the snap.
+pub fn snapped_window_fills_at_the_first_double_click(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e snapped then filled");
@@ -1137,16 +1137,9 @@ pub fn snapped_window_fills_at_the_second_double_click(ctx: &Ctx) -> Result<(), 
     snap_left(&w)?;
     thread::sleep(OPEN_WAIT);
     w.double_click_title();
-    settles(|| {
-        let now = w.frame();
-        ensure!(near(now, old), "it is at {}", rect_text(now));
-        at_start(&s)
-    })
-    .map_err(|e| format!("after the double-click: {e}"))?;
+    filled(&s, &w, w.work_area()).map_err(|e| format!("after the double-click: {e}"))?;
     w.double_click_title();
-    filled(&s, &w, w.work_area()).map_err(|e| format!("after the second double-click: {e}"))?;
-    w.double_click_title();
-    unfilled(&s, &w, old, 0).map_err(|e| format!("after the third double-click: {e}"))?;
+    unfilled(&s, &w, old, 0).map_err(|e| format!("after the second double-click: {e}"))?;
     finish(&s)
 }
 

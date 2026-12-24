@@ -51,6 +51,17 @@ pub fn anim_lines() -> Vec<String> {
         .collect()
 }
 
+/// [`anim_lines`] once every animation asked for is over.
+pub fn settled_anim_lines() -> Result<Vec<String>, String> {
+    wait_for(TIMEOUT, || {
+        let lines = anim_lines();
+        let count = |start: &str| lines.iter().filter(|l| l.starts_with(start)).count();
+        let (asked, over) = (count("anim: asked "), count("anim: over "));
+        ensure!(asked == over, "{asked} animations asked for, {over} over");
+        Ok(lines)
+    })
+}
+
 /// The log's `anim:` lines about the window logged as `id`.
 fn anim_about(id: &str) -> Vec<String> {
     anim_lines()

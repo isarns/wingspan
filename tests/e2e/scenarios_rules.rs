@@ -11,16 +11,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 use windows::core::{GUID, w};
-use wingspan::decide::{LATE_FOR, OPEN_GRACE, STORE_FRAME_CLASS, app_label};
+use wingspan::decide::{LATE_FOR, OPEN_GRACE, OWN_SETTLE, STORE_FRAME_CLASS, app_label};
+use wingspan::look::CMD_SHOW_ALL;
 use wingspan::settings::RELOAD_EVERY;
 use wingspan::watch::RESTORE_SETTLE;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_anim::anim_lines;
+use crate::scenarios_anim::{anim_lines, settled_anim_lines};
 use crate::scenarios_core::*;
+use crate::scenarios_gates::centre;
 use crate::scenarios_life::{keeper_done, keeper_started};
+use crate::scenarios_spaces::{in_front, shows};
+use crate::scenarios_tray::command;
 use crate::windows::*;
 
 /// The file name the exclusion scenarios give a copy of the driver; listed with a lower-case ë.
@@ -179,7 +183,7 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let old = w.frame();
     maximize_by_api(&w);
     full_screen(&w)?;
-    let animated = anim_lines();
+    let animated = settled_anim_lines()?;
     w.press_f11();
     ensure!(
         wait_until(TIMEOUT, || w.is_fullscreen()),
@@ -212,7 +216,7 @@ pub fn transient_resize_keeps_full_screen(ctx: &Ctx) -> Result<(), String> {
         let old = w.frame();
         maximize_by_api(&w);
         full_screen(&w)?;
-        let animated = anim_lines();
+        let animated = settled_anim_lines()?;
         let timing = w.shrink_and_cover();
         if timing.restored < RESTORE_SETTLE {
             return Ok(Ok((w, old, timing, animated)));
@@ -263,10 +267,38 @@ fn no_new_animation(before: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows reports a monitor-sized popup maximized too; fullscreen is out of scope (PRD section 3).
-pub fn fullscreen_alone_does_not_enter(ctx: &Ctx) -> Result<(), String> {
+/// Covering exactly its screen as its app made it, on a space of its own that is shown, `home` hidden.
+fn own_space(w: &TestWindow, home: &TestWindow) -> Result<(), String> {
+    ensure!(w.is_fullscreen(), "it no longer covers its screen");
+    let enters = enter_lines(&log_id(w));
+    ensure!(
+        enters
+            .last()
+            .is_some_and(|l| field(l, "back") == Some("own")),
+        "no `enter … back=own` line last: {enters:?}"
+    );
+    in_front(w, &[home])
+}
+
+/// Home alone shown again, `w` at its size from before.
+fn own_space_gone(w: &TestWindow, home: &TestWindow, old: RECT) -> Result<(), String> {
+    ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
+    for x in [w, home] {
+        ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
+    }
+    let strip = strip_of(&primary_screen().device);
+    ensure!(
+        strip.as_ref().is_some_and(|strip| strip.spaces.len() == 1),
+        "not one space: {strip:?}"
+    );
+    Ok(())
+}
+
+/// A window's own full screen (F11, a video): a space of its own, there and back by key, gone when it ends; a moment's gets none.
+pub fn own_full_screen_gets_a_space_while_it_lasts(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
+    let h = TestWindow::open("e2e home");
     let w = TestWindow::open_helper(
         "e2e fullscreen alone",
         &Helper {
@@ -274,27 +306,102 @@ pub fn fullscreen_alone_does_not_enter(ctx: &Ctx) -> Result<(), String> {
             ..Helper::default()
         },
     );
+    let (old, id) = (w.frame(), log_id(&w));
+    let device = primary_screen().device;
+    let pressed = Instant::now();
     w.press_f11();
-    ensure!(
-        wait_until(TIMEOUT, || w.is_fullscreen() && w.is_maximized()),
-        "set-up: the window is not fullscreen and maximized (at {:?}, monitor {:?}, maximized {})",
-        w.rect(),
-        w.monitor(),
-        w.is_maximized()
-    );
-    ensure!(
-        foreground() == w.hwnd(),
-        "set-up: the window is not in the foreground (foreground: {})",
-        foreground_text()
-    );
-    left_alone(&s, &w, 0)?;
     w.press_f11();
     ensure!(
         wait_until(TIMEOUT, || !w.is_fullscreen() && !w.is_maximized()),
         "set-up: the window did not come back from fullscreen"
     );
+    if pressed.elapsed() < OWN_SETTLE {
+        left_alone(&s, &w, 0).map_err(|e| format!("a moment only: {e}"))?;
+    } else {
+        note("too slow for a moment's full screen");
+        wait_for(TIMEOUT, || own_space_gone(&w, &h, old))?;
+    }
+    for round in 1..=2 {
+        w.press_f11();
+        wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("round {round}: {e}"))?;
+        let space = entered_space(&id)?;
+        move_to(centre(primary_screen().rect));
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || in_front(&h, &[&w]))
+            .map_err(|e| format!("round {round}, home: {e}"))?;
+        win_ctrl(VK_RIGHT);
+        wait_for(TIMEOUT, || {
+            shows(&device, space)?;
+            own_space(&w, &h)
+        })
+        .map_err(|e| format!("round {round}, back: {e}"))?;
+        w.press_f11();
+        wait_for(TIMEOUT, || {
+            left_by(&id, "own")?;
+            own_space_gone(&w, &h, old)
+        })
+        .map_err(|e| format!("round {round}, ended: {e}"))?;
+    }
     thread::sleep(OPEN_WAIT);
     still_enters(&s, &w)?;
+    finish(&s)
+}
+
+/// A borderless window that opens over its whole screen (a game, a slide show): its own space, gone as it closes.
+pub fn borderless_window_opened_full_screen_gets_a_space(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let mut w = TestWindow::open_helper(
+        "e2e borderless",
+        &Helper {
+            flags: &["--borderless", "--frame", &frame_arg(primary_screen().rect)],
+            ..Helper::default()
+        },
+    );
+    let id = log_id(&w);
+    wait_for(TIMEOUT, || own_space(&w, &h))?;
+    holds(OBSERVE, || own_space(&w, &h)).map_err(|e| format!("later: {e}"))?;
+    w.close();
+    wait_for(TIMEOUT, || {
+        left_by(&id, "closed")?;
+        in_front(&h, &[])
+    })?;
+    finish(&s)
+}
+
+/// Show all windows takes its space away and leaves it full screen; no new space till its next time.
+pub fn show_all_leaves_an_own_full_screen_as_it_is(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let w = TestWindow::open_helper(
+        "e2e fullscreen shown",
+        &Helper {
+            flags: &["--fullscreen-toggle"],
+            ..Helper::default()
+        },
+    );
+    let (old, id) = (w.frame(), log_id(&w));
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space(&w, &h))?;
+    command(&app, CMD_SHOW_ALL)?;
+    let left = || {
+        left_by(&id, "show-all")?;
+        ensure!(w.is_fullscreen(), "it no longer covers its screen");
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        let enters = enter_lines(&id).len();
+        ensure!(enters == 1, "entered {enters} times");
+        Ok(())
+    };
+    wait_for(TIMEOUT, left)?;
+    holds(OWN_SETTLE + OBSERVE, left).map_err(|e| format!("later: {e}"))?;
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space_gone(&w, &h, old))?;
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("its next time: {e}"))?;
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space_gone(&w, &h, old)).map_err(|e| format!("ended: {e}"))?;
     finish(&s)
 }
 
@@ -640,7 +747,7 @@ pub fn paused_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     left_alone(&s, &w, 0).map_err(|e| format!("paused: {e}"))?;
     let line = app.write_settings("enabled = true\n")?;
     still_enters(&s, &w).map_err(|e| format!("unpaused: {e}"))?;
-    let want = "settings: enabled=false animation=off exclude=0";
+    let want = "settings: enabled=false animation=mac exclude=0";
     ensure!(
         log_lines().iter().any(|l| l == want),
         "no {want:?} line at the start: {:?}",
@@ -1063,7 +1170,7 @@ pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
         .filter(|l| l.starts_with("settings: "))
         .collect();
     ensure!(
-        since == ["settings: enabled=true animation=off exclude=1"],
+        since == ["settings: enabled=true animation=mac exclude=1"],
         "settings taken since the first write: {since:?}"
     );
     note(format!(

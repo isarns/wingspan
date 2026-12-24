@@ -22,6 +22,8 @@ winvd = { git = "https://github.com/Ciantic/VirtualDesktopAccessor", rev = "ceb6
 windows = { version = "0.58", features = [
     # Matrix3x2 in Direct2D's brush properties (the flyout).
     "Foundation_Numerics",
+    # HidP_*: what a precision touchpad's raw reports hold.
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     # The overlay's live thumbnails and frame bounds; the driver's Start-menu check.
     "Win32_Graphics_Dwm",
