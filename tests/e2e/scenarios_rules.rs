@@ -329,6 +329,9 @@ pub fn own_full_screen_gets_a_space_while_it_lasts(ctx: &Ctx) -> Result<(), Stri
         win_ctrl(VK_LEFT);
         wait_for(TIMEOUT, || in_front(&h, &[&w]))
             .map_err(|e| format!("round {round}, home: {e}"))?;
+        // Behind, it is a pixel short: no end of its full screen.
+        holds(OBSERVE, || in_front(&h, &[&w]))
+            .map_err(|e| format!("round {round}, home for a while: {e}"))?;
         win_ctrl(VK_RIGHT);
         wait_for(TIMEOUT, || {
             shows(&device, space)?;
