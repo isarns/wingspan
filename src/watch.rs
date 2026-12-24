@@ -2131,14 +2131,14 @@ fn bounds(r: Rect) -> Bounds {
 fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
     let key = hwnd.0 as isize;
     let known = &mut pending.known;
-    // Opened or dragged: a later Fill puts back the place Windows holds, not a frame seen meanwhile.
+    // Opened, dragged or snapped: a later Fill puts back the place Windows holds, not a frame seen meanwhile.
     let before = if opened { None } else { known.frames.restored };
     match fill::apply(
         hwnd,
         before,
         known.frames.place,
         known.filled,
-        opened || dragged,
+        opened || dragged || fill::maximized_from_snap(hwnd),
         known.filled_now,
     ) {
         Ok(fill::Applied {
