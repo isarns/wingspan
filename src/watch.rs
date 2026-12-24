@@ -1512,8 +1512,9 @@ fn handle(hwnd: HWND, seen: Seen) {
         known.fill_captioned = known.fill_captioned && (!bare || !opening);
     }
     // Read before its state: seen grown, that is the state of a grown window.
+    let was = known.as_ref().and_then(|k| k.frames.restored);
     let filled = known.as_ref().is_some_and(|k| k.filled_now);
-    let growing = bare && seen.first.elapsed() < GROW_WAIT && !grown(hwnd, filled);
+    let growing = bare && seen.first.elapsed() < GROW_WAIT && !grown(hwnd, filled, was);
     if own_full(hwnd, known.as_ref(), destroyed) {
         return;
     }
@@ -1937,12 +1938,13 @@ fn covering(hwnd: HWND, turned: bool) -> Covering {
     }
 }
 
-/// As big as a maximized window is at least; a `filled` one was that before.
-fn grown(hwnd: HWND, filled: bool) -> bool {
+/// As big as a maximized window is at least; a `filled` one was that before, as was one last seen so (`was`): an app's own full screen ends the flag.
+fn grown(hwnd: HWND, filled: bool, was: Option<Rect>) -> bool {
     fill::measure(hwnd)
         .zip(fill::screen_of(hwnd))
         .is_none_or(|((rect, _), (monitor, work))| {
-            covers(rect, if filled { monitor } else { work })
+            let before = filled || was.is_some_and(|was| covers(bounds(was), work));
+            covers(rect, if before { monitor } else { work })
         })
 }
 

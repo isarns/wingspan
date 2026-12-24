@@ -952,6 +952,8 @@ impl LeaveLook {
 
     /// Home comes at the left, and till then nothing is black, there or mid-screen.
     fn stop(self) -> Result<(), String> {
+        // A cut leave is over in the log a moment before its overlay is off the screen.
+        thread::sleep(Duration::from_millis(300));
         let seen = self.0.stop()?;
         ensure!(
             seen.first().is_some_and(|&(_, a, b)| white(a) && white(b)),
