@@ -822,7 +822,14 @@ impl Ui {
         let (instant, routed) = (!animates(), keyboard == OverviewKeys::Route);
         let mut made = Vec::new();
         for screen in &snapshot.screens {
-            match ScreenWindows::create(screen.work, screen.scale, colour, shell, instant, routed) {
+            match ScreenWindows::create(
+                screen.covered(),
+                screen.scale,
+                colour,
+                shell,
+                instant,
+                routed,
+            ) {
                 Ok(windows) => made.push(windows),
                 Err(e) => {
                     drop(made);
@@ -1003,6 +1010,7 @@ impl Ui {
                 }
                 *tiles = Some(layout.tiles.clone());
             }
+            windows.span(layout.covered);
             // Registered in this order, which is DWM's from bottom to top; a new card flies in from its window.
             let stack = overview.stack(i);
             let start = |hwnd: isize| overview.window(hwnd).map(|w| w.frame);
@@ -1029,8 +1037,7 @@ impl Ui {
         if hovered != open.hovered
             && let Some(hwnd) = hovered
         {
-            let title = overview.window(hwnd).map_or("", |w| w.title.as_str());
-            log!("overview: {}", expose::hover_text(hwnd, title));
+            log!("overview: {}", expose::hover_text(hwnd));
         }
         open.hovered = hovered;
         let selected = overview.selected();

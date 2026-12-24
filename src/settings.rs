@@ -529,7 +529,7 @@ impl Reload {
     }
 }
 
-/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, the tray 4, the updater 6.
+/// Timer ids share wingspan's window: `watch` has 1, 3 and 5, the updater 6.
 pub const RELOAD_TIMER: usize = 2;
 
 #[cfg(windows)]

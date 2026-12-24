@@ -22,11 +22,14 @@ use crate::input::*;
 use crate::scenarios_apps::{
     CALCULATOR, CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open,
 };
-use crate::scenarios_core::maximize_by_api;
+use crate::scenarios_core::{maximize_by_api, restore_by_api};
 use crate::scenarios_life::{
-    keeper_started, lines_starting, maximized_back, restart_shell, show_all_line,
+    keeper_started, lines_starting, maximized_back, restart_shell, show_all_line, sign_out_asked,
+    sign_out_called_off,
 };
-use crate::scenarios_overview::{close_with_esc, open_overview};
+use crate::scenarios_overview::{
+    close_lines, close_with_esc, closed, open_expanded, open_overview,
+};
 use crate::scenarios_titlebar::hidden;
 use crate::taskbar::{on_top, shown, taskbar_on, topmost};
 use crate::windows::*;
@@ -484,6 +487,37 @@ pub fn taskbar_hides_on_fullscreen_screen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The user's auto-hide switched on: a full screen marks nothing. Switched off: the next one lowers the taskbar again.
+pub fn taskbar_that_hides_itself_is_left_alone(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    {
+        let _hiding = AutoHide::primary()?;
+        let mut a = full_screen_app("e2e taskbar auto-hide", None)?;
+        let left = || {
+            let ours = lines_starting("taskbar: left to Windows (auto-hide) ");
+            ensure!(
+                ours.len() == 1,
+                "want one `left to Windows` line: {:?}",
+                lines_starting("taskbar:")
+            );
+            let marks = bar_journal();
+            ensure!(marks.is_empty(), "the taskbar journal lists {marks:?}");
+            Ok(())
+        };
+        wait_for(TIMEOUT, left)?;
+        holds(OBSERVE, left).map_err(|e| format!("later: {e}"))?;
+        a.close();
+    }
+    wait_shown(&main.device, "with auto-hide off again")?;
+    let mut b = full_screen_app("e2e taskbar auto-hide off", None)?;
+    wait_lowered(&main.device, "with auto-hide off again")?;
+    b.close();
+    nothing_left()?;
+    finish(&s)
+}
+
 pub fn taskbar_hides_on_left_screen_only(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -592,6 +626,46 @@ pub fn taskbar_returns_when_fullscreen_ends(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
+/// A sign-out called off: the taskbar is back meanwhile, then a full screen hides it and the bottom edge brings it up as before.
+pub fn taskbar_hides_after_a_called_off_sign_out(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let mut a = full_screen_app("e2e taskbar sign-out A", None)?;
+    hidden_first(&main.device)?;
+    let window = app.window()?;
+    ensure!(sign_out_asked(window), "wingspan refused the sign-out");
+    wait_shown(&main.device, "once the sign-out is asked for")?;
+    sign_out_called_off(window);
+    restore_by_api(&a);
+    ensure!(
+        wait_until(TIMEOUT, || !a.is_maximized()),
+        "set-up: A stays maximized"
+    );
+    // wingspan logs nothing when it sees an untracked window restored.
+    thread::sleep(OPEN_WAIT);
+    make_full(&a)?;
+    wait_lowered(
+        &main.device,
+        "with a full screen after the called-off sign-out",
+    )?;
+    // Its title bar goes a moment later: a reveal then would seem to resize it.
+    wait_for(TIMEOUT, || {
+        ensure!(a.frame().top < main.rect.top, "set-up: A's title bar shows");
+        Ok(())
+    })?;
+    let up = reveal(&main, &a)?;
+    let down = conceal(&main, &a)?;
+    note(format!(
+        "up in {} ms, down in {} ms",
+        up.as_millis(),
+        down.as_millis()
+    ));
     a.close();
     nothing_left()?;
     finish(&s)
@@ -895,6 +969,43 @@ pub fn taskbar_edge_quiet_under_mission_control(ctx: &Ctx) -> Result<(), String>
     finish(&s)
 }
 
+/// From A's full-screen space a click on Mission Control's Desktop preview closes it while it covers the whole screen: the taskbar is back on top, and A keeps its space.
+pub fn taskbar_back_after_desktop_click_in_mission_control(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (main, _) = two_screens()?;
+    let mut a = full_screen_app("e2e taskbar desktop click A", None)?;
+    hidden_first(&main.device)?;
+    let bar = open_expanded(&main.device, main.work)?;
+    ensure!(
+        bar.previews.len() == 2 && bar.shown == 1 && bar.holds(1, a.hwnd()),
+        "set-up: {}'s bar {bar:?}",
+        main.device
+    );
+    let closes = close_lines().len();
+    click_at(middle_of(bar.previews[0]));
+    closed("preview", closes)?;
+    settles(|| {
+        ensure!(
+            bar_back(&main.device),
+            "{}'s taskbar is not back on top after the click on Desktop ({})",
+            main.device,
+            bars_text()
+        );
+        ensure!(hidden_by_shell(a.hwnd()), "A is still on screen");
+        Ok(())
+    })?;
+    let bar = open_expanded(&main.device, main.work)?;
+    ensure!(
+        bar.previews.len() == 2 && bar.shown == 0 && bar.holds(1, a.hwnd()),
+        "A's space is not kept: {bar:?}"
+    );
+    close_with_esc()?;
+    a.close();
+    nothing_left()?;
+    finish(&s)
+}
+
 /// The middle of the screen's Start button, through UI Automation.
 fn start_button(s: &Screen) -> Option<POINT> {
     let r = s.rect;
@@ -1041,7 +1152,7 @@ pub fn taskbar_back_after_crash(ctx: &Ctx) -> Result<(), String> {
         lines_starting("keeper: ")
     );
     // The keeper's unmark, not a taskbar that came back by itself; read before the next start clears the log.
-    wait_for(TIMEOUT, || {
+    wait_for(LET_GO, || {
         let recovered = lines_starting("taskbar: recovered");
         ensure!(
             recovered == ["taskbar: recovered n=1"],

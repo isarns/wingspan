@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
     ChangeDisplaySettingsExW, ClientToScreen, CreateSolidBrush, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DM_POSITION, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayMonitors,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, DeleteObject,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EndPaint, EnumDisplayMonitors,
     EnumDisplaySettingsW, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HMONITOR,
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
     MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
@@ -600,7 +601,7 @@ pub fn is_start_menu(window: HWND) -> bool {
 
 const TEST_CLASS: PCWSTR = w!("wingspan-e2e");
 
-/// Chromium's window class, which wingspan does not animate (see `wingspan::motion::grows_stale`).
+/// Chromium's window class.
 pub const CHROMIUM_CLASS: PCWSTR = w!("Chrome_WidgetWin_1");
 
 /// A maximize within [`OPEN_GRACE`] counts as opening; wingspan may see a window 300 ms late.
@@ -734,8 +735,8 @@ impl TestWindow {
                 pump_messages();
             }
         });
-        // The first window after a fresh exe can take longer than TIMEOUT under emulation.
-        let hwnd = match received.recv_timeout(patient(READY_TIMEOUT)) {
+        // The first window of a fresh exe can take well over READY_TIMEOUT under emulation.
+        let hwnd = match received.recv_timeout(patient(READY_TIMEOUT * 3)) {
             Ok(Ok(raw)) => HWND(raw as *mut _),
             Ok(Err(e)) => panic!("open {title:?}: {e}"),
             Err(e) => panic!("open {title:?}: {e}"),
@@ -1369,6 +1370,14 @@ impl TestWindow {
         .unwrap_or_else(|e| panic!("place {:?}: {e}", self.title));
     }
 
+    /// Always on top from now on, not activated.
+    pub fn pin(&self) {
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: a window of this test.
+        unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, keep) }
+            .unwrap_or_else(|e| panic!("pin {:?}: {e}", self.title));
+    }
+
     /// Its frame's own scroll bars that show, on screen.
     pub fn scroll_bars(&self) -> Vec<RECT> {
         let client = self.client_on_screen();
@@ -1896,42 +1905,163 @@ impl Drop for ScreenAbove {
     }
 }
 
-/// `EnumDisplaySettingsW`, `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY | CDS_NORESET`, then one apply.
-fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
+/// The device's current mode, or one it offers.
+fn display_mode(device: &str, which: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
     let name = HSTRING::from(device);
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
+    // SAFETY: plain query; `name` and `mode` outlive it.
+    unsafe { EnumDisplaySettingsW(&name, which, &mut mode) }
+        .as_bool()
+        .then_some(mode)
+}
+
+fn move_screen(device: &str, x: i32, y: i32) -> Result<(), String> {
+    let mut mode = display_mode(device, ENUM_CURRENT_SETTINGS)
+        .ok_or_else(|| format!("{device}: no current settings"))?;
+    mode.dmFields = DM_POSITION;
+    mode.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
+    save_mode(device, &mode).map_err(|e| format!("{device} to ({x}, {y}): {e}"))
+}
+
+/// `ChangeDisplaySettingsExW` with `CDS_UPDATEREGISTRY | CDS_NORESET`, then one apply.
+fn save_mode(device: &str, mode: &DEVMODEW) -> Result<(), String> {
+    let name = HSTRING::from(device);
     // SAFETY: plain calls; `name` and `mode` outlive them.
-    unsafe {
-        ensure!(
-            EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool(),
-            "{device}: no current settings"
-        );
-        mode.dmFields = DM_POSITION;
-        mode.Anonymous1.Anonymous2.dmPosition = POINTL { x, y };
-        let staged = ChangeDisplaySettingsExW(
-            &name,
-            Some(&mode),
-            HWND::default(),
-            CDS_UPDATEREGISTRY | CDS_NORESET,
-            None,
-        );
+    let (staged, applied) = unsafe {
+        let how = CDS_UPDATEREGISTRY | CDS_NORESET;
+        let staged = ChangeDisplaySettingsExW(&name, Some(mode), HWND::default(), how, None);
         ensure!(
             staged == DISP_CHANGE_SUCCESSFUL,
-            "{device} to ({x}, {y}): ChangeDisplaySettingsExW gave {}",
+            "ChangeDisplaySettingsExW gave {}",
             staged.0
         );
         let applied =
             ChangeDisplaySettingsExW(PCWSTR::null(), None, HWND::default(), CDS_TYPE(0), None);
-        ensure!(
-            applied == DISP_CHANGE_SUCCESSFUL,
-            "{device} to ({x}, {y}): applying gave {}",
-            applied.0
-        );
-    }
+        (staged, applied)
+    };
+    ensure!(applied == staged, "applying gave {}", applied.0);
     Ok(())
+}
+
+/// Every screen as it is now; back so on drop, also one Windows took off when another changed.
+struct ScreensBack {
+    screens: Vec<Screen>,
+    modes: Vec<(String, DEVMODEW)>,
+}
+
+impl ScreensBack {
+    fn now() -> Result<ScreensBack, String> {
+        let screens = screens();
+        let modes = screens
+            .iter()
+            .map(|s| {
+                let mut mode = display_mode(&s.device, ENUM_CURRENT_SETTINGS)
+                    .ok_or_else(|| format!("set-up: {}: no current settings", s.device))?;
+                mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                Ok((s.device.clone(), mode))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(ScreensBack { screens, modes })
+    }
+
+    fn mode(&self, device: &str) -> Result<DEVMODEW, String> {
+        let found = self.modes.iter().find(|(d, _)| d == device);
+        found
+            .map(|(_, mode)| *mode)
+            .ok_or_else(|| format!("set-up: no screen {device}"))
+    }
+}
+
+impl Drop for ScreensBack {
+    fn drop(&mut self) {
+        // Never panics: this may run while unwinding.
+        let mut back = Ok(());
+        for (device, mode) in &self.modes {
+            back = back.and(save_mode(device, mode).map_err(|e| format!("{device}: {e}")));
+        }
+        let back = back.and_then(|()| {
+            wait_for(TIMEOUT, || {
+                let now = screens();
+                ensure!(now == self.screens, "{now:?}, want {:?}", self.screens);
+                Ok(())
+            })
+        });
+        if let Err(e) = back {
+            note(format!("put the screens back: {e}"));
+        }
+    }
+}
+
+/// A screen taken off the desktop, as if unplugged; back on drop. After a killed driver: Win+P, Extend.
+pub struct Unplugged {
+    _back: ScreensBack,
+}
+
+impl Unplugged {
+    /// Returns once Windows no longer lists the screen.
+    pub fn take(device: &str) -> Result<Unplugged, String> {
+        let back = ScreensBack::now()?;
+        // Windows 11 ignores the documented `DM_POSITION` alone: it takes no size only from the size's own fields.
+        let mut off = back.mode(device)?;
+        off.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        (off.dmPelsWidth, off.dmPelsHeight) = (0, 0);
+        save_mode(device, &off).map_err(|e| format!("set-up: detach {device}: {e}"))?;
+        wait_for(TIMEOUT, || {
+            let now = screens();
+            ensure!(
+                now.iter().all(|s| s.device != device),
+                "set-up: {device} is still there: {now:?}"
+            );
+            Ok(())
+        })?;
+        Ok(Unplugged { _back: back })
+    }
+}
+
+/// Only the main screen, till dropped: at a change of its resolution Windows may take the second one off, which is a change of its own. Before wingspan starts.
+pub fn one_screen() -> Result<Option<Unplugged>, String> {
+    let left = left_screen();
+    left.map(|left| Unplugged::take(&left.device)).transpose()
+}
+
+/// A screen at another resolution, back as it was on drop. Saved: a VM's guest agent undoes one that is not.
+pub struct Resized {
+    pub rect: RECT,
+    _back: ScreensBack,
+}
+
+impl Resized {
+    /// The largest mode narrower and lower than now, else the smallest one wider and higher; returns once Windows lists the screen so.
+    pub fn set(device: &str) -> Result<Resized, String> {
+        let back = ScreensBack::now()?;
+        let was = back.mode(device)?;
+        let area = |m: &DEVMODEW| m.dmPelsWidth * m.dmPelsHeight;
+        let (smaller, larger): (Vec<_>, Vec<_>) = (0..)
+            .map_while(|n| display_mode(device, ENUM_DISPLAY_SETTINGS_MODE(n)))
+            .filter(|m| {
+                let wider = m.dmPelsWidth.cmp(&was.dmPelsWidth);
+                m.dmBitsPerPel == was.dmBitsPerPel
+                    && wider.is_ne()
+                    && wider == m.dmPelsHeight.cmp(&was.dmPelsHeight)
+            })
+            .partition(|m| m.dmPelsWidth < was.dmPelsWidth);
+        let other = smaller.into_iter().max_by_key(area);
+        let other = other.or_else(|| larger.into_iter().min_by_key(area));
+        let mut other = other.ok_or("set-up: the screen has no other mode")?;
+        other.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        let want = (other.dmPelsWidth as i32, other.dmPelsHeight as i32);
+        save_mode(device, &other).map_err(|e| format!("set-up: {device} to {want:?}: {e}"))?;
+        let rect = wait_for(TIMEOUT, || {
+            let now = screens().into_iter().find(|s| s.device == device);
+            now.map(|s| s.rect)
+                .filter(|r| (r.right - r.left, r.bottom - r.top) == want)
+                .ok_or_else(|| format!("{device} is not {want:?}: {:?}", screens()))
+        })?;
+        Ok(Resized { rect, _back: back })
+    }
 }
 
 /// For a helper window whose program has another name; made once per run under the scratch folder.
@@ -1981,12 +2111,16 @@ pub struct HelperFlags {
     pub resize_after: Option<Duration>,
     /// `--maximize-again-after-ms <n>`: maximizes again, once, `n` ms after its first restore from maximized.
     pub maximize_again_after: Option<Duration>,
+    /// `--insist`: that after every restore, not once.
+    pub insist: bool,
     /// `--empty`: a visible 0x0 window, as old Delphi apps own their main window with.
     pub empty: bool,
     /// `--popup`: with `WS_POPUP`, as most dialogs have.
     pub popup: bool,
     /// `--no-activate`: shown without taking the foreground, which it never asks for.
     pub no_activate: bool,
+    /// `--activate-after-ms <n>`: shown behind, it takes the foreground `n` ms later.
+    pub activate_after: Option<Duration>,
     /// `--busy-in <point>`: busy for [`BUSY_FOR`], once, there.
     pub busy_in: Option<BusyIn>,
     /// `--undo-cover <n>`: covering its monitor for 200 ms, back at its maximized rect (not maximized), `n` times.
@@ -2017,6 +2151,8 @@ pub struct HelperFlags {
     pub second_after: Option<Duration>,
     /// `--second-maximized`: that second window opens maximized.
     pub second_maximized: bool,
+    /// `--second-fixed`: that second window has a caption but no resize frame and no maximize button.
+    pub second_fixed: bool,
     /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
     pub dpi: Option<Dpi>,
 }
@@ -2116,6 +2252,8 @@ const SENT_HIT_TESTS_PROP: PCWSTR = w!("e2e-sent-hit-tests");
 static RESIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
 /// `--maximize-again-after-ms`, in this helper process (0: not given).
 static MAXIMIZE_AGAIN_MS: AtomicU64 = AtomicU64::new(0);
+/// `--insist`, in this helper process.
+static INSIST: AtomicBool = AtomicBool::new(false);
 /// The first restore from maximized started the helper's timers already.
 static RESTORED_ONCE: AtomicBool = AtomicBool::new(false);
 /// Where a `--resize-after-ms` helper says it shrank its window (non-zero: it did).
@@ -2130,6 +2268,8 @@ pub enum BusyIn {
     Restore = 1,
     /// In the maximize that ends its full screen: maximized already, still at its monitor's rect.
     Leave,
+    /// In its first restore from minimized: minimized no longer, still at its icon's place, on no screen.
+    Unminimize,
 }
 
 /// Longer than wingspan's two looks at a full screen take.
@@ -2237,6 +2377,8 @@ const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
 static NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
 /// `--second-maximized`, in this helper process.
 static SECOND_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+/// `--second-fixed`, in this helper process.
+static SECOND_FIXED: AtomicBool = AtomicBool::new(false);
 /// The helper's title and its window's rect as it opened, for the windows it opens later.
 static OPENED: OnceLock<(String, RECT)> = OnceLock::new();
 /// How long a `--self-activate` helper's window stays open.
@@ -2625,16 +2767,20 @@ fn undo_cover(hwnd: HWND) {
 /// `--busy-in`: what a busy app does by chance. The event is one Windows sends too, so that wingspan looks now.
 fn busy_in(hwnd: HWND) {
     let mut rect = RECT::default();
-    // SAFETY: plain queries of this thread's own window; `rect` outlives the call.
-    let zoomed = unsafe {
+    // SAFETY: plain queries of this thread's own window; `rect` outlives the calls.
+    let (zoomed, nowhere) = unsafe {
         let _ = GetWindowRect(hwnd, &mut rect);
-        IsZoomed(hwnd).as_bool()
+        let nowhere = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid();
+        let iconic = IsIconic(hwnd).as_bool();
+        (IsZoomed(hwnd).as_bool(), nowhere && !iconic)
     };
     let Some(on) = screen_of(hwnd) else { return };
     let at = if zoomed && crate::checks::covers(rect, on.rect) {
         BusyIn::Leave
     } else if !zoomed && crate::checks::covers(rect, on.work) {
         BusyIn::Restore
+    } else if nowhere {
+        BusyIn::Unminimize
     } else {
         return;
     };
@@ -2677,6 +2823,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     POPUP.store(flags.popup, Ordering::Relaxed);
     EMPTY.store(flags.empty, Ordering::Relaxed);
+    INSIST.store(flags.insist, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
     let captionless = flags.custom_frame && flags.captionless;
     CAPTIONLESS.store(captionless, Ordering::Relaxed);
@@ -2691,9 +2838,10 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     }
     NO_ACTIVATE.store(flags.no_activate, Ordering::Relaxed);
     SECOND_MAXIMIZED.store(flags.second_maximized, Ordering::Relaxed);
+    SECOND_FIXED.store(flags.second_fixed, Ordering::Relaxed);
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
-    } else if flags.no_activate {
+    } else if flags.no_activate || flags.activate_after.is_some() {
         SW_SHOWNOACTIVATE
     } else {
         SW_SHOWNORMAL
@@ -2783,6 +2931,14 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                     // SAFETY: a window of this thread; WM_TIMER comes through its pump.
                     unsafe { SetTimer(hwnd, FOREGROUND_TIMER, 10, None) };
                 }
+            }
+            if let Some(after) = flags.activate_after {
+                if after.is_zero() {
+                    take_foreground(hwnd);
+                }
+                let ms = after.as_millis().max(1) as u32;
+                // SAFETY: a window of this thread; the timer runs till it is in front.
+                unsafe { SetTimer(hwnd, SELF_ACTIVATE_TIMER, ms, None) };
             }
             if flags.self_activate {
                 take_foreground(hwnd);
@@ -2999,11 +3155,16 @@ fn open_later(first: HWND, timer: usize) {
         } else {
             show
         };
+        let style = if SECOND_FIXED.load(Ordering::Relaxed) {
+            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0))
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
         let made = create_window_styled(
             TEST_CLASS,
             &second,
             show,
-            (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE::default()),
+            (style, WINDOW_EX_STYLE::default()),
             Some(place),
             HWND::default(),
         );
@@ -3272,7 +3433,7 @@ fn fight_restore(hwnd: HWND, maximized: Option<Instant>, restored: Instant) {
     }
 }
 
-/// `--resize-after-ms` and `--maximize-again-after-ms`: their timers start at the first restore.
+/// `--resize-after-ms` and `--maximize-again-after-ms`: their timers start at the first restore (`--insist`: at each).
 fn after_first_restore(hwnd: HWND) {
     for (ms, timer) in [
         (&RESIZE_AFTER_MS, RESIZE_TIMER),
@@ -3488,7 +3649,8 @@ extern "system" fn test_window_proc(
                 SIZE_RESTORED => {
                     sized.set((Some(now), maximized));
                     fight_restore(hwnd, maximized, now);
-                    if maximized.is_some() && !RESTORED_ONCE.swap(true, Ordering::Relaxed) {
+                    let first = || !RESTORED_ONCE.swap(true, Ordering::Relaxed);
+                    if maximized.is_some() && (INSIST.load(Ordering::Relaxed) || first()) {
                         after_first_restore(hwnd);
                     }
                 }

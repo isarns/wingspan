@@ -22,26 +22,28 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
     SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION,
-    IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER,
-    SendMessageCallbackW, SendMessageTimeoutW, SetTimer, SetWindowPlacement, SetWindowPos,
-    SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP,
-    WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
-    WTS_SESSION_UNLOCK, WindowFromPoint,
+    IsIconic, IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYDOUBLECLK, SM_CYDRAG, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSENDCHANGING, SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW, SetTimer,
+    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
 use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, border_from_maximized,
-    covers, drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
+    covers, drag_away_rects, fill_plan, frame_before, frame_to_window, gesture_on, hit_pending_on,
     hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
     pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
     standard_frame, told_twice, window_for, within_a_pixel,
@@ -131,12 +133,8 @@ struct Press {
     /// The root window pressed on.
     window: HWND,
     at: POINT,
-    /// The press's tick time (`MSLLHOOKSTRUCT::time`).
-    at_ms: u32,
     /// `SM_CXDRAG` and `SM_CYDRAG` at the press.
     drag: (i32, i32),
-    /// The double-click time: about when Windows' click-or-drag wait ends by itself.
-    wait: u32,
     /// Its hit-test's answer: `Some(true)` caption; `None` none yet.
     caption: Option<bool>,
 }
@@ -512,7 +510,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     if !first.is_some_and(|first| is_double_click(first, click, limit, width, height)) {
         // A double-click's second press is Windows' maximize, never a drag-away.
         if is_armed(window) {
-            pressed_armed(under, window, at, event.time);
+            pressed_armed(under, window, at);
         }
         return;
     }
@@ -534,23 +532,16 @@ fn is_armed(window: HWND) -> bool {
 }
 
 /// Only noted, and its hit-test asked: nothing changes unless it becomes a drag ([`moved`]).
-fn pressed_armed(under: HWND, window: HWND, at: POINT, at_ms: u32) {
+fn pressed_armed(under: HWND, window: HWND, at: POINT) {
     let ticket = next_ticket();
     // SAFETY: plain queries.
-    let (drag, wait) = unsafe {
-        (
-            (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)),
-            GetDoubleClickTime(),
-        )
-    };
+    let drag = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     // Before the ask: a send that fails is answered at once.
     PRESSED_ARMED.set(Some(Press {
         ticket,
         window,
         at,
-        at_ms,
         drag,
-        wait,
         caption: None,
     }));
     ask_caption(ticket, under, window, at, Ask::Press);
@@ -764,21 +755,27 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     }
     // Once per press, whatever comes of it.
     PRESSED_ARMED.set(None);
-    // Late: Windows' wait is over (a held press, C21), or the button was let go unseen (UAC).
-    if press.caption != Some(true) || !drag_in_time(press.at_ms, event.time, press.wait) {
+    if press.caption != Some(true) {
         return;
     }
     let window = press.window;
     // SAFETY: plain queries.
-    let (zoomed, enabled) = unsafe {
+    let (held, zoomed, enabled) = unsafe {
+        // The physical button that is the left one now.
+        let left = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
         (
+            GetAsyncKeyState(i32::from(left.0)) < 0,
             IsZoomed(window).as_bool(),
             IsWindowEnabled(window).as_bool(),
         )
     };
     let looping = move_loop(window).map(|on| on == Some(window));
     // Not taken: still filled, it stays armed (a modal dialog's owner, a held press).
-    if !may_drag_away(press.caption, zoomed, enabled, looping) {
+    if !may_drag_away(press.caption, held, zoomed, enabled, looping) {
         return;
     }
     let mut rect = RECT::default();
@@ -835,10 +832,11 @@ pub struct Applied {
     pub filled: bool,
 }
 
-/// Asks, never waits: normal in its work area, or back as `remembered` says ([`fill_plan`]).
+/// Asks, never waits: normal in its work area, or back as `remembered` says ([`fill_plan`]); `seen`: [`normal_place`] with `before`.
 pub fn apply(
     hwnd: HWND,
     before: Option<Rect>,
+    seen: Option<Bounds>,
     remembered: Option<Back>,
     by_placement: bool,
     filled: bool,
@@ -851,7 +849,9 @@ pub fn apply(
     let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
         .ok_or("no monitor")?;
     let work = from_win(monitor.rcWork);
-    let before = before.map(bounds);
+    let placement = placement_of(hwnd)?;
+    let held = from_win(placement.rcNormalPosition);
+    let before = frame_before(before.map(bounds), seen, held);
     let snapped = before.map(|frame| {
         if within_a_pixel(frame, work) {
             work
@@ -859,15 +859,6 @@ pub fn apply(
             frame
         }
     });
-
-    let mut placement = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain query; `placement` outlives it.
-    unsafe { GetWindowPlacement(hwnd, &mut placement) }
-        .map_err(|e| format!("GetWindowPlacement: {e}"))?;
-    let held = from_win(placement.rcNormalPosition);
     let normal = to_screen(held);
     let border = border(hwnd);
     let fresh = back_to(
@@ -895,18 +886,22 @@ pub fn apply(
     })
 }
 
-/// The Fill seen done at `frame`: borders guessed wrong leave it off; one posted move fixes it.
-pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
-    let (target, frame) = (bounds(target), bounds(frame));
+/// The Fill seen done at `frame`: borders guessed wrong leave it off; one posted move fixes it. False: it has moved since.
+pub fn correct(hwnd: HWND, target: Rect, frame: Rect) -> bool {
     let mut window = RECT::default();
     // SAFETY: plain queries; `window` outlives them. An app that maximized again keeps that.
     let movable = unsafe { !IsZoomed(hwnd).as_bool() && GetWindowRect(hwnd, &mut window).is_ok() };
     if !movable {
-        return;
+        return true;
     }
-    let to = frame_to_window(target, from_win(window), frame);
+    // The same frame before and after its rect was read: the two belong together.
+    if anim::frame_bounds(hwnd) != Some(frame) {
+        return false;
+    }
+    let to = frame_to_window(bounds(target), from_win(window), bounds(frame));
     // A failure leaves the window filled within its borders' error.
     let _ = move_window(hwnd, to);
+    true
 }
 
 /// What [`cover_monitor`] asked for: the visible frame, the old place (workspace coordinates), the monitor.
@@ -985,9 +980,18 @@ pub fn put_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
     place(hwnd, back, SW_SHOWNOACTIVATE.0 as u32)
 }
 
-/// Maximized, restoring to `back` (show-all, the start's replay).
-pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
-    place(hwnd, back, SW_MAXIMIZE.0 as u32)
+/// Minimized still, restoring to `back`.
+pub fn restore_to(hwnd: HWND, back: Bounds) -> Result<(), String> {
+    place(hwnd, back, SW_SHOWMINNOACTIVE.0 as u32)
+}
+
+/// Maximized, restoring to `back` (show-all, the start's replay); a minimized one stays minimized (`false`).
+pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<bool, String> {
+    // SAFETY: plain query.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return restore_to(hwnd, back).map(|()| false);
+    }
+    place(hwnd, back, SW_MAXIMIZE.0 as u32).map(|()| true)
 }
 
 fn place(hwnd: HWND, back: Bounds, show: u32) -> Result<(), String> {
@@ -1088,6 +1092,13 @@ fn placement_of(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
     unsafe { GetWindowPlacement(hwnd, &mut placement) }
         .map_err(|e| format!("GetWindowPlacement: {e}"))?;
     Ok(placement)
+}
+
+/// Its `rcNormalPosition` now: where it is, or for a snapped or maximized window where it was before.
+pub fn normal_place(hwnd: HWND) -> Option<Bounds> {
+    placement_of(hwnd)
+        .ok()
+        .map(|p| from_win(p.rcNormalPosition))
 }
 
 /// Its window rect and visible frame now, in screen coordinates.

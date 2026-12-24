@@ -41,6 +41,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::frames::Frames;
 use crate::input::*;
+use crate::scenarios_anim::HeldThread;
 use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::open_on_left_screen;
 use crate::scenarios_gates::wait_for_button;
@@ -297,6 +298,138 @@ pub fn keys_hook_lost_is_set_again(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Windows has the key down: the hook let its press through, not its up.
+fn windows_has(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: plain query; the high bit means "down now".
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) }) < 0
+}
+
+/// F24, a key no app answers, goes down or up; Windows must have it down (`want`) then, or not.
+fn f24(up: bool, want: bool, when: &str) -> Result<(), String> {
+    send(&[key(VK_F24, up)], "F24");
+    let way = if up { "up" } else { "down" };
+    let right = wait_until(TIMEOUT, || windows_has(VK_F24) == want)
+        && holds(Duration::from_millis(200), || {
+            ensure!(windows_has(VK_F24) == want, "changed");
+            Ok(())
+        })
+        .is_ok();
+    ensure!(
+        right,
+        "{when}: after F24 {way}, Windows has it down: {}",
+        !want
+    );
+    Ok(())
+}
+
+/// wingspan's main thread hangs: for a moment its keys wait for it; past two seconds new presses are Windows' till it answers, each key's up goes where its press went, and a chord that waited that long does nothing.
+pub fn keys_given_back_while_wingspan_hangs(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let _w = TestWindow::open("e2e keys given back");
+    let window = app_window().ok_or("wingspan's window is gone")?;
+    let said = |line: &str| log_lines().iter().filter(|l| l.starts_with(line)).count();
+    let (back, again) = ("keys: given back", "keys: taken again");
+    let hang = || {
+        set_up_tries(&s, || {
+            let before = said(back);
+            let held = HeldThread::hold(window)?;
+            if wait_until(HOOK_CHECK, || said(back) > before) {
+                return Ok(Ok(held));
+            }
+            // Paused with a lock (the heap's, say), it stops the keys thread at its next line too: that line comes now.
+            drop(held);
+            thread::sleep(triggers::SILENT_AFTER);
+            wait_until(HOOK_CHECK, || said(back) == said(again));
+            Ok(Err(format!(
+                "no new `{back}` line while it hung: {:?}",
+                log_lines()
+            )))
+        })
+    };
+    let answer = |held: HeldThread| {
+        let before = said(again);
+        drop(held);
+        ensure!(
+            wait_until(HOOK_CHECK, || said(again) > before),
+            "no new `{again}` line: {:?}",
+            log_lines()
+        );
+        Ok::<(), String>(())
+    };
+
+    // Busy for a moment: the chord waits for it.
+    let held = HeldThread::hold(window)?;
+    chord(&[VK_LWIN, VK_TAB]);
+    thread::sleep(Duration::from_millis(700));
+    let pressed_within = held.since.elapsed();
+    ensure!(
+        pressed_within < triggers::SILENT_AFTER,
+        "set-up: held for {pressed_within:?}, no moment"
+    );
+    taken(|| drop(held), &["mission"]).map_err(|e| format!("busy for a moment: {e}"))?;
+    ensure!(
+        !said_keys_by_focus(),
+        "set-up: the hook does not route the overview's keys"
+    );
+
+    // With Mission Control open the hook takes every key, a press from before the hang up to its up.
+    f24(false, false, "Mission Control open")?;
+    let held = hang()?;
+    f24(true, false, "pressed before the hang")?;
+    f24(false, true, "pressed in the hang")?;
+    answer(held)?;
+    f24(true, false, "let go after the hang")?;
+    f24(false, false, "Mission Control open again")?;
+    f24(true, false, "Mission Control open again")?;
+    close_with_esc()?;
+
+    // A chord in the hang is Windows' own.
+    let held = hang()?;
+    let keys = [VK_LWIN, VK_CONTROL, VK_UP];
+    send(&keys.map(|k| key(k, false)), "Win+Ctrl+Up down");
+    let got = wait_until(TIMEOUT, || windows_has(VK_UP));
+    send(
+        &[VK_UP, VK_CONTROL, VK_LWIN].map(|k| key(k, true)),
+        "Win+Ctrl+Up up",
+    );
+    ensure!(got, "Win+Ctrl+Up in the hang did not reach Windows");
+    ensure!(
+        wait_until(TIMEOUT, || !windows_has(VK_UP)),
+        "Up stays down after the hang's chord"
+    );
+    answer(held)?;
+    taken(|| chord(&[VK_LWIN, VK_TAB]), &["mission", "mission"])
+        .map_err(|e| format!("once it answers again: {e}"))?;
+    close_with_esc()?;
+
+    // A chord taken early in the hang does nothing once wingspan is back.
+    let asked = asked_lines();
+    let held = HeldThread::hold(window)?;
+    chord(&[VK_LWIN, VK_TAB]);
+    let pressed_within = held.since.elapsed();
+    ensure!(
+        pressed_within < triggers::SILENT_AFTER,
+        "set-up: Win+Tab came {pressed_within:?} into the hang, not early"
+    );
+    thread::sleep(triggers::SILENT_AFTER + Duration::from_millis(500));
+    drop(held);
+    ensure!(
+        wait_until(TIMEOUT, || said("keys: mission dropped") > 0),
+        "no `keys: mission dropped` line: {:?}",
+        log_lines()
+    );
+    holds(OBSERVE, || {
+        let lines = asked_lines();
+        ensure!(lines == asked, "the late chord acted: {lines:?}");
+        ensure!(!task_view_open(), "Task View opened");
+        ensure!(!start_menu_open(), "the Start menu opened");
+        Ok(())
+    })?;
+    nothing_held()?;
+    finish(&s)
+}
+
 /// Each screen's device name, `rcMonitor` and `rcWork`, left to right ([`crate::windows::screens`]).
 fn screens() -> Vec<(String, RECT, RECT)> {
     let mut all: Vec<(String, RECT, RECT)> = crate::windows::screens()
@@ -385,17 +518,18 @@ fn overview_opened(open: impl FnOnce() -> Result<(), String>, stays: bool) -> Re
             log_tail(8)
         );
         let windows = overview_windows(CARDS_CLASS);
-        let works: Vec<RECT> = screens().iter().map(|s| s.2).collect();
+        let all = screens();
         ensure!(
-            windows.len() == works.len(),
+            windows.len() == all.len(),
             "{} cards windows {windows:?} for {} screens",
             windows.len(),
-            works.len()
+            all.len()
         );
-        for work in works {
+        // The whole screen on a full-screen space (see `overview_covers_a_full_screen_space`).
+        for (device, monitor, work) in all {
             ensure!(
-                windows.iter().any(|w| w.1 == work),
-                "no cards window over the work area {work:?}: {windows:?}"
+                windows.iter().any(|w| w.1 == work || w.1 == monitor),
+                "no cards window over {device}'s work area {work:?} or the whole of it: {windows:?}"
             );
         }
         for &(hwnd, _) in &windows {
@@ -1828,8 +1962,8 @@ fn mini_middle(w: &TestWindow, preview: RECT) -> POINT {
     centre(from_rect(mini))
 }
 
-fn hover_line(w: &TestWindow, title: &str) -> String {
-    format!("overview: hover hwnd={} title=\"{title}\"", hex(w.hwnd()))
+fn hover_line(w: &TestWindow) -> String {
+    format!("overview: hover hwnd={}", hex(w.hwnd()))
 }
 
 /// The screen's scale at `at` (DPI / 96).
@@ -1911,7 +2045,7 @@ pub fn card_hover_shows_title(ctx: &Ctx) -> Result<(), String> {
     let under = colour_at(pill);
     let dark = darkened(under, PILL_ALPHA);
     move_to(centre(card));
-    let want = [hover_line(&a, "e2e hover")];
+    let want = [hover_line(&a)];
     let once = || {
         let lines = since_open("overview: hover ");
         ensure!(lines == want, "hover lines {lines:?}, want {want:?}");
@@ -2257,7 +2391,7 @@ pub fn card_space_enlarges(ctx: &Ctx) -> Result<(), String> {
         "set-up: A's card {card:?} is not smaller than its frame {frame:?}"
     );
     move_to(centre(card));
-    let hovered = hover_line(&a, "e2e enlarge a");
+    let hovered = hover_line(&a);
     wait_for(TIMEOUT, || {
         let lines = since_open("overview: hover ");
         ensure!(lines.contains(&hovered), "no `{hovered}` line: {lines:?}");
@@ -2490,6 +2624,68 @@ pub fn overview_real_fullscreen_space(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Over A's full-screen space the overview covers all of DISPLAY1, with no strip of A along the bottom; on Desktop it leaves the taskbar free, and it follows the space shown behind it.
+pub fn overview_covers_a_full_screen_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (_, work2)) = two_screens()?;
+    let monitor1 = screens()
+        .into_iter()
+        .find(|s| s.0 == d1)
+        .map(|s| s.1)
+        .ok_or("set-up: no DISPLAY1")?;
+    ensure!(
+        work1.bottom < monitor1.bottom,
+        "set-up: {d1} has no taskbar along its bottom ({work1:?} of {monitor1:?})"
+    );
+    let strip = POINT {
+        x: work1.left + 12,
+        y: (work1.bottom + monitor1.bottom) / 2,
+    };
+    let covers = |want: RECT, on_strip: &dyn Fn(&str) -> bool| {
+        wait_for(TIMEOUT, || {
+            for class in [CARDS_CLASS, BACKDROP_CLASS, CHROME_CLASS] {
+                let windows = overview_windows(class);
+                let rects: Vec<RECT> = windows.iter().map(|w| w.1).collect();
+                ensure!(
+                    rects.contains(&want) && rects.contains(&work2),
+                    "the overview's windows cover {rects:?}, want {want:?} and {work2:?}"
+                );
+            }
+            // SAFETY: plain queries.
+            let under = unsafe { GetAncestor(WindowFromPoint(strip), GA_ROOT) };
+            let class = class_name(under);
+            ensure!(
+                on_strip(&class),
+                "at {strip:?}, where the taskbar goes, is {class} {}",
+                hex(under)
+            );
+            Ok(())
+        })
+    };
+    let is_cards = |class: &str| class == "wingspan-overview";
+    let is_taskbar = |class: &str| class.ends_with("TrayWnd");
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (h, a, _b, old) = a_full_screen(work1)?;
+    park(work1);
+    open_overview()?;
+    covers(monitor1, &is_cards).map_err(|e| format!("over A's space: {e}"))?;
+    shoot("covers-full-screen");
+    let closes = close_lines().len();
+    chord(&[VK_LWIN, VK_CONTROL, VK_LEFT]);
+    cards_are(&d1, &[&h])?;
+    covers(work1, &is_taskbar).map_err(|e| format!("on Desktop: {e}"))?;
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    cards_are(&d1, &[&a])?;
+    covers(monitor1, &is_cards).map_err(|e| format!("back on A's space: {e}"))?;
+    let lines = close_lines();
+    ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+    click_at(strip);
+    closed("wallpaper", closes)?;
+    nothing_held()?;
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
 /// From A's full-screen space, a click on DISPLAY1's Desktop preview shows Desktop: A cloaked, H shown and in front; B never touched.
 pub fn bar_click_switches_real_space(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), _) = two_screens()?;
@@ -2686,6 +2882,44 @@ pub fn win_ctrl_arrow_inside_overview(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// `Win+Ctrl+→` in the open overview to a space whose full screen is minimized: it comes back, the overview stays open and the foreground where it was; after `Esc` the full screen has it.
+pub fn keys_inside_overview_to_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e inside home");
+    let a = TestWindow::open("e2e inside A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    a.minimize();
+    wait_for(TIMEOUT, || {
+        ensure!(a.is_minimized(), "set-up: A is not minimized");
+        scenarios_spaces::shows(&device, home).map_err(|e| format!("set-up: {e}"))
+    })?;
+    park(a.work_area());
+    open_overview()?;
+    let front = foreground();
+    let closes = close_lines().len();
+    chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+    let inside = wait_for(TIMEOUT, || {
+        let lines = close_lines();
+        ensure!(lines.len() == closes, "the overview closed: {lines:?}");
+        scenarios_spaces::shows(&device, of_a)?;
+        ensure!(!a.is_minimized(), "A is still minimized");
+        Ok(())
+    })
+    .and_then(|()| front_kept(front, closes));
+    let closed = inside.and_then(|()| close_with_esc());
+    if !overview_windows(CARDS_CLASS).is_empty() {
+        chord(&[VK_ESCAPE]);
+    }
+    closed?;
+    nothing_held()?;
+    wait_for(TIMEOUT, || scenarios_spaces::in_front(&a, &[&h]))
+        .map_err(|e| format!("after Esc: {e}"))?;
+    leave_full_screen(&a, old)?;
+    finish(&s)
+}
+
 /// A window on a space not shown closes while the overview is open: it leaves that space's preview, and no card has it.
 pub fn overview_sees_spaces_changed(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, work2)) = two_screens()?;
@@ -2764,6 +2998,133 @@ fn drag_to_new_desktop(device: &str, work: RECT, w: &TestWindow) -> Result<HWND,
         hex(w.hwnd())
     ))?;
     Ok(front)
+}
+
+/// `Win+Ctrl+→` while a window is dragged by its title bar: it stays under the pointer and is on the next space.
+pub fn keys_take_a_held_window_along(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, b) = a_and_b(work1, "held")?;
+    let mut stays = TestWindow::open("e2e held stays");
+    drag_to_new_desktop(&d1, work1, &b)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(b.hwnd()), "set-up: B is not cloaked");
+        ensure!(!is_cloaked(a.hwnd()), "set-up: A is cloaked");
+        Ok(())
+    })?;
+    let from = a.caption_point();
+    let at = |dx: i32, dy: i32| POINT {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let along = || {
+        ensure!(!is_cloaked(a.hwnd()), "A, held, is cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B's space is not shown");
+        ensure!(
+            hidden_by_shell(stays.hwnd()),
+            "the window left behind is still shown"
+        );
+        Ok(())
+    };
+    let before = a.rect();
+    drag_via(
+        from,
+        at(40, 40),
+        || {
+            ensure!(a.in_move_loop(), "set-up: A is not being dragged");
+            chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+            wait_for(TIMEOUT, along)
+        },
+        at(80, 60),
+        along,
+    )?;
+    wait_for(TIMEOUT, || {
+        let (now, want) = (a.rect(), (before.left + 80, before.top + 60));
+        ensure!(
+            now.left.abs_diff(want.0) <= 2 && now.top.abs_diff(want.1) <= 2,
+            "A did not go on with the pointer: it is at {now:?}, want its corner at {want:?}"
+        );
+        Ok(())
+    })?;
+    holds(OBSERVE, along).map_err(|e| format!("let go: {e}"))?;
+    stays.close();
+    finish(&s)
+}
+
+/// `Win+Ctrl+→` while a dialog of A's is dragged by its title bar: A goes along with it, the window left behind is hidden.
+pub fn keys_take_a_held_dialogs_owner_along(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (a, b) = a_and_b(work1, "held family")?;
+    let mut stays = TestWindow::open("e2e held family stays");
+    drag_to_new_desktop(&d1, work1, &b)?;
+    close_with_esc()?;
+    wait_for(TIMEOUT, || {
+        ensure!(hidden_by_shell(b.hwnd()), "set-up: B is not cloaked");
+        ensure!(!is_cloaked(a.hwnd()), "set-up: A is cloaked");
+        Ok(())
+    })?;
+    let owner = format!("{:#x}", a.hwnd().0 as usize);
+    let (wide, tall) = (work1.right - work1.left, work1.bottom - work1.top);
+    let frame = frame_arg(RECT {
+        left: work1.left + wide / 3,
+        top: work1.top + tall / 6,
+        right: work1.left + wide * 2 / 3,
+        bottom: work1.top + tall / 2,
+    });
+    let mut d = TestWindow::open_helper(
+        "e2e held family dialog",
+        &Helper {
+            flags: &["--owned-by", &owner, "--frame", &frame],
+            ..Helper::default()
+        },
+    );
+    let from = d.caption_point();
+    let at = |dx: i32, dy: i32| POINT {
+        x: from.x + dx,
+        y: from.y + dy,
+    };
+    let along = || {
+        ensure!(!is_cloaked(d.hwnd()), "the held dialog is cloaked");
+        ensure!(!is_cloaked(a.hwnd()), "its owner A is cloaked");
+        ensure!(!is_cloaked(b.hwnd()), "B's space is not shown");
+        ensure!(
+            hidden_by_shell(stays.hwnd()),
+            "the window left behind is still shown"
+        );
+        Ok(())
+    };
+    drag_via(
+        from,
+        at(40, 40),
+        || {
+            ensure!(d.in_move_loop(), "set-up: the dialog is not being dragged");
+            chord(&[VK_LWIN, VK_CONTROL, VK_RIGHT]);
+            wait_for(TIMEOUT, along)
+        },
+        at(80, 60),
+        along,
+    )?;
+    holds(OBSERVE, along).map_err(|e| format!("let go: {e}"))?;
+    let taken = format!("keys: {} taken along to space=", log_id(&d));
+    let with = format!(" with its owner {}", log_id(&a));
+    let lines = log_lines();
+    ensure!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(&taken) && l.ends_with(&with)),
+        "no `{taken}<n>{with}` line: {:?}",
+        lines
+            .iter()
+            .filter(|l| l.starts_with("keys: "))
+            .collect::<Vec<_>>()
+    );
+    d.close();
+    stays.close();
+    finish(&s)
 }
 
 /// For `OBSERVE`: the overview stays open, the foreground stays `front`, and `spaces` keeps holding it (S18).
@@ -4094,7 +4455,7 @@ pub fn app_windows_switch_with_mission(ctx: &Ctx) -> Result<(), String> {
     // The pointer on B's card: App windows shows B's app.
     let card = wait_for(TIMEOUT, both)?;
     move_to(centre(card));
-    let hovered = hover_line(&b, "e2e app switch b");
+    let hovered = hover_line(&b);
     wait_for(TIMEOUT, || {
         let lines = since_open("overview: hover ");
         ensure!(lines.contains(&hovered), "no `{hovered}` line: {lines:?}");

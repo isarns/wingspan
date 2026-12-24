@@ -11,7 +11,8 @@ use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    FindWindowExW, GW_OWNER, GetWindow, OBJID_WINDOW, SW_SHOWNORMAL,
+    EVENT_SYSTEM_MINIMIZESTART, FindWindowExW, GW_OWNER, GetWindow, OBJID_WINDOW, SW_MINIMIZE,
+    SW_SHOWNORMAL,
 };
 use windows::core::{PCWSTR, w};
 use wingspan::cloak::{Shell, is_shell_cloaked};
@@ -24,7 +25,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_anim::{anim_lines, overlay, shown_since};
 use crate::scenarios_core::{
-    maximize_by_api, on_left_screen, shrunk_to_800x600, start_menu_stayed_shut,
+    maximize_by_api, on_left_screen, open_on_left_screen, shrunk_to_800x600, start_menu_stayed_shut,
 };
 use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for_button};
 use crate::scenarios_life::restart_shell;
@@ -1091,6 +1092,48 @@ fn owned_put_back(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     finish(&s)
 }
 
+/// Its app maximizes it after every put-back: put back [`FIGHT_TRIES`] times, then left maximized and shown.
+pub fn owned_window_that_insists_stays_maximized(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e insists owner");
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e insists",
+        &Helper {
+            flags: &[
+                "--owned-by",
+                &owner,
+                "--maximize-again-after-ms",
+                "400",
+                "--insist",
+            ],
+            ..Helper::default()
+        },
+    );
+    w.activate();
+    maximize_by_api(&w);
+    let left = || {
+        let skips = logged("skip", &log_id(&w));
+        let (last, before) = skips.split_last().ok_or("no `skip` line")?;
+        ensure!(
+            last.ends_with("left maximized")
+                && before.len() == FIGHT_TRIES as usize
+                && before.iter().all(|l| l.ends_with("reason=owner")),
+            "want {FIGHT_TRIES} put-backs, then left maximized: {skips:?}"
+        );
+        ensure!(w.is_maximized(), "it is not maximized");
+        for x in [&w, &h] {
+            ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
+        }
+        Ok(())
+    };
+    wait_for(TIMEOUT, left)?;
+    holds(OBSERVE, left).map_err(|e| format!("later: {e}"))?;
+    w.close();
+    finish(&s)
+}
+
 /// The owner of a full screen on the left screen is moved there: the full screen ends, both visible, both at their sizes.
 pub fn owner_moved_beside_its_full_screen_ends_it(ctx: &Ctx) -> Result<(), String> {
     owner_moved_beside(ctx, &[])
@@ -1162,6 +1205,56 @@ fn owner_moved_beside(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
         h.place(at.left, at.top, size.0, size.1);
         thread::sleep(OBSERVE);
     }
+    w.close();
+    finish(&s)
+}
+
+/// The owner of a minimized full screen is moved to its screen: the full screen ends, still minimized, and restores to its old place.
+pub fn owner_moved_beside_its_minimized_full_screen_leaves_it_minimized(
+    ctx: &Ctx,
+) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e moved owner");
+    let at = h.rect();
+    let owner = format!("{:#x}", h.hwnd().0 as usize);
+    let mut w = TestWindow::open_helper(
+        "e2e owned minimized",
+        &Helper {
+            flags: &["--owned-by", &owner],
+            ..Helper::default()
+        },
+    );
+    let left = on_left_screen(&w)?;
+    let old = w.frame();
+    w.activate();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    w.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || w.is_minimized()),
+        "set-up: the window did not minimize"
+    );
+    h.place(
+        left.rect.left + 40,
+        left.rect.top + 40,
+        at.right - at.left,
+        at.bottom - at.top,
+    );
+    let ended = || {
+        left_by(&log_id(&w), "owner")?;
+        ensure!(w.is_minimized(), "the window is no longer minimized");
+        Ok(())
+    };
+    wait_for(TIMEOUT, ended)?;
+    holds(OBSERVE, ended).map_err(|e| format!("later: {e}"))?;
+    w.restore();
+    wait_for(TIMEOUT, || {
+        ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
+        Ok(())
+    })
+    .map_err(|e| format!("restored: {e}"))?;
     w.close();
     finish(&s)
 }
@@ -1784,6 +1877,356 @@ pub fn windows_desktop_away(ctx: &Ctx) -> Result<(), String> {
     maximize_by_api(&a);
     full_screen(&a).map_err(|e| format!("A maximized again: {e}"))?;
     a.close();
+    finish(&s)
+}
+
+/// Minimized, and wingspan has seen to it: `space` is shown with `home` on it, and stays.
+fn minimized_shows(
+    w: &TestWindow,
+    device: &str,
+    space: SpaceNo,
+    home: &TestWindow,
+) -> Result<(), String> {
+    let there = || {
+        ensure!(w.is_minimized(), "{} is not minimized", w.title());
+        shows(device, space)?;
+        ensure!(!is_cloaked(home.hwnd()), "{} is hidden", home.title());
+        Ok(())
+    };
+    wait_for(TIMEOUT, there)
+        .and_then(|()| holds(OBSERVE, there))
+        .map_err(|e| format!("{} minimized: {e}", w.title()))
+}
+
+/// Full screen again on `space` after a minimize, then left for `old`.
+fn back_then_left(
+    w: &TestWindow,
+    device: &str,
+    space: SpaceNo,
+    old: RECT,
+    still_hidden: &[&TestWindow],
+) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        ensure!(!w.is_minimized(), "{} is still minimized", w.title());
+        shows(device, space)?;
+        ensure!(
+            covers(w.frame(), w.monitor()),
+            "{} is at {:?}, not full screen",
+            w.title(),
+            w.frame()
+        );
+        Ok(())
+    })?;
+    if foreground() != w.hwnd() {
+        w.activate();
+    }
+    leave_by_api(w);
+    left_full_screen_except(w, old, still_hidden)
+        .map(|_| ())
+        .map_err(|e| format!("{} left: {e}", w.title()))
+}
+
+/// B went full screen out of A's space: with A minimized, B's minimize and B's leave go home, past A's empty space.
+pub fn way_home_passes_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e passed home");
+    let a = TestWindow::open("e2e passed A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    // A dialog's frame: it opens on A's space and stays there.
+    let b = TestWindow::open_dialog("e2e passed B");
+    let b_old = b.frame();
+    maximize_by_api(&b);
+    let of_b = full_screen(&b)?;
+    b.minimize();
+    minimized_shows(&b, &device, of_a, &a).map_err(|e| format!("A not minimized: {e}"))?;
+    a.minimize();
+    minimized_shows(&a, &device, home, &h)?;
+    b.restore();
+    wait_for(TIMEOUT, || {
+        ensure!(!b.is_minimized(), "B is still minimized");
+        shows(&device, of_b)
+    })?;
+    b.minimize();
+    minimized_shows(&b, &device, home, &h)?;
+    b.restore();
+    back_then_left(&b, &device, of_b, b_old, &[&a])?;
+    shows(&device, home).map_err(|e| format!("B left: {e}"))?;
+    a.restore();
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// A window on a minimized full screen's space, picked: that space comes back with its full screen, behind the one picked.
+pub fn window_picked_beside_a_minimized_full_screen_brings_it_back(
+    ctx: &Ctx,
+) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e woken home");
+    let a = TestWindow::open("e2e woken A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    let g = TestWindow::open_dialog("e2e woken guest");
+    ensure!(
+        !is_cloaked(g.hwnd()),
+        "set-up: the guest is not on A's space"
+    );
+    a.minimize();
+    minimized_shows(&a, &device, home, &h)?;
+    ensure!(hidden_by_shell(g.hwnd()), "the guest is still shown");
+    g.activate_hidden();
+    let back = || {
+        shows(&device, of_a)?;
+        ensure!(!a.is_minimized(), "A is still minimized");
+        in_front(&g, &[&h])?;
+        ensure!(
+            window_at(g.client_middle()) == g.hwnd(),
+            "something covers the guest"
+        );
+        Ok(())
+    };
+    wait_for(TIMEOUT, back)
+        .and_then(|()| holds(OBSERVE, back))
+        .map_err(|e| format!("the guest picked: {e}"))?;
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// As [`window_picked_beside_a_minimized_full_screen_brings_it_back`], the full screen's app busy for a while: it covers its screen again, still behind the window picked.
+pub fn slow_full_screen_comes_back_behind_the_window_picked(ctx: &Ctx) -> Result<(), String> {
+    /// It must answer well after wingspan asked it back, but before its space is left again after a second.
+    const LATE: Duration = Duration::from_millis(400);
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let mut busy = Duration::from_millis(700);
+    let late = set_up_tries_n(&s, 8, || {
+        let h = TestWindow::open("e2e slow home");
+        let a = TestWindow::open("e2e slow A");
+        let old = a.frame();
+        let (device, home, of_a) = home_and_full(&h, &a)?;
+        let g = TestWindow::open_dialog("e2e slow guest");
+        ensure!(
+            !is_cloaked(g.hwnd()),
+            "set-up: the guest is not on A's space"
+        );
+        a.minimize();
+        minimized_shows(&a, &device, home, &h)?;
+        let left = format!("minimized {}", log_id(&a));
+        let lefts = || log_lines().iter().filter(|l| l.starts_with(&left)).count();
+        let before = lefts();
+        a.freeze(busy);
+        g.activate_hidden();
+        wait_for(TIMEOUT, || shows(&device, of_a))?;
+        let asked = Instant::now();
+        wait_until(TIMEOUT, || !a.frozen());
+        let late = asked.elapsed();
+        if late < LATE {
+            busy += LATE - late;
+            return Ok(Err(format!("A answered {} ms after", late.as_millis())));
+        }
+        let back = || {
+            shows(&device, of_a)?;
+            ensure!(!a.is_minimized(), "A is still minimized");
+            ensure!(
+                covers(a.frame(), a.monitor()),
+                "A is at {:?}, not over its whole screen",
+                a.frame()
+            );
+            in_front(&g, &[&h])?;
+            ensure!(
+                window_at(g.client_middle()) == g.hwnd(),
+                "something covers the guest"
+            );
+            Ok(())
+        };
+        let there = wait_for(TIMEOUT, back).and_then(|()| holds(OBSERVE, back));
+        if lefts() > before {
+            return Ok(Err(format!(
+                "A took {} ms: its space was left again",
+                late.as_millis()
+            )));
+        }
+        there.map_err(|e| format!("A answered {} ms after: {e}", late.as_millis()))?;
+        back_then_left(&a, &device, of_a, old, &[])?;
+        Ok(Ok(late))
+    })?;
+    note(format!("A answered {} ms after", late.as_millis()));
+    finish(&s)
+}
+
+/// An always-on-top window beside a full screen: away and back by the keys, the one used last has the focus, whichever it was.
+pub fn pinned_window_takes_no_focus_at_a_switch(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e pinned home");
+    let a = TestWindow::open("e2e pinned A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    // A dialog's frame: it opens on A's space and stays there.
+    let p = TestWindow::open_dialog("e2e pinned P");
+    ensure!(!is_cloaked(p.hwnd()), "set-up: P is not on A's space");
+    p.pin();
+    // First P as it opened, in front with no click.
+    for typed in [&p, &a, &p] {
+        if foreground() != typed.hwnd() {
+            typed.activate();
+        }
+        wait_for(TIMEOUT, || in_front(typed, &[&h])).map_err(|e| format!("set-up: {e}"))?;
+        move_to(centre(a.work_area()));
+        win_ctrl(VK_LEFT);
+        wait_for(TIMEOUT, || {
+            shows(&device, home)?;
+            in_front(&h, &[&a, &p])
+        })
+        .map_err(|e| format!("away from {}: {e}", typed.title()))?;
+        win_ctrl(VK_RIGHT);
+        let back = || {
+            shows(&device, of_a)?;
+            in_front(typed, &[&h])?;
+            ensure!(
+                window_at(p.client_middle()) == p.hwnd(),
+                "something covers P, which is always on top"
+            );
+            Ok(())
+        };
+        wait_for(TIMEOUT, back)
+            .and_then(|()| holds(OBSERVE, back))
+            .map_err(|e| format!("back to {}: {e}", typed.title()))?;
+    }
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// Minimized while the user is on another Windows desktop: on the way back its space gives way to home.
+pub fn minimized_while_away_shows_home_on_return(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e slept home");
+    let a = TestWindow::open("e2e slept A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    let other = new_desktop()?;
+    let since = log_lines().len();
+    go_to(other);
+    // In front there, so A's minimize activates nothing on the first desktop.
+    let mut w = TestWindow::open("e2e slept W");
+    wait_for(TIMEOUT, || {
+        logged_since(since, "away: on another Windows desktop")
+    })?;
+    a.minimize();
+    ensure!(
+        wait_until(TIMEOUT, || a.is_minimized()),
+        "set-up: A did not minimize"
+    );
+    let since = log_lines().len();
+    go_to(s.desktop);
+    wait_for(TIMEOUT, || logged_since(since, "away: back"))?;
+    minimized_shows(&a, &device, home, &h)?;
+    w.close();
+    // Gone first: the leave's checks want one Windows desktop.
+    winvd::remove_desktop(other, s.desktop)
+        .map_err(|e| format!("remove the other desktop: {e:?}"))?;
+    a.restore();
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// Notes, not judged, what Windows says in which order when a full screen is minimized beside the user's window on the left screen: first by its program, once it lost the focus, then by its button.
+pub fn minimize_and_foreground_order(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (b, _) = open_on_left_screen("e2e order B")?;
+    let h = TestWindow::open("e2e order H");
+    let a = TestWindow::open("e2e order A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    for by in ["its program", "its button"] {
+        let events = WinEvents::start()?;
+        let since = Instant::now();
+        b.activate();
+        ensure!(
+            wait_until(TIMEOUT, || foreground() == b.hwnd()),
+            "set-up: B is not in front (foreground: {})",
+            foreground_text()
+        );
+        if by == "its button" {
+            click_at(a.minimize_button());
+        } else {
+            a.show(SW_MINIMIZE);
+        }
+        let shown = minimized_shows(&a, &device, home, &h);
+        let seen: Vec<_> = events
+            .since(since)
+            .into_iter()
+            .filter(|e| [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART].contains(&e.kind))
+            .collect();
+        drop(events);
+        let who = |hwnd: isize| match [("A", &a), ("B", &b), ("H", &h)]
+            .iter()
+            .find(|(_, w)| w.hwnd().0 as isize == hwnd)
+        {
+            Some((name, _)) => (*name).to_owned(),
+            None => describe(HWND(hwnd as *mut _)),
+        };
+        let order: Vec<String> = seen
+            .iter()
+            .map(|e| {
+                let what = if e.kind == EVENT_SYSTEM_FOREGROUND {
+                    "foreground"
+                } else {
+                    "minimize"
+                };
+                let at = e.at.duration_since(since).as_millis();
+                format!("+{at} ms {what} {}", who(e.hwnd))
+            })
+            .collect();
+        note(format!(
+            "minimized by {by}: {order:?}; in front at the end: {}",
+            who(foreground().0 as isize)
+        ));
+        shown?;
+        ensure!(
+            seen.iter()
+                .any(|e| e.kind == EVENT_SYSTEM_MINIMIZESTART && e.hwnd == a.hwnd().0 as isize),
+            "set-up: no EVENT_SYSTEM_MINIMIZESTART for A"
+        );
+        a.restore();
+        wait_for(TIMEOUT, || {
+            ensure!(!a.is_minimized(), "A is still minimized");
+            shows(&device, of_a)
+        })?;
+    }
+    back_then_left(&a, &device, of_a, old, &[])?;
+    finish(&s)
+}
+
+/// The keys go to a minimized full screen whose app hangs: its empty space is left again, and shown once the app answers.
+pub fn hung_minimized_full_screen_is_left_again(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e hung home");
+    let a = TestWindow::open("e2e hung A");
+    let old = a.frame();
+    let (device, home, of_a) = home_and_full(&h, &a)?;
+    a.minimize();
+    minimized_shows(&a, &device, home, &h)?;
+    a.freeze(patient(TIMEOUT) * 2);
+    move_to(centre(a.work_area()));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || shows(&device, of_a)).map_err(|e| format!("by the keys: {e}"))?;
+    wait_for(TIMEOUT, || shows(&device, home)).map_err(|e| format!("A still hangs: {e}"))?;
+    ensure!(a.frozen(), "set-up: A answered before home was shown again");
+    ensure!(
+        wait_until(TIMEOUT * 3, || !a.frozen() && !a.is_minimized()),
+        "A did not come back from minimized once it answered"
+    );
+    if is_cloaked(a.hwnd()) {
+        // Restored behind: picked, as from the taskbar.
+        a.activate_hidden();
+    }
+    back_then_left(&a, &device, of_a, old, &[])?;
     finish(&s)
 }
 

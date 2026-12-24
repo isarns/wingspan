@@ -1,5 +1,6 @@
 //! The pure model of spaces: per screen an ordered list of spaces; no Windows types.
 
+use crate::arrival::normal_space;
 use crate::decide::Bounds;
 use crate::triggers::Chord;
 
@@ -13,6 +14,23 @@ pub struct ScreenId(pub String);
 /// Never reused while wingspan runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceId(pub u64);
+
+/// While a session is disconnected Windows shows one stand-in screen, by this undocumented name (Qt's Windows plugin goes by it too): nothing is known of the real ones.
+pub fn disconnected(screens: &[Screen]) -> bool {
+    matches!(screens, [only] if only.id.0 == "WinDisc")
+}
+
+/// `(old name, new name)` of a screen that came back under another: at the same place, or the only one before and now.
+pub fn renamed(old: &[Screen], now: &[Screen]) -> Vec<(ScreenId, ScreenId)> {
+    let only = old.len() == 1 && now.len() == 1;
+    let missing = |x: &Screen, among: &[Screen]| among.iter().all(|y| y.id != x.id);
+    let gone = old.iter().filter(|x| missing(x, now));
+    gone.filter_map(|x| {
+        let same = |y: &&Screen| missing(y, old) && (only || y.monitor == x.monitor);
+        Some((x.id.clone(), now.iter().find(same)?.id.clone()))
+    })
+    .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -92,15 +110,23 @@ pub enum Step {
     Right,
 }
 
-/// What a change asks the glue to do, in this order: uncloak, focus, cloak.
+/// What a change did to the screens; which windows hide or show for it: [`Layout::hidden`] before and after.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
-    pub uncloak: Vec<Hwnd>,
-    pub cloak: Vec<Hwnd>,
     /// Screens whose shown space changed, and to what.
     pub shown: Vec<(ScreenId, SpaceId)>,
     /// Screens whose list changed.
     pub changed: Vec<ScreenId>,
+}
+
+impl Change {
+    /// `then`, made right after it, too.
+    pub fn absorb(&mut self, then: Change) {
+        self.shown.extend(then.shown);
+        for screen in &then.changed {
+            push_once(&mut self.changed, screen);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +160,8 @@ pub struct Layout {
     next: u64,
     /// `(full-screen space, space shown when it was made)`.
     came_from: Vec<(SpaceId, SpaceId)>,
+    /// Full-screen windows that are minimized ([`Layout::note_minimized`]).
+    asleep: Vec<Hwnd>,
 }
 
 fn normal(id: SpaceId, windows: Vec<Hwnd>) -> Space {
@@ -156,6 +184,7 @@ impl Layout {
             strips: Vec::new(),
             next: 1,
             came_from: Vec::new(),
+            asleep: Vec::new(),
         };
         for screen in screens {
             let strip = l.fresh_strip(screen);
@@ -218,19 +247,13 @@ impl Layout {
         Some(strip.shown)
     }
 
-    /// Joins `owner`'s space; the change cloaks it if that space is hidden.
-    pub fn add_owned(&mut self, hwnd: Hwnd, owner: Hwnd) -> Option<Change> {
-        if self.find(hwnd).is_some() {
-            return None;
+    /// Joins `owner`'s space; false if it is known already, or its owner is not.
+    pub fn add_owned(&mut self, hwnd: Hwnd, owner: Hwnd) -> bool {
+        let at = self.find(owner).filter(|_| self.find(hwnd).is_none());
+        if let Some((i, j)) = at {
+            self.strips[i].spaces[j].windows.push(hwnd);
         }
-        let (i, j) = self.find(owner)?;
-        let strip = &mut self.strips[i];
-        strip.spaces[j].windows.push(hwnd);
-        let mut change = Change::default();
-        if strip.spaces[j].id != strip.shown {
-            change.cloak.push(hwnd);
-        }
-        Some(change)
+        at.is_some()
     }
 
     /// About to go full screen: on the screen it really is on. An owned window is listed with its owner, wherever that is.
@@ -257,10 +280,8 @@ impl Layout {
         let id = self.fresh_id();
         let strip = &mut self.strips[i];
         let from = strip.spaces[j].id;
-        let was_visible = from == strip.shown;
         strip.spaces[j].windows.retain(|&x| x != hwnd);
         let old = strip.shown_index();
-        let cloak = strip.spaces[old].windows.clone();
         strip.spaces.insert(
             old + 1,
             Space {
@@ -274,36 +295,57 @@ impl Layout {
         // Its own space, shown or not (S11): a leave goes back there.
         self.came_from.push((id, from));
         let change = Change {
-            uncloak: if was_visible { vec![] } else { vec![hwnd] },
-            cloak,
             shown: vec![(screen.clone(), id)],
             changed: vec![screen],
         };
         Ok((id, change))
     }
 
-    /// Its windows go to the space it came from, of either kind (else the normal one left of it); `gone`: dropped instead.
-    pub fn end_full_screen(&mut self, hwnd: Hwnd, gone: bool) -> Result<Change, SpacesError> {
-        let (i, j) = self
-            .strips
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| {
-                s.spaces
-                    .iter()
-                    .position(|x| x.kind == Kind::FullScreen(hwnd))
-                    .map(|j| (i, j))
-            })
-            .ok_or(SpacesError::NoSpace)?;
-        let own = self.strips[i].spaces[j].id;
+    /// `(strip, space)` positions of a window's own full-screen space.
+    fn full_screen_of(&self, hwnd: Hwnd) -> Option<(usize, usize)> {
+        self.strips.iter().enumerate().find_map(|(i, s)| {
+            s.spaces
+                .iter()
+                .position(|x| x.kind == Kind::FullScreen(hwnd))
+                .map(|j| (i, j))
+        })
+    }
+
+    /// Before a change that may show another space: which full screens have nothing to show.
+    pub fn note_minimized(&mut self, minimized: impl Fn(Hwnd) -> bool) {
+        self.asleep = self.full_screens();
+        self.asleep.retain(|&h| minimized(h));
+    }
+
+    /// Minimized at the last change ([`Layout::note_minimized`]).
+    pub fn was_minimized(&self, hwnd: Hwnd) -> bool {
+        self.asleep.contains(&hwnd)
+    }
+
+    /// The space a full screen came from, of either kind, past those whose full screen is minimized, else the normal one left of it.
+    fn home(&self, i: usize, j: usize) -> Option<SpaceId> {
         let strip = &self.strips[i];
-        let from = self.came_from.iter().find(|x| x.0 == own).map(|x| x.1);
-        let target = from
-            .and_then(|f| strip.index(f))
-            .filter(|&k| k != j)
+        let from = |k: usize| {
+            let own = strip.spaces[k].id;
+            let from = self.came_from.iter().find(|x| x.0 == own)?.1;
+            strip.index(from)
+        };
+        let asleep = |k: usize| match strip.spaces[k].kind {
+            Kind::FullScreen(h) => self.asleep.contains(&h),
+            Kind::Normal => false,
+        };
+        // Each came from an older one, so the walk ends.
+        std::iter::successors(from(j), |&k| from(k))
+            .find(|&k| !asleep(k))
             .or_else(|| strip.normal_left_of(j))
             .map(|k| strip.spaces[k].id)
-            .ok_or(SpacesError::NoSpace)?;
+    }
+
+    /// Its windows go [`Layout::home`]; `gone`: dropped instead.
+    pub fn end_full_screen(&mut self, hwnd: Hwnd, gone: bool) -> Result<Change, SpacesError> {
+        let (i, j) = self.full_screen_of(hwnd).ok_or(SpacesError::NoSpace)?;
+        let own = self.strips[i].spaces[j].id;
+        let target = self.home(i, j).ok_or(SpacesError::NoSpace)?;
         self.came_from.retain(|x| x.0 != own);
         let drop = gone.then_some(hwnd);
         Ok(self.dissolve(i, own, target, drop))
@@ -313,27 +355,18 @@ impl Layout {
     fn dissolve(&mut self, i: usize, from: SpaceId, to: SpaceId, drop: Option<Hwnd>) -> Change {
         let strip = &mut self.strips[i];
         let at = strip.index(from).unwrap_or(0);
-        let moved: Vec<Hwnd> = strip
-            .spaces
-            .remove(at)
-            .windows
-            .into_iter()
-            .filter(|&x| Some(x) != drop)
-            .collect();
+        let moved = strip.spaces.remove(at).windows.into_iter();
+        let moved = moved.filter(|&x| Some(x) != drop);
         let was_shown = strip.shown == from;
         let to_at = strip.index(to).unwrap_or(0);
-        let target_old = strip.spaces[to_at].windows.clone();
-        strip.spaces[to_at].windows.extend(moved.iter().copied());
+        strip.spaces[to_at].windows.extend(moved);
         let mut change = Change {
             changed: vec![strip.screen.clone()],
             ..Change::default()
         };
         if was_shown {
             strip.shown = to;
-            change.uncloak = target_old;
             change.shown.push((strip.screen.clone(), to));
-        } else if strip.shown == to {
-            change.uncloak = moved;
         }
         change
     }
@@ -341,19 +374,44 @@ impl Layout {
     pub fn show(&mut self, screen: &ScreenId, space: SpaceId) -> Result<Change, SpacesError> {
         let i = self.strip_pos(screen).ok_or(SpacesError::NoScreen)?;
         let strip = &mut self.strips[i];
-        let to = strip.index(space).ok_or(SpacesError::NoSpace)?;
+        strip.index(space).ok_or(SpacesError::NoSpace)?;
         if strip.shown == space {
             return Ok(Change::default());
         }
-        let from = strip.shown_index();
-        let change = Change {
-            uncloak: strip.spaces[to].windows.clone(),
-            cloak: strip.spaces[from].windows.clone(),
+        strip.shown = space;
+        Ok(Change {
             shown: vec![(screen.clone(), space)],
             changed: vec![],
-        };
-        strip.shown = space;
+        })
+    }
+
+    /// As [`Layout::show`], to a normal space, with a window held by its title bar taken along from any space shown: held over `screen`, it may still be listed on another.
+    pub fn show_with(
+        &mut self,
+        held: Hwnd,
+        screen: &ScreenId,
+        space: SpaceId,
+    ) -> Result<Change, SpacesError> {
+        let (on, its) = self.space_of(held).ok_or(SpacesError::NoWindow)?;
+        if self.strip(&on).is_none_or(|x| x.shown != its) {
+            return Err(SpacesError::NoWindow);
+        }
+        let moved = self.move_window(held, screen, space)?;
+        let mut change = self.show(screen, space)?;
+        change.changed = moved.changed;
         Ok(change)
+    }
+
+    /// Its full screen, if shown, has nothing left to see: the space a leave would show is shown, its own kept.
+    pub fn minimized(&mut self, hwnd: Hwnd) -> Result<Change, SpacesError> {
+        match self.full_screen_of(hwnd) {
+            Some((i, j)) if self.strips[i].spaces[j].id == self.strips[i].shown => {
+                let home = self.home(i, j).ok_or(SpacesError::NoSpace)?;
+                let screen = self.strips[i].screen.clone();
+                self.show(&screen, home)
+            }
+            _ => Ok(Change::default()),
+        }
     }
 
     pub fn neighbour(&self, screen: &ScreenId, step: Step) -> Option<SpaceId> {
@@ -382,18 +440,27 @@ impl Layout {
         if (i, j) == (k, to) {
             return Ok(Change::default());
         }
-        let was_visible = self.strips[i].spaces[j].id == self.strips[i].shown;
-        let now_visible = self.strips[k].shown == space;
         self.strips[i].spaces[j].windows.retain(|&x| x != hwnd);
         self.strips[k].spaces[to].windows.push(hwnd);
         let mut change = Change::default();
-        match (was_visible, now_visible) {
-            (true, false) => change.cloak.push(hwnd),
-            (false, true) => change.uncloak.push(hwnd),
-            _ => {}
-        }
         push_once(&mut change.changed, &self.strips[i].screen);
         push_once(&mut change.changed, &self.strips[k].screen);
+        Ok(change)
+    }
+
+    /// Now standing on `screen`: in the space it shows; never in a full screen's, but in the normal space nearest that, shown if the window is `in_front`.
+    pub fn arrive(
+        &mut self,
+        hwnd: Hwnd,
+        screen: &ScreenId,
+        in_front: bool,
+    ) -> Result<Change, SpacesError> {
+        let strip = self.strip(screen).ok_or(SpacesError::NoScreen)?;
+        let space = normal_space(&strip.spaces, strip.shown).ok_or(SpacesError::NoSpace)?;
+        let mut change = self.move_window(hwnd, screen, space)?;
+        if in_front {
+            change.absorb(self.show(screen, space)?);
+        }
         Ok(change)
     }
 
@@ -455,7 +522,14 @@ impl Layout {
         Ok(())
     }
 
-    /// Screens now attached; a gone screen's windows join `fallback`'s shown space. Returns ended full screens.
+    /// Its spaces stay as they are.
+    pub fn rename_screen(&mut self, old: &ScreenId, new: &ScreenId) {
+        if let Some(i) = self.strip_pos(old) {
+            self.strips[i].screen = new.clone();
+        }
+    }
+
+    /// Screens now attached; a gone screen's windows join `fallback`'s shown space, or behind a full screen the normal one nearest it. Returns ended full screens.
     pub fn set_screens(&mut self, now: &[ScreenId], fallback: &ScreenId) -> (Change, Vec<Hwnd>) {
         let mut old = std::mem::take(&mut self.strips);
         let mut kept = Vec::new();
@@ -489,20 +563,14 @@ impl Layout {
                 }
             }
             let Some(t) = target else { continue };
-            let visible = gone
-                .index(gone.shown)
-                .map(|p| gone.spaces[p].windows.clone());
             let strip = &mut self.strips[t];
-            let at = strip.shown_index();
-            for space in gone.spaces {
-                for h in space.windows {
-                    let was_visible = visible.as_ref().is_some_and(|v| v.contains(&h));
-                    strip.spaces[at].windows.push(h);
-                    if !was_visible {
-                        change.uncloak.push(h);
-                    }
-                }
-            }
+            let shown = strip.shown_index();
+            let at = match strip.spaces[shown].kind {
+                Kind::Normal => shown,
+                Kind::FullScreen(_) => strip.normal_left_of(shown).unwrap_or(shown),
+            };
+            let windows = gone.spaces.into_iter().flat_map(|x| x.windows);
+            strip.spaces[at].windows.extend(windows);
             push_once(&mut change.changed, &strip.screen);
         }
         (change, ended)
@@ -541,7 +609,6 @@ impl Layout {
         let mut change = Change::default();
         let mut ended = Vec::new();
         for strip in &mut self.strips {
-            let visible = strip.spaces[strip.shown_index()].windows.clone();
             let first = strip.spaces.iter().position(|x| x.kind == Kind::Normal);
             let flat_id = first.map_or(strip.shown, |p| strip.spaces[p].id);
             let was_flat = strip.spaces.len() == 1 && strip.shown == flat_id;
@@ -552,9 +619,6 @@ impl Layout {
                 }
                 all.extend(space.windows.iter().copied());
             }
-            change
-                .uncloak
-                .extend(all.iter().copied().filter(|h| !visible.contains(h)));
             strip.spaces = vec![normal(flat_id, all)];
             if strip.shown != flat_id {
                 change.shown.push((strip.screen.clone(), flat_id));
@@ -592,6 +656,45 @@ impl Layout {
             })
             .collect()
     }
+}
+
+/// A window on screen, as [`front_of`] weighs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OnScreen {
+    pub hwnd: Hwnd,
+    pub minimized: bool,
+    /// A modal dialog of its app is open: it takes no input.
+    pub disabled: bool,
+    /// The space's full screen owns it, so it always lies over that.
+    pub of_full: bool,
+}
+
+/// Who gets the focus on `space`: the window last used there (`used`, the latest first), not the one nearest the top (`order`, top first), as some always are. `popup`: the full screen's own window last active, as Windows has it.
+pub fn front_of(
+    space: &Space,
+    order: &[OnScreen],
+    used: &[Hwnd],
+    popup: Option<Hwnd>,
+) -> Option<Hwnd> {
+    let full = match space.kind {
+        Kind::FullScreen(h) => Some(h),
+        Kind::Normal => None,
+    };
+    let listed = |x: &&OnScreen| space.windows.contains(&x.hwnd);
+    let takes_keys = |h: &Hwnd| {
+        let seen = order.iter().filter(listed).find(|x| x.hwnd == *h);
+        seen.is_some_and(|x| !x.minimized && !x.disabled)
+    };
+    if let Some(&last) = used.iter().find(|h| takes_keys(h)) {
+        return Some(last);
+    }
+    let mut there = order.iter().filter(listed);
+    let Some(top) = there.find(|x| full.is_none() || !x.minimized) else {
+        return full;
+    };
+    // Its own palettes and dialogs always lie over it: the one used last, or itself.
+    let own = [popup, full].into_iter().flatten().find(takes_keys);
+    own.filter(|_| top.of_full).or(Some(top.hwnd))
 }
 
 /// A slide's way from `from` to `to`, both found in one strip (`after`'s, else `before`'s: one may be gone).
@@ -674,6 +777,11 @@ impl By {
             By::Uncloak => "uncloak",
             By::Foreground => "foreground",
         }
+    }
+
+    /// A hidden window is followed; one whose hide still `waits` for its late view only in front: apps uncloak their own new windows.
+    pub fn finds(self, hidden: bool, waits: bool) -> bool {
+        hidden || (waits && self == By::Foreground)
     }
 
     /// P24: an app frame (`ApplicationFrameWindow`) uncloaks itself, so its uncloak counts only in front.
@@ -958,7 +1066,6 @@ pub struct OldDesktop {
 pub struct Migration {
     pub layout: Layout,
     pub full_screen: Vec<Hwnd>,
-    pub change: Change,
     /// Per old desktop, in Task View order, the spaces it became (one per screen, or its full-screen one).
     pub became: Vec<Vec<(ScreenId, SpaceId)>>,
 }
@@ -1048,14 +1155,9 @@ pub fn migrate(desktops: &[OldDesktop], current: usize, screens: &[ScreenId]) ->
             .or_else(|| strip.normal_left_of(0))
             .map_or(SpaceId(0), |k| strip.spaces[k].id);
     }
-    let change = Change {
-        cloak: layout.hidden(),
-        ..Change::default()
-    };
     Migration {
         layout,
         full_screen,
-        change,
         became,
     }
 }
@@ -1320,7 +1422,7 @@ mod tests {
     fn an_owned_window_goes_full_screen_on_the_screen_it_is_on() {
         let mut l = two();
         l.add_window(1, &s(1));
-        l.add_owned(2, 1).unwrap();
+        assert!(l.add_owned(2, 1));
         l.list_on(2, &s(2));
         l.enter_full_screen(2).unwrap();
         assert_eq!(l.space_of(2).unwrap().0, s(2));
@@ -1466,6 +1568,19 @@ mod tests {
     }
 
     #[test]
+    fn a_window_whose_hide_still_waits_is_followed_once_in_front() {
+        assert!(
+            By::Foreground.finds(false, true),
+            "else its hide comes late"
+        );
+        assert!(!By::Uncloak.finds(false, true), "its app shows it behind");
+        for by in [By::Foreground, By::Uncloak] {
+            assert!(by.finds(true, false), "hidden by wingspan");
+            assert!(!by.finds(false, false), "never hidden");
+        }
+    }
+
+    #[test]
     fn an_app_frame_uncloaking_itself_is_followed_only_in_front() {
         assert!(By::Uncloak.counts(false, false), "any other window");
         assert!(By::Uncloak.counts(false, true));
@@ -1588,9 +1703,10 @@ mod tests {
         l.add_window(2, &s(1));
         let home = l.strip(&s(1)).unwrap().shown;
         let (a, _) = l.enter_full_screen(1).unwrap();
-        let (b, change) = l.enter_full_screen(2).unwrap();
+        assert_eq!(l.hidden(), vec![2], "hidden with its space");
+        let (b, _) = l.enter_full_screen(2).unwrap();
         assert_eq!(ids(&l, &s(1)), vec![home, a, b]);
-        assert_eq!(change.uncloak, vec![2], "it was hidden with its space");
+        assert_eq!(l.hidden(), vec![1]);
         let end = l.end_full_screen(2, false).unwrap();
         assert_eq!(l.space_of(2), Some((s(1), home)), "back to its own space");
         assert_eq!(l.strip(&s(1)).unwrap().shown, home);
@@ -1636,8 +1752,7 @@ mod tests {
         assert_eq!(strip.spaces[1].windows, vec![1]);
         assert_eq!(strip.spaces[0].windows, vec![2]);
         assert_eq!(strip.shown, own);
-        assert_eq!(change.uncloak, Vec::<Hwnd>::new());
-        assert_eq!(change.cloak, vec![2]);
+        assert_eq!(l.hidden(), vec![2]);
         assert_eq!(change.shown, vec![(s(1), own)]);
     }
 
@@ -1661,11 +1776,11 @@ mod tests {
         l.add_window(2, &s(1));
         l.add_window(9, &s(2));
         let shown2 = l.strip(&s(2)).unwrap().shown;
-        let (own, change) = l.enter_full_screen(1).unwrap();
-        assert!(!change.cloak.contains(&9) && !change.uncloak.contains(&9));
+        let (own, _) = l.enter_full_screen(1).unwrap();
+        assert_eq!(l.hidden(), vec![2]);
         let home = l.neighbour(&s(1), Step::Left).unwrap();
-        let back = l.show(&s(1), home).unwrap();
-        assert_eq!((back.uncloak, back.cloak), (vec![2], vec![1]));
+        l.show(&s(1), home).unwrap();
+        assert_eq!(l.hidden(), vec![1]);
         assert_eq!(l.strip(&s(2)).unwrap().shown, shown2);
         assert_ne!(own, home);
     }
@@ -1700,9 +1815,9 @@ mod tests {
         let home = l.strip(&s(1)).unwrap().shown;
         l.enter_full_screen(1).unwrap();
         l.add_window(3, &s(1)); // opened on the full-screen space
+        assert_eq!(l.hidden(), vec![2]);
         let end = l.end_full_screen(1, false).unwrap();
-        assert_eq!(end.uncloak, vec![2]);
-        assert_eq!(end.cloak, Vec::<Hwnd>::new());
+        assert!(l.hidden().is_empty());
         assert_eq!(end.shown, vec![(s(1), home)]);
         let strip = l.strip(&s(1)).unwrap();
         assert_eq!(ids(&l, &s(1)), vec![home]);
@@ -1716,14 +1831,187 @@ mod tests {
         let home = l.strip(&s(1)).unwrap().shown;
         l.enter_full_screen(1).unwrap();
         l.show(&s(1), home).unwrap();
+        assert_eq!(l.hidden(), vec![1]);
         let end = l.end_full_screen(1, false).unwrap();
         assert_eq!(end.shown, vec![]);
-        assert_eq!(
-            end.uncloak,
-            vec![1],
+        assert!(
+            l.hidden().is_empty(),
             "its old space is shown: it appears there"
         );
         assert_eq!(l.strip(&s(1)).unwrap().shown, home);
+    }
+
+    #[test]
+    fn a_window_held_by_its_title_bar_goes_along_to_a_normal_space() {
+        let mut l = two();
+        for h in [1, 2] {
+            l.add_window(h, &s(1));
+        }
+        l.add_window(9, &s(2));
+        let home = l.strip(&s(1)).unwrap().shown;
+        let next = l.new_space(&s(1)).unwrap();
+        l.move_window(2, &s(1), next).unwrap();
+        l.add_window(3, &s(1));
+        let change = l.show_with(1, &s(1), next).unwrap();
+        assert_eq!(l.space_of(1), Some((s(1), next)));
+        assert_eq!(change.shown, vec![(s(1), next)]);
+        assert_eq!(l.hidden(), vec![3]);
+        assert_eq!(change.changed, vec![s(1)]);
+        // On a hidden space, or to a full-screen space: not taken, nothing changed.
+        assert!(l.show_with(3, &s(1), home).is_err());
+        let (full, _) = l.enter_full_screen(2).unwrap();
+        l.show(&s(1), next).unwrap();
+        assert_eq!(
+            l.show_with(1, &s(1), full),
+            Err(SpacesError::FullScreenSpace)
+        );
+        assert_eq!(l.strip(&s(1)).unwrap().shown, next);
+        // Held over this screen and still listed on the other: taken all the same.
+        let change = l.show_with(9, &s(1), home).unwrap();
+        assert_eq!(l.space_of(9), Some((s(1), home)));
+        assert_eq!(change.changed, vec![s(2), s(1)]);
+        assert_eq!(l.strip(&s(1)).unwrap().shown, home);
+    }
+
+    #[test]
+    fn a_held_dialog_goes_along_with_its_owner_and_the_whole_family() {
+        // 1 owns the dialogs 2 (held) and 3; 4 is another app's.
+        let family = |held: Hwnd| {
+            let mut l = two();
+            for h in [1, 2, 3, 4] {
+                l.add_window(h, &s(1));
+            }
+            let home = l.strip(&s(1)).unwrap().shown;
+            let next = l.new_space(&s(1)).unwrap();
+            l.show_with(held, &s(1), next).unwrap();
+            l.join_owners(&[(2, 1), (3, 1)]);
+            let on = |h| l.space_of(h).unwrap().1 == next;
+            assert_eq!(l.space_of(4), Some((s(1), home)));
+            [on(1), on(2), on(3)]
+        };
+        let moved = crate::expose::drop_moves(2, &s(1), &s(1), &[(1, s(1))]);
+        assert_eq!(family(moved), [true, true, true]);
+        assert_eq!(family(2), [false, false, false], "alone it is taken back");
+    }
+
+    #[test]
+    fn a_minimized_full_screen_shows_the_space_it_came_from_and_keeps_its_own() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let home = l.strip(&s(1)).unwrap().shown;
+        let (full, _) = l.enter_full_screen(1).unwrap();
+        let change = l.minimized(1).unwrap();
+        assert_eq!(change.shown, vec![(s(1), home)]);
+        assert_eq!(l.hidden(), vec![1]);
+        assert_eq!(l.space_of(1), Some((s(1), full)), "its space is kept");
+        // Not shown any more, or no full screen: nothing.
+        assert_eq!(l.minimized(1).unwrap(), Change::default());
+        assert_eq!(l.minimized(2).unwrap(), Change::default());
+        // Restored, it is followed back.
+        assert_eq!(follow(&l, 1, &[]), Some((s(1), full)));
+    }
+
+    fn full_with(full: Hwnd, guests: &[Hwnd]) -> Space {
+        let mut space = normal(SpaceId(1), [&[full], guests].concat());
+        space.kind = Kind::FullScreen(full);
+        space
+    }
+
+    fn seen(order: &[Hwnd]) -> Vec<OnScreen> {
+        let one = |&hwnd: &Hwnd| OnScreen {
+            hwnd,
+            ..OnScreen::default()
+        };
+        order.iter().map(one).collect()
+    }
+
+    #[test]
+    fn the_window_last_used_on_a_space_gets_the_focus() {
+        // 2 is always on top of the full screen 1, whichever of them is used.
+        let space = full_with(1, &[2]);
+        let front = |used: &[Hwnd]| front_of(&space, &seen(&[2, 1]), used, Some(1));
+        assert_eq!(front(&[1, 2]), Some(1));
+        assert_eq!(front(&[2, 1]), Some(2));
+        assert_eq!(front(&[]), Some(2), "none known: the one nearest the top");
+        // 3 is a palette of 1's own, always on top; 2 lies over 1.
+        let space = full_with(1, &[2, 3]);
+        let mut order = seen(&[3, 2, 1]);
+        order[0].of_full = true;
+        for last in [1, 2, 3] {
+            assert_eq!(front_of(&space, &order, &[last], Some(1)), Some(last));
+        }
+        // None known: 1 as its palette is nearest the top, or the dialog 4 it opened.
+        let space = full_with(1, &[2, 3, 4]);
+        order.extend(seen(&[4]));
+        assert_eq!(front_of(&space, &order, &[], Some(1)), Some(1));
+        assert_eq!(front_of(&space, &order, &[], Some(4)), Some(4));
+        let space = normal(SpaceId(1), vec![1, 2]);
+        assert_eq!(front_of(&space, &seen(&[2, 1]), &[1], None), Some(1));
+    }
+
+    #[test]
+    fn a_window_that_can_take_no_keys_gets_no_focus() {
+        let space = normal(SpaceId(1), vec![1, 2, 3]);
+        let mut order = seen(&[3, 1, 2, 9]);
+        let front = |order: &[OnScreen], used: &[Hwnd]| front_of(&space, order, used, None);
+        assert_eq!(front(&order, &[9]), Some(3), "on another space since");
+        assert_eq!(front(&seen(&[3, 2]), &[1]), Some(3), "hidden");
+        // Then the one used before it, not one that is always on top.
+        assert_eq!(front(&seen(&[3, 2]), &[1, 2]), Some(2));
+        order[1].minimized = true;
+        assert_eq!(front(&order, &[1, 2]), Some(2));
+        // An old Delphi app: 1 has an owner itself, so Windows names it instead of its dialog 3.
+        let space = full_with(1, &[3]);
+        let mut order = seen(&[3, 1]);
+        order[0].of_full = true;
+        order[1].disabled = true;
+        for used in [&[][..], &[1], &[3, 1]] {
+            assert_eq!(front_of(&space, &order, used, Some(1)), Some(3), "{used:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_over_a_full_screen_stays_in_front_of_it() {
+        let space = full_with(1, &[2]);
+        let front = |order: &[Hwnd]| front_of(&space, &seen(order), &[], None);
+        assert_eq!(front(&[9, 2, 1]), Some(2), "a small one over it");
+        assert_eq!(front(&[1, 9, 2]), Some(1), "clicked since");
+        assert_eq!(front(&[9]), Some(1), "minimized or not seen: itself");
+    }
+
+    #[test]
+    fn the_way_home_passes_full_screens_that_are_minimized() {
+        let mut l = two();
+        for h in [1, 2, 3] {
+            l.add_window(h, &s(1));
+        }
+        let home = l.strip(&s(1)).unwrap().shown;
+        // 2 goes full screen out of 1's space, 3 out of 2's.
+        let (first, _) = l.enter_full_screen(1).unwrap();
+        l.remove_window(2);
+        l.add_window(2, &s(1));
+        let (second, _) = l.enter_full_screen(2).unwrap();
+        l.remove_window(3);
+        l.add_window(3, &s(1));
+        let (third, _) = l.enter_full_screen(3).unwrap();
+
+        // None minimized but itself: where it came from.
+        l.note_minimized(|h| h == 3);
+        let change = l.clone().minimized(3).unwrap();
+        assert_eq!(change.shown, vec![(s(1), second)]);
+        l.note_minimized(|h| h == 3 || h == 2);
+        let change = l.clone().minimized(3).unwrap();
+        assert_eq!(change.shown, vec![(s(1), first)]);
+        // All of them: the normal one, and a leave takes its window there.
+        l.note_minimized(|_| true);
+        let change = l.clone().minimized(3).unwrap();
+        assert_eq!(change.shown, vec![(s(1), home)]);
+        l.note_minimized(|h| h == 1 || h == 2);
+        let change = l.end_full_screen(3, false).unwrap();
+        assert_eq!(change.shown, vec![(s(1), home)]);
+        assert_eq!(l.space_of(3), Some((s(1), home)));
+        assert!(ids(&l, &s(1)).contains(&first) && !ids(&l, &s(1)).contains(&third));
     }
 
     #[test]
@@ -1733,8 +2021,8 @@ mod tests {
         l.add_window(2, &s(1));
         let home = l.strip(&s(1)).unwrap().shown;
         l.enter_full_screen(1).unwrap();
-        let end = l.end_full_screen(1, true).unwrap();
-        assert_eq!(end.uncloak, vec![2]);
+        l.end_full_screen(1, true).unwrap();
+        assert!(l.hidden().is_empty());
         assert_eq!(l.space_of(1), None);
         assert_eq!(l.strip(&s(1)).unwrap().shown, home);
     }
@@ -1805,12 +2093,11 @@ mod tests {
         l.add_window(1, &s(1));
         let extra = l.new_space(&s(1)).unwrap();
         let change = l.move_window(1, &s(1), extra).unwrap();
-        assert_eq!(change.cloak, vec![1]);
+        assert_eq!(l.hidden(), vec![1]);
         assert_eq!(change.changed, vec![s(1)]);
-        let to_other_screen = l
-            .move_window(1, &s(2), l.strip(&s(2)).unwrap().shown)
+        l.move_window(1, &s(2), l.strip(&s(2)).unwrap().shown)
             .unwrap();
-        assert_eq!(to_other_screen.uncloak, vec![1]);
+        assert!(l.hidden().is_empty());
     }
 
     #[test]
@@ -1837,8 +2124,10 @@ mod tests {
         l.add_window(1, &s(1));
         let extra = l.new_space(&s(1)).unwrap();
         l.move_window(1, &s(1), extra).unwrap();
-        let change = l.add_owned(3, 1).unwrap();
-        assert_eq!(change.cloak, vec![3]);
+        assert!(l.add_owned(3, 1));
+        assert!(!l.add_owned(3, 1), "known already");
+        assert!(!l.add_owned(4, 99), "an unknown owner");
+        assert_eq!(l.hidden(), vec![1, 3]);
         assert_eq!(l.space_of(3), Some((s(1), extra)));
     }
 
@@ -1851,12 +2140,9 @@ mod tests {
         l.enter_full_screen(1).unwrap();
         let extra = l.new_space(&s(2)).unwrap();
         l.move_window(9, &s(2), extra).unwrap();
-        let (change, ended) = l.show_all();
+        assert_eq!(l.hidden(), vec![2, 9]);
+        let (_, ended) = l.show_all();
         assert_eq!(ended, vec![1]);
-        let mut shown = change.uncloak.clone();
-        shown.sort();
-        assert_eq!(shown, vec![2, 9]);
-        assert!(change.cloak.is_empty());
         assert!(l.hidden().is_empty());
         assert_eq!(
             l.strips()
@@ -1873,12 +2159,109 @@ mod tests {
         l.add_window(9, &s(2));
         l.enter_full_screen(9).unwrap();
         l.add_window(8, &s(2));
-        let (change, ended) = l.set_screens(&[s(1)], &s(1));
+        let (_, ended) = l.set_screens(&[s(1)], &s(1));
         assert_eq!(ended, vec![9]);
         assert_eq!(l.space_of(8).map(|x| x.0), Some(s(1)));
         assert_eq!(l.space_of(9).map(|x| x.0), Some(s(1)));
-        assert!(change.cloak.is_empty());
+        assert!(l.hidden().is_empty());
         assert!(l.strip(&s(2)).is_none());
+    }
+
+    #[test]
+    fn a_window_sent_to_a_screen_is_listed_there() {
+        let mut l = two();
+        for h in [1, 2, 3] {
+            l.add_window(h, &s(1));
+        }
+        l.arrive(1, &s(2), false).unwrap();
+        assert_eq!(l.space_of(1).map(|x| x.0), Some(s(2)));
+        // The other screen shows a full screen: behind it, or shown with the window in front.
+        let normal = l.strip(&s(2)).unwrap().spaces[0].id;
+        l.add_window(9, &s(2));
+        let (full, _) = l.enter_full_screen(9).unwrap();
+        let change = l.arrive(2, &s(2), false).unwrap();
+        assert_eq!(l.space_of(2), Some((s(2), normal)));
+        assert_eq!(l.strip(&s(2)).unwrap().shown, full);
+        assert!(change.shown.is_empty());
+        assert!(l.hidden().contains(&2));
+        let change = l.arrive(3, &s(2), true).unwrap();
+        assert_eq!(l.space_of(3), Some((s(2), normal)));
+        assert_eq!(change.shown, vec![(s(2), normal)]);
+        assert_eq!(change.changed, vec![s(1), s(2)]);
+        assert_eq!(l.hidden(), vec![9]);
+    }
+
+    #[test]
+    fn a_gone_screens_windows_never_join_a_full_screen_space() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        l.add_window(2, &s(1));
+        let (full, _) = l.enter_full_screen(1).unwrap();
+        let home = l.strip(&s(1)).unwrap().spaces[0].id;
+        l.add_window(8, &s(2));
+        l.add_window(9, &s(2));
+        l.enter_full_screen(9).unwrap();
+        let (_, ended) = l.set_screens(&[s(1)], &s(1));
+        assert_eq!(ended, vec![9]);
+        assert_eq!(l.space_of(8), Some((s(1), home)));
+        assert_eq!(l.space_of(9), Some((s(1), home)));
+        assert_eq!(l.strip(&s(1)).unwrap().shown, full);
+        let mut hidden = l.hidden();
+        hidden.sort_unstable();
+        assert_eq!(hidden, vec![2, 8, 9]);
+    }
+
+    fn at(name: u8, left: i32, width: i32) -> Screen {
+        let monitor = Bounds {
+            left,
+            top: 0,
+            right: left + width,
+            bottom: 1080,
+        };
+        Screen {
+            id: s(name),
+            monitor,
+            work: monitor,
+        }
+    }
+
+    #[test]
+    fn a_renamed_screen_keeps_its_spaces() {
+        let old = [at(1, 0, 1920), at(2, 1920, 1920)];
+        let now = [at(1, 0, 1920), at(3, 1920, 1920)];
+        assert_eq!(renamed(&old, &now), vec![(s(2), s(3))]);
+        // Gone, or another screen added elsewhere: no rename.
+        assert_eq!(renamed(&old, &old[..1]), vec![]);
+        assert_eq!(renamed(&old, &[at(1, 0, 1920), at(3, 1920, 2560)]), vec![]);
+        // The names swapped: both are still there.
+        assert_eq!(renamed(&old, &[at(2, 0, 1920), at(1, 1920, 1920)]), vec![]);
+        // A remote session of another size.
+        assert_eq!(
+            renamed(&[at(1, 0, 1920)], &[at(5, 0, 1280)]),
+            vec![(s(1), s(5))]
+        );
+
+        let mut l = two();
+        l.add_window(9, &s(2));
+        l.enter_full_screen(9).unwrap();
+        let before = l.strip(&s(2)).unwrap().spaces.clone();
+        l.rename_screen(&s(2), &s(3));
+        let (_, ended) = l.set_screens(&[s(1), s(3)], &s(1));
+        assert!(ended.is_empty());
+        assert_eq!(l.strip(&s(3)).unwrap().spaces, before);
+        assert_eq!(l.space_of(9).map(|x| x.0), Some(s(3)));
+    }
+
+    #[test]
+    fn a_disconnected_session_shows_one_stand_in_screen() {
+        let stand_in = Screen {
+            id: ScreenId("WinDisc".into()),
+            ..at(1, 0, 1024)
+        };
+        assert!(disconnected(std::slice::from_ref(&stand_in)));
+        assert!(!disconnected(&[at(1, 0, 1920)]));
+        assert!(!disconnected(&[stand_in, at(1, 0, 1920)]));
+        assert!(!disconnected(&[]));
     }
 
     #[test]
@@ -1954,7 +2337,7 @@ mod tests {
         );
         assert_eq!(kinds(s(2)), vec![Kind::Normal, Kind::Normal]);
         assert_eq!(m.full_screen, vec![3]);
-        let mut hidden = m.change.cloak.clone();
+        let mut hidden = m.layout.hidden();
         hidden.sort();
         assert_eq!(hidden, vec![3, 4]);
         for screen in [s(1), s(2)] {
@@ -2023,7 +2406,7 @@ mod tests {
         let m = migrate(&desktops, 2, &[s(1), s(2)]);
         let strip = m.layout.strip(&s(2)).unwrap();
         assert_eq!(strip.shown, strip.spaces[1].id);
-        assert_eq!(m.change.cloak, vec![3, 1]);
+        assert_eq!(m.layout.hidden(), vec![3, 1]);
     }
 
     #[test]
@@ -2074,9 +2457,9 @@ mod tests {
         let home = l.strip(&s(1)).unwrap().shown;
         let (a, _) = l.enter_full_screen(1).unwrap();
         l.add_window(3, &s(1)); // opened on A's space
-        let (b, change) = l.enter_full_screen(3).unwrap();
+        let (b, _) = l.enter_full_screen(3).unwrap();
         assert_eq!(ids(&l, &s(1)), vec![home, a, b]);
-        assert_eq!(change.cloak, vec![1]);
+        assert_eq!(l.hidden(), vec![2, 1]);
         assert_eq!(
             l.enter_full_screen(3),
             Err(SpacesError::FullScreenSpace),
@@ -2084,7 +2467,7 @@ mod tests {
         );
         let end = l.end_full_screen(3, false).unwrap();
         assert_eq!(end.shown, vec![(s(1), a)]);
-        assert_eq!(end.uncloak, vec![1]);
+        assert_eq!(l.hidden(), vec![2]);
         assert_eq!(ids(&l, &s(1)), vec![home, a]);
         assert_eq!(l.space_of(3), Some((s(1), a)));
         let strip = l.strip(&s(1)).unwrap();
@@ -2116,8 +2499,9 @@ mod tests {
         let home = l.strip(&s(1)).unwrap().shown;
         l.enter_full_screen(1).unwrap();
         l.add_window(5, &s(1)); // opened on the full-screen space
-        let change = l.move_window(5, &s(1), home).unwrap();
-        assert_eq!(change.cloak, vec![5]);
+        assert!(l.hidden().is_empty());
+        l.move_window(5, &s(1), home).unwrap();
+        assert_eq!(l.hidden(), vec![5]);
         assert_eq!(l.space_of(5), Some((s(1), home)));
         assert_eq!(
             l.move_window(1, &s(1), home),

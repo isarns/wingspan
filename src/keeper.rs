@@ -20,9 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SetTimer, WM_APP,
 };
 
+use crate::decide::LATE_FOR;
 use crate::spaces::{self, SHELL_RETRY_EVERY, SHELL_RETRY_FOR};
 use crate::update::exit_code_text;
-use crate::{autostart, log};
+use crate::{autostart, log, titlebar};
 
 /// `wingspan --keeper <pid>`: run as the keeper of that wingspan.
 pub const KEEPER_ARG: &str = "--keeper";
@@ -72,8 +73,12 @@ pub fn run(parent: u32) -> i32 {
             return 1;
         }
     };
+    // Before any maximize, as at a start: a slow app takes both in order, and ends maximized.
+    titlebar::recover();
     let (was, entries) = spaces::journal_now();
     if entries.is_empty() {
+        // The taskbars' marks have a journal of their own.
+        spaces::run_after_replay(&entries);
         return 0;
     }
     log!(
@@ -108,6 +113,23 @@ pub fn run(parent: u32) -> i32 {
         );
     }
     spaces::run_after_replay(&entries);
+    // A cloak wingspan stopped waiting for may land after these answers: looked for before the journal lets go.
+    let answered = Instant::now();
+    while answered.elapsed() < LATE_FOR {
+        thread::sleep(SHELL_RETRY_EVERY);
+        if spaces::journal_now().0 != was {
+            log!("keeper: a new wingspan has the journal");
+            return 0;
+        }
+        let late = spaces::still_cloaked(&entries);
+        if late.is_empty() {
+            continue;
+        }
+        let done = spaces::replay(&late, &mut shell);
+        log!("keeper: {} hidden late, {} shown", late.len(), done.shown);
+        left.retain(|e| !late.iter().any(|x| x.hwnd == e.hwnd));
+        left.extend(done.rest);
+    }
     // What the shell would not show stays listed for the next start, which checks pid and cloak again.
     spaces::rewrite_journal(&was, &left);
     0

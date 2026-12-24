@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::GUID;
 use wingspan::cloak::Shell;
-use wingspan::decide::{FILL_SETTLE, FOCUS_BUDGET, FOCUS_REQUESTS, is_own_desktop_name};
+use wingspan::decide::{FILL_SETTLE, FOCUS_BUDGET, FOCUS_REQUESTS, LATE_FOR, is_own_desktop_name};
 use wingspan::layout::{Entry, parse_journal};
 
 use crate::driver::*;
@@ -34,6 +34,8 @@ use crate::windows::*;
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long anything else may take before the driver gives up on it.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// For the journal of a wingspan that crashed to be let go, by its keeper or the next start.
+pub const LET_GO: Duration = LATE_FOR.saturating_add(TIMEOUT);
 /// How long the driver watches for something that must not happen.
 pub const OBSERVE: Duration = Duration::from_secs(2);
 /// How long a window wingspan just focused must keep the focus.
@@ -1077,7 +1079,7 @@ impl Drop for CloakWatch {
 
 /// As at the start: one desktop, the same screens, no test window cloaked, nothing journaled.
 pub fn finish(s: &Start) -> Result<(), String> {
-    wait_for(TIMEOUT, || at_start(s)).map_err(|e| format!("at the end: {e}"))
+    wait_for(LET_GO, || at_start(s)).map_err(|e| format!("at the end: {e}"))
 }
 
 pub fn at_start(s: &Start) -> Result<(), String> {

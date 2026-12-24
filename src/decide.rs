@@ -100,7 +100,8 @@ pub fn decide(facts: Facts) -> Action {
     }
     if gone {
         Action::Leave
-    } else if minimized || fullscreen {
+    } else if minimized || (fullscreen && (maximized || !moved_screen)) {
+        // Captionless, it fills any screen it is on: sent to another, it is not on its space's screen.
         Action::Nothing
     } else if maximized {
         // Soon after the enter with no press, the app fights it; seen maximized before, it is no new maximize.
@@ -176,6 +177,27 @@ pub fn at_maximized_rect(frame: Bounds, work: Bounds) -> bool {
         && work.top - frame.top <= PX
         && frame.right - work.right <= PX
         && frame.bottom - work.bottom <= PX
+}
+
+/// When windows are to be looked at again: one timer serves them all, so none may put off another's look.
+#[derive(Debug, Default)]
+pub struct Looks(Vec<Instant>);
+
+impl Looks {
+    pub fn ask(&mut self, at: Instant) {
+        if !self.0.contains(&at) {
+            self.0.push(at);
+        }
+    }
+
+    /// Those due are done with.
+    pub fn done(&mut self, now: Instant) {
+        self.0.retain(|&at| at > now);
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        self.0.iter().min().copied()
+    }
 }
 
 /// Never seen covering its monitor, `since` its cover was placed. Not for long: a window without a caption never counts as `settled`.
@@ -342,9 +364,74 @@ pub fn filled_after(f: FilledFacts) -> bool {
 /// A Fill settles this long at most, by the clock: a held-up wingspan sees only old event times.
 pub const SETTLE_CAP: Duration = FILL_SETTLE.saturating_mul(2);
 
-/// The one correction after a Fill: any frame off its target, `age` (by the clock) under the cap.
-pub fn correct_wanted(frame: Bounds, target: Bounds, age: Duration) -> bool {
-    age < SETTLE_CAP && frame != target
+/// A Fill on its way: corrected once, then the frame it settled at is noted ([`settle_step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Settle {
+    /// Settled, or no Fill: nothing more to do.
+    #[default]
+    Done,
+    /// Asked for, not yet seen normal.
+    Landing,
+    /// Seen normal once: it settles at its target or its own steps short of it, else where its time runs out.
+    Corrected,
+}
+
+/// What one look at a Fill on its way comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleStep {
+    pub settle: Settle,
+    /// This frame is noted as where it settled.
+    pub here: bool,
+    /// The one correction is to be made now.
+    pub correct: bool,
+}
+
+/// Seen normal at `frame`, `settled` noted before; `over`: its time to settle is up; `late`: what brought this look came after that.
+pub fn settle_step(
+    settle: Settle,
+    settled: Option<Bounds>,
+    frame: Bounds,
+    target: Bounds,
+    over: bool,
+    late: bool,
+) -> SettleStep {
+    let step = |settle, here, correct| SettleStep {
+        settle,
+        here,
+        correct,
+    };
+    // Only a frame its own steps explain is where it settled, not one it was moved to.
+    let uncorrected = settled.is_none_or(|at| at == target);
+    let stepped = frame != target && steps_short(frame, target);
+    match settle {
+        Settle::Done => step(Settle::Done, false, false),
+        // It had landed in time: a resize this late is no step of its Fill.
+        Settle::Corrected if late => step(Settle::Done, false, false),
+        _ if over => step(Settle::Done, stepped, false),
+        Settle::Landing => step(Settle::Corrected, true, frame != target),
+        Settle::Corrected if settled == Some(frame) => step(Settle::Corrected, false, false),
+        Settle::Corrected if uncorrected => step(Settle::Done, stepped, false),
+        Settle::Corrected if stepped || frame == target => step(Settle::Done, true, false),
+        // Its app may take it through frames of its own before the correction lands.
+        Settle::Corrected => step(Settle::Corrected, true, false),
+    }
+}
+
+/// Inside `target` and at most an eighth of it short: a window that sizes itself in steps (a terminal's cells).
+fn steps_short(frame: Bounds, target: Bounds) -> bool {
+    let (wide, tall) = (target.right - target.left, target.bottom - target.top);
+    frame.left >= target.left
+        && frame.top >= target.top
+        && frame.right <= target.right
+        && frame.bottom <= target.bottom
+        && wide - (frame.right - frame.left) <= wide / 8
+        && tall - (frame.bottom - frame.top) <= tall / 8
+}
+
+/// The frame it was last seen at, unless Windows' normal place for it (`seen` then, `held` now) changed since: moved unseen.
+pub fn frame_before(frame: Option<Bounds>, seen: Option<Bounds>, held: Bounds) -> Option<Bounds> {
+    // Within a pixel: Windows rounds the place of a window with a scaling of its own.
+    frame.filter(|_| seen.is_none_or(|seen| within_a_pixel(seen, held)))
 }
 
 /// Opened or dragged: its normal place, which Windows set from before the drag; else its frame.
@@ -560,20 +647,16 @@ pub fn past_drag_rect(press: (i32, i32), at: (i32, i32), width: i32, height: i32
         || at.1.abs_diff(press.1) > (height / 2).unsigned_abs()
 }
 
-/// The first drag move came within `wait` ms of the press (tick times, which wrap).
-pub fn drag_in_time(pressed_ms: u32, moved_ms: u32, wait: u32) -> bool {
-    moved_ms.wrapping_sub(pressed_ms) <= wait
-}
-
-/// A caption press, not maximized, enabled (Windows moves it), its thread not yet in its move loop.
+/// A caption press still held, not maximized, enabled (Windows moves it), its thread not yet in its move loop, however long the first move took.
 pub fn may_drag_away(
     caption: Option<bool>,
+    held: bool,
     zoomed: bool,
     enabled: bool,
     looping: Option<bool>,
 ) -> bool {
     // A loop running already (a held press) puts the full size back at its next move (C21).
-    caption == Some(true) && !zoomed && enabled && looping == Some(false)
+    caption == Some(true) && held && !zoomed && enabled && looping == Some(false)
 }
 
 /// The frame and window rect for a drag from `press` (M7.1-R1); `None`: leave the window as it is.
@@ -659,6 +742,16 @@ pub fn just_filled(
 /// First seen maximized and first moved past [`OPEN_GRACE`]: maximized by hand while held up.
 pub fn maximized_late(maximized: bool, first: Instant, moved_first: Option<Instant>) -> bool {
     maximized && moved_first.is_some_and(|moved| opening_at(first, moved).is_none())
+}
+
+/// First seen maximized `now`, past its grace, with no move heard of: when it was maximized is still to come.
+pub fn maximize_unheard(
+    maximized: bool,
+    first: Instant,
+    moved_first: Option<Instant>,
+    now: Instant,
+) -> bool {
+    maximized && moved_first.is_none() && opening_at(first, now).is_none()
 }
 
 /// The earlier of two moves; unlike `Option::min`, a move wins over none.
@@ -1039,6 +1132,68 @@ pub fn shell_gone(code: i32) -> bool {
     )
 }
 
+/// `RPC_E_CALL_CANCELED`: [`crate::explorer`] cancelled the call, or made none.
+pub const NO_ANSWER: i32 = 0x8001_0002_u32 as i32;
+
+/// Explorer did not answer in time: it may still do what the call asked.
+pub fn no_answer(code: i32) -> bool {
+    const RPC_S_CALL_CANCELLED: i32 = 0x8007_071A_u32 as i32;
+    matches!(code, NO_ANSWER | RPC_S_CALL_CANCELLED)
+}
+
+/// How long a window shown again is looked at for an older cloak: COM promises no order between two calls.
+pub const LATE_FOR: Duration = Duration::from_secs(5);
+
+/// Since when a call Explorer did not answer at `asked` is in doubt; `None`: no longer. Its time starts once Explorer answers again.
+pub fn doubt_since(asked: Instant, now: Instant, silent: bool) -> Option<Instant> {
+    let since = if silent { now } else { asked };
+    (now.saturating_duration_since(since) < LATE_FOR).then_some(since)
+}
+
+/// Windows with a cloak that Explorer did not answer and may still make, and since when they are shown again.
+#[derive(Debug, Default, Clone)]
+pub struct LateCloaks(Vec<(isize, Option<Instant>)>);
+
+impl LateCloaks {
+    pub fn unanswered(&mut self, h: isize) {
+        self.gone(h);
+        self.0.push((h, None));
+    }
+
+    /// Its uncloak was answered; whether an older cloak may still come. Shown once more, its time runs on.
+    pub fn shown(&mut self, h: isize, now: Instant) -> bool {
+        let found = self.0.iter_mut().find(|x| x.0 == h);
+        found.map(|x| x.1.get_or_insert(now)).is_some()
+    }
+
+    pub fn gone(&mut self, h: isize) {
+        self.0.retain(|x| x.0 != h);
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = isize> {
+        self.0.iter().map(|x| x.0)
+    }
+
+    /// Those with no show answered since: on a space that shows, each is to be shown, hidden or not, for its time to start.
+    pub fn unshown(&self) -> impl Iterator<Item = isize> {
+        self.0.iter().filter(|x| x.1.is_none()).map(|x| x.0)
+    }
+
+    /// One is shown and still to be looked at.
+    pub fn waits(&self) -> bool {
+        self.0.iter().any(|x| x.1.is_some())
+    }
+
+    /// Those shown and `cloaked` by now; one whose time is over is forgotten, after this look.
+    pub fn look(&mut self, now: Instant, cloaked: impl Fn(isize) -> bool) -> Vec<isize> {
+        let shown = self.0.iter().filter(|x| x.1.is_some());
+        let found = shown.map(|x| x.0).filter(|&h| cloaked(h)).collect();
+        let over = |at: Instant| now.saturating_duration_since(at) >= LATE_FOR;
+        self.0.retain(|x| !x.1.is_some_and(over));
+        found
+    }
+}
+
 /// The window class of a Store app's frame, which `ApplicationFrameHost.exe` owns.
 pub const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
 
@@ -1147,7 +1302,7 @@ pub fn fullscreen_window(monitor: Bounds, window: Bounds, client: Bounds) -> Bou
     frame_to_window(monitor, window, client)
 }
 
-fn meets(a: Bounds, b: Bounds) -> bool {
+pub fn meets(a: Bounds, b: Bounds) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
@@ -1321,6 +1476,28 @@ pub fn slide_offset(height: i32, elapsed: Duration) -> i32 {
 pub const PLACE_SETTLE: Duration = Duration::from_millis(500);
 /// How many times an app that undoes a placement is asked again.
 pub const FIGHT_TRIES: u32 = 3;
+
+/// Put-backs of one window closer together than this are one fight with its app.
+const FIGHT_GAP: Duration = Duration::from_secs(30);
+
+/// A window's put-backs beside its owner: how many in a row, and when the last was.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PutBacks {
+    times: u32,
+    last: Option<Instant>,
+}
+
+impl PutBacks {
+    /// Maximized once more: put it back, or (false) leave it so, as its app insists. The user's press starts anew.
+    pub fn again(&mut self, now: Instant, pressed: Option<Instant>) -> bool {
+        let in_a_row = self.last.is_some_and(|last| {
+            now.saturating_duration_since(last) < FIGHT_GAP && pressed.is_none_or(|p| p <= last)
+        });
+        self.times = if in_a_row { self.times + 1 } else { 1 };
+        self.last = Some(now);
+        self.times <= FIGHT_TRIES
+    }
+}
 
 /// Whether a placement was asked for (and when) or has been seen to hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1591,28 +1768,23 @@ mod tests {
     }
 
     #[test]
-    fn drag_in_time_is_within_the_wait_on_the_tick_clock() {
-        assert!(drag_in_time(1000, 1000, 500));
-        assert!(drag_in_time(1000, 1500, 500));
-        assert!(!drag_in_time(1000, 1501, 500));
-        // Across the wrap of the 49.7-day tick count.
-        assert!(drag_in_time(u32::MAX - 100, 200, 500));
-        assert!(!drag_in_time(u32::MAX - 100, 400, 500));
-    }
-
-    #[test]
     fn may_drag_away_only_a_caption_press_before_the_move_loop() {
-        assert!(may_drag_away(Some(true), false, true, Some(false)));
+        let may = |caption, zoomed, enabled, looping| {
+            may_drag_away(caption, true, zoomed, enabled, looping)
+        };
+        assert!(may(Some(true), false, true, Some(false)));
         // Not yet answered, or not the caption: unknown means nothing (C2).
-        assert!(!may_drag_away(None, false, true, Some(false)));
-        assert!(!may_drag_away(Some(false), false, true, Some(false)));
+        assert!(!may(None, false, true, Some(false)));
+        assert!(!may(Some(false), false, true, Some(false)));
         // Maximized meanwhile: Windows' own drag gives it back.
-        assert!(!may_drag_away(Some(true), true, true, Some(false)));
+        assert!(!may(Some(true), true, true, Some(false)));
         // Disabled by its modal dialog: Windows will not move it, so it would shrink in place.
-        assert!(!may_drag_away(Some(true), false, false, Some(false)));
+        assert!(!may(Some(true), false, false, Some(false)));
         // A held press: the loop runs already and would undo the resize (C21).
-        assert!(!may_drag_away(Some(true), false, true, Some(true)));
-        assert!(!may_drag_away(Some(true), false, true, None));
+        assert!(!may(Some(true), false, true, Some(true)));
+        assert!(!may(Some(true), false, true, None));
+        // Let go unseen (another desktop had the input): this move is no drag.
+        assert!(!may_drag_away(Some(true), false, false, true, Some(false)));
     }
 
     /// A plain window filled to a 1024 × 720 work area: 7 px borders left, right and bottom.
@@ -2605,6 +2777,21 @@ mod tests {
         assert!(!maximized_late(false, t, Some(t + ms(1500))));
     }
 
+    #[test]
+    fn a_maximize_found_late_waits_for_its_move() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // Paused from t: its show comes alone at 2 s, the move that maximized it is still queued.
+        assert!(maximize_unheard(true, t, None, t + ms(2000)));
+        assert!(maximize_unheard(true, t, None, t + ms(1000)));
+        // In time: it opened maximized, whatever comes after.
+        assert!(!maximize_unheard(true, t, None, t + ms(999)));
+        // Its move is in, early or late: that decides.
+        assert!(!maximize_unheard(true, t, Some(t + ms(1300)), t + ms(2000)));
+        assert!(!maximize_unheard(true, t, Some(t), t + ms(2000)));
+        assert!(!maximize_unheard(false, t, None, t + ms(2000)));
+    }
+
     /// A held-up turn's location changes, merged as the watcher merges them: (first, last).
     fn turn(moves: &[Instant]) -> (Option<Instant>, Option<Instant>) {
         moves.iter().fold((None, None), |(first, last), &at| {
@@ -2755,32 +2942,119 @@ mod tests {
         assert!(!filled_still(false, None, work, None));
     }
 
+    fn settle_to(settle: Settle, here: bool, correct: bool) -> SettleStep {
+        SettleStep {
+            settle,
+            here,
+            correct,
+        }
+    }
+
     #[test]
-    fn correct_wanted_off_target_and_before_the_cap() {
+    fn settle_step_corrects_any_frame_off_target_once_and_in_time() {
         let target = rect(0, 0, 1024, 720);
-        let soon = Duration::from_millis(50);
-        // Off target, soon after the Fill: corrected.
-        assert!(correct_wanted(rect(-8, 0, 1032, 728), target, soon));
-        assert!(correct_wanted(rect(0, 0, 1024, 722), target, soon));
+        let landing = |frame, over| settle_step(Settle::Landing, None, frame, target, over, over);
         // A pixel off (border guess 8, real 7) is corrected too: exact, as the owner's Mac.
-        assert!(correct_wanted(rect(-1, 0, 1025, 721), target, soon));
-        assert!(correct_wanted(rect(1, -1, 1023, 721), target, soon));
-        // On target: nothing to correct.
-        assert!(!correct_wanted(target, target, soon));
-        // By the clock, not event times: past 2 × FILL_SETTLE, never.
-        let cap = FILL_SETTLE * 2;
-        assert_eq!(SETTLE_CAP, cap);
-        assert!(correct_wanted(
+        for off in [
             rect(-8, 0, 1032, 728),
+            rect(0, 0, 1024, 722),
+            rect(-1, 0, 1025, 721),
+            rect(1, -1, 1023, 721),
+        ] {
+            assert_eq!(
+                landing(off, false),
+                settle_to(Settle::Corrected, true, true)
+            );
+            assert!(!landing(off, true).correct, "too late for {off:?}");
+            // The same frame: the correction is still on its way. The next other one is where it settled.
+            let corrected =
+                |frame| settle_step(Settle::Corrected, Some(off), frame, target, false, false);
+            assert_eq!(corrected(off), settle_to(Settle::Corrected, false, false));
+            assert_eq!(corrected(target), settle_to(Settle::Done, true, false));
+        }
+        assert_eq!(SETTLE_CAP, FILL_SETTLE * 2);
+    }
+
+    #[test]
+    fn settle_step_takes_a_stepped_window_that_lands_short_after_its_target() {
+        let target = rect(0, 0, 1024, 720);
+        let stepped = rect(0, 0, 1022, 714);
+        // Seen in the middle of its restore, at the maximized frame: not where it settled yet.
+        let first = settle_step(Settle::Landing, None, target, target, false, false);
+        assert_eq!(first, settle_to(Settle::Corrected, true, false));
+        let look = |frame, over, late| {
+            settle_step(Settle::Corrected, Some(target), frame, target, over, late)
+        };
+        let next = |frame, over| look(frame, over, false);
+        assert_eq!(
+            next(target, false),
+            settle_to(Settle::Corrected, false, false)
+        );
+        assert_eq!(next(stepped, false), settle_to(Settle::Done, true, false));
+        // Seen late, wingspan held up, but it happened in time.
+        assert_eq!(next(stepped, true), settle_to(Settle::Done, true, false));
+        assert_eq!(next(target, true), settle_to(Settle::Done, false, false));
+        // Sized to just short of the work area long after it landed, by a tool say: not its Fill's step.
+        assert_eq!(
+            look(stepped, true, true),
+            settle_to(Settle::Done, false, false)
+        );
+        // First seen normal once its time is up.
+        assert_eq!(
+            settle_step(Settle::Landing, None, stepped, target, true, true),
+            settle_to(Settle::Done, true, false)
+        );
+        // Two frames of its own before the one correction lands: only then is it settled.
+        let (first, guessed) = (rect(-8, -8, 1032, 728), rect(-8, 0, 1028, 728));
+        let own = settle_step(
+            Settle::Corrected,
+            Some(first),
+            guessed,
             target,
-            cap - Duration::from_millis(1)
-        ));
-        assert!(!correct_wanted(rect(-8, 0, 1032, 728), target, cap));
-        assert!(!correct_wanted(
-            rect(-8, 0, 1032, 728),
+            false,
+            false,
+        );
+        assert_eq!(own, settle_to(Settle::Corrected, true, false));
+        let landed = |frame| {
+            settle_step(
+                Settle::Corrected,
+                Some(guessed),
+                frame,
+                target,
+                false,
+                false,
+            )
+        };
+        assert_eq!(landed(stepped), settle_to(Settle::Done, true, false));
+        assert_eq!(landed(target), settle_to(Settle::Done, true, false));
+        // Landed in time, seen late.
+        let late = settle_step(
+            Settle::Corrected,
+            Some(guessed),
+            stepped,
             target,
-            Duration::from_secs(30)
-        ));
+            true,
+            false,
+        );
+        assert_eq!(late, settle_to(Settle::Done, true, false));
+        // Of a fixed size: where it is when its time is up.
+        let fixed = rect(0, 0, 800, 600);
+        assert_eq!(landed(fixed), settle_to(Settle::Corrected, true, false));
+        // Snapped, moved or sized since it landed: that is no longer its Fill.
+        for elsewhere in [
+            rect(0, 0, 512, 720),
+            rect(100, 60, 1124, 780),
+            rect(0, 0, 800, 600),
+        ] {
+            for over in [false, true] {
+                assert_eq!(
+                    next(elsewhere, over),
+                    settle_to(Settle::Done, false, false),
+                    "{elsewhere:?} over={over}"
+                );
+            }
+            assert!(!settle_step(Settle::Landing, None, elsewhere, target, true, true).here);
+        }
     }
 
     #[test]
@@ -2879,6 +3153,96 @@ mod tests {
             full_screen: true,
             ..settling
         }));
+    }
+
+    #[test]
+    fn a_cloak_never_answered_is_looked_for_after_its_window_is_shown() {
+        let now = Instant::now();
+        let mut late = LateCloaks::default();
+        assert!(!late.shown(1, now), "its cloak was answered");
+        late.unanswered(1);
+        late.unanswered(2);
+        // Hidden still, or for all wingspan knows: nothing to look at, and no end to it.
+        assert!(!late.waits());
+        assert!(late.look(now + 2 * LATE_FOR, |_| true).is_empty());
+        assert_eq!(late.windows().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(late.unshown().collect::<Vec<_>>(), [1, 2]);
+        let shown = now + 2 * LATE_FOR;
+        assert!(late.shown(1, shown) && late.waits());
+        assert_eq!(late.unshown().collect::<Vec<_>>(), [2]);
+        assert!(late.look(shown + LATE_FOR / 2, |_| false).is_empty());
+        // The old cloak lands: shown again, which does not start its time anew.
+        assert_eq!(late.look(shown + LATE_FOR / 2, |_| true), [1]);
+        assert!(late.shown(1, shown + LATE_FOR / 2));
+        // One last look when its time is over.
+        assert_eq!(late.look(shown + LATE_FOR, |_| true), [1]);
+        assert_eq!(late.windows().collect::<Vec<_>>(), [2]);
+        assert!(!late.waits());
+        // Another cloak unanswered: from the start.
+        late.shown(2, shown);
+        late.unanswered(2);
+        assert!(!late.waits());
+        late.gone(2);
+        assert_eq!(late.windows().count(), 0);
+    }
+
+    #[test]
+    fn a_doubt_lasts_till_explorer_has_answered_for_a_while() {
+        let asked = Instant::now();
+        let mut since = asked;
+        // Explorer hangs for longer than that: an old show is still to come.
+        for later in [LATE_FOR / 2, LATE_FOR, 3 * LATE_FOR] {
+            since = doubt_since(since, asked + later, true).expect("still in doubt");
+        }
+        let answers = asked + 3 * LATE_FOR;
+        assert_eq!(
+            doubt_since(since, answers + LATE_FOR / 2, false),
+            Some(answers)
+        );
+        assert_eq!(doubt_since(since, answers + LATE_FOR, false), None);
+    }
+
+    #[test]
+    fn a_window_moved_unseen_goes_back_to_where_windows_has_it() {
+        let work = rect(0, 0, 1920, 1032);
+        let border = 7;
+        // What a Fill remembers of a window last seen at `frame`, Windows then holding `seen` for it, now `held`.
+        let back = |frame, seen, held| {
+            let before = frame_before(Some(frame), seen, held);
+            back_to(before, held, standard_frame(held, border), work, false)
+        };
+        let (opened, moved) = (rect(93, 100, 907, 707), rect(-1000, 100, -346, 527));
+        let opened_frame = standard_frame(opened, border);
+        // Seen where it is: that frame.
+        assert_eq!(
+            back(opened_frame, Some(opened), opened),
+            Some(Back::Frame(opened_frame))
+        );
+        // Moved to the other screen and filled before a look.
+        assert_eq!(
+            back(opened_frame, Some(opened), moved),
+            Some(Back::Placement(moved))
+        );
+        // Snapped to the left half: Windows still holds the place from before the snap.
+        let half = rect(0, 0, 960, 1032);
+        assert_eq!(back(half, Some(opened), opened), Some(Back::Frame(half)));
+        // Snapped, then moved unseen.
+        assert_eq!(
+            back(half, Some(opened), moved),
+            Some(Back::Placement(moved))
+        );
+        // Rounded otherwise (a window with a scaling of its own), or never read: not moved.
+        let rounded = rect(94, 100, 908, 707);
+        assert_eq!(back(half, Some(opened), rounded), Some(Back::Frame(half)));
+        assert_eq!(back(half, None, moved), Some(Back::Frame(half)));
+        // Seen filled, dragged off and maximized unseen: it has a new place to come back to.
+        let filled = window_for(work, None, border);
+        let before = frame_before(Some(work), Some(filled), moved);
+        let fresh = back_to(before, moved, standard_frame(moved, border), work, false);
+        assert_eq!(
+            fill_plan(false, before, work, fresh, None),
+            Plan::Fill(work, Some(Back::Placement(moved)))
+        );
     }
 
     #[test]
@@ -3065,6 +3429,45 @@ mod tests {
         };
         assert_eq!(standard_frame(window, 8), frame);
         assert_eq!(window_for(frame, None, 8), window);
+    }
+
+    #[test]
+    fn an_app_that_insists_beside_its_owner_is_put_back_three_times() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut backs = PutBacks::default();
+        let mut tries = |s, pressed: Option<u64>| backs.again(at(s), pressed.map(at));
+        // The press that began it is before the first put-back.
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|s| tries(s, Some(0))),
+            [true, true, true, false, false]
+        );
+        // The user maximizes it: that is a new start.
+        assert_eq!(
+            [7, 8, 9, 10].map(|s| tries(s, Some(6))),
+            [true, true, true, false]
+        );
+        // So is a maximize long after the last.
+        assert!(!tries(39, None));
+        assert!(tries(69, None));
+    }
+
+    #[test]
+    fn a_look_asked_for_later_puts_off_no_other() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut looks = Looks::default();
+        assert_eq!(looks.next(), None);
+        looks.ask(at(1050));
+        looks.ask(at(1600));
+        looks.ask(at(1050));
+        assert_eq!(looks.next(), Some(at(1050)));
+        looks.done(at(1051));
+        assert_eq!(looks.next(), Some(at(1600)));
+        looks.ask(at(1200));
+        assert_eq!(looks.next(), Some(at(1200)));
+        looks.done(at(1600));
+        assert_eq!(looks.next(), None);
     }
 
     #[test]
@@ -3275,6 +3678,11 @@ mod tests {
                 landing: true,
                 ..TRACKED
             },
+            Facts {
+                moved_screen: true,
+                fullscreen: true,
+                ..TRACKED
+            }, // captionless (F11, video), filling the other screen
             Facts {
                 covering: false,
                 just_entered: true,
@@ -3708,6 +4116,14 @@ mod tests {
         }
         assert!(!shell_gone(0x8002_802Bu32 as i32));
         assert!(!shell_gone(0));
+        // Cancelled: nobody knows whether Explorer still does it, and the connection stays.
+        for code in [0x8001_0002u32, 0x8007_071A] {
+            assert!(no_answer(code as i32), "{code:#x}");
+            assert!(!shell_gone(code as i32), "{code:#x}");
+            assert!(!view_late(code as i32), "{code:#x}");
+        }
+        assert!(!no_answer(0x8002_802Bu32 as i32));
+        assert!(!no_answer(0x8007_06BAu32 as i32));
     }
 
     #[test]
@@ -3933,8 +4349,7 @@ mod tests {
                         && !f.gone
                         && !f.maximized
                         && !f.minimized
-                        && !f.fullscreen
-                        && (f.moved_screen || (!f.covering && !f.landing)),
+                        && (f.moved_screen || (!f.fullscreen && !f.covering && !f.landing)),
                     "{f:?}"
                 ),
                 Action::Nothing => {}

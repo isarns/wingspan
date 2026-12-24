@@ -24,19 +24,22 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_MENU, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    FindWindowExW, GA_ROOT, GW_OWNER, GetAncestor, GetClientRect, GetWindow, GetWindowRect,
-    GetWindowTextW, IsHungAppWindow, IsWindow, IsWindowVisible, IsZoomed, OBJID_WINDOW,
-    PostMessageW, PostThreadMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_APP,
-    WM_CLOSE, WM_QUIT, WindowFromPoint,
+    EVENT_SYSTEM_MINIMIZESTART, FindWindowExW, GA_ROOT, GW_OWNER, GetAncestor, GetClientRect,
+    GetWindow, GetWindowRect, GetWindowTextW, IsHungAppWindow, IsWindow, IsWindowVisible, IsZoomed,
+    OBJID_WINDOW, PostMessageW, PostThreadMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_CLOSE, WM_QUIT, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use wingspan::cloak::Shell;
+use wingspan::decide::{LATE_FOR, no_answer};
+use wingspan::explorer;
 
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_life::{ShellDown, run_elevated};
+use crate::scenarios_core::snap_left;
+use crate::scenarios_life::{ShellDown, hang_explorer, run_elevated};
 use crate::windows::*;
 
 /// What a follow gate counts as arriving with the action; later ones are noted as late.
@@ -169,6 +172,28 @@ pub fn cloak_hold(raw: isize) -> i32 {
     }
 }
 
+/// `--late-call <hwnd>` shows the window with the shell's cloak, as the keeper would; `--late-call drop` lets go of its connection a second after it said `connected`, and says how long that took.
+pub fn late_call(what: &str) -> i32 {
+    if what != "drop" {
+        println!("asking");
+    }
+    let done = Shell::connect().and_then(|shell| {
+        if what != "drop" {
+            return shell.show(HWND(hwnd_value(what)? as *mut _));
+        }
+        println!("connected");
+        thread::sleep(Duration::from_secs(1));
+        let asked = Instant::now();
+        drop(shell);
+        println!("{} ms", asked.elapsed().as_millis());
+        Ok(())
+    });
+    if let Err(e) = &done {
+        println!("late-call: {e}");
+    }
+    i32::from(done.is_err())
+}
+
 /// What `WindowFromPoint` finds at `point`: the window there and its top-level window.
 fn hit(point: POINT) -> (HWND, HWND) {
     // SAFETY: plain queries.
@@ -236,7 +261,7 @@ unsafe extern "system" fn on_event(
     }
 }
 
-/// Cloak, uncloak and foreground events from a hook thread, stamped as they arrive; one at a time.
+/// Cloak, uncloak, foreground and minimize events from a hook thread, stamped as they arrive; one at a time.
 pub struct WinEvents {
     thread: u32,
     pump: Option<JoinHandle<()>>,
@@ -256,6 +281,15 @@ impl WinEvents {
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
                         EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(on_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    ),
+                    SetWinEventHook(
+                        EVENT_SYSTEM_MINIMIZESTART,
+                        EVENT_SYSTEM_MINIMIZESTART,
                         None,
                         Some(on_event),
                         0,
@@ -1527,6 +1561,194 @@ pub fn gate_explorer_restart(_ctx: &Ctx) -> Result<(), String> {
         "show answered Ok {} but the window is still cloaked",
         second(shown)
     );
+    Ok(())
+}
+
+/// How long Explorer hangs at most: past every limit of [`explorer::ask`].
+const HANG: Duration = Duration::from_secs(6);
+
+/// Explorer paused by a thread of its own, which lets it go on after [`HANG`] even if a call never comes back.
+struct Hang {
+    go_on_in: mpsc::Sender<Duration>,
+    thread: JoinHandle<Result<Duration, String>>,
+}
+
+impl Hang {
+    fn start() -> Result<Hang, String> {
+        let (go_on_in, told) = mpsc::channel();
+        let (say, paused) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let held = hang_explorer()?;
+            let _ = say.send(());
+            thread::sleep(told.recv_timeout(HANG).unwrap_or_default());
+            held.resume()
+        });
+        let hang = Hang { go_on_in, thread };
+        match paused.recv() {
+            Ok(()) => Ok(hang),
+            Err(_) => Err(hang.over().err().unwrap_or_default()),
+        }
+    }
+
+    fn go_on_in(&self, wait: Duration) {
+        let _ = self.go_on_in.send(wait);
+    }
+
+    /// Going on now, or when it was told; how long it hung.
+    fn over(self) -> Result<Duration, String> {
+        drop(self.go_on_in);
+        self.thread
+            .join()
+            .map_err(|_| "the pause panicked".to_owned())?
+    }
+}
+
+/// `gate` on a thread of its own, the only one here whose [`explorer::ask`] has a time limit.
+pub fn with_a_limit(title: &str, gate: fn(HWND) -> Result<(), String>) -> Result<(), String> {
+    let w = TestWindow::open(title);
+    let mut cloaks = Cloaks::connect()?;
+    cloaks.remember(w.hwnd());
+    let raw = w.hwnd().0 as isize;
+    let limited = thread::spawn(move || {
+        explorer::guard_this_thread();
+        gate(HWND(raw as *mut _))
+    });
+    limited
+        .join()
+        .map_err(|_| "the gate's thread panicked".to_owned())?
+}
+
+fn start_late_call(what: &str) -> Result<Holder, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("own exe: {e}"))?;
+    Command::new(exe)
+        .args(["--late-call", what])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(Holder)
+        .map_err(|e| format!("set-up: start the late call: {e}"))
+}
+
+/// G11: whether `CoCancelCall` ends a `SetCloak` while Explorer hangs, and whether the hide is made later; how long letting go of a connection takes.
+pub fn gate_cancelled_hide(_ctx: &Ctx) -> Result<(), String> {
+    with_a_limit("Gate cancelled hide", |hwnd| {
+        let shell = Shell::connect()?;
+        let view = shell.view(hwnd).map_err(|e| e.text)?;
+        for round in 1..=5 {
+            explorer::fresh();
+            let hang = Hang::start()?;
+            let asked = Instant::now();
+            let answer = explorer::ask(|| view.set_cloak(true));
+            let took = asked.elapsed();
+            let hung = hang.over()?;
+            let going = Instant::now();
+            let made = wait_until(LATE_FOR, || cloaked_by_shell(hwnd));
+            note(format!(
+                "round {round}: SetCloak came back after {} ms: {answer:?}; Explorer hung {} ms; the hide was {}",
+                took.as_millis(),
+                hung.as_millis(),
+                if made {
+                    format!("made {} ms later", going.elapsed().as_millis())
+                } else {
+                    "not made".to_owned()
+                }
+            ));
+            view.set_cloak(false).map_err(|e| e.text)?;
+        }
+        Ok(())
+    })?;
+    let mut call = start_late_call("drop")?;
+    let out = call.0.stdout.take().ok_or("set-up: no output")?;
+    let mut lines = BufReader::new(out).lines().map_while(Result::ok);
+    let said = lines.next();
+    ensure!(
+        said.as_deref() == Some("connected"),
+        "set-up: the late call said {said:?}"
+    );
+    let hang = Hang::start()?;
+    let took = lines.next();
+    let hung = hang.over()?;
+    note(format!(
+        "letting go of a connection took {took:?}; Explorer hung {} ms",
+        hung.as_millis()
+    ));
+    Ok(())
+}
+
+/// G12: a hide given up, then the show, both waiting for Explorer: which one it makes last. The show comes from the same connection, then from another process, as the keeper's does.
+pub fn gate_late_calls_in_order(_ctx: &Ctx) -> Result<(), String> {
+    with_a_limit("Gate late calls", |hwnd| {
+        let shell = Shell::connect()?;
+        let view = shell.view(hwnd).map_err(|e| e.text)?;
+        for (from, rounds) in [("the same connection", 20), ("another process", 10)] {
+            let (mut hidden, mut late, mut asked) = (0, 0, Vec::new());
+            for _ in 0..rounds {
+                let mut in_time = true;
+                explorer::fresh();
+                let hang = Hang::start()?;
+                let given_up = explorer::ask(|| view.set_cloak(true));
+                ensure!(
+                    matches!(&given_up, Some(Err(e)) if no_answer(e.code)),
+                    "set-up: the hide was not given up: {given_up:?}"
+                );
+                if from == "another process" {
+                    let started = Instant::now();
+                    let mut call = start_late_call(&format!("{:#x}", hwnd.0 as usize))?;
+                    // Time to start, and to ask.
+                    let hangs_on = Duration::from_secs(2);
+                    hang.go_on_in(hangs_on);
+                    let out = call.0.stdout.take().ok_or("set-up: no output")?;
+                    let said = BufReader::new(out).lines().map_while(Result::ok).next();
+                    ensure!(
+                        said.as_deref() == Some("asking"),
+                        "set-up: the late call said {said:?}"
+                    );
+                    in_time = started.elapsed() < hangs_on;
+                    asked.push(started.elapsed().as_millis());
+                    let ended = wait_for_exit(&mut call.0, patient(READY_TIMEOUT));
+                    ensure!(
+                        ended.is_some_and(|code| code.success()),
+                        "set-up: the show from another process: {ended:?}"
+                    );
+                } else {
+                    hang.go_on_in(Duration::from_millis(500));
+                    view.set_cloak(false).map_err(|e| e.text)?;
+                }
+                hang.over()?;
+                thread::sleep(Duration::from_secs(1));
+                late += u32::from(!in_time);
+                if cloaked_by_shell(hwnd) {
+                    hidden += u32::from(in_time);
+                    view.set_cloak(false).map_err(|e| e.text)?;
+                }
+            }
+            note(format!(
+                "the show from {from}: hidden after its answer in {hidden} of {} rounds; {late} not counted, asked once Explorer went on; ms from start to question: {asked:?}",
+                rounds - late
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// G13: what Windows itself does at double-clicks on the title of a snapped window, no wingspan running.
+pub fn gate_double_click_on_a_snapped_window(_ctx: &Ctx) -> Result<(), String> {
+    let w = TestWindow::open("Gate snapped");
+    let state = |when: &str| {
+        thread::sleep(Duration::from_secs(1));
+        let how = if w.is_maximized() { ", maximized" } else { "" };
+        note(format!("{when}: {}{how}", rect_text(w.frame())));
+    };
+    state("opened");
+    for round in 1..=2 {
+        snap_left(&w)?;
+        state(&format!("round {round}, snapped"));
+        for click in ["first", "second"] {
+            w.double_click_title();
+            state(&format!("round {round}, {click} double-click"));
+        }
+    }
     Ok(())
 }
 
