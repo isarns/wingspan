@@ -4383,6 +4383,44 @@ pub fn app_windows_keys(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The hidden label a screen reader hears: the spaces and windows at open, then the arrows' pick; nothing after the close. Whether Narrator says it is for a person to hear.
+pub fn overview_is_said(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = TestWindow::open("e2e said");
+    park(w.work_area());
+    open_overview()?;
+    let label = wait_for(TIMEOUT, || {
+        let labels = overview_windows(w!("Static")).into_iter().map(|l| l.0);
+        labels
+            .into_iter()
+            .find(|&l| window_title(l).starts_with("Mission Control. "))
+            .ok_or_else(|| "no label says Mission Control".to_owned())
+    })?;
+    let said = window_title(label);
+    ensure!(
+        said.contains("Spaces: Desktop") && said.contains("e2e said"),
+        "it says {said:?}"
+    );
+    // SAFETY: plain query.
+    let shown = unsafe { IsWindowVisible(label) }.as_bool();
+    ensure!(!shown, "the label shows");
+    press_for_overview(VK_RIGHT, "Right")?;
+    selected_is(&w)?;
+    says(label, "e2e said")?;
+    close_with_esc()?;
+    says(label, "")?;
+    finish(&s)
+}
+
+fn says(label: HWND, want: &str) -> Result<(), String> {
+    wait_for(TIMEOUT, || {
+        let said = window_title(label);
+        ensure!(said == want, "the label says {said:?}, want {want:?}");
+        Ok(())
+    })
+}
+
 /// Tab shows the next app's windows in a fresh layout, in the same overview windows.
 pub fn app_windows_tab_next_app(ctx: &Ctx) -> Result<(), String> {
     let ((_, work1), _) = two_screens()?;

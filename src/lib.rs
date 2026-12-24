@@ -36,6 +36,8 @@ pub mod overview;
 pub mod overview_spaces;
 #[cfg(windows)]
 pub mod overview_windows;
+#[cfg(windows)]
+pub mod reader;
 pub mod settings;
 #[cfg(windows)]
 pub mod spaces;

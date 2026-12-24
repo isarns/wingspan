@@ -511,6 +511,54 @@ impl Overview {
         self.selected
     }
 
+    /// Each screen's shown space and all its spaces: once it changes, a screen reader hears [`spoken`](Overview::spoken) again.
+    pub fn view(&self) -> Vec<(usize, Vec<SpaceId>)> {
+        let screens = self.snapshot.screens.iter();
+        screens
+            .map(|s| (s.shown, s.spaces.iter().map(|x| x.id).collect()))
+            .collect()
+    }
+
+    /// A window as a screen reader says it: its title, else its app.
+    pub fn name(&self, hwnd: isize) -> &str {
+        self.window(hwnd)
+            .map_or("", |w| if w.title.is_empty() { &w.app } else { &w.title })
+    }
+
+    /// What is on every screen, for a screen reader.
+    pub fn spoken(&self) -> String {
+        let names = |of: &[(isize, Rect)]| {
+            let names: Vec<&str> = of.iter().map(|w| self.name(w.0)).collect();
+            names.join(", ")
+        };
+        let mut said = vec![match self.mode {
+            Mode::Mission => "Mission Control".to_owned(),
+            Mode::AppWindows => "App Exposé".to_owned(),
+        }];
+        let screens = self.layouts.iter().zip(&self.snapshot.screens);
+        for (i, (layout, view)) in screens.enumerate() {
+            if self.layouts.len() > 1 {
+                said.push(format!("Screen {}", i + 1));
+            }
+            if layout.bar.is_some() {
+                let spaces = arrange::space_labels(&view.spaces);
+                if let Some(shown) = spaces.get(view.shown) {
+                    said.push(format!("{shown} is shown"));
+                }
+                said.push(format!("Spaces: {}", spaces.join(", ")));
+            }
+            said.push(if layout.cards.is_empty() {
+                "No windows".to_owned()
+            } else {
+                format!("Windows: {}", names(&layout.cards))
+            });
+            if !layout.tiles.is_empty() {
+                said.push(format!("Minimized: {}", names(&layout.tiles)));
+            }
+        }
+        said.join(". ")
+    }
+
     pub fn expanded(&self, screen: usize) -> bool {
         self.expanded.get(screen).copied().unwrap_or(false)
     }
@@ -2696,6 +2744,39 @@ mod tests {
         let apps = Overview::open(Mode::AppWindows, two_screens());
         assert_eq!(apps.bar_line(0), None);
         assert_eq!(apps.scene(0), Scene::default());
+    }
+
+    #[test]
+    fn a_screen_reader_hears_the_spaces_and_the_windows() {
+        let mut snap = with_spaces(two_screens(), 1, &[full(8, 9, "Notepad")]);
+        snap.screens[0].spaces[0].windows[0].title = String::new();
+        let o = Overview::open(Mode::Mission, snap.clone());
+        let said = o.spoken();
+        let first = o.layouts()[0].cards.iter().map(|c| o.name(c.0));
+        let first: Vec<&str> = first.collect();
+        assert!(first.contains(&"App"), "{first:?}");
+        assert_eq!(
+            said,
+            format!(
+                "Mission Control. Screen 1. Desktop is shown. Spaces: Desktop. Windows: {}. \
+                 Screen 2. Desktop is shown. Spaces: Desktop, Notepad. Windows: window 3",
+                first.join(", ")
+            )
+        );
+        // A space shown, or added, is news.
+        let mut other = snap.clone();
+        other.screens[1].shown = 1;
+        assert_ne!(o.view(), Overview::open(Mode::Mission, other).view());
+        let more = with_spaces(snap.clone(), 0, &[normal(7)]);
+        assert_ne!(o.view(), Overview::open(Mode::Mission, more).view());
+        // One screen needs no number, App Exposé has no spaces.
+        snap.screens.truncate(1);
+        snap.screens[0].spaces[0].windows.truncate(1);
+        let apps = Overview::open(Mode::AppWindows, snap.clone());
+        assert_eq!(apps.spoken(), "App Exposé. Windows: App");
+        snap.screens[0].spaces[0].windows[0].minimized = true;
+        let apps = Overview::open(Mode::AppWindows, snap);
+        assert_eq!(apps.spoken(), "App Exposé. No windows. Minimized: App");
     }
 
     #[test]

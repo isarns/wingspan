@@ -474,6 +474,7 @@ mod driver {
             keys_inside_overview_to_a_minimized_full_screen,
         ),
         ("touchpad_swipes", touchpad_swipes),
+        ("overview_is_said", overview_is_said),
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
         (
             "dialog_over_overview_shows_its_owner",

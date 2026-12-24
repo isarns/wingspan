@@ -19,8 +19,8 @@ fn run() -> u32 {
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
     use wingspan::{
-        arrival, fill, keys, log, overview, taskbar, taskview, titlebar, touchpad, tray, update,
-        watch,
+        arrival, fill, keys, log, overview, reader, taskbar, taskview, titlebar, touchpad, tray,
+        update, watch,
     };
 
     // First: the keeper's replay runs the hooks too (P8).
@@ -129,6 +129,7 @@ fn run() -> u32 {
         titlebar::start(window);
         fill::start(window);
         keys::start(window);
+        reader::start();
         overview::start(window);
         touchpad::start(window);
         // Before any cloak: folding old desktops in hides windows already.
@@ -152,6 +153,7 @@ fn run() -> u32 {
     // However the loop ended (after a quit or the session's end it was stopped already).
     taskview::stop();
     overview::stop();
+    reader::stop();
     watch::stop();
     touchpad::stop();
     keys::stop();

@@ -42,6 +42,7 @@ use crate::motion::Rect;
 use crate::overview_spaces;
 use crate::overview_windows::{self as screens, Event, ScreenWindows};
 pub use crate::overview_windows::{BACKDROP_CLASS, CARDS_CLASS};
+use crate::reader;
 use crate::spaces::{self, How, SpacesEvent};
 use crate::triggers::{self, Chord, Routed};
 
@@ -645,6 +646,8 @@ struct Open {
     hovered: Option<isize>,
     enlarged: Option<(isize, Rect)>,
     selected: Option<isize>,
+    /// The spaces a screen reader was told of last ([`Overview::view`]).
+    told: Option<Vec<(usize, Vec<SpaceId>)>>,
     /// The `(screen, space)` the last input goes to.
     goes_to: Option<(usize, usize)>,
     /// An animation (open, close, a new layout) is under way; its end logs the `frames` line.
@@ -871,6 +874,7 @@ impl Ui {
             hovered: None,
             enlarged: None,
             selected: None,
+            told: None,
             goes_to: None,
             animating: false,
             seen: Vec::new(),
@@ -968,6 +972,7 @@ impl Ui {
         open.bars.fill(None);
         open.buttons.iter_mut().for_each(Vec::clear);
         (open.hovered, open.enlarged, open.selected) = (None, None, None);
+        open.told = None;
         // Moved or not, it ends with a frames line, as an open does.
         open.begin();
         if from == Mode::AppWindows && mode == Mode::Mission {
@@ -1045,10 +1050,16 @@ impl Ui {
             log!("overview: {}", expose::hover_text(hwnd));
         }
         open.hovered = hovered;
+        let view = Some(overview.view());
+        if view != open.told {
+            reader::say(&overview.spoken());
+            open.told = view;
+        }
         let selected = overview.selected();
         if selected != open.selected
             && let Some(hwnd) = selected
         {
+            reader::say(overview.name(hwnd));
             log!("overview: {}", expose::select_text(hwnd));
         }
         open.selected = selected;
@@ -1247,6 +1258,7 @@ impl Ui {
             return;
         };
         HOVERED.store(0, Ordering::SeqCst);
+        reader::say("");
         if let Some(by) = by
             && OPEN.swap(false, Ordering::SeqCst)
         {
