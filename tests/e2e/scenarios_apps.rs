@@ -20,7 +20,7 @@ use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::*;
-use crate::scenarios_drag::drags_and_rests;
+use crate::scenarios_drag::sized_when_let_go;
 use crate::windows::*;
 
 /// How to start a real app and know its top-level window.
@@ -511,12 +511,12 @@ fn fills_by_drag_to_top(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
     finish(&s)
 }
 
-/// File Explorer filled, dragged by its title row (a window of its own): at full size, as in M7 (C39).
-pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
+/// File Explorer filled, dragged by its title row (a window of its own): at full size (C39), and at its old size once let go.
+pub fn fill_explorer_drag_sized_when_let_go(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (w, _closes) = open(&EXPLORER)?;
-    let id = log_id(&w);
+    let (id, before) = (log_id(&w), w.frame());
     let at = spot_noted(&EXPLORER, &w, "normal")?;
     let fills = logged("fill", &id).len();
     double_click_at(at);
@@ -529,14 +529,13 @@ pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
         y: monitor.top + 250,
     };
     let by = (to.x - at.x, to.y - at.y);
-    let full = (filled.right - filled.left, filled.bottom - filled.top);
     note(format!(
         "File Explorer: filled {}, dragged from ({}, {}) by {by:?}",
         rect_text(filled),
         at.x,
         at.y
     ));
-    drags_and_rests(&s, &w, at, by, full, 0).map_err(|e| format!("dragged: {e}"))?;
+    sized_when_let_go(&s, &w, at, by, before).map_err(|e| format!("dragged: {e}"))?;
     finish(&s)
 }
 

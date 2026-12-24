@@ -30,8 +30,8 @@ use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, PutBacks,
     SETTLE_CAP, Settle, Trigger, arm_with, at_maximized_rect, correctable, covers, decide,
     earliest, filled_after, is_fullscreen, just_filled, maximize_unheard, maximized_late,
-    opening_at, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing,
-    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    opening_at, pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture,
+    still_landing, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
@@ -189,6 +189,8 @@ enum Errand {
     Taskbar,
     /// Away or back: the windows are looked at again ([`spaces::rescan`]).
     Desktop,
+    /// A filled window dragged by hand was let go ([`fill::let_go`]).
+    LetGo(isize),
 }
 
 /// A turn's events: when the first happened (later ones are often ours), and if one said destroyed.
@@ -871,6 +873,13 @@ unsafe extern "system" fn on_event(
     if moved.is_some() {
         crate::taskbar::window_moved(hwnd);
     }
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        // SAFETY: plain query.
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if fill::held(root) {
+            errand(Errand::LetGo(root.0 as isize));
+        }
+    }
 }
 
 /// A stamp over [`STALE_EVENT`] old or in the future counts as now.
@@ -1072,6 +1081,16 @@ fn run_errand(what: Errand) {
         Errand::ShowAll(why) => spaces::show_all(why),
         Errand::Taskbar => spaces::on_taskbar_created(),
         Errand::Desktop => spaces::rescan(),
+        Errand::LetGo(key) => {
+            // What that drag ends in (a snap, a maximize) may still be on its way.
+            thread::sleep(RESTORE_SETTLE);
+            let hwnd = HWND(key as *mut _);
+            if !spaces::is_full(key)
+                && let Some(to) = fill::let_go(hwnd)
+            {
+                on_dragged(hwnd.0 as usize, pack_frame(to) as isize);
+            }
+        }
     }
 }
 

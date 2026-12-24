@@ -684,6 +684,44 @@ pub fn drag_away_rects(
     Some((frame, window))
 }
 
+/// A filled window that Windows moved at full size (a held press, a title bar of its own), let go at `pointer`: the frame and window rect of its old size there. `None`: put back or never moved, snapped, sized, or no other size to give.
+pub fn let_go_rects(
+    armed: &Armed,
+    rect_now: Bounds,
+    pointer: (i32, i32),
+    work: Bounds,
+) -> Option<(Bounds, Bounds)> {
+    /// Its title stays under the pointer, so it may hang over an edge like any window let go there.
+    const ANYWHERE: Bounds = Bounds {
+        left: i32::MIN / 2,
+        top: i32::MIN / 2,
+        right: i32::MAX / 2,
+        bottom: i32::MAX / 2,
+    };
+    let (dx, dy) = (
+        rect_now.left - armed.rect.left,
+        rect_now.top - armed.rect.top,
+    );
+    let moved = |b: Bounds| Bounds {
+        left: b.left + dx,
+        top: b.top + dy,
+        right: b.right + dx,
+        bottom: b.bottom + dy,
+    };
+    if within_a_pixel(rect_now, armed.rect) || !within_a_pixel(rect_now, moved(armed.rect)) {
+        return None;
+    }
+    let filled = moved(armed.filled);
+    let frame = drag_away(filled, armed.remembered, pointer, ANYWHERE, work)?;
+    let size = |b: Bounds| (b.right - b.left, b.bottom - b.top);
+    let (new, old) = (size(frame), size(filled));
+    if new.0.abs_diff(old.0) <= 1 && new.1.abs_diff(old.1) <= 1 {
+        return None;
+    }
+    let window = window_for(frame, Some((rect_now, filled)), armed.border);
+    Some((frame, window))
+}
+
 /// A frame in one 64-bit message parameter: four 16-bit edges, as `MAKELPARAM` packs a point.
 pub fn pack_frame(b: Bounds) -> i64 {
     let edge = |value: i32, shift: u32| {
@@ -1866,6 +1904,49 @@ mod tests {
         };
         let (frame, _) = drag_away_rects(&wide, wide.rect, (512, 15)).unwrap();
         assert_eq!(frame, rect(0, 0, 1024, 413));
+    }
+
+    #[test]
+    fn let_go_a_window_moved_at_full_size_gets_its_old_size_at_the_pointer() {
+        let armed = armed_plain();
+        let by = |dx, dy| {
+            let r = armed.rect;
+            rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
+        };
+        // Pressed at (512, 15), let go 200 left and down: the pointer keeps its fraction and depth.
+        let (frame, window) = let_go_rects(&armed, by(-200, 200), (312, 215), armed.work).unwrap();
+        assert_eq!(frame, rect(-1, 200, 625, 613));
+        assert_eq!(window, rect(-8, 200, 632, 620));
+        // Low on the screen it hangs over the edge, its title still at the pointer.
+        let (frame, _) = let_go_rects(&armed, by(0, 600), (512, 615), armed.work).unwrap();
+        assert_eq!(frame, rect(199, 600, 825, 1013));
+        // On another screen of the same scaling.
+        let other = rect(1024, 0, 2944, 1040);
+        let (frame, _) = let_go_rects(&armed, by(1100, 40), (1612, 55), other).unwrap();
+        assert_eq!(frame, rect(1299, 40, 1925, 453));
+    }
+
+    #[test]
+    fn let_go_leaves_a_window_not_moved_snapped_or_with_no_other_size() {
+        let armed = armed_plain();
+        let at = (312, 215);
+        let moved = rect(-207, 200, 831, 927);
+        assert!(let_go_rects(&armed, moved, at, armed.work).is_some());
+        // Cancelled: back where it was filled.
+        assert_eq!(let_go_rects(&armed, armed.rect, at, armed.work), None);
+        // Snapped to a half, or resized by its edge.
+        let half = rect(-7, 0, 519, 727);
+        assert_eq!(let_go_rects(&armed, half, at, armed.work), None);
+        let wider = rect(-207, 200, 900, 927);
+        assert_eq!(let_go_rects(&armed, wider, at, armed.work), None);
+        // The size it had is the filled one, also as seen from a bigger screen.
+        let same = Armed {
+            remembered: (1024, 720),
+            ..armed
+        };
+        assert_eq!(let_go_rects(&same, moved, at, armed.work), None);
+        let big = rect(0, 0, 1920, 1040);
+        assert_eq!(let_go_rects(&same, moved, at, big), None);
     }
 
     #[test]

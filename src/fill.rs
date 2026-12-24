@@ -44,9 +44,9 @@ use crate::anim;
 use crate::decide::{
     Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, border_from_maximized,
     covers, drag_away_rects, fill_plan, frame_before, frame_to_window, gesture_on, hit_pending_on,
-    hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
-    pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
-    standard_frame, told_twice, window_for, within_a_pixel,
+    hook_lost, is_console, is_double_click, let_go_rects, may_drag_away, note_gesture, on_button,
+    on_one_scale, pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed,
+    resolve, standard_frame, told_twice, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -83,6 +83,9 @@ pub const WM_FILL_DRAG: u32 = WM_APP + 8;
 
 /// Filled windows the hook may drag away, as the main thread last saw them ([`arm`]); taken on use.
 static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
+
+/// The armed window last pressed on, as it was then, for a drag Windows moves at full size ([`let_go`]).
+static HELD: Mutex<Option<Armed>> = Mutex::new(None);
 
 /// wingspan's window, for [`WM_FILL_DRAG`].
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -326,6 +329,54 @@ pub fn disarm(hwnd: HWND) {
 /// Paused, stopped or quitting: no drag gives any window its size back.
 pub fn disarm_all() {
     ARMED.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The last press was on it, filled then: once let go it may need [`let_go`].
+pub fn held(hwnd: HWND) -> bool {
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|a| a.window == hwnd.0 as isize)
+}
+
+/// A filled window Windows moved at full size gets its old size around the pointer, now that it is let go ([`let_go_rects`]); the frame it goes to.
+pub fn let_go(hwnd: HWND) -> Option<Bounds> {
+    let (_, down, from) = (*PRESS.lock().unwrap_or_else(PoisonError::into_inner))?;
+    let (up, at) = (*RELEASE.lock().unwrap_or_else(PoisonError::into_inner))?;
+    // Cancelled with the button still down, or pressed again already.
+    if up < down {
+        return None;
+    }
+    let armed = HELD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_if(|a| a.window == hwnd.0 as isize)?;
+    // At the top edge Windows maximizes it, however late: that is a Fill.
+    let to_top = gesture(armed.window).is_some_and(|(_, noted)| noted >= down);
+    // SAFETY: plain queries.
+    let (dragged, normal) = unsafe {
+        let (width, height) = (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG));
+        (
+            past_drag_rect((from.x, from.y), (at.x, at.y), width, height),
+            !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+        )
+    };
+    if to_top || !dragged || !normal || in_move_size(hwnd) {
+        return None;
+    }
+    let (window, _) = measure(hwnd)?;
+    // SAFETY: plain query.
+    let on = monitor_info(unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) })?;
+    let (frame, to) = let_go_rects(&armed, window, (at.x, at.y), from_win(on.rcWork))?;
+    move_window(hwnd, to)
+        .inspect_err(|e| {
+            log!(
+                "fill: let go hwnd={:#x}: {e}; left at full size",
+                armed.window
+            )
+        })
+        .ok()?;
+    Some(frame)
 }
 
 /// Sends its thread id once the hook is set (or why not), then pumps until `WM_QUIT`.
@@ -486,6 +537,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     // SAFETY: plain query.
     let window = unsafe { GetAncestor(under, GA_ROOT) };
     PRESSED_ARMED.set(None);
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = None;
     if window.is_invalid() || ours(window) {
         PRESSED.set(None);
         return;
@@ -509,7 +561,8 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     };
     if !first.is_some_and(|first| is_double_click(first, click, limit, width, height)) {
         // A double-click's second press is Windows' maximize, never a drag-away.
-        if is_armed(window) {
+        if let Some(armed) = armed_as(window) {
+            *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(armed);
             pressed_armed(under, window, at);
         }
         return;
@@ -523,12 +576,12 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     ask_caption(next_ticket(), under, window, at, Ask::DoubleClick);
 }
 
-fn is_armed(window: HWND) -> bool {
-    ARMED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+fn armed_as(window: HWND) -> Option<Armed> {
+    let armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+    armed
         .iter()
-        .any(|a| a.window == window.0 as isize)
+        .find(|a| a.window == window.0 as isize)
+        .copied()
 }
 
 /// Only noted, and its hit-test asked: nothing changes unless it becomes a drag ([`moved`]).

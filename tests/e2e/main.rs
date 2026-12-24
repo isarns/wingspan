@@ -207,8 +207,8 @@ mod driver {
             fill_busy_explorer_by_title_double_click,
         ),
         (
-            "fill_explorer_drag_moves_as_before",
-            fill_explorer_drag_moves_as_before,
+            "fill_explorer_drag_sized_when_let_go",
+            fill_explorer_drag_sized_when_let_go,
         ),
         (
             "fill_chrome_by_title_double_click",
@@ -241,8 +241,12 @@ mod driver {
         ),
         ("fill_drag_away_second_screen", fill_drag_away_second_screen),
         (
-            "fill_drag_away_held_press_moves_as_before",
-            fill_drag_away_held_press_moves_as_before,
+            "fill_drag_away_held_press_sized_when_let_go",
+            fill_drag_away_held_press_sized_when_let_go,
+        ),
+        (
+            "fill_drag_cancelled_stays_filled",
+            fill_drag_cancelled_stays_filled,
         ),
         (
             "fill_drag_away_late_first_move",
