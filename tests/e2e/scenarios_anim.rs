@@ -918,6 +918,27 @@ impl PixelLook {
     }
 }
 
+/// [`home_strip`]'s colour, magenta.
+const HOME_RGB: u32 = 0xFF_00FF;
+
+fn is_home(c: [u8; 3]) -> bool {
+    c[0] >= 200 && c[1] <= 60 && c[2] >= 200
+}
+
+/// A window of the test's own in front, all that home shows in the row [`LeaveLook`] reads: nothing of a desktop in use.
+fn home_strip(monitor: RECT) -> TestWindow {
+    let strip = TestWindow::open("e2e home strip");
+    strip.paint(HOME_RGB);
+    // Its caption above the screen; too low to be taken for full screen.
+    strip.place_frame(RECT {
+        top: monitor.top - 200,
+        bottom: monitor.top + (monitor.bottom - monitor.top) / 3,
+        ..monitor
+    });
+    strip.activate();
+    strip
+}
+
 /// The screen during a Mac-style leave: the window shrinks away from the left edge as home comes in there.
 struct LeaveLook(PixelLook);
 
@@ -936,11 +957,10 @@ impl LeaveLook {
             seen.first().is_some_and(|&(_, a, b)| white(a) && white(b)),
             "set-up: the full-screen window's client is not white: {seen:?}"
         );
-        let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2];
-        // Home's wallpaper at the left: where it never comes, the frames show nothing of the leave.
+        // Where it never comes, the frames show nothing of the leave.
         let home = seen
             .iter()
-            .position(|&(_, _, b)| !grey(b))
+            .position(|&(_, _, b)| is_home(b))
             .ok_or_else(|| format!("home never came in at the left: {seen:?}"))?;
         ensure!(
             !seen[..=home].iter().any(|&(_, a, b)| black(a) || black(b)),
@@ -1122,9 +1142,8 @@ fn leave_round(
     mac: bool,
 ) -> Result<Round, String> {
     let _ = s;
-    if foreground() != w.hwnd() {
-        w.activate();
-    }
+    let _home = home_strip(w.monitor());
+    w.activate();
     let set_up = log_lines().len();
     maximize_by_api(w);
     let own = full_screen(w)?;
