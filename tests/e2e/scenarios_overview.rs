@@ -4419,7 +4419,7 @@ pub fn app_windows_keys(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The hidden label a screen reader hears: the spaces and windows at open, then the arrows' pick; nothing after the close. Whether Narrator says it is for a person to hear.
+/// The hidden label a screen reader hears: the spaces and windows at open, in App Exposé the arrows' pick; nothing after a close. Whether Narrator says it is for a person to hear.
 pub fn overview_is_said(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -4441,6 +4441,13 @@ pub fn overview_is_said(ctx: &Ctx) -> Result<(), String> {
     // SAFETY: plain query.
     let shown = unsafe { IsWindowVisible(label) }.as_bool();
     ensure!(!shown, "the label shows");
+    close_with_esc()?;
+    says(label, "")?;
+    ensure!(
+        open_app_windows(&own_app()?)?,
+        "the keys do not reach the overview ({} has the foreground)",
+        foreground_text()
+    );
     press_for_overview(VK_RIGHT, "Right")?;
     selected_is(&w)?;
     says(label, "e2e said")?;

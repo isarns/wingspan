@@ -268,7 +268,7 @@ fn no_new_animation(before: &[String]) -> Result<(), String> {
 }
 
 /// Covering exactly its screen as its app made it, on a space of its own that is shown, `home` hidden.
-fn own_space(w: &TestWindow, home: &TestWindow) -> Result<(), String> {
+pub(crate) fn own_space(w: &TestWindow, home: &TestWindow) -> Result<(), String> {
     ensure!(w.is_fullscreen(), "it no longer covers its screen");
     let enters = enter_lines(&log_id(w));
     ensure!(
@@ -281,7 +281,7 @@ fn own_space(w: &TestWindow, home: &TestWindow) -> Result<(), String> {
 }
 
 /// Home alone shown again, `w` at its size from before.
-fn own_space_gone(w: &TestWindow, home: &TestWindow, old: RECT) -> Result<(), String> {
+pub(crate) fn own_space_gone(w: &TestWindow, home: &TestWindow, old: RECT) -> Result<(), String> {
     ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
     for x in [w, home] {
         ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
@@ -359,7 +359,7 @@ pub fn filled_window_full_screen_by_itself_gets_a_space(ctx: &Ctx) -> Result<(),
     let w = TestWindow::open_helper(
         "e2e filled fullscreen",
         &Helper {
-            flags: &["--fullscreen-toggle"],
+            flags: &["--fullscreen-sized"],
             ..Helper::default()
         },
     );

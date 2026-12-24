@@ -524,14 +524,18 @@ fn tally(all: &[Told]) -> String {
     )
 }
 
-/// Waits until every animation of `id` since log line `since` has its `anim: over` line.
+/// Waits until every animation of `id` since log line `since` has its `anim: over` line and, seen to its end, its last one.
 fn all_over(id: &str, since: usize) -> Result<Vec<Told>, String> {
     wait_for(TIMEOUT, || {
         let lines = log_lines().split_off(since.min(log_lines().len()));
         let all = told(&lines, id);
         let open: Vec<u64> = all
             .iter()
-            .filter(|t| t.over.is_none() || slide_open(&lines, t.seq))
+            .filter(|t| {
+                // A leave's is drawn on after `anim: over`, past its slide's end too.
+                let ends = t.how() == "done" && t.end.is_none();
+                t.over.is_none() || ends || slide_open(&lines, t.seq)
+            })
             .map(|t| t.seq)
             .collect();
         ensure!(open.is_empty(), "animations {open:?} not over yet: {all:?}");

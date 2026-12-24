@@ -215,6 +215,10 @@ mod driver {
             fill_chrome_by_title_double_click,
         ),
         (
+            "filled_chrome_full_screen_gets_a_space",
+            filled_chrome_full_screen_gets_a_space,
+        ),
+        (
             "fill_drag_away_gives_back_its_size",
             fill_drag_away_gives_back_its_size,
         ),
@@ -1578,6 +1582,10 @@ mod driver {
                     options.helper.frame = Some(parse_frame(&text)?);
                 }
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
+                "--fullscreen-sized" => {
+                    options.helper.fullscreen_toggle = true;
+                    options.helper.fullscreen_sized = true;
+                }
                 "--self-activate" => options.helper.self_activate = true,
                 "--self-close-after-ms" => {
                     let ms = value(&mut args, "--self-close-after-ms", "milliseconds")?;

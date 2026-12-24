@@ -2088,6 +2088,8 @@ pub struct HelperFlags {
     pub maximize_after: Option<Duration>,
     /// `--fullscreen-toggle`: F11 toggles the window's fullscreen (see [`toggle_fullscreen`], [`behind`]).
     pub fullscreen_toggle: bool,
+    /// `--fullscreen-sized`: the same, and never maximized for it, as a browser does.
+    pub fullscreen_sized: bool,
     /// `--self-activate`: an elevated helper the driver cannot send input to; self-focus, close.
     pub self_activate: bool,
     /// `--remaximize-ms <n>`: maximizes again, once, if restored within `n` ms of a maximize.
@@ -2368,6 +2370,9 @@ const MOVED_UNTIL_PROP: PCWSTR = w!("e2e-moved-until-us");
 const NUDGE_EVERY: Duration = Duration::from_millis(100);
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
+
+/// `--fullscreen-sized`, in this helper process.
+static FULLSCREEN_SIZED: AtomicBool = AtomicBool::new(false);
 /// Where a `--borderless-after-ms` helper says when it dropped its caption ([`say_since`]).
 const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
 /// `--no-activate`, in this helper process: it never asks for the foreground.
@@ -2805,6 +2810,7 @@ fn busy_in(hwnd: HWND) {
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
+    FULLSCREEN_SIZED.store(flags.fullscreen_sized, Ordering::Relaxed);
     OWN_CAPTION.store(flags.own_caption, Ordering::Relaxed);
     MENU.store(flags.menu, Ordering::Relaxed);
     KEEP_ON_SCREEN.store(flags.keep_on_screen, Ordering::Relaxed);
@@ -3206,8 +3212,9 @@ fn behind(hwnd: HWND, inactive: bool) {
     }
 }
 
-/// Maximized: restored, frameless, monitor-sized (only rule 5 keeps it); restored: maximized popup.
+/// Maximized: restored, frameless, monitor-sized (only rule 5 keeps it); restored: maximized popup, or sized too.
 fn toggle_fullscreen(hwnd: HWND) {
+    let sized = FULLSCREEN_SIZED.load(Ordering::Relaxed);
     let saved = BEFORE_FULLSCREEN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -3238,7 +3245,7 @@ fn toggle_fullscreen(hwnd: HWND) {
                 *BEFORE_FULLSCREEN
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some((style, rect, zoomed));
-                if zoomed {
+                if zoomed || sized {
                     let full = style as u32 & !(WS_CAPTION.0 | WS_THICKFRAME.0);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, full as isize);
                     let m = info.rcMonitor;
@@ -3259,7 +3266,7 @@ fn toggle_fullscreen(hwnd: HWND) {
                 }
             }
             Some((style, rect, zoomed)) => {
-                if zoomed {
+                if zoomed || sized {
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
                     let _ = SetWindowPos(
                         hwnd,
@@ -3270,7 +3277,9 @@ fn toggle_fullscreen(hwnd: HWND) {
                         rect.bottom - rect.top,
                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
                     );
-                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    if zoomed {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
                 } else {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
