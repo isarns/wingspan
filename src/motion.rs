@@ -59,6 +59,21 @@ impl Rect {
     }
 }
 
+/// The part of its thumbnail to ask for so that a window at `window`, drawn at `frame`, shows what is seen of it: `full` (maximized or covering `monitor`), nothing past the screen. `None`: all of it, as DWM draws it unasked, `cut` never having been set; a part counts from `window` (measured), all of it is `frame`.
+pub fn shown_part(window: Rect, frame: Rect, monitor: Rect, full: bool, cut: bool) -> Option<Rect> {
+    let seen = if full {
+        Rect {
+            left: frame.left.max(monitor.left),
+            top: frame.top.max(monitor.top),
+            right: frame.right.min(monitor.right),
+            bottom: frame.bottom.min(monitor.bottom),
+        }
+    } else {
+        frame
+    };
+    (cut || seen != frame).then(|| seen.relative_to(window))
+}
+
 /// Every edge moves by the same share `p`, rounded to the nearest pixel.
 pub fn lerp_rect(from: Rect, to: Rect, p: f64) -> Rect {
     let edge = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * p).round() as i32;
@@ -925,6 +940,36 @@ mod tests {
         assert_eq!(
             still(false, false),
             Some("Windows' animation effects and its minimize and maximize animation are off")
+        );
+    }
+
+    #[test]
+    fn a_thumbnail_leaves_out_what_is_past_the_screen() {
+        let r = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = r(0, 0, 3840, 2160);
+        // Measured at 150 %: normal, half off the screen, maximized: all of it, which is its frame.
+        let normal = (r(300, 200, 1500, 1000), r(309, 200, 1491, 991));
+        assert_eq!(shown_part(normal.0, normal.1, monitor, false, false), None);
+        let off = (r(-600, 200, 600, 1000), r(-591, 200, 591, 991));
+        assert_eq!(shown_part(off.0, off.1, monitor, false, false), None);
+        let maximized = r(-11, -11, 3851, 2171);
+        assert_eq!(shown_part(maximized, monitor, monitor, true, false), None);
+        // Full screen, its title bar above the screen: without it.
+        let window = r(-11, -45, 3851, 2171);
+        let frame = r(0, -45, 3840, 2160);
+        assert_eq!(
+            shown_part(window, frame, monitor, true, false),
+            Some(r(11, 45, 3851, 2205))
+        );
+        // Cut before, normal by now: its frame, asked for.
+        assert_eq!(
+            shown_part(normal.0, normal.1, monitor, false, true),
+            Some(r(9, 0, 1191, 791))
         );
     }
 

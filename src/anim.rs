@@ -40,7 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::decide::Bounds;
+use crate::decide::{Bounds, covers};
+use crate::fill::bounds;
 use crate::layout::Step;
 use crate::log;
 pub use crate::motion::Curve;
@@ -979,6 +980,8 @@ struct Running {
     /// The window it shows (an `HWND`'s value).
     source: isize,
     monitor: Rect,
+    /// What the thumbnail draws of it now ([`shown_part`]).
+    part: Option<Rect>,
     shown: Instant,
     kind: Kind,
     /// An enter's: how long the engine took to create, name and move to the desktop (`MOVED`).
@@ -1292,11 +1295,12 @@ impl Overlay {
             .and_then(|sliding| {
                 self.put_up(seq, HWND(source as *mut _), monitor)?;
                 let kind = Kind::first(plan, sliding.is_some());
-                self.place(kind.first_rect(), monitor, true)
+                let part = shown_part(source, monitor, false);
+                self.place(kind.first_rect(), monitor, part, true)
                     .map_err(|e| format!("place the thumbnail: {e}"))?;
-                Ok((kind, sliding))
+                Ok((kind, sliding, part))
             });
-        let (mut kind, sliding) = match made {
+        let (mut kind, sliding, part) = match made {
             Ok(made) => made,
             Err(why) => {
                 self.hide();
@@ -1373,6 +1377,7 @@ impl Overlay {
             seq,
             source,
             monitor,
+            part,
             shown,
             kind,
             moved_in: None,
@@ -1488,7 +1493,8 @@ impl Overlay {
             return Ok(());
         }
         frames.push(rect);
-        self.place(rect, monitor, false)
+        let part = running.part;
+        self.place(rect, monitor, part, false)
     }
 
     /// All but placing the thumbnail and showing the overlay; says which step failed.
@@ -1512,25 +1518,25 @@ impl Overlay {
         Ok(())
     }
 
-    /// `all`: every property, for the first frame; an error if taken down or DWM says no.
-    fn place(&self, at: Rect, monitor: Rect, all: bool) -> Result<(), String> {
+    /// `part`: of the window's picture ([`shown_part`]); `all`: every property, for the first frame; an error if taken down or DWM says no.
+    fn place(&self, at: Rect, monitor: Rect, part: Option<Rect>, all: bool) -> Result<(), String> {
         let Some(thumbnail) = *lock(&self.shared.thumbnail) else {
             return Err("taken down by the engine".to_owned());
         };
+        let mut flags = DWM_TNP_RECTDESTINATION;
+        if all {
+            flags |= DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+        }
+        if part.is_some() {
+            flags |= DWM_TNP_RECTSOURCE;
+        }
         let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: if all {
-                DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_SOURCECLIENTAREAONLY
-            } else {
-                DWM_TNP_RECTDESTINATION
-            },
+            dwFlags: flags,
             rcDestination: to_rect(at.relative_to(monitor)),
+            rcSource: part.map(to_rect).unwrap_or_default(),
             opacity: 255,
             fVisible: TRUE,
             fSourceClientAreaOnly: false.into(),
-            ..Default::default()
         };
         // SAFETY: a thumbnail of ours; `props` outlives the call; DWM refuses an unregistered one.
         unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &props) }.map_err(|e| e.to_string())
@@ -1538,7 +1544,7 @@ impl Overlay {
 
     /// The next rects for the composition that shows them; `AT_END` at the grow's end, [`Self::slid`] at the slide's.
     fn frame(&mut self) {
-        if self.moving() && !self.step_window() {
+        if !self.follow_part() || self.moving() && !self.step_window() {
             return;
         }
         if self.sliding() && !self.step_slide() {
@@ -1564,12 +1570,33 @@ impl Overlay {
         }
     }
 
+    /// The window is placed anew beneath, till the overlay goes: the same of it stays seen; false if that failed (cut).
+    fn follow_part(&mut self) -> bool {
+        let Some(running) = self.running.as_mut() else {
+            return true;
+        };
+        let monitor = running.monitor;
+        let part = shown_part(running.source, monitor, running.part.is_some());
+        if part.is_none() || part == running.part {
+            return true;
+        }
+        running.part = part;
+        let (Kind::Enter { from, frames, .. } | Kind::Leave { from, frames, .. }) = &running.kind;
+        let at = frames.last().copied().unwrap_or(*from);
+        if let Err(e) = self.place(at, monitor, part, false) {
+            self.cut(&format!("move the thumbnail: {e}"), true);
+            return false;
+        }
+        true
+    }
+
     /// The window's thumbnail where the grow or the shrink is now; false if that failed (cut).
     fn step_window(&mut self) -> bool {
         let Some(running) = self.running.as_mut() else {
             return true;
         };
         let monitor = running.monitor;
+        let part = running.part;
         let (rect, frames) = match &mut running.kind {
             Kind::Enter {
                 grow,
@@ -1594,7 +1621,7 @@ impl Overlay {
         };
         let changed = frames.last() != Some(&rect);
         frames.push(rect);
-        if changed && let Err(e) = self.place(rect, monitor, false) {
+        if changed && let Err(e) = self.place(rect, monitor, part, false) {
             self.cut(&format!("move the thumbnail: {e}"), true);
             return false;
         }
@@ -1915,7 +1942,7 @@ impl Overlay {
             .iter_mut()
             .filter(|p| p.lane == Lane::To && p.source.is_none())
         {
-            if let Some(at) = window_rect(part.window) {
+            if let Some(at) = frame_bounds(HWND(part.window as *mut _)) {
                 part.rest = at.relative_to(monitor);
             }
         }
@@ -2167,12 +2194,21 @@ fn create_backdrop(n: usize) -> Result<HWND, String> {
     }
 }
 
-/// Its rect on screen (invisible borders included: a thumbnail draws them too).
+/// Its rect on screen, invisible borders included: a part of a thumbnail (`rcSource`) counts from there.
 fn window_rect(window: isize) -> Option<Rect> {
     let mut rect = RECT::default();
     // SAFETY: plain query into a RECT that outlives it.
     unsafe { GetWindowRect(HWND(window as *mut _), &mut rect) }.ok()?;
     Some(from_rect(rect))
+}
+
+/// The part of `window`'s thumbnail to draw ([`motion::shown_part`]); `None`: all of it, or it is gone.
+fn shown_part(window: isize, monitor: Rect, cut: bool) -> Option<Rect> {
+    let hwnd = HWND(window as *mut _);
+    let frame = frame_bounds(hwnd)?;
+    // SAFETY: plain query.
+    let full = unsafe { IsZoomed(hwnd) }.as_bool() || covers(bounds(frame), bounds(monitor));
+    motion::shown_part(window_rect(window)?, frame, monitor, full, cut)
 }
 
 /// Where a window that just left full screen is; none while it is still maximized, or gone.
