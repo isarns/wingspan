@@ -655,7 +655,11 @@ fn apply_then(
     let slide = match slid {
         Slid::Made(slide) => slide,
         Slid::Here if how == How::Slide && anim::slides() => {
-            slide_up(with(|s| planned(&before, &s.layout, &change)).flatten())
+            // No window in it changes size: it need not wait for the switch.
+            slide_up(
+                with(|s| planned(&before, &s.layout, &change)).flatten(),
+                true,
+            )
         }
         Slid::Here => None,
     };
@@ -808,10 +812,9 @@ fn slide_of(planned: Planned, curve: anim::Curve) -> Option<anim::Slide> {
     })
 }
 
-/// Up over its screen now (`None`: instant); the change is made beneath it, then it runs.
-fn slide_up(planned: Option<Planned>) -> Option<u64> {
-    let slide = slide_of(planned?, anim::Curve::Out)?;
-    anim::slide(slide.screen, slide.from, slide.to, slide.step, slide.curve).ok()
+/// Up over its screen now (`None`: instant); the change is made beneath it, as it runs (`at_once`) or before.
+fn slide_up(planned: Option<Planned>, at_once: bool) -> Option<u64> {
+    anim::slide(slide_of(planned?, anim::Curve::Out)?, at_once).ok()
 }
 
 /// A slide put up for a change that was not made goes unseen.
@@ -843,12 +846,13 @@ pub(crate) fn enter_slide(hwnd: HWND) -> Option<anim::Slide> {
     )
 }
 
-/// `mac`'s leave: black slides away for the window's home space, the window in it (under its freeze-frame first).
+/// `mac`'s leave: black slides away for the window's home space, without it (it shrinks above).
 pub(crate) fn leave_slide(hwnd: HWND) -> Option<anim::Slide> {
     if !anim::slides() {
         return None;
     }
-    let planned = preview(|l| l.end_full_screen(raw(hwnd), false))?;
+    let mut planned = preview(|l| l.end_full_screen(raw(hwnd), false))?;
+    planned.to.0.retain(|&x| x != raw(hwnd));
     slide_of(
         Planned {
             from: (Vec::new(), true),
@@ -1444,7 +1448,7 @@ fn enter_as(hwnd: HWND, how: How, asked: Instant, own: bool) -> Result<SpaceId, 
     let slide = (how == How::Slide && anim::slides())
         .then(|| {
             let planned = preview(|l| l.enter_full_screen(h).map(|(_, change)| change));
-            slide_up(planned.map(|p| p.without(h)))
+            slide_up(planned.map(|p| p.without(h)), false)
         })
         .flatten();
     let covered = (!own)
@@ -1547,7 +1551,7 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
     let slide = (how == How::Slide && anim::slides())
         .then(|| {
             let planned = preview(|l| l.end_full_screen(h, why == Why::Closed));
-            slide_up(planned.map(|p| p.without(h)))
+            slide_up(planned.map(|p| p.without(h)), false)
         })
         .flatten();
     let mut refused = None;
@@ -1712,10 +1716,15 @@ pub(crate) fn put_back_again(after: Duration) {
     }
 }
 
+/// The frame a full-screen window goes back to, with the borders it has now.
+pub(crate) fn old_frame(hwnd: HWND) -> Option<Bounds> {
+    let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd))?.back).flatten()?;
+    fill::frame_of(hwnd, back)
+}
+
 /// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`) or could not move, its old size after a move at full size.
 pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
-    let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd))?.back).flatten()?;
-    let old = fill::frame_of(hwnd, back)?;
+    let old = old_frame(hwnd)?;
     if never {
         return Some(old);
     }

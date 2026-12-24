@@ -1287,9 +1287,14 @@ impl Ui {
             let space = open.goes_to.filter(|to| to.0 == i).map(|to| to.1);
             let here = overview.seen_on(i, space);
             let here: Vec<isize> = here.into_iter().map(|w| w.0).collect();
+            let side = if instant {
+                0
+            } else {
+                overview.slides_from(i, space)
+            };
             if let Some(windows) = open.screens.get_mut(i) {
                 windows.set_instant(instant);
-                windows.leave(bar, &here, |hwnd| home(overview, hwnd), raise, now);
+                windows.leave(bar, (&here, side), |hwnd| home(overview, hwnd), raise, now);
             }
         }
         open.apply(now);
