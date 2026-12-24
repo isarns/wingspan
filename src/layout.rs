@@ -145,6 +145,15 @@ impl Strip {
         self.index(self.shown).unwrap_or(0)
     }
 
+    /// The space shown, or behind a full screen the normal one nearest it.
+    fn shown_normal(&self) -> Option<SpaceId> {
+        let shown = self.spaces.get(self.shown_index())?;
+        match shown.kind {
+            Kind::Normal => Some(shown.id),
+            Kind::FullScreen(_) => normal_space(&self.spaces, self.shown),
+        }
+    }
+
     /// Index of the nearest normal space left of `at`, else the first normal one.
     fn normal_left_of(&self, at: usize) -> Option<usize> {
         (0..at)
@@ -474,7 +483,7 @@ impl Layout {
         in_front: bool,
     ) -> Result<Change, SpacesError> {
         let strip = self.strip(screen).ok_or(SpacesError::NoScreen)?;
-        let space = normal_space(&strip.spaces, strip.shown).ok_or(SpacesError::NoSpace)?;
+        let space = strip.shown_normal().ok_or(SpacesError::NoSpace)?;
         let mut change = self.move_window(hwnd, screen, space)?;
         if in_front {
             change.absorb(self.show(screen, space)?);
@@ -1261,6 +1270,18 @@ mod tests {
         assert_eq!(change.shown, vec![(s(1), first)]);
         assert_eq!(change.changed, vec![]);
         assert!(order.contains(&one) && order.contains(&two));
+    }
+
+    #[test]
+    fn a_window_sent_to_a_screen_joins_the_normal_space_it_shows() {
+        let mut l = two();
+        l.add_window(1, &s(1));
+        let second = l.new_space(&s(2)).unwrap();
+        l.show(&s(2), second).unwrap();
+        let change = l.arrive(1, &s(2), false).unwrap();
+        assert_eq!(l.space_of(1), Some((s(2), second)));
+        assert_eq!(change.shown, vec![]);
+        assert_eq!(l.hidden(), vec![]);
     }
 
     #[test]
