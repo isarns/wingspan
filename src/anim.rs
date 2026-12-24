@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BitBlt, GetDC, GetMonitorInfoW, GetStockObject, HBRUSH, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY,
+    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -30,9 +30,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
     FindWindowW, GetClassNameW, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowRect,
-    HWND_TOPMOST, IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassW, SM_CMONITORS, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, RegisterClassW, SM_CMONITORS, SPI_GETANIMATION,
+    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
     ShowWindow, SystemParametersInfoW, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_GETDPISCALEDSIZE,
     WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -52,10 +52,10 @@ const FRAME_GUESS: Duration = Duration::from_micros(16_667);
 /// The end-to-end driver looks for this class.
 pub const OVERLAY_CLASS: PCWSTR = w!("wingspan-overlay");
 
-/// The black under a slide's empty space, or a leave's still picture: just under the overlay, as click-through as it.
+/// The black under a slide's empty space: just under the overlay, as click-through as it.
 pub const BACKDROP_CLASS: PCWSTR = w!("wingspan-backdrop");
 
-/// PRD section 5: the longest from the ask to "up", then on top of the length of each part (grow, still picture, slide).
+/// PRD section 5: the longest from the ask to "up", then on top of its own length.
 pub const WATCHDOG: Duration = Duration::from_millis(1000);
 
 /// `wParam` says what (see [`news`]), `lParam` the animation's number; `WM_APP + 1..4`, `+ 6` used.
@@ -133,6 +133,8 @@ struct SlidePlan {
     to: Sheet,
     right: bool,
     curve: Curve,
+    /// Runs as soon as it is up, before its switch is made: nothing in it changes size beneath.
+    at_once: bool,
 }
 
 impl SlidePlan {
@@ -143,11 +145,12 @@ impl SlidePlan {
             to: Sheet::of(slide.to),
             right: slide.step == Step::Right,
             curve: slide.curve,
+            at_once: false,
         }
     }
 }
 
-fn rect_of(b: Bounds) -> Rect {
+pub fn rect_of(b: Bounds) -> Rect {
     Rect {
         left: b.left,
         top: b.top,
@@ -187,15 +190,16 @@ enum Command {
         /// Under the grow, from the overlay's first frame.
         slide: Option<SlidePlan>,
     },
-    /// A still picture of `monitor`, `source` on its frame `at`: a freeze-frame.
+    /// Shrink `source`'s thumbnail from `from` to `to` over `monitor`.
     Leave {
         seq: u64,
         source: isize,
-        at: Rect,
+        from: Rect,
+        to: Rect,
         monitor: Rect,
         asked: Instant,
-        /// Under the freeze-frame, run once the freeze-frame goes.
-        slide: Option<SlidePlan>,
+        /// Home coming in under it, from the overlay's first frame.
+        slide: SlidePlan,
     },
     /// Up showing `plan`'s `from` at rest; `reply` says when it is on screen, with its thumbnails' count.
     Slide {
@@ -204,11 +208,11 @@ enum Command {
         asked: Instant,
         reply: Sender<Result<usize, String>>,
     },
-    /// The switch of slide `seq` is made beneath it: it runs, and goes at its end.
+    /// The switch of slide `seq` is made beneath it: it runs if it does not yet, and goes at its end.
     Run { seq: u64 },
     /// Enter `seq`'s window is on its own desktop; creating, naming and moving took `took`.
     Moved { seq: u64, took: Duration },
-    /// The switch of `seq` is made: down two compositor frames from now.
+    /// The switch of `seq` is made: down once its own motion is over.
     Switched { seq: u64 },
     /// The engine ended `seq` (or anything older still up): down at once.
     Abort { seq: u64 },
@@ -249,7 +253,7 @@ struct Worker {
     /// The last animation asked of it (0: none yet), and the screen that one is on.
     seq: Cell<u64>,
     screen: Cell<Option<Rect>>,
-    /// The last enter or leave asked for with a slide.
+    /// The last enter asked for with a slide, or leave.
     slid: Cell<u64>,
     /// The engine's watchdog of its slide: which, and when it must be down.
     due: Cell<Option<(u64, Instant)>>,
@@ -343,22 +347,6 @@ impl Worker {
             .inspect_err(|_| self.shared.wanted.store(0, Ordering::SeqCst))
     }
 
-    /// As [`Self::take_down`], the window's thumbnail only: a leave's slide runs on after `DONE`.
-    fn take_down_window(&self, seq: u64) -> bool {
-        let taken = {
-            let mut slot = lock(&self.shared.thumbnail);
-            match *slot {
-                Some(thumbnail) if thumbnail.seq <= seq => slot.take(),
-                _ => None,
-            }
-        };
-        if let Some(thumbnail) = taken {
-            // SAFETY: a thumbnail of this process, taken out of the shared slot: unregistered once.
-            let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
-        }
-        taken.is_some()
-    }
-
     /// From the engine's thread without waiting (the animation thread may hang in DWM); true if up.
     fn take_down(&self, seq: u64) -> bool {
         // Not wanted first, then the slot: a thread that saw it wanted already filled the slot.
@@ -377,13 +365,19 @@ impl Worker {
             // SAFETY: the animation thread's window. That thread hides it (`Abort`); a hide queued from here could hit the next one's.
             let _ = unsafe { SetLayeredWindowAttributes(backdrop, COLORREF(0), 0, LWA_ALPHA) };
         }
-        let taken = self.take_down_window(seq);
-        for thumbnail in &slid {
+        let taken = {
+            let mut slot = lock(&self.shared.thumbnail);
+            match *slot {
+                Some(thumbnail) if thumbnail.seq <= seq => slot.take(),
+                _ => None,
+            }
+        };
+        for thumbnail in taken.iter().chain(&slid) {
             // SAFETY: a thumbnail of this process, taken out of the shared slot: unregistered once.
             let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
         }
         let _ = self.send(Command::Abort { seq });
-        taken || !slid.is_empty()
+        taken.is_some() || !slid.is_empty()
     }
 }
 
@@ -455,27 +449,24 @@ impl Animator {
         Ok((seq, asked))
     }
 
-    /// A freeze-frame of `hwnd` exactly on its frame `at`; as [`Self::enter`].
+    /// `hwnd` shrinks to its old place as home comes in; as [`Self::enter`].
     pub fn leave(
         &self,
         hwnd: HWND,
-        at: Rect,
-        monitor: Rect,
-        slide: Option<Slide>,
+        (from, to, monitor): (Rect, Rect, Rect),
+        slide: Slide,
     ) -> Result<(u64, Instant), String> {
         let (worker, seq, asked) = self.next(monitor)?;
-        let slid = slide.is_some();
         worker.ask(Command::Leave {
             seq,
             source: hwnd.0 as isize,
-            at,
+            from,
+            to,
             monitor,
             asked,
-            slide: slide.map(SlidePlan::of),
+            slide: SlidePlan::of(slide),
         })?;
-        if slid {
-            worker.slid.set(seq);
-        }
+        worker.slid.set(seq);
         Ok((seq, asked))
     }
 
@@ -556,7 +547,7 @@ impl Animator {
         }
     }
 
-    /// The overlay goes two compositor frames from now (`DONE`); a slide under it at its end.
+    /// The switch is made (`DONE` follows): the overlay goes by itself, watched here if a slide runs under it.
     pub fn switched(&self, seq: u64) {
         let Some(worker) = self.worker_of(seq) else {
             return;
@@ -565,11 +556,6 @@ impl Animator {
         if worker.slid.get() == seq {
             self.watch_slide(&worker, seq, WATCHDOG + Curve::In.length());
         }
-    }
-
-    /// Animation `seq`'s window thumbnail only: a leave's slide runs on after `DONE`.
-    pub fn take_down_window(&self, seq: u64) -> bool {
-        self.worker_of(seq).is_some_and(|w| w.take_down_window(seq))
     }
 
     /// Animation `seq` down at once; true if it was up.
@@ -624,21 +610,12 @@ pub fn slides() -> bool {
     SLIDES_ON.get() && served().is_some_and(|a| a.ready()) && windows_animates().effects
 }
 
-/// Up showing `from` at rest, waited for, then [`run_slide`]; an error (logged) leaves that switch instant.
-pub fn slide(
-    screen: Bounds,
-    from: Layer,
-    to: Layer,
-    step: Step,
-    curve: Curve,
-) -> Result<u64, String> {
-    let plan = SlidePlan::of(Slide {
-        screen,
-        from,
-        to,
-        step,
-        curve,
-    });
+/// Up showing `from`, waited for; [`run_slide`] once the switch is made. `at_once`: it moves before that. An error (logged) leaves that switch instant.
+pub fn slide(slide: Slide, at_once: bool) -> Result<u64, String> {
+    let plan = SlidePlan {
+        at_once,
+        ..SlidePlan::of(slide)
+    };
     served()
         .ok_or_else(|| "no animation thread".to_owned())
         .and_then(|animator| animator.slide(plan))
@@ -646,7 +623,7 @@ pub fn slide(
         .inspect_err(|e| log!("anim: slide: {e}; instant"))
 }
 
-/// Slide `seq` runs now, its `to` where it is now; it goes at its end.
+/// Slide `seq`'s switch is made: it runs on, or from now, its `to` where it is now, and goes at its end.
 pub fn run_slide(seq: u64) {
     if let Some(animator) = served()
         && let Some(worker) = animator.worker_of(seq)
@@ -846,7 +823,7 @@ fn run(engine: isize, n: usize, commands: Receiver<Command>, shared: Arc<Shared>
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if overlay.growing() || overlay.sliding() || overlay.covering() {
+        if overlay.moving() || overlay.sliding() || overlay.covering() {
             overlay.frame();
             // SAFETY: `msg` outlives each call. Drains what came meanwhile, without waiting.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -873,8 +850,8 @@ enum Plan {
         to: Rect,
         event_at: Instant,
     },
-    /// A freeze-frame at `at`.
-    Leave { at: Rect },
+    /// A shrink from `from` to `to`.
+    Leave { from: Rect, to: Rect },
 }
 
 enum Kind {
@@ -895,8 +872,15 @@ enum Kind {
         /// Every rectangle drawn (bounded: the guard ends the enter).
         frames: Vec<Rect>,
     },
-    /// A freeze-frame at `at`.
-    Leave { at: Rect },
+    /// A shrink from `from` to `to`.
+    Leave {
+        from: Rect,
+        to: Rect,
+        /// When its first frame was on screen.
+        since: Instant,
+        /// Every rectangle drawn (bounded: the guard ends the leave).
+        frames: Vec<Rect>,
+    },
 }
 
 /// DWM's running frame and refresh counts: a compositor keeping up composes one per refresh.
@@ -936,13 +920,17 @@ fn composed_between(up: Option<Counts>, end: Option<Counts>) -> String {
 }
 
 impl Kind {
-    /// An enter's grow counts from the maximize's event, per compositor frame ([`motion::Grow`]).
-    fn first(plan: Plan) -> Kind {
+    /// An enter's grow counts from the maximize's event, per compositor frame ([`motion::Grow`]); `covered`: nothing of the screen is seen beneath.
+    fn first(plan: Plan, covered: bool) -> Kind {
         match plan {
             Plan::Enter { from, to, event_at } => {
                 let frame = frame_interval();
                 let drawn = event_at.elapsed();
-                let mut grow = Grow::new(drawn, frame);
+                let mut grow = if covered {
+                    Grow::covered(frame)
+                } else {
+                    Grow::new(drawn, frame)
+                };
                 let start = grow.at(drawn);
                 Kind::Enter {
                     grow,
@@ -956,16 +944,19 @@ impl Kind {
                     frames: vec![motion::lerp_rect(from, to, start)],
                 }
             }
-            Plan::Leave { at } => Kind::Leave { at },
+            Plan::Leave { from, to } => Kind::Leave {
+                from,
+                to,
+                since: Instant::now(),
+                frames: vec![from],
+            },
         }
     }
 
     /// The rectangle of its first frame.
     fn first_rect(&self) -> Rect {
-        match self {
-            Kind::Enter { from, frames, .. } => frames.first().copied().unwrap_or(*from),
-            Kind::Leave { at } => *at,
-        }
+        let (Kind::Enter { from, frames, .. } | Kind::Leave { from, frames, .. }) = self;
+        frames.first().copied().unwrap_or(*from)
     }
 }
 
@@ -995,9 +986,9 @@ struct Running {
     /// An enter's DWM counts just before the overlay showed, and when the grow reached its end.
     counts_up: Option<Counts>,
     counts_end: Option<Counts>,
-    /// An enter's switch is made: the overlay goes once the cover has settled ([`Overlay::settled`]).
+    /// Its switch is made: the overlay goes once the window has settled ([`Overlay::settled`]).
     switched: Option<Instant>,
-    /// When its window was first seen no longer maximized after that: the app has done the cover.
+    /// When its window was first seen no longer maximized after that: the app is where it was put.
     landed: Option<Instant>,
 }
 
@@ -1043,7 +1034,15 @@ impl Running {
                     show(*to)
                 )
             }
-            Kind::Leave { at } => format!("up_ms={up_ms} at={}", show(*at)),
+            Kind::Leave {
+                from, to, frames, ..
+            } => format!(
+                "frames={} up_ms={up_ms} reached={} from={} to={}",
+                frames.len(),
+                frames.last() == Some(to),
+                show(*from),
+                show(*to)
+            ),
         }
     }
 }
@@ -1076,6 +1075,8 @@ struct Sliding {
     shown: Instant,
     /// Running since; `None`: at rest till its switch is made.
     started: Option<Instant>,
+    /// Its switch is made beneath it; till then it stays, at its end too.
+    made: bool,
     ended: bool,
     frames: u32,
 }
@@ -1086,7 +1087,7 @@ pub const GUARD_SLACK: Duration = Duration::from_millis(100);
 /// The overlay as the animation thread keeps it.
 struct Overlay {
     window: HWND,
-    /// Black or a leave's still picture, just under the overlay while a slide shows a black space.
+    /// Black, just under the overlay while a slide shows a black space.
     backdrop: HWND,
     /// wingspan's window: the thread's messages go there.
     engine: HWND,
@@ -1150,23 +1151,23 @@ impl Overlay {
             .is_some_and(|s| s.started.is_some() && !s.ended)
     }
 
-    /// A grow is under way and has not reached its end.
-    fn growing(&self) -> bool {
-        matches!(
-            self.running,
-            Some(Running {
-                kind: Kind::Enter { reached: None, .. },
-                ..
-            })
-        )
+    /// A grow or a shrink is under way and not drawn at its end yet.
+    fn moving(&self) -> bool {
+        match self.running.as_ref().map(|r| &r.kind) {
+            Some(Kind::Enter { reached, .. }) => reached.is_none(),
+            Some(Kind::Leave {
+                to, since, frames, ..
+            }) => since.elapsed() < Curve::In.length() || frames.last() != Some(to),
+            None => false,
+        }
     }
 
-    /// An enter's switch is made: the overlay is up only till its cover has settled.
+    /// The switch is made: the overlay is up only till the window has settled.
     fn covering(&self) -> bool {
         self.running.as_ref().is_some_and(|r| r.switched.is_some())
     }
 
-    /// The overlay may go: Windows' fade of the covered window is over ([`motion::cover_settled`]).
+    /// The overlay may go: Windows' fade of the window it moved is over ([`motion::cover_settled`]).
     fn settled(&mut self) -> bool {
         let Some(running) = self.running.as_mut() else {
             return false;
@@ -1216,11 +1217,17 @@ impl Overlay {
             Command::Leave {
                 seq,
                 source,
-                at,
+                from,
+                to,
                 monitor,
                 asked,
                 slide,
-            } => self.begin(seq, (source, monitor, asked), Plan::Leave { at }, slide),
+            } => self.begin(
+                seq,
+                (source, monitor, asked),
+                Plan::Leave { from, to },
+                Some(slide),
+            ),
             Command::Slide {
                 seq,
                 plan,
@@ -1228,12 +1235,8 @@ impl Overlay {
                 reply,
             } => self.begin_slide(seq, plan, asked, &reply),
             Command::Run { seq } => {
-                if self
-                    .slide
-                    .as_ref()
-                    .is_some_and(|s| s.seq == seq && s.started.is_none() && !s.ended)
-                {
-                    self.start_slide();
+                if self.slide.as_ref().is_some_and(|s| s.seq == seq && !s.made) {
+                    self.slide_made();
                 }
             }
             Command::Moved { seq, took } => {
@@ -1246,14 +1249,14 @@ impl Overlay {
                 }
             }
             Command::Switched { seq } => {
-                let slid = self.slide.as_ref().is_some_and(|s| s.seq == seq);
                 let Some(running) = self.running.as_mut().filter(|r| r.seq == seq) else {
                     return;
                 };
-                match running.kind {
-                    Kind::Enter { .. } => running.switched = Some(Instant::now()),
-                    Kind::Leave { .. } if slid => self.leave_switched(),
-                    Kind::Leave { .. } => self.finish(),
+                running.switched = Some(Instant::now());
+                if let Kind::Leave { to, .. } = &mut running.kind {
+                    // Where it really went; the engine is free from here, the rest is only drawn.
+                    *to = resting_frame(running.source).unwrap_or(*to);
+                    self.tell(DONE, seq);
                 }
             }
             Command::Abort { seq } => {
@@ -1288,12 +1291,12 @@ impl Overlay {
             .transpose()
             .and_then(|sliding| {
                 self.put_up(seq, HWND(source as *mut _), monitor)?;
-                let kind = Kind::first(plan);
+                let kind = Kind::first(plan, sliding.is_some());
                 self.place(kind.first_rect(), monitor, true)
                     .map_err(|e| format!("place the thumbnail: {e}"))?;
                 Ok((kind, sliding))
             });
-        let (kind, sliding) = match made {
+        let (mut kind, sliding) = match made {
             Ok(made) => made,
             Err(why) => {
                 self.hide();
@@ -1320,35 +1323,34 @@ impl Overlay {
         let shown = Instant::now();
         // SAFETY: the overlay, on its own thread.
         let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-        let leaving = matches!(kind, Kind::Leave { .. });
-        let mut still = false;
-        let slid = sliding.map(|mut sliding| {
-            still = self.show_backdrop(seq, &sliding.plan, leaving);
-            sliding.shown = shown;
-            if matches!(kind, Kind::Enter { .. }) {
-                sliding.started = Some(shown);
+        let covered = sliding
+            .as_ref()
+            .map(|sliding| self.show_backdrop(seq, &sliding.plan));
+        if covered == Some(false) {
+            match &mut kind {
+                // Windows' maximize shows beneath after all.
+                Kind::Enter {
+                    grow,
+                    event_at,
+                    frame,
+                    ..
+                } => *grow = Grow::new(event_at.elapsed(), *frame),
+                Kind::Leave { .. } => {
+                    self.hide();
+                    log!(
+                        "anim: failed hwnd={source:#x} us={} seq={seq}: no black under it; instant",
+                        log::micros()
+                    );
+                    self.tell(FAILED, seq);
+                    return;
+                }
             }
-            sliding
-        });
-        let still_us = shown.elapsed().as_micros();
-        if leaving {
-            // The live thumbnail would stretch the window as it goes back to its old size.
-            if !still {
-                self.hide();
-                log!(
-                    "anim: failed hwnd={source:#x} us={} seq={seq}: no picture of the screen; instant",
-                    log::micros()
-                );
-                self.tell(FAILED, seq);
-                return;
-            }
-            // Given up on during the capture: the picture is old by now.
-            if !self.wanted(seq) {
-                self.hide();
-                return;
-            }
-            self.unshow();
         }
+        let slid = sliding.map(|sliding| Sliding {
+            shown,
+            made: true,
+            ..sliding
+        });
         let slide_line = slid.as_ref().map(|s| slide_line(s, asked));
         self.slide = slid;
         let ended = matches!(&kind, Kind::Enter { grow, .. } if grow.ended());
@@ -1365,7 +1367,7 @@ impl Overlay {
                 drawn.as_millis(),
                 frame.as_micros()
             ),
-            Kind::Leave { .. } => format!(" what=leave still_us={still_us}"),
+            Kind::Leave { .. } => " what=leave".to_owned(),
         };
         self.running = Some(Running {
             seq,
@@ -1383,6 +1385,20 @@ impl Overlay {
             self.cut(&format!("wait for the compositor: {e}"), true);
             return;
         }
+        // On screen: home, and a leaving window with it, moves from here.
+        let on_screen = Instant::now();
+        if let Some(slide) = self.slide.as_mut() {
+            slide.started = Some(on_screen);
+        }
+        let mut length = motion::ENTER_LENGTH;
+        if let Some(Running {
+            kind: Kind::Leave { since, .. },
+            ..
+        }) = self.running.as_mut()
+        {
+            *since = on_screen;
+            length = Curve::In.length();
+        }
         // Here, not in the engine: busy, it hears "up" before its own watchdog.
         if asked.elapsed() >= WATCHDOG {
             self.cut("not up within a second", true);
@@ -1396,12 +1412,8 @@ impl Overlay {
         if let Some(line) = slide_line {
             log!("{line}");
         }
-        // From "up", as the engine's; a leave's picture has no length, its slide gets its own as it starts.
-        self.arm_guard(if leaving {
-            WATCHDOG
-        } else {
-            WATCHDOG + motion::ENTER_LENGTH
-        });
+        // From "up", as the engine's.
+        self.arm_guard(WATCHDOG + length);
         self.tell(UP, seq);
         if ended || self.grow_ended() {
             self.reached();
@@ -1526,7 +1538,7 @@ impl Overlay {
 
     /// The next rects for the composition that shows them; `AT_END` at the grow's end, [`Self::slid`] at the slide's.
     fn frame(&mut self) {
-        if self.growing() && !self.step_grow() {
+        if self.moving() && !self.step_window() {
             return;
         }
         if self.sliding() && !self.step_slide() {
@@ -1547,29 +1559,39 @@ impl Overlay {
             self.slid();
         }
         // Asked at each frame, also while the slide runs: the fade counts from the landing.
-        if self.settled() && !self.sliding() {
+        if self.settled() && !self.sliding() && !self.moving() {
             self.finish();
         }
     }
 
-    /// The grow's thumbnail where the grow is now; false if that failed (cut).
-    fn step_grow(&mut self) -> bool {
+    /// The window's thumbnail where the grow or the shrink is now; false if that failed (cut).
+    fn step_window(&mut self) -> bool {
         let Some(running) = self.running.as_mut() else {
             return true;
         };
         let monitor = running.monitor;
-        let Kind::Enter {
-            grow,
-            from,
-            to,
-            event_at,
-            frames,
-            ..
-        } = &mut running.kind
-        else {
-            return true;
+        let (rect, frames) = match &mut running.kind {
+            Kind::Enter {
+                grow,
+                from,
+                to,
+                event_at,
+                frames,
+                ..
+            } => {
+                let p = grow.at(event_at.elapsed());
+                (motion::lerp_rect(*from, *to, p), frames)
+            }
+            Kind::Leave {
+                from,
+                to,
+                since,
+                frames,
+            } => {
+                let p = motion::shrink(since.elapsed());
+                (motion::lerp_rect(*from, *to, p), frames)
+            }
         };
-        let rect = motion::lerp_rect(*from, *to, grow.at(event_at.elapsed()));
         let changed = frames.last() != Some(&rect);
         frames.push(rect);
         if changed && let Err(e) = self.place(rect, monitor, false) {
@@ -1604,18 +1626,22 @@ impl Overlay {
         true
     }
 
-    /// At its end: a slide of its own goes; an enter's stays there till the overlay goes.
+    /// At its end: a slide of its own goes once its switch is on screen; an enter's or a leave's stays till the overlay goes.
     fn slid(&mut self) {
         let Some(slide) = self.slide.as_mut() else {
             return;
         };
         slide.ended = true;
+        let made = slide.made;
         match &self.running {
-            None => {
+            None if made => {
+                // SAFETY: plain calls; each waits for the next composed frame.
+                let _ = unsafe { DwmFlush() };
+                let _ = unsafe { DwmFlush() };
                 self.end_slide("done", "");
                 self.hide();
             }
-            Some(_) => {
+            _ => {
                 let placed = match &self.slide {
                     Some(slide) => self.place_parts(&slide.plan, &slide.parts, 1.0, false),
                     None => Ok(()),
@@ -1638,6 +1664,7 @@ impl Overlay {
             parts,
             shown: Instant::now(),
             started: None,
+            made: false,
             ended: false,
             frames: 0,
         })
@@ -1773,20 +1800,8 @@ impl Overlay {
         Ok(())
     }
 
-    /// The window's thumbnail not drawn, but still in its slot (which says the leave is up).
-    fn unshow(&self) {
-        if let Some(thumbnail) = *lock(&self.shared.thumbnail) {
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_VISIBLE,
-                ..Default::default()
-            };
-            // SAFETY: a thumbnail of ours; `props` outlives the call; DWM refuses an unregistered one.
-            let _ = unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &props) };
-        }
-    }
-
-    /// If either space is black: black just under the overlay, or (`still`) the screen as it looks now; true if that picture is up.
-    fn show_backdrop(&self, seq: u64, plan: &SlidePlan, still: bool) -> bool {
+    /// If either space is black: black just under the overlay; false if there is none.
+    fn show_backdrop(&self, seq: u64, plan: &SlidePlan) -> bool {
         if !plan.from.black && !plan.to.black {
             return false;
         }
@@ -1808,14 +1823,6 @@ impl Overlay {
                 })
                 .and_then(|()| {
                     self.blacken();
-                    // In this window's surface only; a window that blocks capture is black or missing in it.
-                    let pictured = still && {
-                        let (from, to) = (GetDC(None), GetDC(self.backdrop));
-                        let done = BitBlt(to, 0, 0, width, height, from, m.left, m.top, SRCCOPY);
-                        ReleaseDC(self.backdrop, to);
-                        ReleaseDC(None, from);
-                        done.is_ok()
-                    };
                     if self.wanted(seq) {
                         SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 255, LWA_ALPHA)?;
                     }
@@ -1823,7 +1830,7 @@ impl Overlay {
                     if !self.wanted(seq) {
                         SetLayeredWindowAttributes(self.backdrop, COLORREF(0), 0, LWA_ALPHA)?;
                     }
-                    Ok(pictured)
+                    Ok(true)
                 })
         };
         shown.unwrap_or_else(|e| {
@@ -1844,7 +1851,7 @@ impl Overlay {
         };
     }
 
-    /// A slide of its own: up showing `from` at rest, then `reply`; it runs on [`Command::Run`].
+    /// A slide of its own: up showing `from`, then `reply`; it runs from there (`at_once`) or on [`Command::Run`].
     fn begin_slide(
         &mut self,
         seq: u64,
@@ -1865,7 +1872,7 @@ impl Overlay {
             }
             // SAFETY: the overlay, on its own thread.
             let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-            self.show_backdrop(seq, &sliding.plan, false);
+            self.show_backdrop(seq, &sliding.plan);
             let layers = sliding.parts.len();
             self.slide = Some(sliding);
             self.composed()
@@ -1878,7 +1885,12 @@ impl Overlay {
                     log!("{}", slide_line(slide, asked));
                 }
                 // From "up": the switch gets the whole watchdog, however long the put-up took.
-                self.arm_guard(WATCHDOG);
+                let mut within = WATCHDOG;
+                if let Some(slide) = self.slide.as_mut().filter(|s| s.plan.at_once) {
+                    slide.started = Some(Instant::now());
+                    within += slide.plan.curve.length();
+                }
+                self.arm_guard(within);
                 if reply.send(Ok(layers)).is_err() {
                     self.cut("not waited for", false);
                 }
@@ -1892,8 +1904,8 @@ impl Overlay {
         }
     }
 
-    /// It runs from now, its `to` windows where they are now; the guard gives it its length more.
-    fn start_slide(&mut self) {
+    /// Its switch is made, its `to` windows where they are now: it runs from here (the guard gives it its length more), runs on, or was waiting at its end.
+    fn slide_made(&mut self) {
         let Some(slide) = self.slide.as_mut() else {
             return;
         };
@@ -1907,46 +1919,14 @@ impl Overlay {
                 part.rest = at.relative_to(monitor);
             }
         }
-        slide.started = Some(Instant::now());
-        let length = slide.plan.curve.length();
-        self.arm_guard(WATCHDOG + length);
-    }
-
-    /// The leave's switch is made: two frames, then the freeze-frame goes (`DONE`) and the slide runs.
-    fn leave_switched(&mut self) {
-        // SAFETY: plain calls; each waits for the next composed frame.
-        let _ = unsafe { DwmFlush() };
-        let _ = unsafe { DwmFlush() };
-        let Some(running) = self.running.take() else {
-            return;
-        };
-        let taken = lock(&self.shared.thumbnail).take();
-        if let Some(thumbnail) = taken {
-            // SAFETY: a thumbnail of ours, taken out of the shared slot: unregistered once.
-            let _ = unsafe { DwmUnregisterThumbnail(thumbnail.handle) };
+        slide.made = true;
+        if slide.started.is_none() {
+            slide.started = Some(Instant::now());
+            let length = slide.plan.curve.length();
+            self.arm_guard(WATCHDOG + length);
+        } else if slide.ended {
+            self.slid();
         }
-        let story = running.story();
-        if taken.is_none() {
-            log!(
-                "anim: leave cut hwnd={:#x} us={} seq={} {story}: taken down by the engine",
-                running.source,
-                log::micros(),
-                running.seq
-            );
-            self.cut("taken down by the engine", false);
-            return;
-        }
-        log!(
-            "anim: leave done hwnd={:#x} us={} seq={} {story}",
-            running.source,
-            log::micros(),
-            running.seq
-        );
-        self.tell(DONE, running.seq);
-        self.start_slide();
-        // Home's first frame over the picture, then black where it is not yet.
-        self.step_slide();
-        self.blacken();
     }
 
     /// Its last line, `anim: slide done|cut seq=…`; the thumbnails are left to [`Self::hide`].
@@ -1998,7 +1978,7 @@ impl Overlay {
         }
     }
 
-    /// Two compositor frames so the switch is on screen, then the overlay goes; `DONE`.
+    /// Two compositor frames so the switch is on screen, then the overlay goes; an enter's `DONE` (a leave's came with its switch).
     fn finish(&mut self) {
         // SAFETY: plain calls; each waits for the next composed frame.
         let _ = unsafe { DwmFlush() };
@@ -2022,7 +2002,7 @@ impl Overlay {
                 ": taken down by the engine"
             }
         );
-        if mine {
+        if mine && matches!(running.kind, Kind::Enter { .. }) {
             self.tell(DONE, running.seq);
         }
     }
@@ -2193,6 +2173,18 @@ fn window_rect(window: isize) -> Option<Rect> {
     // SAFETY: plain query into a RECT that outlives it.
     unsafe { GetWindowRect(HWND(window as *mut _), &mut rect) }.ok()?;
     Some(from_rect(rect))
+}
+
+/// Where a window that just left full screen is; none while it is still maximized, or gone.
+fn resting_frame(window: isize) -> Option<Rect> {
+    let window = HWND(window as *mut _);
+    // SAFETY: plain queries.
+    let normal = unsafe {
+        IsWindowVisible(window).as_bool()
+            && !IsZoomed(window).as_bool()
+            && !IsIconic(window).as_bool()
+    };
+    normal.then(|| frame_bounds(window)).flatten()
 }
 
 /// The shell's desktop window, and `monitor`'s part of it in its own coordinates.

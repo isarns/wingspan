@@ -133,7 +133,7 @@ If more than one applies, the amber badge shows first, then grey, then the green
 
 ### Animation
 
-- **Mac-style** (the default): the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
+- **Mac-style** (the default): the window grows until it covers the screen, while the space it came from slides away. When it leaves, the window shrinks back to its old place while that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
 - **Slide:** the old space slides out and the new one slides in, only on the screen that switches. It is wingspan's own slide, made of live pictures of the windows.
 - **Off:** the switch is instant.
 

@@ -948,10 +948,7 @@ mod driver {
             overlay_survives_a_close_message,
         ),
         ("cut_leave_shows_no_black", cut_leave_shows_no_black),
-        (
-            "cut_leave_picture_never_comes_back",
-            cut_leave_picture_never_comes_back,
-        ),
+        ("mac_animations_start_at_once", mac_animations_start_at_once),
         (
             "overlay_is_click_through_and_not_in_alt_tab",
             overlay_is_click_through_and_not_in_alt_tab,
@@ -1030,10 +1027,6 @@ mod driver {
         (
             "notepad_enter_shows_no_desktop",
             notepad_enter_shows_no_desktop,
-        ),
-        (
-            "mac_leaves_keep_no_gdi_objects",
-            mac_leaves_keep_no_gdi_objects,
         ),
         (
             "last_act_during_an_enter_counts",

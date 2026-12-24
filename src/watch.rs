@@ -266,8 +266,7 @@ impl Flight {
             up: self.up.map(|up| up.elapsed()),
             length: match self.job {
                 Job::Enter => motion::ENTER_LENGTH,
-                // Its picture stands still; the slide after it has its own watchdog.
-                Job::Leave => Duration::ZERO,
+                Job::Leave => motion::Curve::In.length(),
             },
         }
     }
@@ -1302,14 +1301,8 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
     if let Effect::Instant(from) = effect {
         rest(&mut flight, from);
     }
-    // Done: the window's thumbnail only; a leave's slide runs on, under the guard and its watchdog.
-    was_up |= if matches!(effect, Effect::Finish) {
-        animator
-            .as_ref()
-            .is_some_and(|a| a.take_down_window(flight.seq))
-    } else {
-        take_down(flight.seq)
-    };
+    // Done: a leave's window and home go on moving, under the guard and the slide's watchdog.
+    was_up |= !matches!(effect, Effect::Finish) && take_down(flight.seq);
     stop_watchdog();
     let how = match effect {
         Effect::Finish => "done",
@@ -2407,9 +2400,12 @@ fn start_leave(hwnd: HWND) -> Option<Asked> {
     let key = hwnd.0 as isize;
     // No slide to show (its space is not the one shown): instant.
     let slide = spaces::leave_slide(hwnd)?;
-    let asked = match (anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
-        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor, Some(slide)),
-        (None, _) => Err("no frame".to_owned()),
+    // From the whole screen, as it was, to its old place.
+    let asked = match (spaces::old_frame(hwnd), anim::monitor_of(hwnd)) {
+        (Some(old), Some(monitor)) => {
+            animator.leave(hwnd, (monitor, anim::rect_of(old), monitor), slide)
+        }
+        (None, _) => Err("no old frame".to_owned()),
         (_, None) => Err("no monitor".to_owned()),
     };
     match asked {

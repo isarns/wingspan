@@ -110,7 +110,7 @@ pub struct Grow {
     base_t: f64,
     /// The time since the event at which `base_t` applies: the first frame's, then the move's.
     base: Duration,
-    /// The window is on its own desktop.
+    /// The window is on its own desktop, or never seen: no native maximize to stay ahead of.
     moved: bool,
     /// The progress last given out.
     last: f64,
@@ -125,6 +125,17 @@ impl Grow {
             base_t: ease_inverse(Grow::ahead_of_native(first)),
             base: first,
             moved: false,
+            last: 0.0,
+        }
+    }
+
+    /// Where the overlay covers the whole screen, Windows' maximize is not seen: the Mac's curve, counted from the event.
+    pub fn covered(frame: Duration) -> Grow {
+        Grow {
+            frame,
+            base_t: 0.0,
+            base: Duration::ZERO,
+            moved: true,
             last: 0.0,
         }
     }
@@ -284,6 +295,15 @@ pub fn slide_in(t: Duration) -> f64 {
     1.0
 }
 
+/// The leaving window's own clock (mac-timing): [`ease`] over 474 ms, from 20 ms after home is first seen.
+const SHRINK_LEAD_MS: f64 = 20.0;
+const SHRINK_MS: f64 = 474.0;
+
+/// The leaving window's way from the full screen (0) to its old place (1), `t` after the leave began.
+pub fn shrink(t: Duration) -> f64 {
+    ease((t.as_secs_f64() * 1000.0 - SHRINK_LEAD_MS) / SHRINK_MS)
+}
+
 /// How a slide moves: the Mac's enter curve, or its leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Curve {
@@ -337,7 +357,7 @@ pub fn overlay_for(slots: &[Slot], screen: Rect) -> Option<usize> {
     (0..slots.len()).min_by_key(|&i| rank(&slots[i]))
 }
 
-/// Enter: asked, moved, switched, over; leave (a freeze-frame): asked, switched, over.
+/// Enter: asked, moved, switched, over; leave: asked, switched, over (its window and home go on moving).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Idle,
@@ -347,9 +367,9 @@ pub enum Stage {
     EnterMoved,
     /// Own desktop on screen, window focused; the overlay goes two compositor frames later.
     EnterSwitched,
-    /// Handed to the animation thread, freeze-frame not up yet; no desktop work done.
+    /// Handed to the animation thread, overlay not up yet; no desktop work done.
     LeaveAsked,
-    /// Window and user home; the freeze-frame goes two compositor frames later.
+    /// Window and user home beneath the overlay; the animation thread is told.
     LeaveSwitched,
 }
 
@@ -359,7 +379,7 @@ pub enum Event {
     Up,
     /// `AT_END` (animation thread): the grow reached the maximized frame.
     AtEnd,
-    /// `DONE` (animation thread): the overlay is gone, two compositor frames after the switch.
+    /// `DONE` (animation thread): an enter's overlay is gone; a leave's knows of the switch and runs on by itself.
     Done,
     /// `FAILED` (animation thread): a DWM call failed or its guard fired; the overlay is gone.
     Failed,
@@ -567,12 +587,12 @@ mod tests {
         })
     }
 
-    /// A leave: its picture stands still.
+    /// A leave: its window shrinks while home slides in.
     fn leave(asked: u64, up: Option<u64>) -> Option<Age> {
         Some(Age {
             asked: ms(asked),
             up: up.map(ms),
-            length: Duration::ZERO,
+            length: Curve::In.length(),
         })
     }
 
@@ -607,7 +627,7 @@ mod tests {
         );
         assert_eq!(
             watchdog(leave(1025, Some(412)), LIMIT),
-            Watchdog::Wait(ms(588))
+            Watchdog::Wait(ms(1088))
         );
     }
 
@@ -619,10 +639,10 @@ mod tests {
         );
         assert_eq!(watchdog(enter(1600, Some(1465)), LIMIT), Watchdog::TakeDown);
         assert_eq!(
-            watchdog(leave(1100, Some(999)), LIMIT),
+            watchdog(leave(1600, Some(1499)), LIMIT),
             Watchdog::Wait(ms(1))
         );
-        assert_eq!(watchdog(leave(1100, Some(1000)), LIMIT), Watchdog::TakeDown);
+        assert_eq!(watchdog(leave(1600, Some(1500)), LIMIT), Watchdog::TakeDown);
     }
 
     #[test]
@@ -840,6 +860,40 @@ mod tests {
         let rest = Duration::from_secs_f64((1.0 - t0) * f64::from(DURATION_MS) / 1000.0);
         assert_eq!(grow.at(first + rest + ms(1)), 1.0);
         assert!(grow.ended());
+    }
+
+    #[test]
+    fn a_covered_grow_is_seen_however_late_the_overlay_comes() {
+        // The Mac's curve from the maximize on: under half way when the overlay comes 80 ms late, never at its end.
+        for late in [0, 40, 80, 100, 150] {
+            let mut grow = Grow::covered(F);
+            let start = grow.at(ms(late));
+            let want = ease((ms(late) + F).as_secs_f64() * 1000.0 / f64::from(DURATION_MS));
+            assert!((start - want).abs() < 1e-9, "{late}: {start}, want {want}");
+            assert!(start < 0.8 && !grow.ended(), "{late}: starts at {start}");
+            assert!(start <= Grow::new(ms(late), F).at(ms(late)));
+        }
+        // Told that the window moved, it goes on; it ends as the Mac's does.
+        let mut grow = Grow::covered(F);
+        let before = grow.at(ms(100));
+        grow.moved(ms(101));
+        assert!(grow.is_moved() && grow.at(ms(102)) - before < 0.05);
+        assert!(grow.at(ms(400)) < 1.0);
+        assert_eq!(grow.at(ENTER_LENGTH), 1.0);
+        // No black under it after all: ahead of Windows' maximize from there on, not back.
+        let mut bare = Grow::new(ms(100), F);
+        assert!(bare.at(ms(100)) >= before);
+    }
+
+    #[test]
+    fn the_leaving_window_shrinks_while_home_slides_in() {
+        assert!(shrink(ms(0)) < 1e-9 && shrink(ms(20)) < 1e-9);
+        // Measured: half way about 100 ms after its lead, all but there at three quarters of its time.
+        assert!((0.4..0.6).contains(&shrink(ms(124))), "{}", shrink(ms(124)));
+        assert!(shrink(ms(376)) > 0.9);
+        assert!((shrink(Curve::In.length()) - 1.0).abs() < 1e-9);
+        assert!(monotonic_f(|t| shrink(ms(t)), 0..=LEAVE_MS as u64));
+        assert_eq!(lerp_rect(TO, FROM, shrink(Curve::In.length())), FROM);
     }
 
     #[test]
@@ -1104,7 +1158,7 @@ mod tests {
         assert_eq!(after, Stage::Idle);
         assert_eq!(effect, Effect::Instant(Stage::EnterAsked));
         assert!(effect.ends());
-        // The same for a leave's freeze-frame.
+        // The same for a leave.
         assert_eq!(
             step(Stage::LeaveAsked, Event::Failed),
             (Stage::Idle, Effect::Instant(Stage::LeaveAsked))
