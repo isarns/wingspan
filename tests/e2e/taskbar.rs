@@ -11,6 +11,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::windows::class_name;
+
+/// The window of a taskbar icon's tooltip or preview.
+const ICON_POPUP: &str = "Xaml_WindowedPopupClass";
+
 /// One monitor: its device name (`\\.\DISPLAY1`), its edges and its work area.
 #[derive(Debug, Clone)]
 pub struct Screen {
@@ -133,7 +138,8 @@ fn monitor_of(hwnd: HWND) -> Option<Screen> {
 
 /// What the user sees on top in the middle of the taskbar (clipped to its monitor) is the taskbar.
 pub fn shown(t: &Taskbar) -> bool {
-    on_top(t) == Some(t.hwnd)
+    // A resting pointer opens an icon's tooltip or preview, whose window may reach over the taskbar.
+    on_top(t).is_some_and(|w| w == t.hwnd || (topmost(t) && class_name(w) == ICON_POPUP))
 }
 
 /// The top-level window there; none if the taskbar is off its monitor.
