@@ -1027,7 +1027,7 @@ impl Running {
         let seen = seen(self.source, self.monitor, gone);
         seen.zip(frames.last()).map_or_else(
             || "?".to_owned(),
-            |(at, &drawn)| motion::off(at, drawn).to_string(),
+            |(at, &drawn)| motion::off(at, drawn, self.monitor).to_string(),
         )
     }
 
@@ -2022,13 +2022,14 @@ impl Overlay {
             .started
             .map_or_else(|| "-".to_owned(), |at| at.elapsed().as_millis().to_string());
         // How far what comes in rests from its window: more than a pixel is a jump as it goes.
+        let screen = slide.plan.screen;
         let off = slide
             .parts
             .iter()
             .filter(|p| p.lane == Lane::To && p.source.is_none())
             .filter_map(|p| {
-                let at = frame_bounds(HWND(p.window as *mut _))?;
-                Some(motion::off(at.relative_to(slide.plan.screen), p.rest))
+                let at = frame_bounds(HWND(p.window as *mut _))?.relative_to(screen);
+                Some(motion::off(at, p.rest, screen.relative_to(screen)))
             })
             .max()
             .unwrap_or(0);

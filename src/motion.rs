@@ -91,8 +91,9 @@ pub fn shown_part(
     (cut || seen != frame).then(|| seen.relative_to(window))
 }
 
-/// How far apart the farthest edges of `a` and `b` are.
-pub fn off(a: Rect, b: Rect) -> i32 {
+/// How far apart the farthest edges of `a` and `b` are, by what is on `monitor` of each.
+pub fn off(a: Rect, b: Rect, monitor: Rect) -> i32 {
+    let (a, b) = (seen(a, monitor, true, 0), seen(b, monitor, true, 0));
     [
         a.left - b.left,
         a.top - b.top,
@@ -1122,27 +1123,25 @@ mod tests {
     }
 
     #[test]
-    fn off_is_the_farthest_edge() {
-        let end = Rect { top: -45, ..TO };
-        assert_eq!(off(TO, TO), 0);
-        assert_eq!(off(TO, end), (TO.top + 45).abs());
+    fn off_is_the_farthest_edge_on_the_screen() {
+        let r = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = r(0, 0, 3840, 2160);
+        let (a, b) = (r(100, 100, 1300, 900), r(100, 140, 1290, 900));
+        assert_eq!(off(a, a, monitor), 0);
+        assert_eq!(off(a, b, monitor), 40);
         // Measured: full screen, its frame 2 px past the screen at three sides, its title bar above it.
-        let monitor = Rect {
-            left: 0,
-            top: 0,
-            right: 3840,
-            bottom: 2160,
-        };
-        let frame = Rect {
-            left: -2,
-            top: -45,
-            right: 3842,
-            bottom: 2162,
-        };
-        assert_eq!(off(seen(frame, monitor, true, 45), monitor), 0);
+        let frame = r(-2, -45, 3842, 2162);
+        assert_eq!(off(seen(frame, monitor, true, 45), monitor, monitor), 0);
         // Its title bar still on the screen is a jump to come.
-        let shown = Rect { top: 0, ..frame };
-        assert_eq!(off(seen(shown, monitor, true, 45), monitor), 45);
+        let shown = r(-2, 0, 3842, 2162);
+        assert_eq!(off(seen(shown, monitor, true, 45), monitor, monitor), 45);
+        // Measured: back at an old place that itself reaches past the screen.
+        assert_eq!(off(seen(shown, monitor, true, 0), shown, monitor), 0);
     }
 
     #[test]
