@@ -28,6 +28,7 @@ use crate::scenarios_gates::{ViewClosed, WinEvents, alt_tab_to, centre, wait_for
 use crate::scenarios_life::restart_shell;
 use crate::scenarios_overview::{close_lines, closed, open_expanded};
 use crate::scenarios_rules::new_desktop;
+use crate::scenarios_taskbar::reveal_taskbar;
 use crate::scenarios_tray::{command, logs};
 use crate::windows::*;
 
@@ -355,10 +356,13 @@ pub fn follow_taskbar_click(ctx: &Ctx) -> Result<(), String> {
     aside(&b);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&b, &a)?;
-    let button = wait_for_button(&b)?;
+    // M9 lowers the taskbar behind a full screen: bring it up, then read the button where it is now.
+    reveal_taskbar(&primary_screen())?;
+    let button = settled_button(&b)?;
     click_at(centre(button));
-    let line = followed(&device, home, &b, &[&a])?;
-    note(line);
+    let line = followed(&device, home, &b, &[&a]);
+    no_stray_front(&format!("B's taskbar button at {button:?}"))?;
+    note(line?);
     a.close();
     finish(&s)
 }
@@ -391,9 +395,12 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
     group.iter().for_each(aside);
     let mut a = TestWindow::open("e2e follow A");
     let (device, home, _) = home_and_full(&group[1], &a)?;
-    let button = settled_button(&group[0])?;
+    let mut button = RECT::default();
     let mut thumbnail = None;
     for click in 1..=2 {
+        // M9 lowers the taskbar behind a full screen: bring it up, then read the button where it is now.
+        reveal_taskbar(&primary_screen())?;
+        button = settled_button(&group[0])?;
         click_at(centre(button));
         if wait_until(TIMEOUT, || {
             thumbnail = shell_items()
@@ -404,6 +411,8 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         }) {
             break;
         }
+        // A pin beside the button opened instead: no second click.
+        no_stray_front(&format!("group button click {click} at {button:?}"))?;
         note(format!(
             "group button click {click}: no thumbnail named \"e2e follow G…\" ({})",
             shell_views_text()
@@ -439,14 +448,29 @@ pub fn follow_taskbar_group_click(ctx: &Ctx) -> Result<(), String> {
         &group[0]
     };
     click_at(centre(thumbnail.rect));
-    let line = followed(&device, home, target, &[&a])
-        .map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
+    let line = followed(&device, home, target, &[&a]);
+    no_stray_front(&format!("group thumbnail {:?}", thumbnail.name))?;
+    let line = line.map_err(|e| format!("group thumbnail {:?}: {e}", thumbnail.name))?;
     note(format!(
         "Explorer restarted ({restarted}); group thumbnail {:?}: {line}",
         thumbnail.name
     ));
     a.close();
     finish(&s)
+}
+
+/// A taskbar click that brought another program's window to the front (a pin beside the button) leaves it over every later scenario: fail with its title, and the run stops.
+fn no_stray_front(click: &str) -> Result<(), String> {
+    let front = foreground();
+    let shell = Some(window_pid(front)) == shell_pid() && class_name(front) != "CabinetWClass";
+    if front.is_invalid() || shell || test_windows().contains(&front) {
+        return Ok(());
+    }
+    Err(stop_the_run(format!(
+        "{click} brought {} ({}) to the front, not a test window",
+        named(front),
+        describe(front)
+    )))
 }
 
 /// Its taskbar button once two reads 500 ms apart agree: the centred taskbar slides its buttons as one comes.
@@ -806,10 +830,11 @@ pub fn keys_work_while_the_overlay_shows(ctx: &Ctx) -> Result<(), String> {
     let h = TestWindow::open("e2e overlay home");
     let mut a = TestWindow::open("e2e overlay A");
     let (device, home, space_a) = home_and_full(&h, &a)?;
-    let mut b = TestWindow::open("e2e overlay B");
+    // B and C open on a full-screen space: dialogs' frames, so M9 leaves them there as M8 joins them.
+    let mut b = TestWindow::open_dialog("e2e overlay B");
     maximize_by_api(&b);
     let space_b = full_screen(&b).map_err(|e| format!("B: {e}"))?;
-    let mut c = TestWindow::open("e2e overlay C");
+    let mut c = TestWindow::open_dialog("e2e overlay C");
     let id = log_id(&c);
     move_to(centre(primary_screen().rect));
 

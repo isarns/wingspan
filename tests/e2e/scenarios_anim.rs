@@ -2629,8 +2629,8 @@ pub fn quit_during_animation(ctx: &Ctx) -> Result<(), String> {
         let a_old = a.rect();
         maximize_by_api(&a);
         full_screen(&a).map_err(|e| format!("A: {e}"))?;
-        // B opens on A's space.
-        let b = TestWindow::open("e2e quit during animation B");
+        // B opens on A's space (a dialog's frame: M9 leaves it there).
+        let b = TestWindow::open_dialog("e2e quit during animation B");
         let b_old = b.rect();
         let id = log_id(&b);
         let since = log_lines().len();
@@ -3108,12 +3108,13 @@ fn held_up_turn(pid: u32, a: &TestWindow) -> Result<Result<HeldUp, String>, Stri
     let paused = Suspended::process(pid)?;
     maximize_by_api(a);
     let a_maximized = wait_until(TIMEOUT, || a.is_maximized());
-    let b = TestWindow::open_maximizing_after(
+    // Dialogs' frames: seen after A's enter, M9 leaves them to join A's space as M8 does.
+    let b = TestWindow::open_dialog_maximizing_after(
         "e2e B opens maximized while held up",
         OPENS_MAXIMIZED_AFTER,
         MOVES_ON_FOR,
     );
-    let b2 = TestWindow::open_maximizing_after(
+    let b2 = TestWindow::open_dialog_maximizing_after(
         "e2e B2 maximized by hand while held up",
         BY_HAND_AFTER,
         Duration::ZERO,

@@ -128,14 +128,18 @@ impl ShellDown {
     pub fn kill() -> Result<ShellDown, String> {
         expect_shell_restart();
         let down = ShellDown { up: false };
+        let pid = shell_pid().ok_or("set-up: no taskbar, so no Explorer to stop")?;
         let killed = Command::new("taskkill")
-            .args(["/f", "/im", "explorer.exe"])
+            .args(["/f", "/pid", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| format!("taskkill explorer.exe: {e}"))?;
-        ensure!(killed.success(), "taskkill /f /im explorer.exe: {killed}");
+            .map_err(|e| format!("taskkill Explorer: {e}"))?;
+        ensure!(
+            killed.success(),
+            "taskkill /f /pid {pid} (Explorer): {killed}"
+        );
         ensure!(
             wait_until(TIMEOUT, || shell_pid().is_none()
                 && on_fresh_thread(|| winvd::get_desktop_count().is_err())),
@@ -677,8 +681,8 @@ pub fn quit_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let a_old = a.rect();
     maximize_by_api(&a);
     full_screen(&a).map_err(|e| format!("A: {e}"))?;
-    // B opens on A's space, past its opening grace: a maximize by hand.
-    let b = TestWindow::open("e2e quit B");
+    // B opens on A's space (a dialog's frame: M9 leaves it there), past its opening grace: a maximize by hand.
+    let b = TestWindow::open_dialog("e2e quit B");
     let b_old = b.rect();
     maximize_by_api(&b);
     full_screen(&b).map_err(|e| format!("B: {e}"))?;
@@ -728,7 +732,14 @@ pub fn quit_from_full_screen_space(ctx: &Ctx) -> Result<(), String> {
     let a_old = a.rect();
     maximize_by_api(&a);
     full_screen(&a)?;
-    let c = TestWindow::open_in_process("e2e quit elsewhere C");
+    // A dialog's frame: M9 leaves it on A's space.
+    let c = TestWindow::open_helper(
+        "e2e quit elsewhere C",
+        &Helper {
+            flags: &["--kind", "dialog"],
+            ..Helper::default()
+        },
+    );
     ensure!(
         foreground() == c.hwnd() && !is_cloaked(c.hwnd()),
         "set-up: C is not focused on A's space"

@@ -42,7 +42,7 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 ## How it behaves
 
 - **Spaces:** a space is a set of windows on one screen. Each screen starts with one and shows one at a time; wingspan hides the windows of the others. They stay in the taskbar and in `Alt+Tab`. It all happens on one Windows desktop, so Task View shows one.
-- **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new space, right of the one its screen shows, and that screen goes there. The window covers the whole screen and keeps its title bar. The taskbar stays on top of its bottom edge; hide it as in [Mac-like setup](#mac-like-setup). The other screens do not change. Mission Control's bar shows the new space with the app's name.
+- **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new space, right of the one its screen shows, and that screen goes there. The window covers the whole screen and keeps its title bar. That screen's taskbar goes behind it. The other screens do not change. Mission Control's bar shows the new space with the app's name.
 - **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. It covers the screen it is on, apart from the taskbar, with no gaps. It is not maximized, so its maximize button still takes it full screen. Double-click its title bar again and it goes back to the size it had (after a drag, to where the drag began). Drag it by its title bar and it gets that size back around the pointer, which keeps its place across the title bar; the window stays on the screen. A filled window with no size to give back (its own normal size is the screen's work area) moves at full size, and a click that does not move past Windows' drag distance changes nothing.
 - **Opens maximized:** a window that opens maximized (the app remembered it), or maximizes itself within about a second of opening, is filled instead. So is a window that is maximized when wingspan starts. Double-click its title bar for its normal size.
 - **Leave full screen** (the maximize button again, a double-click on the title bar, or `Win+↓`): the window goes back to the space it came from, at its old place and size, and its own space is removed. If you were looking at it, you go back with it. After a click this takes about a tenth of a second longer, so an app that changes its size for a moment stays full screen. `Win+↑` does nothing on a full-screen window.
@@ -51,7 +51,8 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 - **Several windows:** each gets its own space. Leave them in any order.
 - **Switch:** `Win+Ctrl+←` and `Win+Ctrl+→` show the next space on the screen under the pointer. At the end of the row nothing happens.
 - **Pick a hidden window** in the taskbar, `Alt+Tab` or Task View, or let its app bring it to the front: its screen goes to its space.
-- **New windows** join the space their screen shows, a full-screen one too. When the full-screen window leaves, they go back with it.
+- **Taskbar in full screen:** while a screen shows a full-screen window, that screen's taskbar goes behind it, and only that screen's. Rest the pointer on the bottom edge of the screen for half a second and the taskbar pops up over the window, which keeps its size; move off the taskbar and it goes again after about 0.3 seconds. The bottom edge does nothing while Mission Control is open. It stays up while Start, search, quick settings, the notification centre, the hidden icons or a jump list is open from it. It comes back when the screen shows a normal space again, or when the window leaves full screen or closes. wingspan never leaves it hidden: quitting puts it back at once, and after a crash it comes back by itself, at the latest when wingspan starts again.
+- **New windows in full screen:** a new window of another app that opens on a full-screen space moves to its screen's normal space, and you go there with it once it is in front, as on a Mac. One that opens behind waits there until you bring it to the front. A new window of the full-screen app itself (File → New Window, say) goes full screen on a space of its own, right after the one you were on, and leaving full screen takes it to the normal space. A window that belongs to another window goes where that one is. Dialogs, tool windows and popups stay where they open, and so do the windows of excluded apps and of programs running as administrator, and every window while wingspan is paused.
 - **You move or resize a full-screen window:** its full screen ends. Resized, it stays as you left it. Dragged, or sent to another screen (`Win+Shift+←`), it takes its old size there.
 - **You plug a screen in or out:** a new screen gets one space. The windows of a screen that is gone join the space shown on the main screen.
 - **Windows desktops:** when wingspan starts, it turns any other Windows desktops into spaces, with their windows, and removes them. If you make a new one later (`Win+Ctrl+D`) and go there, wingspan stands aside: the maximize button works as in plain Windows and `Win+Ctrl+←/→` switch Windows desktops, until you come back.
@@ -168,7 +169,7 @@ exclude =
 
 None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 
-- **Hide the taskbar:** Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**.
+- **Hide the taskbar:** not needed for full screen, where wingspan hides it already. To hide it everywhere else too: Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**. wingspan then leaves the taskbar to Windows.
 - **Keys:** wingspan switches spaces with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
 - **Animation:** pick **Mac-style** in the tray, and keep **Animation effects** on under Settings → Accessibility → Visual effects.
 - **Swipe down:** on a precision touchpad, Windows' swipe down is its **Show desktop**. If you swipe down to leave Mission Control, as on a Mac, set the swipe down alone to **Nothing** in the touchpad's gesture settings. That is your choice: wingspan never changes it. Leave the swipe up as it is: it opens Mission Control.
@@ -196,11 +197,10 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 ## Known limits
 
-- The taskbar stays on top of a full-screen window's bottom edge, unless Windows hides it automatically.
 - Windows' touchpad swipe left or right and its own Task View work with Windows desktops, not with spaces. Task View does list hidden windows, and picking one goes to it.
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
-- Windows of programs running as administrator never go full screen and are never filled.
+- Windows of programs running as administrator never go full screen and are never filled. So the taskbar is not hidden for them, and a new window of theirs opens on top of a full-screen window.
 - A window whose app refuses a bigger size never goes full screen: it goes back to its old place and size.
 - On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
 - A window tool that fills the whole work area by keyboard within about a second after full screen starts or ends is overridden once (`undone hwnd=…` in the log). Use it again after that.
@@ -210,6 +210,12 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
 - When a screen is unplugged, its spaces are gone; plugging it in again does not bring them back.
 - Only one slide runs at a time. If a second screen switches meanwhile, the first slide jumps to its end.
+- On a full-screen space the taskbar pops in at once; a Mac slides the Dock in.
+- With **Automatically hide the taskbar** on, wingspan leaves the taskbar to Windows, which slides it in as it always does instead of the pop-in.
+- After Start or a jump list opened from the taskbar on a full-screen space closes, the taskbar stays up until you click back into the full-screen window, because the taskbar still has the focus.
+- Windows counts a full-screen window on the main screen as an app in full-screen mode. If Do Not Disturb turns on by itself **When using an app in full-screen mode** (Settings → System → Notifications → **Turn on do not disturb automatically**), notifications wait in the notification centre while that window is shown. It is your Windows setting, and wingspan leaves it as it is.
+- A new window of the full-screen app can show for a moment before the screen goes to its own full-screen space.
+- When a new window of another app opens in front on a full-screen space, the screen switches to the normal space at once, without the animation.
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.
 - The tray menu turns dark through an undocumented part of Windows. If a Windows update removes it, the menu stays light.
 - A drag that starts after the pointer has been held still on the title bar for about half a second moves a filled window at its full size. By then Windows has started its own move, and a resize would be undone. Drag without the pause, or double-click the title bar first. Apps whose title bar is a separate window, such as File Explorer, always move at full size.
