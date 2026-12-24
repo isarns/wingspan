@@ -206,6 +206,24 @@ pub fn at_old_size(old: Bounds, now: Bounds, work: Bounds) -> Bounds {
     }
 }
 
+/// `frame` taken from the work area `old` to `new` by their offset and kept inside; a resizable one is cut to `new`, as a Mac constrains a frame.
+pub fn carried(frame: Bounds, old: Bounds, new: Bounds, resizable: bool) -> Bounds {
+    let (mut width, mut height) = (frame.right - frame.left, frame.bottom - frame.top);
+    if resizable {
+        width = width.min(new.right - new.left);
+        height = height.min(new.bottom - new.top);
+    }
+    let left = frame.left + new.left - old.left;
+    let top = frame.top + new.top - old.top;
+    let moved = Bounds {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    at_old_size(moved, moved, new)
+}
+
 /// Moved at full size (`monitor`'s width ±2 px, its height −1 px or taller): the old size there; else `None`.
 pub fn after_moved_off(
     old: Bounds,
@@ -796,12 +814,32 @@ pub fn rearm(armed: &mut bool, lost: bool, reset_ok: bool) {
     }
 }
 
+/// The keys hook: a raw key it never saw sets it again at once ([`hook_lost`]), but while re-sets fail only each check tries again ([`rearm`]).
+pub fn missed_key_lost(armed: &mut bool, failing: bool) -> bool {
+    !failing && hook_lost(armed, true, false)
+}
+
+/// One more raw key came: true if that makes more raw keys than the hook let through, then the count starts again from `passed`.
+pub fn raw_key_missed(raws: &mut u32, passed: u32) -> bool {
+    let next = raws.wrapping_add(1);
+    let missed = (next.wrapping_sub(passed) as i32) > 0;
+    *raws = if missed { passed } else { next };
+    missed
+}
+
+/// Each check: every key the hook let through by the last one, `passed_then`, has had time for its raw key; one still without counts as taken by a later hook.
+pub fn forget_eaten(raws: &mut u32, passed_then: u32) {
+    if (passed_then.wrapping_sub(*raws) as i32) > 0 {
+        *raws = passed_then;
+    }
+}
+
 /// Both on the `GetTickCount` clock (ms, ~16 ms steps), which wraps every 49.7 days.
 pub fn ticks_ago(now: u32, then: u32) -> Duration {
     Duration::from_millis(u64::from(now.wrapping_sub(then)))
 }
 
-/// At most this many foreground requests after a desktop switch (see [`may_request_focus`]).
+/// At most this many foreground requests in a row: after a desktop switch ([`may_request_focus`]) or by the overview ([`may_ask_foreground`]).
 pub const FOCUS_REQUESTS: u32 = 3;
 
 /// Foreground requests stop this long after a desktop switch.
@@ -824,6 +862,112 @@ pub enum FocusStep {
 /// Any ask, the first (0) too, unlocks first (P34): a retry often misses [`FOCUS_BUDGET`] on a slow machine.
 pub fn ask_steps(_asked: u32) -> &'static [FocusStep] {
     &[FocusStep::Unlock, FocusStep::Ask]
+}
+
+/// The overview's own foreground asks: three at most, and after the first only while the foreground is still the window it found.
+pub fn may_ask_foreground(asked: u32, front: isize, found: isize) -> bool {
+    asked < FOCUS_REQUESTS && (asked == 0 || front == found)
+}
+
+/// After a close: the overview's windows on its thread (`found`) that no live overview owns (`owned`), to go.
+pub fn leftovers(found: &[isize], owned: &[isize]) -> Vec<isize> {
+    found
+        .iter()
+        .copied()
+        .filter(|h| !owned.contains(h))
+        .collect()
+}
+
+/// How the open overview gets the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewKeys {
+    /// wingspan's hook routes every key to it, and it never takes the foreground: Windows skips a program's hook while one of its windows has it.
+    Route,
+    /// It takes the foreground and reads its own window's keys, as the hook cannot see the window in front; why, for the log.
+    Focus(&'static str),
+}
+
+/// `hook`: wingspan's keyboard hook runs, set at its last try (a lost one that cannot be set again is blind); `own`: the window in front at open is wingspan's (its hook skips it); `front`: that window runs above wingspan ([`above`]), `None` also for none in front.
+pub fn overview_keys(hook: bool, own: bool, front: Option<Above>) -> OverviewKeys {
+    match (hook, own, front) {
+        (false, _, _) => OverviewKeys::Focus("no-hook"),
+        (true, true, _) => OverviewKeys::Focus("own"),
+        (true, false, Some(above)) => OverviewKeys::Focus(above.word()),
+        (true, false, None) => OverviewKeys::Route,
+    }
+}
+
+/// Where the foreground goes once the overview has closed and `spaces` moves it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterClose {
+    Nothing,
+    /// The window the user picked.
+    Activate(isize),
+    /// The top window of the space this screen shows (a preview was clicked).
+    FocusShown(String),
+    /// The top window of the shown space on the foreground's screen, if the foreground went hidden meanwhile (the space already shown picked: the desktop, say, keeps it).
+    FocusFront,
+}
+
+/// `by`: the close word; `card`: the window a card close picked; `preview`: the screen whose shown space a preview close changed; `open_again`: an overview opened since.
+pub fn after_close(
+    by: &str,
+    card: Option<isize>,
+    preview: Option<&str>,
+    open_again: bool,
+) -> AfterClose {
+    if open_again {
+        return AfterClose::Nothing;
+    }
+    match (by, card, preview) {
+        ("card", Some(hwnd), _) => AfterClose::Activate(hwnd),
+        ("preview", _, Some(screen)) => AfterClose::FocusShown(screen.to_owned()),
+        ("esc" | "wallpaper" | "toggle" | "preview" | "lock" | "display", _, _) => {
+            AfterClose::FocusFront
+        }
+        _ => AfterClose::Nothing,
+    }
+}
+
+/// The open overview lost the foreground to `front`: it had it, or (never had it) it left `before` with input this look or the last (`input_since`: input since the previous look, or a Windows shortcut let through within [`SHORTCUT_GRACE_MS`] before it); a move without input becomes `before`.
+pub fn lost_foreground(
+    ours: bool,
+    had: bool,
+    front: isize,
+    before: &mut isize,
+    pending: &mut bool,
+    input_since: bool,
+) -> bool {
+    // A switch can land a look after its key or click, so that input counts once more.
+    let input = input_since || *pending;
+    *pending = input_since;
+    if ours || front == 0 {
+        return false;
+    }
+    if had {
+        return true;
+    }
+    if front == *before {
+        return false;
+    }
+    if input {
+        return true;
+    }
+    *before = front;
+    false
+}
+
+/// How long before a look a Windows shortcut the hook let through still counts for a window that comes to the front: its window (`Win+R`'s Run) can take a second on a busy PC.
+pub const SHORTCUT_GRACE_MS: u32 = 1500;
+
+/// The shortcut, at `at`, came after the look at `checked` or less than [`SHORTCUT_GRACE_MS`] before it; both on the `GetTickCount` clock.
+pub fn shortcut_counts(at: u32, checked: u32) -> bool {
+    ticks_after(at.wrapping_add(SHORTCUT_GRACE_MS), checked)
+}
+
+/// `last` comes after `since`, both on the `GetTickCount` clock, across its wrap.
+pub fn ticks_after(last: u32, since: u32) -> bool {
+    (last.wrapping_sub(since) as i32) > 0
 }
 
 /// Ends each desktop name wingspan gave (before M8), read when old desktops are folded in; invisible in Task View.
@@ -946,6 +1090,17 @@ pub fn update_allowed(own: Option<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_a_second_before_a_look_still_counts() {
+        // Win+R at 1000, Run in front a second later: the look at 2000 checked since 1750.
+        assert!(shortcut_counts(1000, 1750));
+        assert!(shortcut_counts(1800, 1750));
+        assert!(!shortcut_counts(100, 1750));
+        assert!(!shortcut_counts(1750 - SHORTCUT_GRACE_MS, 1750));
+        // Across the clock's wrap.
+        assert!(shortcut_counts(u32::MAX - 100, 500));
+    }
 
     const MON: Bounds = Bounds {
         left: 0,
@@ -2019,6 +2174,42 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_key_sets_a_lost_hook_again_at_once_till_a_reset_fails() {
+        // A fresh loss: the first key the hook never saw.
+        let mut armed = true;
+        assert!(missed_key_lost(&mut armed, false));
+        assert!(!armed);
+        // Set again and no key seen since: nothing.
+        assert!(!missed_key_lost(&mut armed, false));
+        // A re-set failing: keys leave it to the check, armed for it.
+        let mut armed = true;
+        assert!(!missed_key_lost(&mut armed, true));
+        assert!(armed);
+    }
+
+    #[test]
+    fn a_failed_keys_reset_is_tried_again_at_each_check_with_keys_typed() {
+        // (typed, saw) at each check.
+        let mut armed = true;
+        assert!(missed_key_lost(&mut armed, false));
+        rearm(&mut armed, true, false);
+        // Failing: more missed keys wait for the check.
+        assert!(!missed_key_lost(&mut armed, true));
+        assert!(!missed_key_lost(&mut armed, true));
+        // A check with nothing typed tells nothing; one after keys the hook missed tries again.
+        assert!(!hook_lost(&mut armed, false, false));
+        assert!(hook_lost(&mut armed, true, false));
+        rearm(&mut armed, true, false);
+        assert!(hook_lost(&mut armed, true, false));
+        // It worked: disarmed till the hook sees a key, then a missed key sets it again at once.
+        rearm(&mut armed, true, true);
+        assert!(!missed_key_lost(&mut armed, false));
+        assert!(!hook_lost(&mut armed, true, false));
+        assert!(!hook_lost(&mut armed, false, true));
+        assert!(missed_key_lost(&mut armed, false));
+    }
+
+    #[test]
     fn gestures_are_kept_per_window() {
         let t = Instant::now();
         let ms = Duration::from_millis;
@@ -2771,6 +2962,24 @@ mod tests {
     };
 
     #[test]
+    fn a_window_carried_to_a_smaller_screen_is_cut_to_it() {
+        let old = rect(0, 0, 1920, 1040);
+        let new = rect(-1024, 40, 0, 720);
+        // Smaller: its size kept, moved by the offset, or in from the edge.
+        let small = rect(100, 50, 500, 350);
+        assert_eq!(carried(small, old, new, true), rect(-924, 90, -524, 390));
+        let far = rect(1500, 700, 1900, 1000);
+        assert_eq!(carried(far, old, new, true), rect(-400, 420, 0, 720));
+        // Larger in one direction, in both, or exactly the size.
+        let wide = rect(100, 50, 1300, 350);
+        assert_eq!(carried(wide, old, new, true), rect(-1024, 90, 0, 390));
+        assert_eq!(carried(old, old, new, true), new);
+        assert_eq!(carried(new, new, new, true), new);
+        // A window the user can't resize keeps its size, its top-left on the screen.
+        assert_eq!(carried(wide, old, new, false), rect(-1024, 90, 176, 390));
+    }
+
+    #[test]
     fn workspace_offset_is_the_screens_own_bars() {
         let primary = rect(0, 0, 1024, 720);
         // A bar at the primary's top, then at its left.
@@ -2903,6 +3112,211 @@ mod tests {
                 "retry {asked}"
             );
         }
+    }
+
+    #[test]
+    fn only_windows_no_live_overview_owns_are_left_over() {
+        // A closing overview's windows are still its own; the one nobody owns goes.
+        assert_eq!(leftovers(&[0x10, 0x20, 0x30], &[0x20, 0x30]), vec![0x10]);
+        assert_eq!(leftovers(&[0x10, 0x20], &[]), vec![0x10, 0x20]);
+        assert!(leftovers(&[], &[0x20]).is_empty());
+        assert!(leftovers(&[0x20], &[0x20, 0x30]).is_empty());
+    }
+
+    #[test]
+    fn the_overview_takes_the_foreground_only_where_the_hook_is_blind() {
+        assert_eq!(overview_keys(true, false, None), OverviewKeys::Route);
+        assert_eq!(
+            overview_keys(false, false, None),
+            OverviewKeys::Focus("no-hook")
+        );
+        assert_eq!(
+            overview_keys(true, false, Some(Above::Elevated)),
+            OverviewKeys::Focus("elevated")
+        );
+        assert_eq!(
+            overview_keys(true, false, Some(Above::Denied)),
+            OverviewKeys::Focus("denied")
+        );
+        assert_eq!(
+            overview_keys(false, false, Some(Above::Elevated)),
+            OverviewKeys::Focus("no-hook")
+        );
+        // wingspan's own window in front (its first-run question): the hook is blind, so Enter must not answer it.
+        assert_eq!(overview_keys(true, true, None), OverviewKeys::Focus("own"));
+        assert_eq!(
+            overview_keys(false, true, None),
+            OverviewKeys::Focus("no-hook")
+        );
+    }
+
+    #[test]
+    fn overview_asks_for_the_foreground_while_nobody_else_took_it() {
+        assert!(
+            may_ask_foreground(0, 5, 7),
+            "the first ask, whoever is in front"
+        );
+        assert!(may_ask_foreground(1, 7, 7));
+        assert!(may_ask_foreground(2, 7, 7));
+        assert!(!may_ask_foreground(3, 7, 7), "three asks are the most");
+        assert!(
+            !may_ask_foreground(1, 9, 7),
+            "the user went elsewhere: never taken back"
+        );
+        assert!(!may_ask_foreground(1, 0, 7));
+    }
+
+    #[test]
+    fn overview_lost_the_foreground_only_to_another_window() {
+        let lost = |ours, had, front, before: isize, input| {
+            let (mut before, mut pending) = (before, false);
+            lost_foreground(ours, had, front, &mut before, &mut pending, input)
+        };
+        // Had it: any other window in front loses it.
+        assert!(lost(false, true, 9, 7, false));
+        assert!(lost(false, true, 7, 7, false));
+        assert!(!lost(true, true, 3, 7, true), "ours in front");
+        assert!(!lost(false, true, 0, 7, true), "nothing in front");
+        // Never had it: only a move away from the window at open, with input since the last look.
+        assert!(lost(false, false, 9, 7, true));
+        assert!(
+            !lost(false, false, 9, 7, false),
+            "a late activation with no input"
+        );
+        assert!(
+            !lost(false, false, 7, 7, true),
+            "the window at open still in front"
+        );
+        assert!(!lost(false, false, 0, 7, true));
+    }
+
+    #[test]
+    fn a_late_activation_without_input_becomes_the_new_window_at_open() {
+        let (mut before, mut pending) = (7, false);
+        // An app comes forward by itself: no close, and it is the window to leave from now on.
+        assert!(!lost_foreground(
+            false,
+            false,
+            9,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert_eq!(before, 9);
+        // Input later, with that app still in front (a mouse move): still open.
+        assert!(!lost_foreground(
+            false,
+            false,
+            9,
+            &mut before,
+            &mut pending,
+            true
+        ));
+        assert_eq!(before, 9);
+        // Then Alt+Tab to another window, with input: closed.
+        assert!(lost_foreground(
+            false,
+            false,
+            4,
+            &mut before,
+            &mut pending,
+            true
+        ));
+        // Had it: never moved, whatever came.
+        let (mut before, mut pending) = (7, false);
+        assert!(lost_foreground(
+            false,
+            true,
+            9,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert_eq!(before, 7);
+    }
+
+    #[test]
+    fn input_one_look_before_the_switch_still_closes() {
+        let (mut before, mut pending) = (7, false);
+        let mut look =
+            |front, input| lost_foreground(false, false, front, &mut before, &mut pending, input);
+        // A click while the window at open is still in front, the switch shows at the next look with no new input.
+        assert!(!look(7, true));
+        assert!(look(9, false));
+        // Nothing in front between the two (mid-switch) does not use the input up.
+        let (mut before, mut pending) = (7, false);
+        let mut look =
+            |front, input| lost_foreground(false, false, front, &mut before, &mut pending, input);
+        assert!(!look(0, true));
+        assert!(look(9, false));
+        // Input two looks before a move is old: the move becomes the new window at open.
+        let (mut before, mut pending) = (7, false);
+        assert!(!lost_foreground(
+            false,
+            false,
+            7,
+            &mut before,
+            &mut pending,
+            true
+        ));
+        assert!(!lost_foreground(
+            false,
+            false,
+            7,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert!(!lost_foreground(
+            false,
+            false,
+            9,
+            &mut before,
+            &mut pending,
+            false
+        ));
+        assert_eq!(before, 9);
+    }
+
+    #[test]
+    fn a_raw_key_the_hook_never_let_through_is_missed() {
+        let mut raws = 0;
+        // The hook let two keys through, then their raw keys came.
+        assert!(!raw_key_missed(&mut raws, 2));
+        assert!(!raw_key_missed(&mut raws, 2));
+        // A third raw key with no third pass: missed once, and counting starts again.
+        assert!(raw_key_missed(&mut raws, 2));
+        assert_eq!(raws, 2);
+        assert!(!raw_key_missed(&mut raws, 3));
+        // Across the counters' wrap.
+        let mut raws = u32::MAX;
+        assert!(!raw_key_missed(&mut raws, 0));
+        assert!(raw_key_missed(&mut raws, 0));
+    }
+
+    #[test]
+    fn a_pass_with_no_raw_key_is_forgotten_a_check_later() {
+        // Two passes a later hook took, then one whose raw key is still on its way at the check.
+        let (mut raws, passed) = (5, 8);
+        forget_eaten(&mut raws, 7);
+        assert_eq!(raws, 7);
+        // Its raw key comes after the check: no miss.
+        assert!(!raw_key_missed(&mut raws, passed));
+        // Raw keys ahead of the last check stay.
+        forget_eaten(&mut raws, 6);
+        assert_eq!(raws, 8);
+        let mut raws = u32::MAX;
+        forget_eaten(&mut raws, 1);
+        assert_eq!(raws, 1);
+    }
+
+    #[test]
+    fn ticks_after_crosses_the_wrap() {
+        assert!(ticks_after(101, 100));
+        assert!(!ticks_after(100, 100));
+        assert!(!ticks_after(99, 100));
+        assert!(ticks_after(5, u32::MAX - 5), "after the wrap");
+        assert!(!ticks_after(u32::MAX - 5, 5), "before the wrap");
     }
 
     #[test]
@@ -3147,5 +3561,41 @@ mod tests {
                 Action::Nothing => {}
             }
         }
+    }
+
+    #[test]
+    fn the_foreground_after_the_overview_closed() {
+        let d1 = r"\\.\DISPLAY1";
+        // The picked window; the preview's screen's shown space.
+        assert_eq!(
+            after_close("card", Some(5), None, false),
+            AfterClose::Activate(5)
+        );
+        assert_eq!(
+            after_close("preview", None, Some(d1), false),
+            AfterClose::FocusShown(d1.to_owned())
+        );
+        // Left without a pick, the space already shown picked, the screen locked or the screens changed: only a foreground hidden meanwhile moves.
+        for by in ["esc", "wallpaper", "toggle", "preview", "lock", "display"] {
+            assert_eq!(
+                after_close(by, None, None, false),
+                AfterClose::FocusFront,
+                "{by}"
+            );
+        }
+        // Another app took it, Alt+Tab went to Windows (its pick decides, R102), App windows restored one, or wingspan stops: nothing.
+        for by in ["lost", "alt-tab", "tile", "quit", "card"] {
+            assert_eq!(
+                after_close(by, None, None, false),
+                AfterClose::Nothing,
+                "{by}"
+            );
+        }
+        // Open again by the time the close is read: the new overview holds the foreground.
+        assert_eq!(
+            after_close("card", Some(5), None, true),
+            AfterClose::Nothing
+        );
+        assert_eq!(after_close("esc", None, None, true), AfterClose::Nothing);
     }
 }

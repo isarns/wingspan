@@ -1,11 +1,15 @@
 #[cfg(windows)]
 pub mod anim;
+pub mod arrange;
 pub mod autostart;
+#[cfg(windows)]
+pub mod chrome;
 #[cfg(windows)]
 pub mod cloak;
 pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
+pub mod expose;
 #[cfg(windows)]
 pub mod fill;
 #[cfg(windows)]
@@ -21,9 +25,17 @@ pub mod layout;
 pub mod log;
 pub mod look;
 pub mod motion;
+#[cfg(windows)]
+pub mod overview;
+#[cfg(windows)]
+pub mod overview_spaces;
+#[cfg(windows)]
+pub mod overview_windows;
 pub mod settings;
 #[cfg(windows)]
 pub mod spaces;
+#[cfg(windows)]
+pub mod taskview;
 #[cfg(windows)]
 pub mod tray;
 pub mod triggers;

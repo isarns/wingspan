@@ -232,6 +232,11 @@ fn round_trip(
 }
 
 pub fn maximize_by_api_enters(ctx: &Ctx) -> Result<(), String> {
+    if ctx.task_view.is_some() {
+        // Win+Tab is wingspan's now: without its keyboard hook it is still Task View.
+        set_no_keys_hook(true);
+        set_no_task_view(true);
+    }
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e maximize");

@@ -297,7 +297,7 @@ fn make_graphics() -> Result<Graphics, String> {
             .map_err(|e| format!("Direct2D: {e}"))?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
             .map_err(|e| format!("DirectWrite: {e}"))?;
-        let family = family(&dwrite, "Segoe UI Variable Text");
+        let family = family(&dwrite, "Segoe UI Variable Text", "tray: flyout");
         let format = |size, weight| {
             text_format(&dwrite, &family, size, weight).map_err(|e| format!("text format: {e}"))
         };
@@ -311,8 +311,8 @@ fn make_graphics() -> Result<Graphics, String> {
     }
 }
 
-/// `name` if Windows has it, else Segoe UI.
-fn family(dwrite: &IDWriteFactory, name: &str) -> HSTRING {
+/// `name` if Windows has it, else Segoe UI; `by` names who logs the fallback.
+pub(crate) fn family(dwrite: &IDWriteFactory, name: &str, by: &str) -> HSTRING {
     let mut collection: Option<IDWriteFontCollection> = None;
     let (mut index, mut exists) = (0, BOOL(0));
     // SAFETY: out-values that outlive the calls.
@@ -329,13 +329,13 @@ fn family(dwrite: &IDWriteFactory, name: &str) -> HSTRING {
     if found {
         HSTRING::from(name)
     } else {
-        log!("tray: flyout: no {name} font; using Segoe UI");
+        log!("{by}: no {name} font; using Segoe UI");
         HSTRING::from("Segoe UI")
     }
 }
 
 /// One line, centred in its box from top to bottom, cut with an ellipsis.
-fn text_format(
+pub(crate) fn text_format(
     dwrite: &IDWriteFactory,
     family: &HSTRING,
     size: f32,

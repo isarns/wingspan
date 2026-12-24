@@ -7,12 +7,18 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetPixel,
+    ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetWindowRect, PostMessageW, PostThreadMessageW, SW_MAXIMIZE,
+    EVENT_SYSTEM_FOREGROUND, GetSystemMetrics, GetWindowRect, PostMessageW, PostThreadMessageW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
     WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_QUIT,
 };
 use windows::core::GUID;
@@ -295,6 +301,7 @@ pub struct Leftovers {
     /// Desktops carrying the wingspan marker.
     pub marked: usize,
     pub start_menu: bool,
+    pub task_view: bool,
     /// The user's `Run` registry value `wingspan` (real per-user state).
     pub run_value: Option<String>,
     /// What clearing an appbar a killed driver left up took (see [`clear_leftover_appbar`]).
@@ -305,7 +312,7 @@ pub struct Leftovers {
     pub cloaked: usize,
 }
 
-/// No appbar, Start menu, wingspan, `Run` value, journal or test windows; one desktop, on screen.
+/// No appbar, Start menu, Task View, wingspan, `Run` value, journal or test windows; one desktop, on screen.
 pub fn reset() -> Leftovers {
     // First: a later scenario must not see the work area it left.
     let appbar = clear_leftover_appbar();
@@ -321,6 +328,13 @@ pub fn reset() -> Leftovers {
         chord(&[VK_ESCAPE]);
         if !wait_until(TIMEOUT, || !start_menu_open()) {
             panic!("reset: the Start menu does not close");
+        }
+    }
+    let task_view = task_view_open();
+    if task_view {
+        chord(&[VK_ESCAPE]);
+        if !wait_until(TIMEOUT, || !task_view_open()) {
+            panic!("reset: Task View does not close");
         }
     }
     // A hand-over's copy no scenario followed may still wait with no window (if it is a wingspan).
@@ -394,6 +408,7 @@ pub fn reset() -> Leftovers {
         wingspan: running.is_some() || stray,
         marked,
         start_menu,
+        task_view,
         run_value,
         appbar,
         taskbar,
@@ -1102,4 +1117,289 @@ pub fn at_start(s: &Start) -> Result<(), String> {
         s.screens
     );
     Ok(())
+}
+
+/// The colour on screen at `at`, as 0xRRGGBB (DWM's composition: thumbnails too).
+pub fn colour_at(at: POINT) -> u32 {
+    // SAFETY: the screen's device context, released at once.
+    let colour = unsafe {
+        let dc = GetDC(HWND::default());
+        let colour = GetPixel(dc, at.x, at.y);
+        ReleaseDC(HWND::default(), dc);
+        colour.0
+    };
+    ((colour & 0xFF) << 16) | (colour & 0xFF00) | ((colour >> 16) & 0xFF)
+}
+
+/// The latest card per window that wingspan logged for `device` since its last `overview: open`.
+pub fn overview_cards(device: &str) -> Vec<(HWND, RECT)> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let mut cards: Vec<(HWND, RECT)> = Vec::new();
+    for line in &lines[from..] {
+        let Some((screen, hwnd, at)) = card_line(line) else {
+            continue;
+        };
+        if screen != device {
+            continue;
+        }
+        let card = (hwnd, at);
+        match cards.iter_mut().find(|c| c.0 == card.0) {
+            Some(known) => *known = card,
+            None => cards.push(card),
+        }
+    }
+    cards
+}
+
+/// The cards wingspan last laid out on `device` since its last `overview: open`: those its latest `cards` line counts.
+pub fn overview_cards_now(device: &str) -> Result<Vec<(HWND, RECT)>, String> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let head = format!("overview: cards screen={device} n=");
+    let at = lines[from..]
+        .iter()
+        .rposition(|l| l.starts_with(&head))
+        .map(|i| from + i)
+        .ok_or_else(|| format!("no `{head}…` line since the last open"))?;
+    let n: usize = lines[at]
+        .strip_prefix(&head)
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("unreadable cards line: {:?}", lines[at]))?;
+    let cards: Vec<(HWND, RECT)> = lines[at + 1..]
+        .iter()
+        .filter_map(|l| card_line(l))
+        .filter(|c| c.0 == device)
+        .take(n)
+        .map(|c| (c.1, c.2))
+        .collect();
+    ensure!(
+        cards.len() == n,
+        "{device}'s cards line counts {n}, {} card lines follow it",
+        cards.len()
+    );
+    Ok(cards)
+}
+
+/// `overview: card screen=<device> hwnd=<0x…> at=<rect>`.
+fn card_line(line: &str) -> Option<(&str, HWND, RECT)> {
+    let rest = line.strip_prefix("overview: card ")?;
+    let field = |name: &str| rest.split(' ').find_map(|w| w.strip_prefix(name));
+    let hwnd = field("hwnd=")?.strip_prefix("0x")?;
+    let hwnd = usize::from_str_radix(hwnd, 16).ok()?;
+    Some((
+        field("screen=")?,
+        HWND(hwnd as *mut _),
+        rect(field("at=")?)?,
+    ))
+}
+
+/// A screen's Spaces bar as wingspan logged it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub expanded: bool,
+    pub shown: usize,
+    pub labels: Vec<String>,
+    pub ids: Vec<u64>,
+    /// The collapsed bar's are its labels.
+    pub previews: Vec<RECT>,
+    pub plus: Option<RECT>,
+    /// Per space, the windows it holds (none before wingspan logged them).
+    pub windows: Vec<Vec<usize>>,
+}
+
+impl Bar {
+    /// Space `space` holds `window`.
+    pub fn holds(&self, space: usize, window: HWND) -> bool {
+        self.windows
+            .get(space)
+            .is_some_and(|all| all.contains(&(window.0 as usize)))
+    }
+}
+
+/// The latest `overview: bar` line wingspan logged for `device` since its last `overview: open`.
+pub fn overview_bar(device: &str) -> Result<Bar, String> {
+    let lines = log_lines();
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("overview: open "))
+        .map_or(lines.len(), |i| i + 1);
+    let prefix = format!("overview: bar screen={device} ");
+    let line = lines[from..]
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .ok_or_else(|| format!("no `{prefix}…` line since the last open"))?;
+    parse_bar(line).ok_or_else(|| format!("unreadable bar line: {line:?}"))
+}
+
+/// `expanded=<bool> shown=<i> labels=<a|b> ids=<id|id> previews=<rect;rect> plus=<rect|none> windows=<0x…,0x…|…>`; a label may hold spaces.
+fn parse_bar(line: &str) -> Option<Bar> {
+    let rest = line.strip_prefix("expanded=")?;
+    let (expanded, rest) = rest.split_once(" shown=")?;
+    let (shown, rest) = rest.split_once(" labels=")?;
+    let (labels, rest) = rest.rsplit_once(" ids=")?;
+    let (ids, rest) = rest.split_once(" previews=")?;
+    let (previews, rest) = rest.split_once(" plus=")?;
+    let (plus, windows) = rest.split_once(" windows=").unwrap_or((rest, ""));
+    let list = |text: &str, by: char| -> Vec<String> {
+        let parts = text.split(by).map(str::to_owned);
+        parts.filter(|p| !p.is_empty()).collect()
+    };
+    let ids: Option<Vec<u64>> = list(ids, '|').iter().map(|id| id.parse().ok()).collect();
+    let previews: Option<Vec<RECT>> = list(previews, ';').iter().map(|r| rect(r)).collect();
+    let plus = match plus {
+        "none" => None,
+        r => Some(rect(r)?),
+    };
+    let hex = |h: &str| usize::from_str_radix(h.strip_prefix("0x")?, 16).ok();
+    let windows: Option<Vec<Vec<usize>>> = match windows {
+        "" => Some(Vec::new()),
+        all => all
+            .split('|')
+            .map(|space| list(space, ',').iter().map(|h| hex(h)).collect())
+            .collect(),
+    };
+    Some(Bar {
+        expanded: expanded.parse().ok()?,
+        shown: shown.parse().ok()?,
+        labels: list(labels, '|'),
+        ids: ids?,
+        previews: previews?,
+        plus,
+        windows: windows?,
+    })
+}
+
+/// `l,t,r,b`, as every log line gives a rect.
+pub fn rect(text: &str) -> Option<RECT> {
+    let v: Vec<i32> = text
+        .split(',')
+        .map(|v| v.parse().ok())
+        .collect::<Option<_>>()?;
+    let &[left, top, right, bottom] = v.as_slice() else {
+        return None;
+    };
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// `--shoot <dir>`: where [`shoot`] saves the virtual screen.
+static SHOTS: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The scenario running, for the shots' file names.
+static SCENARIO: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_shots(dir: Option<PathBuf>) {
+    *SHOTS.lock().unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+pub fn set_scenario(name: &str) {
+    *SCENARIO.lock().unwrap_or_else(PoisonError::into_inner) = name.to_owned();
+}
+
+/// With `--shoot`: the virtual screen as `<dir>\<scenario>-<name>.bmp`; a failure is only noted.
+pub fn shoot(name: &str) {
+    let Some(dir) = SHOTS.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return;
+    };
+    let scenario = SCENARIO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut file = String::new();
+    for c in scenario.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            file.push(c);
+        } else if !file.ends_with('-') {
+            file.push('-');
+        }
+    }
+    let path = dir.join(format!("{}-{name}.bmp", file.trim_end_matches('-')));
+    let saved = fs::create_dir_all(&dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| virtual_screen_bmp())
+        .and_then(|bmp| fs::write(&path, bmp).map_err(|e| e.to_string()));
+    match saved {
+        Ok(()) => note(format!("shot: {}", path.display())),
+        Err(e) => note(format!("shot {}: {e}", path.display())),
+    }
+}
+
+/// A 32-bit bottom-up BMP file of every screen, as composed.
+fn virtual_screen_bmp() -> Result<Vec<u8>, String> {
+    // SAFETY: GDI objects made here and freed before returning; the buffer fits the bitmap.
+    unsafe {
+        let (x, y) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let (w, h) = (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        );
+        if w <= 0 || h <= 0 {
+            return Err(format!("virtual screen {w}x{h}"));
+        }
+        let screen = GetDC(HWND::default());
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(memory, bitmap);
+        let copied = BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+        SelectObject(memory, old);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let lines = GetDIBits(
+            memory,
+            bitmap,
+            0,
+            h as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(memory);
+        ReleaseDC(HWND::default(), screen);
+        copied.map_err(|e| format!("BitBlt: {e}"))?;
+        if lines != h {
+            return Err(format!("GetDIBits gave {lines} of {h} lines"));
+        }
+        let size = 54 + pixels.len() as u32;
+        let mut file = Vec::with_capacity(size as usize);
+        file.extend_from_slice(b"BM");
+        for v in [size, 0, 54, 40] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [w, h] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&32u16.to_le_bytes());
+        for v in [0, pixels.len() as u32, 2835, 2835, 0, 0] {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(&pixels);
+        Ok(file)
+    }
 }

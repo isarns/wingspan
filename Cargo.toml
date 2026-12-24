@@ -35,6 +35,8 @@ windows = { version = "0.58", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    # GetApplicationUserModelId: a Store app's name as Start shows it.
+    "Win32_Storage_Packaging_Appx",
     # PrintWindow: the driver's WinUI repaint gate (M8).
     "Win32_Storage_Xps",
     # The tray opens files in a COM apartment of their own (ShellExecute wants one).
@@ -42,7 +44,7 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     # Start at login: the current user's Run value.
     "Win32_System_Registry",
-    # Session unlock news, after which the Fill mouse hook is set again.
+    # Session unlock news, after which the Fill mouse hook and the keyboard hook are set again.
     "Win32_System_RemoteDesktop",
     # GetTickCount: the clock window events are stamped by (opening grace, catch-up).
     "Win32_System_SystemInformation",
