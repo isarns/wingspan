@@ -35,6 +35,8 @@ windows = { version = "0.58", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    # GetApplicationUserModelId: a Store app's name as Start shows it.
+    "Win32_Storage_Packaging_Appx",
     # PrintWindow: the driver's WinUI repaint gate (M8).
     "Win32_Storage_Xps",
     # The tray opens files in a COM apartment of their own (ShellExecute wants one).

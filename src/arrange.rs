@@ -24,7 +24,7 @@ pub struct WindowView {
     /// The extended frame bounds.
     pub frame: Rect,
     pub title: String,
-    /// The app's label (`desktops::app_name`).
+    /// The app's label (`desktops::start_name`).
     pub app: String,
     /// The app process's full path, lowercased (`decide::app_process`).
     pub exe: String,

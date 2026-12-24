@@ -40,6 +40,7 @@ use wingspan::triggers;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::open_on_left_screen;
 use crate::scenarios_life::{ELEVATED_TITLE, run_elevated, show_all_line};
 use crate::scenarios_spaces::{self, home_and_full};
@@ -1317,6 +1318,23 @@ pub fn bar_is_per_screen_and_lists_fullscreen_by_app(ctx: &Ctx) -> Result<(), St
     chord(&[VK_ESCAPE]);
     closed("esc", closes)?;
     leave_full_screen(&full, old)?;
+    finish(&s)
+}
+
+/// A Store app's full-screen space goes by its name in Start, not by its exe's ("Notepad.exe").
+pub fn bar_names_a_store_app_as_start_does(ctx: &Ctx) -> Result<(), String> {
+    let device = primary_screen().device;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, closes) = open_notepad()?;
+    let old = go_full_screen(&w)?;
+    open_overview()?;
+    bar_is(&device, "Desktop|Notepad", |b| {
+        b.labels == ["Desktop", "Notepad"]
+    })?;
+    close_with_esc()?;
+    leave_full_screen(&w, old)?;
+    drop(closes);
     finish(&s)
 }
 

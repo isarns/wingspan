@@ -10,10 +10,13 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsZoomed,
 };
@@ -179,6 +182,37 @@ pub fn app_name(hwnd: HWND) -> String {
     }
     let description = path.as_deref().and_then(file_description);
     decide::app_label(description.as_deref(), path.as_deref())
+}
+
+/// As Start names a Store app, whose exe has a poor name or none ("Notepad.exe", "CalculatorApp"); else [`app_name`].
+pub fn start_name(hwnd: HWND) -> String {
+    store_name(hwnd).unwrap_or_else(|| app_name(hwnd))
+}
+
+fn store_name(hwnd: HWND) -> Option<String> {
+    let pid = app_pid(hwnd)?;
+    let mut id = [0u16; 256];
+    let mut len = id.len() as u32;
+    // SAFETY: the handle is closed here; `len` is the buffer's real size in characters.
+    let found = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let found = GetApplicationUserModelId(process, &mut len, PWSTR(id.as_mut_ptr()));
+        let _ = CloseHandle(process);
+        found
+    };
+    found.ok().ok()?;
+    // `len` counts the closing NUL.
+    let id = String::from_utf16_lossy(id.get(..len.checked_sub(1)? as usize)?);
+    let path = HSTRING::from(format!(r"shell:AppsFolder\{id}"));
+    // SAFETY: plain calls on the main thread's COM apartment; the name is copied, then freed once.
+    let name = unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&path, None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let text = name.to_string();
+        CoTaskMemFree(Some(name.0.cast()));
+        text.ok()?
+    };
+    (!name.trim().is_empty()).then_some(name)
 }
 
 fn class_name(hwnd: HWND) -> String {

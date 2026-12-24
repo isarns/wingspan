@@ -167,7 +167,7 @@ fn app_of(hwnd: Hwnd) -> (String, String) {
             .or_insert_with(|| {
                 let h = HWND(hwnd as *mut _);
                 let exe = desktops::exe_path(h).unwrap_or_default().to_lowercase();
-                (desktops::app_name(h), exe)
+                (desktops::start_name(h), exe)
             })
             .clone()
     })
