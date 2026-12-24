@@ -36,7 +36,10 @@ pub struct SpaceView {
     /// Opaque and stable for as long as the space lives.
     pub id: SpaceId,
     pub kind: Kind,
+    /// In App windows only that app's.
     pub windows: Vec<WindowView>,
+    /// What it shows, front to back, each at its frame: every app's windows but the minimized.
+    pub seen: Vec<(isize, Rect)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,13 +59,14 @@ pub struct Snapshot {
     pub screens: Vec<ScreenView>,
 }
 
-/// A screen of `spaces` as the overview shows it: M8's spaces in order under their own ids, the shown one by its id (else the first), each space's windows front to back by `place` and only those `view` keeps (Alt+Tab's, App windows' app).
+/// A screen of `spaces` as the overview shows it: M8's spaces in order under their own ids, the shown one by its id (else the first), each space's windows front to back by `place`, only those `view` lists (Alt+Tab's) and, for App windows, of `app`.
 pub fn screen_view(
     screen: &Screen,
     spaces: &[Space],
     shown: Option<SpaceId>,
     scale: f32,
     place: impl Fn(Hwnd) -> usize,
+    app: Option<&str>,
     mut view: impl FnMut(Hwnd) -> Option<WindowView>,
 ) -> ScreenView {
     let rect = |b: Bounds| Rect {
@@ -74,10 +78,15 @@ pub fn screen_view(
     let views = spaces.iter().map(|space| {
         let mut hwnds = space.windows.clone();
         hwnds.sort_by_key(|&h| place(h));
+        let mut windows: Vec<WindowView> = hwnds.into_iter().filter_map(&mut view).collect();
+        let seen = windows.iter().filter(|w| !w.minimized);
+        let seen = seen.map(|w| (w.hwnd, w.frame)).collect();
+        windows.retain(|w| app.is_none_or(|a| w.exe == a));
         SpaceView {
             id: space.id,
             kind: space.kind,
-            windows: hwnds.into_iter().filter_map(&mut view).collect(),
+            windows,
+            seen,
         }
     });
     ScreenView {
@@ -514,6 +523,7 @@ pub(crate) mod tests {
             id: SpaceId(id),
             kind: Kind::Normal,
             windows: Vec::new(),
+            seen: Vec::new(),
         }
     }
     pub(crate) fn full(id: u64, hwnd: isize, app: &str) -> SpaceView {
@@ -529,6 +539,7 @@ pub(crate) mod tests {
             id: SpaceId(id),
             kind: Kind::FullScreen(hwnd),
             windows: vec![window],
+            seen: Vec::new(),
         }
     }
 
@@ -859,7 +870,7 @@ pub(crate) mod tests {
             space(3, Kind::Normal, &[]),
         ];
         let all = |h| Some(seen(h));
-        let view = screen_view(&screen(), &spaces, Some(SpaceId(7)), 1.5, |_| 0, all);
+        let view = screen_view(&screen(), &spaces, Some(SpaceId(7)), 1.5, |_| 0, None, all);
         assert_eq!(view.device, "\\\\.\\DISPLAY1");
         assert_eq!(view.monitor, r(0, 0, 1920, 1080));
         assert_eq!(view.work, r(0, 0, 1920, 1040));
@@ -871,9 +882,9 @@ pub(crate) mod tests {
         assert_eq!(kinds, [Kind::Normal, Kind::FullScreen(70), Kind::Normal]);
         assert_eq!(view.shown, 1);
         // None shown, or one gone meanwhile: the first.
-        let none = screen_view(&screen(), &spaces, None, 1.0, |_| 0, all);
+        let none = screen_view(&screen(), &spaces, None, 1.0, |_| 0, None, all);
         assert_eq!(none.shown, 0);
-        let gone = screen_view(&screen(), &spaces, Some(SpaceId(9)), 1.0, |_| 0, all);
+        let gone = screen_view(&screen(), &spaces, Some(SpaceId(9)), 1.0, |_| 0, None, all);
         assert_eq!(gone.shown, 0);
     }
 
@@ -888,11 +899,32 @@ pub(crate) mod tests {
         let place = |h: isize| z.iter().position(|&x| x == h).unwrap_or(usize::MAX);
         // 13 and 22 are not Alt+Tab's (owned dialogs, say).
         let keep = |h: isize| (h != 13 && h != 22).then(|| seen(h));
-        let view = screen_view(&screen(), &spaces, Some(SpaceId(1)), 1.0, place, keep);
+        let view = screen_view(&screen(), &spaces, Some(SpaceId(1)), 1.0, place, None, keep);
         let hwnds =
             |i: usize| -> Vec<isize> { view.spaces[i].windows.iter().map(|w| w.hwnd).collect() };
         assert_eq!(hwnds(0), [14, 12, 11]);
         // A full-screen space keeps every window it holds: they are cards when it is shown.
         assert_eq!(hwnds(1), [20, 21]);
+    }
+
+    #[test]
+    fn app_windows_knows_what_else_the_space_shows() {
+        let spaces = [space(1, Kind::Normal, &[11, 12, 13])];
+        let view = |h: isize| {
+            let mut w = seen(h);
+            w.exe = if h == 12 { "other" } else { "app" }.to_owned();
+            w.minimized = h == 13;
+            Some(w)
+        };
+        let shown = Some(SpaceId(1));
+        let of = |app| screen_view(&screen(), &spaces, shown, 1.0, |h| h as usize, app, view);
+        for (app, want) in [(Some("app"), vec![11, 13]), (None, vec![11, 12, 13])] {
+            let screen = of(app);
+            let space = &screen.spaces[0];
+            let hwnds: Vec<isize> = space.windows.iter().map(|w| w.hwnd).collect();
+            assert_eq!(hwnds, want);
+            let shows: Vec<isize> = space.seen.iter().map(|w| w.0).collect();
+            assert_eq!(shows, [11, 12]);
+        }
     }
 }

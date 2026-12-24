@@ -353,6 +353,10 @@ mod driver {
         ("card_space_enlarges", card_space_enlarges),
         ("overview_flies_in_and_out", overview_flies_in_and_out),
         (
+            "overview_moves_only_the_windows",
+            overview_moves_only_the_windows,
+        ),
+        (
             "overview_instant_when_animation_off",
             overview_instant_when_animation_off,
         ),

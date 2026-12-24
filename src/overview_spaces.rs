@@ -33,8 +33,7 @@ pub fn snapshot(app: Option<&str>, generation: u64) -> Snapshot {
     let mut keep = |h: Hwnd| {
         seen.push(h);
         let listed = arrange::listed(facts(HWND(h as *mut _), &shell));
-        let w = listed.then(|| view(h))?;
-        app.is_none_or(|a| w.exe == a).then_some(w)
+        listed.then(|| view(h))
     };
     let screens: Vec<_> = spaces::screens()
         .iter()
@@ -42,7 +41,7 @@ pub fn snapshot(app: Option<&str>, generation: u64) -> Snapshot {
             let list = spaces::list(&screen.id);
             let shown = spaces::shown(&screen.id);
             let scale = scale(screen.monitor);
-            arrange::screen_view(screen, &list, shown, scale, place, &mut keep)
+            arrange::screen_view(screen, &list, shown, scale, place, app, &mut keep)
         })
         .collect();
     APPS.with_borrow_mut(|apps| apps.retain(|h, _| seen.contains(h)));

@@ -441,6 +441,13 @@ impl Overview {
         windows.find(|w| w.hwnd == hwnd)
     }
 
+    /// The windows seen on the screen while it shows `space` (none: the shown one), front to back, each at its frame.
+    pub fn seen_on(&self, screen: usize, space: Option<usize>) -> Vec<(isize, Rect)> {
+        let view = self.snapshot.screens.get(screen);
+        let space = view.and_then(|v| v.spaces.get(space.unwrap_or(v.shown)));
+        space.map(|s| s.seen.clone()).unwrap_or_default()
+    }
+
     /// What the screen's cards window shows over its resting cards, and which of those hide.
     pub fn stack(&self, screen: usize) -> Stack {
         let Some(layout) = self.layouts.get(screen) else {
@@ -1175,7 +1182,7 @@ pub fn frame_at(from: Rect, to: Rect, elapsed_ms: u32) -> Rect {
     lerp_rect(from, to, ease(f64::from(elapsed_ms) / f64::from(ANIM_MS)))
 }
 
-/// A level (the backdrop's alpha, the bar's drop) as a rect with `v` on every edge, so it moves as rects do.
+/// A level (an opacity, the bar's drop) as a rect with `v` on every edge, so it moves as rects do.
 pub fn level(v: i32) -> Rect {
     Rect {
         left: v,
@@ -1190,8 +1197,8 @@ pub fn level(v: i32) -> Rect {
 pub enum Part {
     Card(isize),
     Mini(SpaceId, Source),
-    /// The backdrop's alpha ([`level`]).
-    Backdrop,
+    /// The opacity of the shown space's windows that have no card ([`level`]).
+    Rest,
     /// How far below its place the bar is drawn, negative while above it ([`level`]).
     Bar,
 }
@@ -1285,8 +1292,13 @@ impl Motion {
 
     /// Some part has not reached its target.
     pub fn moving(&self, now: u32) -> bool {
+        self.any_moving(now, |_| true)
+    }
+
+    /// Some part that is `one` has not reached its target.
+    pub fn any_moving(&self, now: u32, one: impl Fn(Part) -> bool) -> bool {
         let on_way = |p: &Path| p.from != p.to && now.saturating_sub(p.since) < ANIM_MS;
-        self.paths.iter().any(|(_, p)| on_way(p))
+        self.paths.iter().any(|(part, p)| one(*part) && on_way(p))
     }
 }
 
@@ -1383,6 +1395,14 @@ pub fn shown_changed(asks: &[Ask], snapshot: &Snapshot) -> Option<String> {
             .get(screen)
             .filter(|s| s.shown != space)
             .map(|s| s.device.clone()),
+        _ => None,
+    })
+}
+
+/// The space a click goes to: `(screen, space)`.
+pub fn goes_to(asks: &[Ask]) -> Option<(usize, usize)> {
+    asks.iter().find_map(|a| match *a {
+        Ask::Show { screen, space } | Ask::Activate { screen, space, .. } => Some((screen, space)),
         _ => None,
     })
 }
@@ -1659,6 +1679,7 @@ mod tests {
                 id: SpaceId(0),
                 kind: Kind::Normal,
                 windows,
+                seen: Vec::new(),
             }],
             shown: 0,
         }
@@ -2557,6 +2578,7 @@ mod tests {
                 window(3, r(-200, 100, 200, 300)),
                 minimized,
             ],
+            seen: Vec::new(),
         };
         let got = minis(&space, monitor, preview);
         let of: Vec<Source> = got.iter().map(|m| m.of).collect();
@@ -3320,11 +3342,11 @@ mod tests {
         let card = Part::Card(1);
         let mut m = Motion::new(false);
         m.aim(card, b, a, 4);
-        m.aim(Part::Backdrop, level(255), level(0), 4);
+        m.aim(Part::Rest, level(255), level(0), 4);
         // Shown and focused only 500 ms on: nobody has seen the open's animation yet.
         m.restart(500);
         assert_eq!(m.at(card, 500), Some(a));
-        assert_eq!(m.at(Part::Backdrop, 500), Some(level(0)));
+        assert_eq!(m.at(Part::Rest, 500), Some(level(0)));
         let mid = m.at(card, 500 + ANIM_MS / 2).unwrap();
         assert!(mid != a && mid != b, "{mid:?}");
         assert!(m.moving(500 + ANIM_MS - 1));
@@ -3349,14 +3371,57 @@ mod tests {
         m.snap(Part::Card(1), from, 50);
         assert_eq!(m.at(Part::Card(1), 50), Some(from));
         assert!(!m.moving(50));
-        // The backdrop's alpha is a level.
-        assert!(m.aim(Part::Backdrop, level(255), level(0), 0));
-        assert_eq!(m.at(Part::Backdrop, 0), Some(level(0)));
-        assert_eq!(m.at(Part::Backdrop, ANIM_MS), Some(level(255)));
+        // An opacity is a level.
+        assert!(m.aim(Part::Rest, level(255), level(0), 0));
+        assert_eq!(m.at(Part::Rest, 0), Some(level(0)));
+        assert_eq!(m.at(Part::Rest, ANIM_MS), Some(level(255)));
         // Turned instant mid-flight: the next aim lands at once.
         m.set_instant(true);
-        assert!(m.aim(Part::Backdrop, level(0), level(255), 100));
-        assert_eq!(m.at(Part::Backdrop, 100), Some(level(0)));
+        assert!(m.aim(Part::Rest, level(0), level(255), 100));
+        assert_eq!(m.at(Part::Rest, 100), Some(level(0)));
+    }
+
+    #[test]
+    fn a_ring_waits_for_its_card_and_not_for_a_preview() {
+        let (a, b) = (r(0, 0, 400, 300), r(500, 400, 700, 550));
+        let card = |p| matches!(p, Part::Card(_));
+        let mut m = Motion::new(false);
+        m.aim(Part::Mini(SpaceId(1), Source::Desktop), b, a, 0);
+        assert!(m.moving(10) && !m.any_moving(10, card));
+        m.aim(Part::Card(1), b, a, 0);
+        assert!(m.any_moving(10, card));
+        assert!(!m.any_moving(ANIM_MS, card));
+    }
+
+    #[test]
+    fn a_screen_shows_the_shown_spaces_windows_or_the_asked_ones() {
+        let frame = r(10, 10, 210, 110);
+        let mut full = full(9, 9, "App");
+        full.seen = vec![(9, frame)];
+        let mut snap = with_spaces(two_screens(), 0, &[full]);
+        let shown = snap.screens[0].shown;
+        snap.screens[0].spaces[shown].seen = vec![(7, frame), (6, frame)];
+        let o = Overview::open(Mode::Mission, snap);
+        assert_eq!(o.seen_on(0, None), [(7, frame), (6, frame)]);
+        assert_eq!(o.seen_on(0, Some(1)), [(9, frame)]);
+        assert_eq!(o.seen_on(0, Some(5)), []);
+        assert_eq!(o.seen_on(5, None), []);
+    }
+
+    #[test]
+    fn a_click_goes_to_the_space_it_shows() {
+        let show = Ask::Show {
+            screen: 1,
+            space: 2,
+        };
+        assert_eq!(goes_to(&[show, Ask::Close]), Some((1, 2)));
+        let activate = Ask::Activate {
+            hwnd: 5,
+            screen: 0,
+            space: 1,
+        };
+        assert_eq!(goes_to(&[activate, Ask::Close]), Some((0, 1)));
+        assert_eq!(goes_to(&[Ask::Close]), None);
     }
 
     #[test]

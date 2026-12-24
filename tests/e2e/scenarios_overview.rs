@@ -39,6 +39,7 @@ use wingspan::triggers;
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::frames::Frames;
 use crate::input::*;
 use crate::scenarios_apps::open_notepad;
 use crate::scenarios_core::open_on_left_screen;
@@ -428,7 +429,7 @@ fn overview_opened(open: impl FnOnce() -> Result<(), String>, stays: bool) -> Re
     .and_then(|ours| held().map(|()| ours))
 }
 
-/// The open's animation is over, so a probe right after it sees what stays: each backdrop opaque, and the frames line logged if there are cards.
+/// The open's animation is over, so a probe right after it sees what stays: each backdrop up, and the frames line logged if there are cards.
 fn open_landed() -> Result<(), String> {
     for (hwnd, _) in overview_windows(BACKDROP_CLASS) {
         let mut alpha = 0u8;
@@ -3467,6 +3468,100 @@ pub fn overview_flies_in_and_out(ctx: &Ctx) -> Result<(), String> {
         "the close began at {:?}, not on the card {card:?}",
         closed.1.first()
     );
+    finish(&s)
+}
+
+/// The rows a screen shows from here on, frame by frame.
+struct Rows {
+    stop: Arc<AtomicBool>,
+    seen: JoinHandle<Result<Vec<Vec<u32>>, String>>,
+}
+
+impl Rows {
+    /// Row `y` of the screen at `monitor`; returns once it is looking.
+    fn start(monitor: RECT, y: i32) -> Rows {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let (ready, looking) = mpsc::channel();
+        let seen = thread::spawn(move || {
+            let frames = Frames::of(monitor, y).map_err(|e| format!("set-up: no frames: {e}"))?;
+            let mut rows = Vec::new();
+            let _ = ready.send(());
+            while !stopping.load(Ordering::Relaxed) {
+                rows.extend(frames.next(4).map_err(|e| format!("frames: {e}"))?);
+            }
+            Ok(rows)
+        });
+        // An error: it could not start, and says why at the stop.
+        let _ = looking.recv();
+        Rows { stop, seen }
+    }
+
+    fn stop(self) -> Result<Vec<Vec<u32>>, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        let panicked = |_| Err("the frame reader panicked".to_owned());
+        self.seen.join().unwrap_or_else(panicked)
+    }
+}
+
+/// With `animation = mac` nothing but the windows moves: in every frame of the open and the close a pixel is the desktop as it was, the wallpaper, or the window's own colour, never one through the other.
+pub fn overview_moves_only_the_windows(ctx: &Ctx) -> Result<(), String> {
+    /// The scaled card's two soft edges, and bare wallpaper where the window's shadow was and its card will be.
+    const EDGES: usize = 48;
+    let ((d1, work1), _) = two_screens()?;
+    let _app = App::start_with(&ctx.app, Some(&animated(Animation::Mac)));
+    let s = Start::now();
+    let a = off_centre("e2e only windows a", work1)?;
+    let own = 0xFF00FF;
+    park(work1);
+    // The pointer has left it, and nothing else changes.
+    thread::sleep(OBSERVE);
+    for round in 1..=3 {
+        let rows = Rows::start(a.monitor(), a.client_middle().y);
+        let opened = open_overview().and_then(|_| card_now(&d1, &a));
+        // The open's last picture, then the close's.
+        thread::sleep(OBSERVE);
+        let still = rows.stop()?;
+        opened?;
+        let rows = Rows::start(a.monitor(), a.client_middle().y);
+        close_with_esc()?;
+        thread::sleep(OBSERVE);
+        let left = rows.stop()?;
+        let (Some(open), Some(desk)) = (still.last(), left.last()) else {
+            return Err(format!("round {round}: set-up: no frames"));
+        };
+        for (what, rows) in [("open", &still), ("close", &left)] {
+            // Each odd pixel's place and colour.
+            let mixed = |row: &Vec<u32>| -> Vec<String> {
+                let ends = open.iter().zip(desk);
+                let odd = row.iter().zip(ends).enumerate();
+                odd.filter(|(_, (p, (o, d)))| ![**o, **d, own].iter().any(|&c| near(**p, c)))
+                    .map(|(x, (p, _))| format!("{x}:{p:06x}"))
+                    .collect()
+            };
+            let odd: Vec<(usize, Vec<String>)> = rows
+                .iter()
+                .map(mixed)
+                .enumerate()
+                .filter(|(_, odd)| odd.len() > EDGES)
+                .collect();
+            let first = odd.first().map(|(n, odd)| {
+                let some: Vec<&String> = odd.iter().take(40).collect();
+                format!("frame {n}, {} pixels: {some:?}", odd.len())
+            });
+            ensure!(
+                odd.is_empty(),
+                "round {round}, {what}: {} of {} frames show something that is neither the desktop, the wallpaper nor the window; {first:?}",
+                odd.len(),
+                rows.len()
+            );
+        }
+        note(format!(
+            "round {round}: {} and {} frames",
+            still.len(),
+            left.len()
+        ));
+    }
     finish(&s)
 }
 

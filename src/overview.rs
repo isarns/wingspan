@@ -640,6 +640,8 @@ struct Open {
     hovered: Option<isize>,
     enlarged: Option<(isize, Rect)>,
     selected: Option<isize>,
+    /// The `(screen, space)` the last input goes to.
+    goes_to: Option<(usize, usize)>,
     /// An animation (open, close, a new layout) is under way; its end logs the `frames` line.
     animating: bool,
     /// The shown windows at the last look, to tell a new one.
@@ -769,20 +771,15 @@ impl Ui {
             }
             None => false,
         };
-        if ended {
-            self.closing = None;
+        if ended && let Some(closing) = self.closing.take() {
+            // Each card is on its window: the backdrop goes first, a frame before them.
+            closing.screens.iter().for_each(|s| s.cover(false));
+            next_frame();
+            drop(closing);
             self.gone();
         }
         if self.animating() {
-            // SAFETY: plain query.
-            let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
-            let asked = Instant::now();
-            // SAFETY: plain call; it returns once the compositor has shown the next frame.
-            let composed = !remote && unsafe { DwmFlush() }.is_ok();
-            // A remote session's compositor may never answer; none, or nothing to show: about 60 Hz.
-            if !composed || asked.elapsed() < FLUSH_AT_LEAST {
-                thread::sleep(FRAME_GUESS);
-            }
+            next_frame();
         }
     }
 
@@ -862,26 +859,34 @@ impl Ui {
             hovered: None,
             enlarged: None,
             selected: None,
+            goes_to: None,
             animating: false,
             seen: Vec::new(),
         };
-        // The backdrop fades in and the bar drops in, from before anything shows.
+        // The bar drops in and what has no card fades, from before anything shows.
         open.begin();
         let now = open.now();
         for i in 0..open.screens.len() {
             let bar = open.bar(i);
+            let here = open.overview.seen_on(i, None);
+            let cards = open.overview.layouts().get(i).map(|l| l.cards.as_slice());
             if let Some(windows) = open.screens.get_mut(i) {
-                windows.arrive(bar, now);
+                windows.arrive(bar, &here, cards.unwrap_or_default(), now);
             }
         }
         self.open = Some(open);
-        // The first frame: each card on its window, the backdrop clear, the bar above its place.
+        // The first frame: each window drawn where it is, the backdrop clear, the bar above its place.
         self.place();
         let Some(open) = &mut self.open else {
             return;
         };
         for windows in &open.screens {
             windows.show();
+        }
+        if !instant {
+            // Once that frame is seen, the backdrop hides the real windows under it.
+            next_frame();
+            open.screens.iter().for_each(|s| s.cover(true));
         }
         // SAFETY: plain query.
         open.before = unsafe { GetForegroundWindow() };
@@ -1064,6 +1069,7 @@ impl Ui {
         // The screen whose shown space a clicked preview changes.
         let shows = expose::shown_changed(&asks, snapshot);
         let preview = asks.iter().any(|a| matches!(a, Ask::Show { .. }));
+        open.goes_to = expose::goes_to(&asks);
         self.place();
         let close = asks.contains(&Ask::Close);
         let rest: Vec<Ask> = asks.into_iter().filter(|a| *a != Ask::Close).collect();
@@ -1254,9 +1260,12 @@ impl Ui {
         for i in 0..open.screens.len() {
             let bar = open.bar(i);
             let overview = &open.overview;
+            let space = open.goes_to.filter(|to| to.0 == i).map(|to| to.1);
+            let here = overview.seen_on(i, space);
+            let here: Vec<isize> = here.into_iter().map(|w| w.0).collect();
             if let Some(windows) = open.screens.get_mut(i) {
                 windows.set_instant(instant);
-                windows.leave(bar, |hwnd| home(overview, hwnd), raise, now);
+                windows.leave(bar, &here, |hwnd| home(overview, hwnd), raise, now);
             }
         }
         open.apply(now);
@@ -1303,6 +1312,19 @@ impl Ui {
                 swept.join(" ")
             );
         }
+    }
+}
+
+/// Waits till the compositor has shown the next frame.
+fn next_frame() {
+    // SAFETY: plain query.
+    let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    let asked = Instant::now();
+    // SAFETY: plain call; it returns once the compositor has shown the next frame.
+    let composed = !remote && unsafe { DwmFlush() }.is_ok();
+    // A remote session's compositor may never answer; none, or nothing to show: about 60 Hz.
+    if !composed || asked.elapsed() < FLUSH_AT_LEAST {
+        thread::sleep(FRAME_GUESS);
     }
 }
 
