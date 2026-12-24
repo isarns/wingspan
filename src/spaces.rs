@@ -1654,6 +1654,10 @@ pub(crate) fn arm_keys() {
         &[Chord::LeaveFullScreen, Chord::KeepFullScreen],
         now.full_screen,
     );
+    // Read last: a switch still to be made keeps the way back the hook opened.
+    if keys::waits() || crate::watch::chord_waits() {
+        keys::arm(&[Chord::SpaceLeft, Chord::SpaceRight], true);
+    }
 }
 
 /// A spaces chord the hook took: logged `keys: <screen> left|right|leave|stay`, or `keys: pass`.

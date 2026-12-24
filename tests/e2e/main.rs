@@ -393,6 +393,10 @@ mod driver {
         ),
         ("keys_there_and_back_at_once", keys_there_and_back_at_once),
         (
+            "keys_there_and_back_as_windows_come_forward",
+            keys_there_and_back_as_windows_come_forward,
+        ),
+        (
             "hidden_helper_told_late_moves_nothing",
             hidden_helper_told_late_moves_nothing,
         ),

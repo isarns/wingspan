@@ -55,6 +55,9 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// One [`Chord::bit`] per armed chord; an unarmed chord is stock Windows.
 static ARMED: AtomicU32 = AtomicU32::new(0);
 
+/// Chords posted to wingspan's window that it has not read yet.
+static POSTED: AtomicU32 = AtomicU32::new(0);
+
 thread_local! {
     /// On the hook thread: modifiers, keys down and presses swallowed, as the hook saw them.
     static SEEN: Cell<Seen> = const { Cell::new(Seen::new()) };
@@ -103,10 +106,21 @@ pub fn stop() {
 pub fn arm(chords: &[Chord], on: bool) {
     let bits = chords.iter().fold(0, |bits, &c| bits | c.bit());
     if on {
-        ARMED.fetch_or(bits, Ordering::Relaxed);
+        ARMED.fetch_or(bits, Ordering::SeqCst);
     } else {
-        ARMED.fetch_and(!bits, Ordering::Relaxed);
+        ARMED.fetch_and(!bits, Ordering::SeqCst);
     }
+}
+
+/// On [`WM_KEYS`], first of all: one chord read.
+pub fn read_one() {
+    // Never below none: anyone may post that message.
+    let _ = POSTED.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+}
+
+/// A chord the hook took is still on its way to wingspan's window.
+pub fn waits() -> bool {
+    POSTED.load(Ordering::SeqCst) != 0
 }
 
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
@@ -306,10 +320,13 @@ fn taken(event: &KBDLLHOOKSTRUCT) -> bool {
     let told = match verdict {
         Verdict::Act(chord) => {
             let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+            // Before the post: the main thread may read it at once.
+            POSTED.fetch_add(1, Ordering::SeqCst);
             // SAFETY: posting to wingspan's window; no pointers. Not posted: the chord stays stock.
             let posted =
                 unsafe { PostMessageW(window, WM_KEYS, WPARAM(chord as usize), LPARAM(0)) };
             if posted.is_err() {
+                POSTED.fetch_sub(1, Ordering::SeqCst);
                 seen.untake(vk);
             }
             posted.is_ok()

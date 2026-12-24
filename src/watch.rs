@@ -1036,6 +1036,12 @@ pub fn on_chord(chord: Chord) {
     }
 }
 
+/// A chord came while busy and is still to be done.
+pub(crate) fn chord_waits() -> bool {
+    // Lent out, the state is being changed by a turn whose end arms the keys again.
+    STATE.with(|s| s.try_borrow().is_ok_and(|s| !s.chords.is_empty()))
+}
+
 /// Only if the engine waits for the animation (not mid-work); the caller goes on with the turn.
 fn abort_flight(why: &str) {
     let flight = STATE.with_borrow_mut(|s| if s.working { None } else { s.flight.take() });

@@ -1,5 +1,6 @@
 //! M8's keys, follow and away: the keys switch the screen under the pointer; a hidden window brought up shows its space.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -709,6 +710,50 @@ pub fn keys_there_and_back_at_once(ctx: &Ctx) -> Result<(), String> {
         in_front(&h, &[&a])
     })
     .map_err(|e| format!("right, then left: {e}"))?;
+    a.close();
+    finish(&s)
+}
+
+/// The same while Windows reports windows coming in front, as it does right after each switch: no press is lost.
+pub fn keys_there_and_back_as_windows_come_forward(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e there and back events home");
+    let mut a = TestWindow::open("e2e there and back events A");
+    let (device, home, _) = home_and_full(&h, &a)?;
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    let at_home = || {
+        shows(&device, home)?;
+        in_front(&h, &[&a])
+    };
+    wait_for(TIMEOUT, at_home).map_err(|e| format!("set-up: Win+Ctrl+Left: {e}"))?;
+    let front = h.hwnd().0 as isize;
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                notify(EVENT_SYSTEM_FOREGROUND, HWND(front as *mut _));
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let rounds = (1..=10).try_for_each(|round| {
+            win_ctrl(VK_RIGHT);
+            win_ctrl(VK_LEFT);
+            wait_for(TIMEOUT, || {
+                let (left, right) = (keys_lines(&device, "left"), keys_lines(&device, "right"));
+                ensure!(
+                    (left, right) == (round + 1, round),
+                    "{left} left and {right} right `keys:` lines, want {} and {round}",
+                    round + 1
+                );
+                at_home()
+            })
+            .map_err(|e| format!("round {round}: {e}"))
+        });
+        done.store(true, Ordering::Relaxed);
+        rounds
+    })?;
     a.close();
     finish(&s)
 }

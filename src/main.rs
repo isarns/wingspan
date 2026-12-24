@@ -430,6 +430,7 @@ mod window {
             // A chord the keyboard hook took.
             wingspan::keys::WM_KEYS => {
                 use wingspan::triggers::Chord;
+                wingspan::keys::read_one();
                 match Chord::from_wparam(wparam.0) {
                     Some(
                         chord @ (Chord::SpaceLeft
