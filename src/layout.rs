@@ -235,6 +235,8 @@ pub struct Layout {
     came_from: Vec<(SpaceId, SpaceId)>,
     /// Full-screen windows that are minimized ([`Layout::note_minimized`]).
     asleep: Vec<Hwnd>,
+    /// `(full-screen window, its listed owners, nearest first)`: the shell hides a window with its owner.
+    owners: Vec<(Hwnd, Vec<Hwnd>)>,
 }
 
 fn normal(id: SpaceId, windows: Vec<Hwnd>) -> Space {
@@ -258,6 +260,7 @@ impl Layout {
             next: 1,
             came_from: Vec::new(),
             asleep: Vec::new(),
+            owners: Vec::new(),
         };
         for screen in screens {
             let strip = l.fresh_strip(screen);
@@ -395,7 +398,27 @@ impl Layout {
         self.asleep.contains(&hwnd)
     }
 
-    /// The space a full screen came from, of either kind, past those whose full screen is minimized, else the normal one left of it.
+    /// Before a change: the owners of every full screen that has any.
+    pub fn set_owners(&mut self, owners: Vec<(Hwnd, Vec<Hwnd>)>) {
+        self.owners = owners;
+    }
+
+    /// The owner a window goes with, of `owners`, nearest first: one that is full screen keeps its own, else the last.
+    pub fn goes_with(&self, owners: &[Hwnd]) -> Option<Hwnd> {
+        let full = self.full_screens();
+        let own = owners.iter().find(|h| full.contains(h));
+        own.or(owners.last()).copied()
+    }
+
+    /// The space of the owner a full screen goes with, on strip `i`.
+    fn with_owner(&self, i: usize, hwnd: Hwnd) -> Option<usize> {
+        let owners = &self.owners.iter().find(|x| x.0 == hwnd)?.1;
+        let here = |h: &Hwnd| self.find(*h).is_some_and(|at| at.0 == i);
+        let owners: Vec<Hwnd> = owners.iter().copied().filter(here).collect();
+        self.find(self.goes_with(&owners)?).map(|at| at.1)
+    }
+
+    /// The space of its owner, or the one a full screen came from, of either kind, past those whose full screen is minimized, else the normal one left of it.
     fn home(&self, i: usize, j: usize) -> Option<SpaceId> {
         let strip = &self.strips[i];
         let from = |k: usize| {
@@ -407,9 +430,13 @@ impl Layout {
             Kind::FullScreen(h) => self.asleep.contains(&h),
             Kind::Normal => false,
         };
+        let owners = match strip.spaces[j].kind {
+            Kind::FullScreen(h) => self.with_owner(i, h).filter(|&k| k != j && !asleep(k)),
+            Kind::Normal => None,
+        };
         // Each came from an older one, so the walk ends.
-        std::iter::successors(from(j), |&k| from(k))
-            .find(|&k| !asleep(k))
+        owners
+            .or_else(|| std::iter::successors(from(j), |&k| from(k)).find(|&k| !asleep(k)))
             .or_else(|| strip.normal_left_of(j))
             .map(|k| strip.spaces[k].id)
     }
@@ -740,21 +767,6 @@ impl Layout {
         }
     }
 
-    /// The full screens to end, of `(full-screen window, an owner, the screen that owner is on)`: one screen, two spaces.
-    pub fn beside_owner(&self, owned: &[(Hwnd, Hwnd, Option<ScreenId>)]) -> Vec<Hwnd> {
-        let mut end = Vec::new();
-        for (full, owner, at) in owned {
-            let (Some(own), Some(its)) = (self.space_of(*full), self.space_of(*owner)) else {
-                continue;
-            };
-            let same_screen = own.0 == its.0 || at.as_ref() == Some(&own.0);
-            if same_screen && own != its && !end.contains(full) {
-                end.push(*full);
-            }
-        }
-        end
-    }
-
     /// Everything shown, one normal space per screen; returns the full screens that ended.
     pub fn show_all(&mut self) -> (Change, Vec<Hwnd>) {
         let mut change = Change::default();
@@ -783,8 +795,63 @@ impl Layout {
         (change, ended)
     }
 
-    /// Windows on spaces not shown (the journal's cloaked set).
+    /// `(owner, full screen shown over it)`: owners on a space not shown whose window is full screen on that screen; `shown`: only those of the full screen shown.
+    fn covered(&self, shown: bool) -> Vec<(Hwnd, Hwnd)> {
+        let mut found = Vec::new();
+        for (i, strip) in self.strips.iter().enumerate() {
+            let at = strip.shown_index();
+            let Kind::FullScreen(over) = strip.spaces[at].kind else {
+                continue;
+            };
+            let here = |h: Hwnd| self.full_screen_of(h).is_some_and(|x| x.0 == i);
+            let family = self.owners.iter().filter(|x| here(x.0));
+            for &h in family.filter(|x| !shown || x.0 == over).flat_map(|x| &x.1) {
+                if self.find(h).is_some_and(|x| x.0 == i && x.1 != at)
+                    && !found.contains(&(h, over))
+                {
+                    found.push((h, over));
+                }
+            }
+        }
+        found
+    }
+
+    /// Owners not to be hidden while any full screen covers them, with the one shown: hidden, the shell would hide what they own with them.
+    pub fn behind(&self) -> Vec<(Hwnd, Hwnd)> {
+        self.covered(false)
+    }
+
+    /// The full screen shown can only be seen with these: its owners, with it.
+    pub fn needed(&self) -> Vec<(Hwnd, Hwnd)> {
+        self.covered(true)
+    }
+
+    /// The shell may show it because an owner shows, on whatever space it is: `line` is the window, then its owners.
+    pub fn shows_with_owner(&self, line: &[Hwnd]) -> bool {
+        let hidden = self.hidden();
+        let full = |h: &Hwnd| self.owners.iter().any(|x| x.0 == *h);
+        let shows = |h: &Hwnd| self.find(*h).is_some() && !hidden.contains(h);
+        line.iter().any(full) || line.iter().skip(1).any(shows)
+    }
+
+    /// Windows to hide: on spaces not shown, but those [`Layout::behind`] a full screen.
     pub fn hidden(&self) -> Vec<Hwnd> {
+        let behind = self.behind();
+        let mut hidden = self.not_shown();
+        hidden.retain(|&h| !behind.iter().any(|x| x.0 == h));
+        hidden
+    }
+
+    /// Windows that may be hidden: on spaces not shown, but those [`Layout::needed`]. One of these and not of [`Layout::hidden`] stays as it is.
+    pub fn may_hide(&self) -> Vec<Hwnd> {
+        let needed = self.needed();
+        let mut off = self.not_shown();
+        off.retain(|&h| !needed.iter().any(|x| x.0 == h));
+        off
+    }
+
+    /// Windows on spaces not shown.
+    pub fn not_shown(&self) -> Vec<Hwnd> {
         self.strips
             .iter()
             .flat_map(|s| {
@@ -1740,27 +1807,120 @@ mod tests {
         assert_eq!(l.space_of(1), before.space_of(1), "listed right: left so");
     }
 
-    #[test]
-    fn a_full_screen_beside_its_owner_in_another_space_is_to_end() {
+    /// Screen 1: 2, owned by 1, full screen; 4 and 5 plain. The other screen: 3, which owns 1.
+    fn owned_full_screen() -> (Layout, SpaceId, SpaceId) {
         let mut l = two();
-        l.add_window(1, &s(1));
-        l.add_window(2, &s(2));
-        l.enter_full_screen(2).unwrap();
-        let ends = |l: &Layout, at: u8| l.beside_owner(&[(2, 1, Some(s(at)))]);
-        assert!(ends(&l, 1).is_empty(), "its owner on the other screen");
-        assert_eq!(ends(&l, 2), vec![2], "moved there, not yet listed there");
-        // Come later, while the full screen shows: in its space, hidden and shown with it.
+        for h in [1, 2, 4, 5] {
+            l.add_window(h, &s(1));
+        }
         l.add_window(3, &s(2));
-        assert!(l.beside_owner(&[(2, 3, Some(s(2)))]).is_empty());
-        // Come later or moved over, while home shows.
-        let home = l.strip(&s(2)).unwrap().spaces[0].id;
-        l.show(&s(2), home).unwrap();
-        l.move_window(1, &s(2), home).unwrap();
-        assert_eq!(ends(&l, 2), vec![2]);
-        let twice = [(2, 1, Some(s(2))), (2, 1, None), (2, 9, Some(s(2)))];
-        assert_eq!(l.beside_owner(&twice), vec![2], "once; 9 is not listed");
+        let home = l.strip(&s(1)).unwrap().shown;
+        let (own, _) = l.enter_full_screen(2).unwrap();
+        l.set_owners(vec![(2, vec![1, 3])]);
+        (l, home, own)
+    }
+
+    fn owners(of: Vec<(Hwnd, Hwnd)>) -> Vec<Hwnd> {
+        of.into_iter().map(|x| x.0).collect()
+    }
+
+    #[test]
+    fn an_owner_is_not_hidden_behind_any_full_screen_of_its_screen() {
+        let (mut l, home, own) = owned_full_screen();
+        assert_eq!((l.behind(), l.needed()), (vec![(1, 2)], vec![(1, 2)]));
+        assert_eq!((l.hidden(), l.may_hide()), (vec![4, 5], vec![4, 5]));
+        let old = Bounds {
+            left: 1,
+            top: 2,
+            right: 3,
+            bottom: 4,
+        };
+        let listed: Vec<(Hwnd, bool)> = journal_entries(&l, &[], &[(2, old)], |_| 7)
+            .iter()
+            .map(|e| (e.hwnd, e.full.is_some()))
+            .collect();
+        assert_eq!(listed, vec![(4, false), (5, false), (2, true)]);
+        // Home: the full screen alone is hidden, its owner was never.
+        l.show(&s(1), home).unwrap();
+        assert_eq!((l.behind(), l.hidden()), (vec![], vec![2]));
+        // Behind another app's full screen: left as it is, hidden or not.
+        l.enter_full_screen(4).unwrap();
+        assert_eq!((l.behind(), l.needed()), (vec![(1, 4)], vec![]));
+        assert_eq!((l.hidden(), l.may_hide()), (vec![5, 2], vec![1, 5, 2]));
+        // Another desktop: hidden like any window there.
+        let desktop = l.new_space(&s(1)).unwrap();
+        l.show(&s(1), desktop).unwrap();
+        assert!(l.behind().is_empty() && l.hidden().contains(&1));
+        l.show(&s(1), own).unwrap();
+        assert!(!l.may_hide().contains(&1), "shown with its full screen");
         l.end_full_screen(2, false).unwrap();
-        assert!(ends(&l, 2).is_empty());
+        assert!(l.behind().is_empty() && !l.hidden().contains(&1));
+    }
+
+    #[test]
+    fn an_owner_on_another_screen_is_hidden_as_any_window() {
+        let (mut l, ..) = owned_full_screen();
+        l.add_window(6, &s(2));
+        l.enter_full_screen(6).unwrap();
+        assert_eq!(owners(l.behind()), vec![1]);
+        assert!(l.hidden().contains(&3));
+    }
+
+    #[test]
+    fn an_owned_full_screen_ends_where_its_owner_is() {
+        let (mut l, home, _) = owned_full_screen();
+        // Its owner was moved to another desktop meanwhile.
+        let desktop = l.new_space(&s(1)).unwrap();
+        l.move_window(1, &s(1), desktop).unwrap();
+        let mut back = l.clone();
+        back.end_full_screen(2, false).unwrap();
+        assert_eq!(back.space_of(2), Some((s(1), desktop)));
+        assert_eq!(back.strip(&s(1)).unwrap().shown, desktop);
+        // On the other screen only: where it came from.
+        l.set_owners(vec![(2, vec![3])]);
+        l.end_full_screen(2, false).unwrap();
+        assert_eq!(l.space_of(2), Some((s(1), home)));
+        // Its owner is full screen itself, then minimized: past that one.
+        let (mut l, home, _) = owned_full_screen();
+        let (whose, _) = l.enter_full_screen(1).unwrap();
+        let mut back = l.clone();
+        back.end_full_screen(2, false).unwrap();
+        assert_eq!(back.space_of(2), Some((s(1), whose)));
+        l.note_minimized(|h| h == 1);
+        l.end_full_screen(2, false).unwrap();
+        assert_eq!(l.space_of(2), Some((s(1), home)));
+    }
+
+    #[test]
+    fn the_shell_shows_a_family_with_its_owner() {
+        let (mut l, home, own) = owned_full_screen();
+        // 6 is a dialog of the full screen, 7 one of its owner; 4 has an owner on no space.
+        let with = |l: &Layout| {
+            let lines: [&[Hwnd]; 4] = [&[2, 1], &[6, 2, 1], &[7, 1], &[4, 9]];
+            lines.map(|line| l.shows_with_owner(line))
+        };
+        assert_eq!(with(&l), [true, true, true, false], "its owner is behind");
+        l.show(&s(1), home).unwrap();
+        assert_eq!(with(&l), [true, true, true, false]);
+        // Its owner hidden: a full screen's was shown a moment ago at most, a dialog's never.
+        let desktop = l.new_space(&s(1)).unwrap();
+        l.show(&s(1), desktop).unwrap();
+        assert_eq!(with(&l), [true, true, false, false]);
+        l.show(&s(1), own).unwrap();
+        l.end_full_screen(2, false).unwrap();
+        l.set_owners(Vec::new());
+        l.show(&s(1), desktop).unwrap();
+        assert_eq!(with(&l), [false; 4]);
+    }
+
+    #[test]
+    fn a_dialog_goes_with_the_nearest_full_screen_that_owns_it() {
+        let (mut l, ..) = owned_full_screen();
+        assert_eq!(l.goes_with(&[2, 1]), Some(2), "not on to the owner's owner");
+        assert_eq!(l.goes_with(&[1, 3]), Some(3), "else the last");
+        assert_eq!(l.goes_with(&[]), None);
+        l.end_full_screen(2, false).unwrap();
+        assert_eq!(l.goes_with(&[2, 1]), Some(1));
     }
 
     #[test]

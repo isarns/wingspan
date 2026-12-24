@@ -45,7 +45,6 @@ const _: () = assert!(distinct(&[
     crate::spaces::DESKTOP_TIMER,
     crate::spaces::DISPLAY_TIMER,
     crate::spaces::EXPECTED_TIMER,
-    crate::spaces::OWNER_TIMER,
     crate::spaces::RETRY_TIMER,
     crate::spaces::SHELL_TIMER,
     crate::spaces::WAKE_TIMER,

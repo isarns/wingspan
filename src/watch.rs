@@ -19,18 +19,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetMessageTime, GetShellWindow,
     GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW,
-    SW_RESTORE, SetTimer, ShowWindowAsync, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_MAXIMIZEBOX,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW, SetTimer,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
 };
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
     Above, Action, Bounds, Covering, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks,
-    OWN_SETTLE, OwnFacts, OwnStep, PutBacks, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
+    OWN_SETTLE, OwnFacts, OwnStep, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
     at_maximized_rect, correctable, covers, decide, earliest, filled_after, is_fullscreen,
     is_shell_cover, just_filled, maximize_unheard, maximized_late, opening_at, own_step,
     pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing,
@@ -76,8 +75,6 @@ struct WindowState {
     fill_settled: Option<Rect>,
     /// When a turn last saw its maximized state change: Fill gestures before are spent.
     gesture_spent: Option<Instant>,
-    /// Maximized beside its owner and put back.
-    put_backs: PutBacks,
 }
 
 impl WindowState {
@@ -103,7 +100,6 @@ impl WindowState {
             filled_now: false,
             fill_settled: None,
             gesture_spent: None,
-            put_backs: PutBacks::default(),
         }
     }
 }
@@ -1700,24 +1696,6 @@ fn handle(hwnd: HWND, seen: Seen) {
                 desktops::app_name(hwnd)
             );
         }
-        Action::Enter if !tracked && counts(hwnd) && spaces::owner_beside(hwnd) => {
-            let backs = &mut pending.known.put_backs;
-            let back = backs.again(Instant::now(), fill::last_press(key));
-            log!(
-                "skip hwnd={key:#x} app={} reason=owner{}",
-                desktops::app_name(hwnd),
-                if back {
-                    ""
-                } else {
-                    "; its app insists, left maximized"
-                }
-            );
-            if back {
-                // Back where it was.
-                // SAFETY: plain call, posted to the window's own thread.
-                let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
-            }
-        }
         Action::Enter if !tracked && counts(hwnd) => {
             if let Some(flight) = start_enter(hwnd, &pending.known, seen.first) {
                 fly(flight, hwnd, pending);
@@ -1882,18 +1860,14 @@ fn enter_own(hwnd: HWND, known: Option<&WindowState>) {
         return;
     }
     let turned = known.is_some_and(|k| k.frames.restored.is_some());
-    let why = if !takes_space(covering(hwnd, turned)) {
-        "overlay"
-    } else if spaces::owner_beside(hwnd) {
-        "owner"
-    } else {
+    if takes_space(covering(hwnd, turned)) {
         let _ = spaces::enter_own(hwnd);
-        return;
-    };
-    log!(
-        "skip hwnd={key:#x} app={} reason={why}",
-        desktops::app_name(hwnd)
-    );
+    } else {
+        log!(
+            "skip hwnd={key:#x} app={} reason=overlay",
+            desktops::app_name(hwnd)
+        );
+    }
 }
 
 fn covering(hwnd: HWND, turned: bool) -> Covering {
@@ -2288,7 +2262,6 @@ fn record(pending: Pending) {
                 filled_now,
                 fill_settled: known.fill_settled,
                 gesture_spent: known.gesture_spent,
-                put_backs: known.put_backs,
             },
         );
     });

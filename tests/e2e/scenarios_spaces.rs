@@ -1068,228 +1068,192 @@ fn asking_dialog(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     finish(&s)
 }
 
-/// A window with an owner on its screen is put back where it was: on a space of its own the shell would hide it.
-pub fn maximized_owned_window_is_put_back(ctx: &Ctx) -> Result<(), String> {
-    owned_put_back(ctx, &[])
+/// Longer than the shell took to hide an owned window with its owner (seen: 1 to 5 s).
+const SHELL_HIDES_OWNED: Duration = Duration::from_secs(8);
+
+fn owned_by(title: &str, owner: &TestWindow, style: &[&str]) -> TestWindow {
+    let owner = format!("{:#x}", owner.hwnd().0 as usize);
+    let flags = [&["--owned-by", owner.as_str()], style].concat();
+    TestWindow::open_helper(
+        title,
+        &Helper {
+            flags: &flags,
+            ..Helper::default()
+        },
+    )
+}
+
+/// A window with an owner on its screen gets its own space and stays visible: the shell would hide it with its owner.
+pub fn owned_full_screen_stays_visible(ctx: &Ctx) -> Result<(), String> {
+    owned_full_screen(ctx, &[])
 }
 
 /// The same with `WS_POPUP`.
-pub fn maximized_owned_popup_is_put_back(ctx: &Ctx) -> Result<(), String> {
-    owned_put_back(ctx, &["--popup"])
+pub fn owned_popup_full_screen_stays_visible(ctx: &Ctx) -> Result<(), String> {
+    owned_full_screen(ctx, &["--popup"])
 }
 
-fn owned_put_back(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
+fn owned_full_screen(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let h = TestWindow::open("e2e owner");
-    let device = primary_screen().device;
-    let owner = format!("{:#x}", h.hwnd().0 as usize);
-    let flags = [&["--owned-by", owner.as_str()], style].concat();
-    let mut w = TestWindow::open_helper(
-        "e2e owned",
-        &Helper {
-            flags: &flags,
-            ..Helper::default()
-        },
-    );
-    let old = w.frame();
+    let mut f = owned_by("e2e owned", &h, style);
+    let old = f.frame();
     // The second time as well.
     for round in 1..=2 {
-        w.activate();
-        maximize_by_api(&w);
-        let back = || {
-            let skips = logged("skip", &log_id(&w));
-            let ours = skips.iter().filter(|l| l.ends_with("reason=owner")).count();
-            ensure!(ours == round, "not {round} `reason=owner`: {skips:?}");
-            ensure!(
-                !w.is_maximized() && w.frame() == old,
-                "not back at {old:?}: {:?}",
-                w.frame()
-            );
-            in_front(&w, &[])?;
-            ensure!(!is_cloaked(h.hwnd()), "its owner is cloaked");
-            let strip = strip_of(&device);
-            ensure!(
-                strip
-                    .as_ref()
-                    .is_none_or(|strip| strip.spaces.iter().all(|&(_, full)| !full)),
-                "a full-screen space: {strip:?}"
-            );
-            Ok(())
-        };
-        wait_for(TIMEOUT, back).map_err(|e| format!("round {round}: {e}"))?;
-        // The shell hides an owned window with its owner within 5 s.
-        thread::sleep(Duration::from_secs(8));
-        back().map_err(|e| format!("round {round}, later: {e}"))?;
-    }
-    w.close();
-    finish(&s)
-}
-
-/// Its app maximizes it after every put-back: put back [`FIGHT_TRIES`] times, then left maximized and shown.
-pub fn owned_window_that_insists_stays_maximized(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let h = TestWindow::open("e2e insists owner");
-    let owner = format!("{:#x}", h.hwnd().0 as usize);
-    let mut w = TestWindow::open_helper(
-        "e2e insists",
-        &Helper {
-            flags: &[
-                "--owned-by",
-                &owner,
-                "--maximize-again-after-ms",
-                "400",
-                "--insist",
-            ],
-            ..Helper::default()
-        },
-    );
-    w.activate();
-    maximize_by_api(&w);
-    let left = || {
-        let skips = logged("skip", &log_id(&w));
-        let (last, before) = skips.split_last().ok_or("no `skip` line")?;
+        let (device, home, space) =
+            home_and_full(&h, &f).map_err(|e| format!("round {round}: {e}"))?;
+        thread::sleep(SHELL_HIDES_OWNED);
+        shows(&device, space)?;
+        in_front(&f, &[]).map_err(|e| format!("round {round}, later: {e}"))?;
+        let hidden: Vec<Entry> = journal()
+            .into_iter()
+            .filter(|e| e.hidden.is_some())
+            .collect();
         ensure!(
-            last.ends_with("left maximized")
-                && before.len() == FIGHT_TRIES as usize
-                && before.iter().all(|l| l.ends_with("reason=owner")),
-            "want {FIGHT_TRIES} put-backs, then left maximized: {skips:?}"
+            hidden.is_empty() && !is_cloaked(h.hwnd()),
+            "its owner is hidden: {hidden:?}"
         );
-        ensure!(w.is_maximized(), "it is not maximized");
-        for x in [&w, &h] {
-            ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
-        }
-        Ok(())
-    };
-    wait_for(TIMEOUT, left)?;
-    holds(OBSERVE, left).map_err(|e| format!("later: {e}"))?;
-    w.close();
-    finish(&s)
-}
-
-/// The owner of a full screen on the left screen is moved there: the full screen ends, both visible, both at their sizes.
-pub fn owner_moved_beside_its_full_screen_ends_it(ctx: &Ctx) -> Result<(), String> {
-    owner_moved_beside(ctx, &[])
-}
-
-/// The same with `WS_POPUP`.
-pub fn owner_moved_beside_its_full_screen_popup_ends_it(ctx: &Ctx) -> Result<(), String> {
-    owner_moved_beside(ctx, &["--popup"])
-}
-
-fn owner_moved_beside(ctx: &Ctx, style: &[&str]) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let h = TestWindow::open("e2e moved owner");
-    let at = h.rect();
-    let size = (at.right - at.left, at.bottom - at.top);
-    let owner = format!("{:#x}", h.hwnd().0 as usize);
-    let flags = [&["--owned-by", owner.as_str()], style].concat();
-    let mut w = TestWindow::open_helper(
-        "e2e owned left",
-        &Helper {
-            flags: &flags,
-            ..Helper::default()
-        },
-    );
-    let left = on_left_screen(&w)?;
-    let old = w.frame();
-    // Its full screen hidden behind home, then showing.
-    for (round, home_shown) in [true, false].into_iter().enumerate() {
-        let case = format!("home shown {home_shown}");
-        w.activate();
-        maximize_by_api(&w);
-        // Again while its last `enter` line is still the first round's.
-        wait_for(TIMEOUT, || shows(&left.device, full_screen(&w)?))
-            .map_err(|e| format!("{case}: {e}"))?;
-        if home_shown {
-            move_to(centre(left.rect));
-            win_ctrl(VK_LEFT);
-            wait_for(TIMEOUT, || {
-                ensure!(is_cloaked(w.hwnd()), "the full screen still shows");
-                Ok(())
-            })
-            .map_err(|e| format!("{case}: {e}"))?;
-        }
-        h.place(left.rect.left + 40, left.rect.top + 40, size.0, size.1);
-        let ended = || {
-            let leaves = logged("leave", &log_id(&w));
-            let ours = leaves.iter().filter(|l| l.contains("reason=owner")).count();
-            ensure!(
-                ours == round + 1,
-                "not {} `reason=owner`: {leaves:?}",
-                round + 1
-            );
-            ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
-            for x in [&w, &h] {
-                ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
-            }
-            let strip = strip_of(&left.device);
-            ensure!(
-                strip.as_ref().is_some_and(|strip| strip.spaces.len() == 1),
-                "not one space there: {strip:?}"
-            );
-            Ok(())
-        };
-        wait_for(TIMEOUT, ended).map_err(|e| format!("{case}: {e}"))?;
-        // The shell hides an owned window with its owner within 5 s.
-        thread::sleep(Duration::from_secs(8));
-        ended().map_err(|e| format!("{case}, later: {e}"))?;
-        h.place(at.left, at.top, size.0, size.1);
-        thread::sleep(OBSERVE);
+        leave_by_api(&f);
+        left_full_screen(&f, old)?;
+        shows(&device, home)?;
     }
-    w.close();
+    f.close();
     finish(&s)
 }
 
-/// The owner of a minimized full screen is moved to its screen: the full screen ends, still minimized, and restores to its old place.
-pub fn owner_moved_beside_its_minimized_full_screen_leaves_it_minimized(
-    ctx: &Ctx,
-) -> Result<(), String> {
+/// A dialog of a full-screen window that has an owner of its own: the full screen stays, the dialog in front.
+pub fn dialog_of_owned_full_screen_stays(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e top owner");
+    let mut f = owned_by("e2e owned full", &h, &["--popup"]);
+    let (device, home, space) = home_and_full(&h, &f)?;
+    let mut d = owned_by("e2e full dialog", &f, &["--popup", "--kind", "dialog"]);
+    let stays = || {
+        shows(&device, space)?;
+        ensure!(!is_cloaked(f.hwnd()), "the full screen is cloaked");
+        in_front(&d, &[])
+    };
+    wait_for(TIMEOUT, stays)?;
+    thread::sleep(SHELL_HIDES_OWNED);
+    stays().map_err(|e| format!("later: {e}"))?;
+    // It goes away and comes back with its full screen, not with the owner of that one.
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_LEFT);
+    let at_home = || {
+        shows(&device, home)?;
+        in_front(&h, &[&f, &d])
+    };
+    wait_for(TIMEOUT, at_home)?;
+    holds(OBSERVE, at_home).map_err(|e| format!("home: {e}"))?;
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, stays).map_err(|e| format!("back: {e}"))?;
+    d.close();
+    f.close();
+    finish(&s)
+}
+
+/// The owner behind its full screen comes in front: its home shows, once. The keys go back, also past another desktop and another full screen.
+pub fn owner_of_full_screen_goes_home_and_back(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e owner");
+    aside(&h);
+    let mut b = TestWindow::open("e2e other");
+    let mut f = owned_by("e2e owned", &h, &[]);
+    let (at, old) = (h.frame(), f.frame());
+    let (device, home, space) = home_and_full(&h, &f)?;
+    let since = log_lines().len();
+    h.take_foreground_itself();
+    let at_home = || {
+        shows(&device, home)?;
+        in_front(&h, &[&f])
+    };
+    wait_for(TIMEOUT, at_home).map_err(|e| format!("the owner in front: {e}"))?;
+    holds(OBSERVE, at_home).map_err(|e| format!("bounced: {e}"))?;
+    let lines = log_lines().split_off(since);
+    let switches = lines.iter().filter(|l| l.starts_with("space shown "));
+    ensure!(switches.count() == 1, "not one switch: {lines:?}");
+    let back = || {
+        shows(&device, space)?;
+        ensure!(!is_cloaked(h.hwnd()), "the owner is cloaked");
+        in_front(&f, &[&b])
+    };
+    move_to(centre(primary_screen().rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, back).map_err(|e| format!("back: {e}"))?;
+    holds(OBSERVE, back).map_err(|e| format!("bounced from the full screen: {e}"))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || shows(&device, home))?;
+    // Behind another app's full screen: the owner stays as it is, its window alone is hidden.
+    b.activate();
+    maximize_by_api(&b);
+    let beside = || {
+        ensure!(!is_cloaked(h.hwnd()), "the owner is cloaked");
+        in_front(&b, &[&f])
+    };
+    wait_for(TIMEOUT, || {
+        entered_space(&log_id(&b)).and_then(|_| beside())
+    })
+    .map_err(|e| format!("the other full screen: {e}"))?;
+    holds(OBSERVE, beside).map_err(|e| format!("the other full screen, later: {e}"))?;
+    // Its full screen is picked there.
+    f.take_foreground_itself();
+    wait_for(TIMEOUT, back).map_err(|e| format!("picked: {e}"))?;
+    thread::sleep(SHELL_HIDES_OWNED);
+    back().map_err(|e| format!("picked, later: {e}"))?;
+    b.close();
+    leave_by_api(&f);
+    left_full_screen(&f, old)?;
+    ensure!(h.frame() == at, "the owner moved: {:?}", h.frame());
+    for line in log_lines() {
+        if line.starts_with("hide again ") || line.starts_with("hidden with its owner ") {
+            note(line);
+        }
+    }
+    f.close();
+    finish(&s)
+}
+
+/// The owner of a full screen on the left screen is moved there: the full screen stays, its owner on that screen's desktop.
+pub fn owner_moved_beside_its_full_screen_keeps_it(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let h = TestWindow::open("e2e moved owner");
     let at = h.rect();
-    let owner = format!("{:#x}", h.hwnd().0 as usize);
-    let mut w = TestWindow::open_helper(
-        "e2e owned minimized",
-        &Helper {
-            flags: &["--owned-by", &owner],
-            ..Helper::default()
-        },
-    );
-    let left = on_left_screen(&w)?;
-    let old = w.frame();
-    w.activate();
-    maximize_by_api(&w);
-    full_screen(&w)?;
-    w.minimize();
-    ensure!(
-        wait_until(TIMEOUT, || w.is_minimized()),
-        "set-up: the window did not minimize"
-    );
+    let mut f = owned_by("e2e owned left", &h, &[]);
+    let left = on_left_screen(&f)?;
+    let old = f.frame();
+    f.activate();
+    maximize_by_api(&f);
+    let space = full_screen(&f)?;
     h.place(
         left.rect.left + 40,
         left.rect.top + 40,
         at.right - at.left,
         at.bottom - at.top,
     );
-    let ended = || {
-        left_by(&log_id(&w), "owner")?;
-        ensure!(w.is_minimized(), "the window is no longer minimized");
+    let stays = || {
+        shows(&left.device, space)?;
+        for x in [&f, &h] {
+            ensure!(!is_cloaked(x.hwnd()), "{} is cloaked", named(x.hwnd()));
+        }
+        ensure!(
+            window_at(centre(left.rect)) == f.hwnd(),
+            "the full screen is not on top"
+        );
+        let leaves = logged("leave", &log_id(&f));
+        ensure!(leaves.is_empty(), "left: {leaves:?}");
         Ok(())
     };
-    wait_for(TIMEOUT, ended)?;
-    holds(OBSERVE, ended).map_err(|e| format!("later: {e}"))?;
-    w.restore();
-    wait_for(TIMEOUT, || {
-        ensure!(w.frame() == old, "not back at {old:?}: {:?}", w.frame());
-        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
-        Ok(())
-    })
-    .map_err(|e| format!("restored: {e}"))?;
-    w.close();
+    wait_for(TIMEOUT, stays)?;
+    thread::sleep(SHELL_HIDES_OWNED);
+    stays().map_err(|e| format!("later: {e}"))?;
+    f.activate();
+    leave_by_api(&f);
+    left_full_screen(&f, old)?;
+    f.close();
     finish(&s)
 }
 

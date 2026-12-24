@@ -879,7 +879,9 @@ pub fn full_screen_beside(
             if other == w.hwnd() || !is_window_visible(other) || is_empty(other) {
                 continue;
             }
-            if screen_of(other).is_some_and(|s| s.rect == screen) && owns(w.hwnd(), other) {
+            if owns(other, w.hwnd()) {
+                ensure!(!is_cloaked(other), "its owner {} is cloaked", named(other));
+            } else if screen_of(other).is_some_and(|s| s.rect == screen) && owns(w.hwnd(), other) {
                 ensure!(!is_cloaked(other), "{} of its own is cloaked", named(other));
             } else if screen_of(other).is_some_and(|s| s.rect == screen) {
                 ensure!(
