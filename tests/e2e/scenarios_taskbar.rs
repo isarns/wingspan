@@ -762,7 +762,7 @@ pub fn taskbar_reveal_over_own_title_bar(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let (main, _) = two_screens()?;
     let exe = renamed_driver(FS_EXE);
-    // Without a caption wingspan does not place the window (M11): the unmark alone.
+    // Without a caption wingspan places the window only if it settled off its screen (M11).
     let kinds: [(&[&str], bool); 3] = [
         (&["--own-caption"], true),
         (&["--custom-frame"], true),
@@ -810,7 +810,12 @@ fn over_own_title_bar(
         );
         Ok(())
     })?;
-    wait_for(TIMEOUT, || client(main.rect.bottom - i32::from(placed)))?;
+    wait_for(TIMEOUT, || {
+        client(main.rect.bottom - 1).or_else(|e| match placed {
+            true => Err(e),
+            false => client(main.rect.bottom),
+        })
+    })?;
     conceal(main, &a)?;
     wait_for(TIMEOUT, || client(main.rect.bottom))?;
     a.close();
