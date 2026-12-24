@@ -996,6 +996,10 @@ mod driver {
             open_maximized_during_animation_fills,
         ),
         ("slide_by_keys_ends_on_target", slide_by_keys_ends_on_target),
+        (
+            "slide_not_for_a_minimized_full_screen",
+            slide_not_for_a_minimized_full_screen,
+        ),
         ("slide_covers_one_screen_only", slide_covers_one_screen_only),
         (
             "kill_during_slide_leaves_nothing",

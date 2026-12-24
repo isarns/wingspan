@@ -4279,6 +4279,35 @@ pub fn slide_by_keys_ends_on_target(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A minimized full screen's home, and its own space once it is restored, are shown without a slide: Windows animates the window itself.
+pub fn slide_not_for_a_minimized_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(SLIDE));
+    let s = Start::now();
+    overlay(&app)?;
+    let h = TestWindow::open("e2e slide minimized home");
+    let mut a = TestWindow::open("e2e slide minimized A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    slides_over(app.pid())?;
+    let mark = log_lines().len();
+    a.minimize();
+    wait_for(TIMEOUT, || shows(&device, home)).map_err(|e| format!("minimized: {e}"))?;
+    // Past Windows' own animation.
+    thread::sleep(Duration::from_millis(600));
+    a.restore();
+    wait_for(TIMEOUT, || shows(&device, space_a)).map_err(|e| format!("restored: {e}"))?;
+    let shown: Vec<String> = log_lines()
+        .into_iter()
+        .skip(mark)
+        .filter(|l| l.starts_with(&format!("space shown screen={device} ")))
+        .collect();
+    ensure!(
+        shown.len() == 2 && shown.iter().all(|l| field(l, "how") == Some("instant")),
+        "want home, then the full-screen space, both how=instant: {shown:?}"
+    );
+    a.close();
+    finish(&s)
+}
+
 /// A slide on the primary never covers the left screen, nor cloaks its window, for a moment.
 pub fn slide_covers_one_screen_only(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(SLIDE));

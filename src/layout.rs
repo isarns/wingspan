@@ -317,6 +317,11 @@ impl Layout {
         self.asleep.retain(|&h| minimized(h));
     }
 
+    /// Minimized at the last change ([`Layout::note_minimized`]).
+    pub fn was_minimized(&self, hwnd: Hwnd) -> bool {
+        self.asleep.contains(&hwnd)
+    }
+
     /// The space a full screen came from, of either kind, past those whose full screen is minimized, else the normal one left of it.
     fn home(&self, i: usize, j: usize) -> Option<SpaceId> {
         let strip = &self.strips[i];

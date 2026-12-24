@@ -1447,7 +1447,8 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
 
 /// Rule 4, whoever notices it: a minimized full screen's space, if shown, gives way to its home; a restore is followed back.
 pub(crate) fn minimized(hwnd: HWND) {
-    give_way(raw(hwnd), FocusRule::Top, How::Slide);
+    // Windows shows the window go: a slide would start from an empty, black space.
+    give_way(raw(hwnd), FocusRule::Top, How::Instant);
 }
 
 /// Seen not minimized: the next time it is, its space gives way at once. If its screen changed under it, it is fitted now.
@@ -1868,12 +1869,17 @@ pub(crate) fn follow(hwnd: HWND, told: Causes) {
     let say = |focused: &Option<Result<Focused, String>>| {
         log!("follow {} by={}{}", id(h), by.word(), note(focused));
     };
+    // Restored, Windows shows it over the old space already: no slide past it.
+    let how = match with(|s| s.layout.was_minimized(member)) {
+        Some(true) => How::Instant,
+        _ => How::Slide,
+    };
     let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
         apply_then(
             before,
             change,
             FocusRule::Window(focus),
-            How::Slide,
+            how,
             say,
             Slid::Here,
         )
