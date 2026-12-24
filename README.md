@@ -1,18 +1,20 @@
 # wingspan
 
-Maximize a window on Windows 11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore it and it comes back; close it and you come back. Either way the extra desktop goes away.
+Maximize a window on Windows 11 and it goes full screen on a space of its own, right next to the one you were on, like the green button on a Mac. Press the button again and it comes back; close it and you come back. Either way its space goes away. Each screen has its own spaces and switches on its own.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/demo-still.png">
-  <img src="docs/media/demo.webp" width="960" alt="Notepad is maximized and moves to a desktop of its own, named Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.">
+  <img src="docs/media/demo.webp" width="960" alt="Notepad is maximized and goes to a space of its own. Then it is back at its old size, next to File Explorer.">
 </picture>
 
 ## What it does
 
-- **Full screen** (the maximize button, `Win+↑`): the window moves to a new desktop of its own, and you go with it, like the green button on a Mac.
-- **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its desktop, like a double-click on a Mac. Double-click it again for its old size, or drag it by its title bar and it gets its old size back around the pointer. A window that opens maximized opens filled.
-- Restore a full-screen window and it goes back to the desktop it came from. Close it, or hide it to the tray, and you go back there if you were on its desktop. Its desktop is removed.
+- **Full screen** (the maximize button, `Win+↑`): the window covers its screen on a new space of its own, and you go with it, like the green button on a Mac.
+- **Each screen has its own spaces.** `Win+Ctrl+←` and `Win+Ctrl+→` switch the screen under the pointer, and the other screens stay as they are. Pick a hidden window in the taskbar or `Alt+Tab` and its screen goes to it.
+- **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. Double-click it again for its old size, or drag it by its title bar and it gets its old size back around the pointer. A window that opens maximized opens filled.
+- Press the maximize button of a full-screen window again and it goes back to the space it came from, at its old size. Close it, or hide it to the tray, and you go back there if you were looking at it. Its space is removed.
 - Minimizing it, or taking it fullscreen (a video, `F11`), leaves it where it is.
+- Hidden windows are never lost: wingspan shows them all when it quits, crashes or Explorer restarts, and **Show all windows** in the tray menu does it at any time.
 - Settings live in the tray and in one small text file. Changes in the tray apply at once; hand edits within a few seconds.
 - One exe, no installer, no administrator rights. It can start when you sign in, and it installs an update only when you click, after checking its signature.
 
@@ -38,28 +40,36 @@ To remove wingspan: untick **Start at login**, pick **Quit**, then delete the fo
 
 ## How it behaves
 
-- **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new desktop, named after the app, and you go there. Windows makes a new desktop at the right end of the row; wingspan moves it next to the desktop you came from about a second later. You only see that in Task View.
-- **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its desktop, like a double-click on a Mac. It covers the screen it is on, apart from the taskbar, with no gaps. It is not maximized, so its maximize button still takes it full screen. Double-click its title bar again and it goes back to the size it had (after a drag, to where the drag began). Drag it by its title bar and it gets that size back around the pointer, which keeps its place across the title bar; the window stays on the screen. A filled window with no size to give back (its own normal size is the screen's work area) moves at full size, and a click that does not move past Windows' drag distance changes nothing.
+- **Spaces:** a space is a set of windows on one screen. Each screen starts with one and shows one at a time; wingspan hides the windows of the others. They stay in the taskbar and in `Alt+Tab`. It all happens on one Windows desktop, so Task View shows one.
+- **Full screen** (the maximize button, `Win+↑`, or **Maximize** in the menu you get by right-clicking the title bar): the window gets a new space, right of the one its screen shows, and that screen goes there. The window covers the whole screen and keeps its title bar. The taskbar stays on top of its bottom edge; hide it as in [Mac-like setup](#mac-like-setup). The other screens do not change.
+- **Fill** (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. It covers the screen it is on, apart from the taskbar, with no gaps. It is not maximized, so its maximize button still takes it full screen. Double-click its title bar again and it goes back to the size it had (after a drag, to where the drag began). Drag it by its title bar and it gets that size back around the pointer, which keeps its place across the title bar; the window stays on the screen. A filled window with no size to give back (its own normal size is the screen's work area) moves at full size, and a click that does not move past Windows' drag distance changes nothing.
 - **Opens maximized:** a window that opens maximized (the app remembered it), or maximizes itself within about a second of opening, is filled instead. So is a window that is maximized when wingspan starts. Double-click its title bar for its normal size.
-- **Restore:** the window goes back to its old desktop at its old size, you go back with it if you were on its desktop, and its desktop is removed. This happens about a tenth of a second after the click, so an app that restores its window just before it goes fullscreen, or maximizes it again, keeps its desktop.
-- **Close, or hide to the tray:** its desktop is removed. If you were looking at it, you go back to where the window came from.
-- **Minimize, or fullscreen:** nothing happens. The window keeps its desktop.
-- **Several windows:** each gets its own desktop. Restore them in any order.
-- **You change things by hand:** if you delete a window's desktop, or move the window off it, wingspan lets go of that window. If you delete the desktop a window came from, the window goes to the desktop left of its own desktop instead.
+- **Leave full screen** (the maximize button again, a double-click on the title bar, or `Win+↓`): the window goes back to the space it came from, at its old place and size, and its own space is removed. If you were looking at it, you go back with it. After a click this takes about a tenth of a second longer, so an app that changes its size for a moment stays full screen. `Win+↑` does nothing on a full-screen window.
+- **Close, or hide to the tray:** its space is removed. If you were looking at it, you go back to where the window came from.
+- **Minimize, or fullscreen:** nothing happens. The window keeps its space.
+- **Several windows:** each gets its own space. Leave them in any order.
+- **Switch:** `Win+Ctrl+←` and `Win+Ctrl+→` show the next space on the screen under the pointer. At the end of the row nothing happens.
+- **Pick a hidden window** in the taskbar, `Alt+Tab` or Task View, or let its app bring it to the front: its screen goes to its space.
+- **New windows** join the space their screen shows, a full-screen one too. When the full-screen window leaves, they go back with it.
+- **You move or resize a full-screen window:** its full screen ends. Resized, it stays as you left it. Dragged, or sent to another screen (`Win+Shift+←`), it takes its old size there.
+- **You plug a screen in or out:** a new screen gets one space. The windows of a screen that is gone join the space shown on the main screen.
+- **Windows desktops:** when wingspan starts, it turns any other Windows desktops into spaces, with their windows, and removes them. If you make a new one later (`Win+Ctrl+D`) and go there, wingspan stands aside: the maximize button works as in plain Windows and `Win+Ctrl+←/→` switch Windows desktops, until you come back.
 
-![Task View with Desktop 1, the desktop wingspan made for Notepad, and New desktop.](docs/media/task-view.webp)
-
-What does not give a window its own desktop:
+What does not take a window full screen:
 
 - A Fill: a double-click on the title bar, a drag to the top of the screen, or a window that opens maximized. The window is filled instead.
-- A window its app maximizes again within a second of a Fill. It stays maximized where it is. A click on its maximize button that soon still gives it its own desktop.
+- A window its app maximizes again within a second of a Fill. It stays maximized where it is. A click on its maximize button that soon still takes it full screen.
 - A window that opens maximized before wingspan can tell which program it belongs to, as a Store app such as Settings can. It stays maximized.
 - A window that maximizes itself after opening, while another window is in front.
 - A window that goes fullscreen without being maximized first.
-- Windows of programs running as administrator. wingspan skips them on purpose, and does not fill them either.
-- Apps on the exclusion list, and every window while wingspan is paused. They are not filled either. Windows that already have their own desktop still go back when restored.
+- Windows of programs running as administrator. They are not filled either. They hide and show with their space like any other window.
+- Apps on the exclusion list, and every window while wingspan is paused. They are not filled either. Windows that are already full screen still go back, and switching spaces keeps working.
+- A maximize while Explorer is restarting.
+- A window that belongs to another window on the same screen, such as a dialog with a maximize button. It goes back to where it was.
 
-**Quit** in the tray sends every window back to its desktop (still maximized) and removes wingspan's desktops. If wingspan crashes or is killed, or Windows shuts down, nothing is cleaned up then: the next start removes the desktops left over, Windows moves their windows to the desktop next to them, and wingspan fills them there. wingspan carries on when Explorer restarts.
+**Quit** in the tray shows every hidden window. Windows that were full screen come back maximized; restore one for its old size. An update, signing out and shutting down do the same, so you can see the save prompts of hidden apps.
+
+If wingspan crashes or is killed, a second small wingspan process, the keeper, shows the windows instead (Task Manager lists two `wingspan.exe`). wingspan writes down which windows it hides before it hides them, in `%LOCALAPPDATA%\wingspan\cloaked.txt`, so the next start can show them too. When Explorer restarts, wingspan shows every window and carries on with one space per screen.
 
 ## The tray
 
@@ -73,20 +83,21 @@ Click the wingspan icon for its settings panel. Right-click it, or pick it with 
 - `Esc` or a click elsewhere closes it. `Tab` moves between its parts, `Space` or `Enter` acts, and `←` and `→` change the animation when it has the focus.
 - With High Contrast on, a click opens the menu instead.
 
-<img src="docs/media/tray-menu.png" width="448" alt="The wingspan tray menu over a dark taskbar, with its Updates submenu open: Check automatically, which is ticked, and Check now.">
+<img src="docs/media/tray-menu.png" width="448" alt="The wingspan tray menu over a dark taskbar, with Open log, Show all windows and Quit wingspan at the bottom, and its Updates submenu open: Check automatically, which is ticked, and Check now.">
 
 | Item | What it does |
 |---|---|
 | `wingspan vX.Y.Z` | The version. A label only. |
 | **Enabled** | Ticked: wingspan works. Unticked: paused (the icon turns grey and its tooltip says `wingspan (paused)`). |
-| **Animation** ▸ **Mac-style** / **Windows slide** / **Off** | How you go to and from a window's desktop. See [Animation](#animation). |
+| **Animation** ▸ **Mac-style** / **Slide** / **Off** | How a screen goes from one space to another. See [Animation](#animation). |
 | **Excluded apps** ▸ | The apps you used most recently (up to ten) and every excluded app. Tick one to exclude it. **Edit list…** opens the settings file. |
 | **Start at login** | Start wingspan when you sign in. |
 | **Updates** ▸ **Check automatically** | See [Updates and privacy](#updates-and-privacy). |
 | **Updates** ▸ **Check now** | Checks at once and says what it found. |
 | **Update to vX.Y.Z…** | Shown only when a newer version is out. Downloads, checks and installs it. |
 | **Open log** | Opens the log in your editor. |
-| **Quit wingspan** | Sends every window back, removes wingspan's desktops, and exits. |
+| **Show all windows** | Shows every hidden window and leaves one space per screen. Full-screen windows become maximized. wingspan keeps running. |
+| **Quit wingspan** | Shows every window, as above, and exits. |
 
 The panel and the menu are dark when the taskbar is (Windows mode, under Settings → Personalization → Colors).
 
@@ -97,15 +108,17 @@ The icon shows how wingspan is doing:
 | <img src="assets/icon.svg" width="20" height="20" alt="The logo"> | wingspan works. |
 | <img src="assets/icon-paused.svg" width="20" height="20" alt="The logo in grey"> | Paused. |
 | <img src="assets/icon-update.svg" width="20" height="20" alt="The logo with a green dot"> | A newer version is out. |
-| <img src="assets/icon-problem.svg" width="20" height="20" alt="The logo with an amber badge"> | Virtual desktops unavailable (see [Troubleshooting](#troubleshooting)). |
+| <img src="assets/icon-problem.svg" width="20" height="20" alt="The logo with an amber badge"> | wingspan cannot work (see [Troubleshooting](#troubleshooting)). |
 
 If more than one applies, the amber badge shows first, then grey, then the green dot.
 
 ### Animation
 
 - **Off** (the default): the switch is instant.
-- **Mac-style:** the window grows into its new desktop. On restore, Windows shrinks the window itself, and wingspan goes back behind a still picture of it so nothing flashes. The grow is skipped (the switch is instant) for Chromium-based browsers such as Edge and Chrome and for Electron apps, whose picture goes stale during the move. It is also skipped whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
-- **Windows slide:** Windows' own desktop slide. wingspan presses `Win+Ctrl+→` or `Win+Ctrl+←` for you. It slides only when the window's desktop is right next to the one on screen at that moment; otherwise, or if the slide has not arrived within about a second, the switch is instant. The slide needs **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, wingspan still presses the keys but there is no slide to see, so pick **Off** instead.
+- **Slide:** the old space slides out and the new one slides in, only on the screen that switches. It is wingspan's own slide, made of live pictures of the windows.
+- **Mac-style:** the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) for Chromium-based browsers such as Edge and Chrome and for Electron apps, whose picture goes stale during the move. It is also skipped whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
+
+Both need **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, every switch is instant. A switch is also instant when the slide's picture is not ready within a second.
 
 ## Settings file
 
@@ -127,7 +140,7 @@ exclude =
 | `animation` | `off`, `mac`, `slide` | `off` | See [Animation](#animation). |
 | `start_at_login` | `true`, `false` | `false` | Start when you sign in. Changing it here turns it on or off, as the menu does. |
 | `check_for_updates` | `true`, `false` | `true` | Look for a newer version 30 seconds after start and then once a day. |
-| `exclude` | program file names, separated by commas | empty | Windows of these programs never get their own desktop and are never filled, for example `exclude = game.exe, obs64.exe`. Letter case does not matter. |
+| `exclude` | program file names, separated by commas | empty | Windows of these programs never go full screen and are never filled, for example `exclude = game.exe, obs64.exe`. Letter case does not matter. |
 
 - One `key = value` per line. Keys, and the words `true`, `false`, `off`, `mac` and `slide`, ignore letter case.
 - `#` starts a comment at the start of a line or after a space or tab, so `exclude = c#.exe` lists `c#.exe`.
@@ -139,11 +152,9 @@ exclude =
 
 None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 
-- **Taskbar and `Alt+Tab` on every desktop:** under Settings → System → Multitasking → Desktops, set **On the taskbar, show all the open windows** and **Show all open windows when I press Alt+Tab** to **On all desktops**.
 - **Hide the taskbar:** Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**.
-- **Desktop keys:** Windows switches desktops with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
-- **Touchpad:** on a PC with a precision touchpad, Settings → Bluetooth & devices → Touchpad sets the swipe gestures, which can switch desktops.
-- **Windows slide** needs **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, pick **Off** instead.
+- **Keys:** wingspan switches spaces with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
+- **Animation:** pick **Mac-style** in the tray, and keep **Animation effects** on under Settings → Accessibility → Visual effects.
 
 ## Updates and privacy
 
@@ -152,7 +163,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 - **What it sends:** an ordinary HTTPS request with the user agent `wingspan/<version>`. No cookies, and nothing about you or your PC. GitHub sees the request as it sees any web request. Windows' proxy settings apply.
 - **When a newer version is out:** one notification, `wingspan vX.Y.Z is available`, a green dot on the tray icon, the panel's **Update to X.Y.Z** button and the menu item **Update to vX.Y.Z…**. Nothing is downloaded yet.
 - **When you click it:** wingspan downloads that release's `wingspan.exe.minisig` and `wingspan.exe` into memory, from GitHub (which hands downloads on to `*.githubusercontent.com`; no other host is followed). It checks that the [minisign](https://jedisct1.github.io/minisign/) signature was made with the project's key, which is built into wingspan from [`keys/release.pub`](keys/release.pub), and that the signed comment names exactly that version and file. A download that fails any check is refused: nothing is installed, and a notification says why.
-- **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, sends every window back as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, or is not ready within a minute, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`), and it does not update itself while it runs as administrator.
+- **Installing:** wingspan swaps the exe in its folder, keeping the old one as `wingspan.old.exe`, starts the new one and, once it runs, shows every window as **Quit** does and exits. If the new version never says it runs, the old one goes back in its place and carries on. If the new version ends before its start is done, or is not ready within a minute, the old one is put back and started again. Either way a notification says so. Once the new version has started, it deletes `wingspan.old.exe`. wingspan must be able to write to the folder it runs from (with **Start at login** on, it runs from `%LOCALAPPDATA%\wingspan`), and it does not update itself while it runs as administrator.
 - **Turn it off:** turn off **Check for updates** in the panel, untick **Updates** ▸ **Check automatically** in the menu, or set `check_for_updates = false`.
 - If GitHub shows no release (none published yet, or the repository is not public), **Check now** says `No wingspan releases found.`
 
@@ -168,25 +179,33 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 
 ## Known limits
 
-- All monitors switch desktops together. That is how Windows' virtual desktops work.
+- The taskbar stays on top of a full-screen window's bottom edge, unless Windows hides it automatically.
+- Windows' touchpad swipe and Task View work with Windows desktops, not with spaces. Task View does list hidden windows, and picking one goes to it.
 - wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.
 - The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it (see [Install](#install)).
-- Windows of programs running as administrator are skipped.
-- Restarting wingspan after a crash sends the windows that had their own desktop to a neighbouring desktop, where wingspan fills them.
+- Windows of programs running as administrator never go full screen and are never filled.
+- A window whose app refuses a bigger size never goes full screen: it goes back to its old place and size.
+- On the Mac, a window that belongs to another window can get a space of its own. Here it cannot while both are on the same screen, because Windows hides it whenever its owner is hidden. On another screen it can: moving the owner to that screen ends the full screen, and the window disappears while its owner's space is not shown.
+- A window tool that fills the whole work area by keyboard within about a second after full screen starts or ends is overridden once (`undone hwnd=…` in the log). Use it again after that.
+- While a window running as administrator is in front, `Win+Ctrl+←/→` does not switch spaces, because Windows keeps its keys from wingspan. Click another window first.
+- If Windows refuses to hide a window, it stays visible (`cloak failed` in the log).
+- When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
+- `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
+- When a screen is unplugged, its spaces are gone; plugging it in again does not bring them back.
+- Only one slide runs at a time. If a second screen switches meanwhile, the first slide jumps to its end.
 - If Explorer is busy or not running when wingspan starts (right after you sign in, say), the tray icon can show up late. wingspan tries again every 5 seconds for a minute, and again whenever the taskbar restarts. It keeps working without the icon, and restarting Windows Explorer brings the icon back.
-- With **Windows slide**, if Windows handles wingspan's keys more than a second late, wingspan has already switched instantly, and the late keys move you one desktop further.
 - The tray menu turns dark through an undocumented part of Windows. If a Windows update removes it, the menu stays light.
 - A drag that starts after the pointer has been held still on the title bar for about half a second moves a filled window at its full size. By then Windows has started its own move, and a resize would be undone. Drag without the pause, or double-click the title bar first. Apps whose title bar is a separate window, such as File Explorer, always move at full size.
 
 ## Troubleshooting
 
 - **The log** is `%TEMP%\wingspan.log` (**Open log** in the tray menu). It is cleared at each start, and it says what wingspan did.
-- **The icon has an amber badge, and its tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach Windows' virtual desktops when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
+- **The icon has an amber badge, and its tooltip says `wingspan: virtual desktops unavailable, see log`:** wingspan could not reach the part of Windows that hides and shows windows, or could not watch windows, when it started. It sits idle, so maximize works as in plain Windows, and it tries again every 10 seconds.
 - **It stopped working after a Windows update:** Microsoft has probably changed the part of Windows that wingspan uses. Pick **Check now**, or get the latest release from the [releases page](https://github.com/isarns/wingspan/releases). Until a wingspan update follows the change, wingspan usually goes idle. If a step fails instead, wingspan usually undoes it and the window stays where it is, still maximized.
-- **Desktops left over after a crash:** start wingspan again; it removes them.
+- **A window is missing:** pick **Show all windows** in the tray menu. If wingspan is not running, start it; it shows every window an earlier run left hidden.
 - **A filled window did not get its old size back when dragged:** `fill: dragged away hwnd=… to=left,top,right,bottom` in the log says it did, and where it put the window. No line means wingspan did not see a title-bar drag (see the held press and separate title bars under Known limits), or the window had no size to give back, or its remembered size is the work area's, within a pixel.
 - **A Fill:** `fill hwnd=… app=… to=…` says wingspan filled a window and where it put it. `fill failed hwnd=…` says it could not, and the window stays as it was.
-- **A window does not get its own desktop:** see [what does not give a window its own desktop](#how-it-behaves). The log names a window wingspan filled (`fill`), one that maximized itself while opening (`opened maximized`, with `unnamed` if wingspan could not tell its program yet), one that was maximized when wingspan started (`maximized at start`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). The other cases leave no line.
+- **A window does not go full screen:** see [what does not take a window full screen](#how-it-behaves). The log names a window wingspan filled (`fill`), one that maximized itself while opening (`opened maximized`, with `unnamed` if wingspan could not tell its program yet), one that was maximized when wingspan started (`maximized at start`), and one whose program runs as administrator or cannot be looked at (`skip … reason=elevated` or `reason=denied`). It also names a window put back because it belongs to another one on its screen (`reason=owner`), and a maximize left alone while Explorer restarts (`reason=shell-down`) or while you are on another Windows desktop (`reason=away`). The other cases leave no line.
 - **A double-click or a drag to the top goes full screen instead of filling:** wingspan could not tell it from the maximize button.
   - `fill: hook unavailable` or `fill: hook stopped` in the log: wingspan could not watch the mouse, and both go full screen until wingspan starts again.
   - `fill: hook lost; set again`: Windows had stopped passing the mouse to wingspan, as it does to a program that answers too slowly. wingspan noticed when the pointer moved and fills again from then on; a double-click in the few seconds before that went full screen. `fill: hook set again after unlock` and `after resume` are the same repair after the session is unlocked or the PC wakes.
@@ -217,7 +236,7 @@ The git hooks ([pre-commit](https://pre-commit.com)) check whitespace, YAML and 
 
 ### End-to-end tests
 
-`tests/e2e/` holds a driver that runs the real `wingspan.exe` on Windows, opens its own test windows, maximizes and restores them as a user would, and checks the result through the virtual desktop API. It creates and removes desktops, restarts Explorer and writes your `Run` registry value, so run it on a spare PC or in a virtual machine, never on the PC you work on.
+`tests/e2e/` holds a driver that runs the real `wingspan.exe` on Windows, opens its own test windows, maximizes them, switches spaces and closes them as a user would, and checks which windows are hidden, where they are, and what the log and the journal say. It creates and removes Windows desktops, restarts Explorer and writes your `Run` registry value, so run it on a spare PC or in a virtual machine, never on the PC you work on.
 
 ```sh
 cargo test --release --locked --target x86_64-pc-windows-msvc --no-run
@@ -230,12 +249,14 @@ builds it and prints its path (`Executable tests/e2e/main.rs (…\e2e-<hash>.exe
 - `--fresh-explorer` restarts Explorer before the first scenario and after any scenario that showed the Mac-style overlay; `--patience <n>` waits n times longer for each outcome, on a slow machine.
 - The update scenarios need `--fixtures <folder>`, made by [`tests/update-fixtures.sh`](tests/update-fixtures.sh) (on macOS, with minisign and cargo-xwin). `elevated_window_is_left_alone` needs a scheduled task `ws-elevated` that runs `C:\ws\elevated.cmd` as administrator.
 - `fill_chrome_by_title_double_click` needs Google Chrome installed for all users.
+- The scenarios with two screens, such as `two_screens_switch_alone`, need a second screen to the left of the main one.
+- The `gate_` scenarios test Windows itself, not wingspan: whether its cloak hides each kind of window, and what the taskbar, `Alt+Tab` and Task View do with a hidden one. They run only when `--only` names them (`--only gate_`).
 
 It first empties its scratch folder, `%TEMP%\wingspan-e2e`, and stops if a file there is still in use. It prints `PASS <name>` or `FAIL <name>: <reason>` for each scenario, and its exit code is the number of failures.
 
 ## Credits
 
-- [`winvd` / VirtualDesktopAccessor](https://github.com/Ciantic/VirtualDesktopAccessor) by Jari Pennanen: wingspan reaches Windows' virtual desktops through it.
+- [`winvd` / VirtualDesktopAccessor](https://github.com/Ciantic/VirtualDesktopAccessor) by Jari Pennanen: wingspan turns old Windows desktops into spaces through it.
 - [MaximizeToVirtualDesktop](https://github.com/shanselman/MaximizeToVirtualDesktop): the same green-button idea, in C#.
 - [MScholtes/VirtualDesktop](https://github.com/MScholtes/VirtualDesktop): a command-line tool for Windows' virtual desktops.
 

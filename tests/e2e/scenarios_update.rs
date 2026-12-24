@@ -686,7 +686,7 @@ fn want_menu(offered: Option<&str>) -> Vec<String> {
     if let Some(version) = offered {
         want.push(format!("Update to v{version}…"));
     }
-    want.extend(["", "Open log", "Quit wingspan"].map(str::to_owned));
+    want.extend(["", "Open log", "Show all windows", "Quit wingspan"].map(str::to_owned));
     want
 }
 
@@ -993,10 +993,11 @@ pub fn offline_check_is_quiet(ctx: &Ctx) -> Result<(), String> {
     })?;
 
     let w = TestWindow::open("e2e update offline");
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the check: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the check: {e}"))?;
+    full_screen(&w).map_err(|e| format!("after the check: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the check: {e}"))?;
 
     let server = Server::start_on(port, fx.plan(Latest::Tag(NEWER)));
     command(&app, CMD_CHECK_NOW)?;
@@ -1341,10 +1342,11 @@ pub fn update_installs_and_restarts(ctx: &Ctx) -> Result<(), String> {
     wait_for(TIMEOUT, || icon_rect(app.window()?))
         .map_err(|e| format!("the new version's tray icon: {e}"))?;
     let w = TestWindow::open("e2e updated");
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("after the update: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the update: {e}"))?;
+    full_screen(&w).map_err(|e| format!("after the update: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the update: {e}"))?;
     app.quit();
     finish(&s)
 }
@@ -1509,8 +1511,9 @@ pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     })?;
     let pid = app.pid();
     let w = TestWindow::open("e2e update rolled back");
+    let old = w.frame();
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    full_screen(&w).map_err(|e| format!("set-up: {e}"))?;
     command(&app, CMD_UPDATE)?;
     let refusal = Refusal::DidNotStart(format!("it ended with exit code {BROKEN_EXIT}"));
     let want = format!(
@@ -1543,11 +1546,11 @@ pub fn failed_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         "wingspans running: {running:?}, want {pid}"
     );
     ensure!(
-        desktop_of(w.hwnd()) == Some(own) && current() == own,
-        "the window is no longer on its own desktop, on screen"
+        !is_cloaked(w.hwnd()) && !w.is_maximized() && covers(w.frame(), w.monitor()),
+        "the window is no longer full screen and shown"
     );
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("after the roll-back: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("after the roll-back: {e}"))?;
     app.quit();
     finish(&s)
 }
@@ -1639,7 +1642,8 @@ pub fn read_only_folder_changes_nothing(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String> {
+/// The old version shows every window before the new one starts; none stays cloaked.
+pub fn update_during_full_screen_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let Offered {
         mut app,
         s,
@@ -1647,27 +1651,34 @@ pub fn update_during_tracking_sends_windows_home(ctx: &Ctx) -> Result<(), String
         server: _server,
         ..
     } = offered_newer(ctx, |_, _| {})?;
+    let h = TestWindow::open("e2e update home");
     let w = TestWindow::open("e2e update tracked");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    full_screen(&w).map_err(|e| format!("set-up: {e}"))?;
     update_to(&mut app, NEWER, &folder.exe())?;
-    settles(|| all_home_filled(&s, &[("the window", &w)]))
-        .map_err(|e| format!("after the update: {e}"))?;
+    let state = settles(|| {
+        at_start(&s)?;
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        back_from_full("the window", &w, old)
+    })
+    .map_err(|e| format!("after the update: {e}"))?;
     let lines = log_lines();
     let position = |want: &str| lines.iter().position(|l| l.starts_with(want));
     let quits = position(&format!("update: v{NEWER} runs; wingspan quits for it"));
-    let leave = position(&format!("leave {} reason=quit", log_id(&w)));
+    let shown = position("show all: ");
     let free = position("update: hand-over: letting go of the single-instance mutex");
     let taken = position("hand-over: this copy has the single-instance mutex");
     ensure!(
-        quits.is_some() && leave > quits && free > leave && taken > free,
-        "want the quit for the new version, the window's quit leave, the mutex let go of, then taken by the new version: {lines:?}"
+        quits.is_some() && shown > quits && free > shown && taken > free,
+        "want the quit for the new version, `show all: …`, the mutex let go of, then taken by the new version: {lines:?}"
     );
     ensure!(
-        logged("enter", &log_id(&w)).len() == 1,
+        enter_lines(&log_id(&w)).len() == 1,
         "the new version entered the window: {:?}",
-        logged("enter", &log_id(&w))
+        enter_lines(&log_id(&w))
     );
+    note(format!("the window {state} with the new version"));
     still_enters(&s, &w).map_err(|e| format!("with the new version: {e}"))?;
     app.quit();
     finish(&s)
@@ -1754,8 +1765,9 @@ pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
         folder,
     } = offered_newer(ctx, |_, _| {})?;
     let w = TestWindow::open("e2e kill mid-swap");
+    let full_old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    full_screen(&w).map_err(|e| format!("set-up: {e}"))?;
     let old = folder.file(&SwapNames::of("wingspan.exe").old);
     command(&app, CMD_UPDATE)?;
     let end = Instant::now() + patient(INSTALL_TIMEOUT);
@@ -1795,8 +1807,11 @@ pub fn kill_mid_swap_leaves_an_exe(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
-    settles(|| all_home_filled(&s, &[("the window", &w)]))
-        .map_err(|e| format!("after the next start: {e}"))?;
+    settles(|| {
+        at_start(&s)?;
+        back_from_full("the window", &w, full_old).map(|_| ())
+    })
+    .map_err(|e| format!("after the next start: {e}"))?;
     still_enters(&s, &w).map_err(|e| format!("after the next start: {e}"))?;
     again.quit();
     note(format!(
@@ -2219,8 +2234,9 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
     // The download does not ask for the latest release; only the restarted version's check does.
     server.set(|plan| plan.latest = Latest::Tag("nightly"));
     let w = TestWindow::open("e2e update crashed");
+    let full_old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
+    full_screen(&w).map_err(|e| format!("set-up: {e}"))?;
     let old_pid = app.pid();
     let started_before = count(&format!("wingspan {APP_VERSION} started"));
     command(&app, CMD_UPDATE)?;
@@ -2270,8 +2286,11 @@ pub fn crash_after_start_rolls_back(ctx: &Ctx) -> Result<(), String> {
         );
         Ok(())
     })?;
-    settles(|| all_home_filled(&s, &[("the window", &w)]))
-        .map_err(|e| format!("after the roll-back: {e}"))?;
+    settles(|| {
+        at_start(&s)?;
+        back_from_full("the window", &w, full_old).map(|_| ())
+    })
+    .map_err(|e| format!("after the roll-back: {e}"))?;
     still_enters(&s, &w).map_err(|e| format!("with the version before again: {e}"))?;
     let checked = outcome(2)?;
     ensure!(

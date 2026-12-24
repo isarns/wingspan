@@ -15,6 +15,8 @@ pub const CMD_QUIT: u16 = 108;
 pub const CMD_CHECK_NOW: u16 = 109;
 /// `Update to vX.Y.Z…`: does something only while a version is offered.
 pub const CMD_UPDATE: u16 = 110;
+/// `Show all windows` (the right-click menu only).
+pub const CMD_SHOW_ALL: u16 = 111;
 /// Plus n: toggles the n-th (from 0) `Excluded apps` app (see `settings::excluded_menu`).
 pub const CMD_EXCLUDE_FIRST: u16 = 200;
 

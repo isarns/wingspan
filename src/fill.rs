@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -20,7 +20,11 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
     THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext,
+    GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
+    SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
@@ -28,19 +32,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
     MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYDOUBLECLK, SM_CYDRAG, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageCallbackW, SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
+    SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER,
+    SendMessageCallbackW, SendMessageTimeoutW, SetTimer, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP,
+    WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT,
+    WTS_SESSION_UNLOCK, WindowFromPoint,
 };
 
 use crate::anim;
 use crate::decide::{
-    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, drag_away_rects,
-    drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on, hook_lost,
-    is_double_click, may_drag_away, note_gesture, pack_frame, past_drag_rect, press_caption, rearm,
-    remembered_size_framed, resolve, standard_frame, window_for, within_a_pixel,
+    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
+    drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
+    hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
+    pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
+    standard_frame, told_twice, window_for, within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -48,14 +55,23 @@ use crate::motion::Rect;
 /// Fill gestures, the latest per root window, with when the hook saw each ([`note_gesture`]).
 static GESTURES: Mutex<Vec<(isize, Gesture, Instant)>> = Mutex::new(Vec::new());
 
-/// The last left-button press: on which root window, when the hook saw it.
-static PRESS: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+/// The last left-button press: on which root window, when the hook saw it, where.
+static PRESS: Mutex<Option<(isize, Instant, POINT)>> = Mutex::new(None);
+
+/// The last left-button release: when the hook saw it, where.
+static RELEASE: Mutex<Option<(Instant, POINT)>> = Mutex::new(None);
 
 /// The hook thread's id (for `WM_QUIT`) and handle, while it runs.
 static HOOK: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 
 /// Open hit-tests ([`Ticket`]) for the main thread ([`hit_pending`]): ticket, root window, asked.
 static ASKED: Mutex<Vec<(usize, isize, Instant)>> = Mutex::new(Vec::new());
+
+/// How long [`maximize_button`] waits for a window to say where its buttons are.
+const BUTTON_MS: u32 = 50;
+
+/// The longest a cover waits for a restore under way to land.
+const RESTORE_LANDS: Duration = Duration::from_millis(100);
 
 /// How often the hook thread checks that Windows has not removed its hook.
 const CHECK_MS: u32 = 3000;
@@ -202,8 +218,61 @@ pub fn last_press(window: isize) -> Option<Instant> {
     PRESS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .filter(|&(on, _)| on == window)
-        .map(|(_, at)| at)
+        .filter(|&(on, _, _)| on == window)
+        .map(|(_, at, _)| at)
+}
+
+/// A press on `window` since `since` within `button`; none counts without a button.
+pub fn pressed_on(window: isize, since: Instant, button: Option<RECT>) -> bool {
+    let press = *PRESS.lock().unwrap_or_else(PoisonError::into_inner);
+    press.is_some_and(|(on, at, p)| on == window && at >= since && within(p, button))
+}
+
+/// That press let go within `button` too: a click there, not a drag off it.
+pub fn clicked_on(window: isize, since: Instant, button: Option<RECT>) -> bool {
+    let pressed = PRESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|(_, at, _)| at);
+    let release = *RELEASE.lock().unwrap_or_else(PoisonError::into_inner);
+    pressed_on(window, since, button)
+        && release
+            .is_some_and(|(at, p)| pressed.is_some_and(|down| at >= down) && within(p, button))
+}
+
+/// See [`on_button`].
+fn within(p: POINT, button: Option<RECT>) -> bool {
+    on_button(p.x, p.y, button.map(from_win))
+}
+
+/// Drops its Fill gestures: a click wingspan acted on is no title double-click.
+pub fn spend_gesture(window: isize) {
+    GESTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(on, _, _)| on != window);
+}
+
+/// Its maximize (or restore) button in screen coordinates, as it reports it; none if it does not.
+pub fn maximize_button(hwnd: HWND) -> Option<RECT> {
+    let mut info = TITLEBARINFOEX {
+        cbSize: size_of::<TITLEBARINFOEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain call; `info` outlives it, and Windows copies it across processes for this message.
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTITLEBARINFOEX,
+            WPARAM(0),
+            LPARAM(&mut info as *mut TITLEBARINFOEX as isize),
+            SMTO_ABORTIFHUNG,
+            BUTTON_MS,
+            None,
+        )
+    };
+    let b = info.rgrect[3];
+    (answered.0 != 0 && b.right > b.left && b.bottom > b.top).then_some(b)
 }
 
 /// Unlock and resume: the hook is set again, as Windows may have dropped it meanwhile.
@@ -401,6 +470,8 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             WM_LBUTTONDOWN => pressed(event),
             WM_MOUSEMOVE => moved(event),
             WM_LBUTTONUP => {
+                *RELEASE.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((Instant::now(), event.pt));
                 // Let go before a drag: only a click, which changes nothing (M7.1-R1).
                 PRESSED_ARMED.set(None);
                 released(event.pt);
@@ -425,7 +496,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
         return;
     }
     *PRESS.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((window.0 as isize, Instant::now()));
+        Some((window.0 as isize, Instant::now(), at));
     let click = Click {
         at_ms: event.time,
         x: at.x,
@@ -450,7 +521,7 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     }
     // A third press starts a new pair, as in Windows.
     PRESSED.set(None);
-    // SAFETY: plain query; zoomed, a double-click restores (no Fill), and full-screen has no caption (M7.1-R3).
+    // SAFETY: plain query; zoomed, a double-click restores (no Fill), and an app's own full screen has no caption (M7.1-R3).
     if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
@@ -637,9 +708,9 @@ fn released(at: POINT) {
     if !at_top {
         return;
     }
-    // SAFETY: plain queries.
-    let thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
-    if let Some(window) = move_loop(thread).flatten()
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() };
+    if let Some(window) = move_loop(front).flatten()
         && !window.is_invalid()
         && !ours(window)
     {
@@ -647,19 +718,26 @@ fn released(at: POINT) {
     }
 }
 
-/// The root window `thread`'s move or size loop is on: `Some(None)` no loop; `None` not known.
-fn move_loop(thread: u32) -> Option<Option<HWND>> {
+/// The root window that the move or size loop of `hwnd`'s thread is on: `Some(None)` no loop; `None` not known.
+fn move_loop(hwnd: HWND) -> Option<Option<HWND>> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain query; `gui` outlives it.
-    if thread == 0 || unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_err() {
-        return None;
-    }
+    // SAFETY: plain queries; `gui` outlives them.
+    let known = unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        // Not the thread that runs a console window: 0, the foreground's, is asked instead.
+        let asked = if is_console(&anim::class_of(hwnd)) {
+            0
+        } else {
+            thread
+        };
+        thread != 0 && GetGUIThreadInfo(asked, &mut gui).is_ok()
+    };
     let moving = gui.flags.0 & GUI_INMOVESIZE.0 != 0;
     // SAFETY: plain query.
-    Some(moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
+    known.then(|| moving.then(|| unsafe { GetAncestor(gui.hwndMoveSize, GA_ROOT) }))
 }
 
 /// The armed press's hit-test answered; a later press has its own ticket, so this one is ignored.
@@ -689,14 +767,13 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     }
     let window = press.window;
     // SAFETY: plain queries.
-    let (zoomed, enabled, thread) = unsafe {
+    let (zoomed, enabled) = unsafe {
         (
             IsZoomed(window).as_bool(),
             IsWindowEnabled(window).as_bool(),
-            GetWindowThreadProcessId(window, None),
         )
     };
-    let looping = move_loop(thread).map(|on| on == Some(window));
+    let looping = move_loop(window).map(|on| on == Some(window));
     // Not taken: still filled, it stays armed (a modal dialog's owner, a held press).
     if !may_drag_away(press.caption, zoomed, enabled, looping) {
         return;
@@ -721,20 +798,8 @@ fn moved(event: &MSLLHOOKSTRUCT) {
     let Some((frame, to)) = rects else {
         return;
     };
-    // SAFETY: plain call, posted to the window's thread (never waits); lands before its move loop (V2c).
-    let placed = unsafe {
-        SetWindowPos(
-            window,
-            HWND::default(),
-            to.left,
-            to.top,
-            to.right - to.left,
-            to.bottom - to.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
-    }
-    .is_ok();
-    if placed {
+    // Posted, so it lands before its move loop (V2c).
+    if move_window(window, to).is_ok() {
         let main = HWND(MAIN.load(Ordering::Relaxed) as *mut _);
         // A 64-bit lParam (x64 only) holds the frame; the main thread forgets the Fill.
         let frame = LPARAM(pack_frame(frame) as isize);
@@ -817,14 +882,8 @@ pub fn apply(
         Plan::Back(Back::Frame(frame)) => (framed(frame), Some(frame), None),
         Plan::Fill(to, remember) => (framed(to), Some(to), remember),
     };
-    placement.rcNormalPosition = to_win(window);
     // Not activated: an opening window may fill in the background.
-    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-    // Posted to the window's thread: a busy or hung app never holds up wingspan.
-    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-    // SAFETY: plain call; `placement` outlives it.
-    unsafe { SetWindowPlacement(hwnd, &placement) }
-        .map_err(|e| format!("SetWindowPlacement: {e}"))?;
+    set_place(hwnd, placement, window, SW_SHOWNOACTIVATE.0 as u32)?;
     Ok(Applied {
         to: rect(settle.unwrap_or_else(|| to_screen(window))),
         settle: settle.map(rect),
@@ -843,18 +902,224 @@ pub fn correct(hwnd: HWND, target: Rect, frame: Rect) {
         return;
     }
     let to = frame_to_window(target, from_win(window), frame);
-    // SAFETY: plain call; a failure leaves the window filled within its borders' error.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND::default(),
-            to.left,
-            to.top,
-            to.right - to.left,
-            to.bottom - to.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
+    // A failure leaves the window filled within its borders' error.
+    let _ = move_window(hwnd, to);
+}
+
+/// What [`cover_monitor`] asked for: the visible frame, the old place (workspace coordinates), the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Covered {
+    pub frame: Bounds,
+    pub back: Bounds,
+    pub monitor: Bounds,
+    /// Maximized when covered: an enter that fails maximizes it again, else puts it back (P4).
+    pub maximized: bool,
+    /// Where `back` came from: `normal` (its restore rect) or `measured` (its rect then), for the log.
+    pub back_from: &'static str,
+    /// A restore under way when covered: how long the cover waited for it, and whether it landed.
+    pub waited: Option<(Duration, bool)>,
+}
+
+/// Normal, its frame on its monitor's `rcMonitor`; old place = its restore rect if maximized, else its rect.
+pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
+    // SAFETY: plain query.
+    let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+        .ok_or("no monitor")?;
+    let target = from_win(monitor.rcMonitor);
+    let work = from_win(monitor.rcWork);
+    let holding =
+        |m: Option<(Bounds, Bounds)>| m.is_some_and(|(w, f)| covers(w, work) || covers(f, work));
+    let started = Instant::now();
+    let mut waited = None;
+    // One placement says maximized and holds its restore rect; read apart, a restore between them gave the maximized rect.
+    let (placement, measured) = loop {
+        let placement = placement_of(hwnd)?;
+        let normal = placement.showCmd != SW_SHOWMAXIMIZED.0 as u32
+            && placement.showCmd != SW_SHOWMINIMIZED.0 as u32;
+        let measured = if normal { measure(hwnd) } else { None };
+        // Normal at the maximized rect: a restore under way; till it lands its normal rect reads as that too.
+        let restoring = normal
+            && (holding(measured) || covers(to_screen(from_win(placement.rcNormalPosition)), work));
+        let spent = started.elapsed();
+        if restoring && spent < RESTORE_LANDS {
+            waited = Some((spent, false));
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if let Some(w) = waited.as_mut() {
+            *w = (spent, !restoring);
+        }
+        break (placement, measured);
     };
+    let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+    // Holding the work area is a restore that never landed (or a normal window that size): its normal place is kept.
+    let (back, back_from) = match measured {
+        Some((window, _)) if !holding(measured) => (to_workspace(window), "measured"),
+        _ => (from_win(placement.rcNormalPosition), "normal"),
+    };
+    let window = to_workspace(window_for(target, measured, border(hwnd)));
+    set_place(hwnd, placement, window, SW_SHOWNOACTIVATE.0 as u32)?;
+    Ok(Covered {
+        frame: target,
+        back,
+        monitor: target,
+        maximized,
+        back_from,
+        waited,
+    })
+}
+
+/// Its old place exactly (`rcNormalPosition` = `back`), normal, not activated; nothing to correct.
+pub fn put_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
+    place(hwnd, back, SW_SHOWNOACTIVATE.0 as u32)
+}
+
+/// Maximized, restoring to `back` (show-all, the start's replay).
+pub fn maximize_back(hwnd: HWND, back: Bounds) -> Result<(), String> {
+    place(hwnd, back, SW_MAXIMIZE.0 as u32)
+}
+
+fn place(hwnd: HWND, back: Bounds, show: u32) -> Result<(), String> {
+    set_place(hwnd, placement_of(hwnd)?, back, show)
+}
+
+/// Its normal place `at` (workspace coordinates), shown as `show`; `was`: its placement until now.
+fn set_place(hwnd: HWND, was: WINDOWPLACEMENT, at: Bounds, show: u32) -> Result<(), String> {
+    let put = |was: WINDOWPLACEMENT, at: Bounds| {
+        let placement = WINDOWPLACEMENT {
+            rcNormalPosition: to_win(at),
+            showCmd: show,
+            // Posted to the window's thread: a busy or hung app never holds up wingspan.
+            flags: was.flags | WPF_ASYNCWINDOWPLACEMENT,
+            ..was
+        };
+        // SAFETY: plain call; `placement` outlives it.
+        unsafe { SetWindowPlacement(hwnd, &placement) }
+            .map_err(|e| format!("SetWindowPlacement: {e}"))
+    };
+    let to = to_screen(at);
+    in_its_pixels(hwnd, to, |to| put(placement_of(hwnd)?, to_workspace(to)))
+        .unwrap_or_else(|| put(was, at))?;
+    let was_normal =
+        was.showCmd != SW_SHOWMAXIMIZED.0 as u32 && was.showCmd != SW_SHOWMINIMIZED.0 as u32;
+    let to_normal = show == SW_SHOWNOACTIVATE.0 as u32;
+    if told_twice(was_normal, to_normal) || (to_normal && is_console(&anim::class_of(hwnd))) {
+        // Right behind the placement; a window already there stays as it is.
+        let _ = move_window(hwnd, to);
+    }
+    Ok(())
+}
+
+/// Its window rect becomes `to`, posted to its thread (never waits).
+fn move_window(hwnd: HWND, to: Bounds) -> windows::core::Result<()> {
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if is_console(&anim::class_of(hwnd)) {
+        // Told, not asked: it would refuse.
+        flags |= SWP_NOSENDCHANGING;
+    }
+    let place = |to: Bounds| {
+        // SAFETY: plain call.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND::default(),
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top,
+                flags,
+            )
+        }
+    };
+    in_its_pixels(hwnd, to, place).unwrap_or_else(|| place(to))
+}
+
+/// `f` with `at` in the own pixels of a window that Windows scales (else `None`): in ours each corner takes the scale of the screen it is on.
+fn in_its_pixels<T>(hwnd: HWND, at: Bounds, f: impl FnOnce(Bounds) -> T) -> Option<T> {
+    // SAFETY: plain query; the RECT outlives it.
+    let screen = unsafe { MonitorFromRect(&to_win(at), MONITOR_DEFAULTTONEAREST) };
+    let (ours, its) = scaled(hwnd, screen)?;
+    // SAFETY: the window's own awareness for this thread, taken back below.
+    let was = unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) };
+    let done = f(on_one_scale(at, ours, its));
+    // SAFETY: as above.
+    unsafe { SetThreadDpiAwarenessContext(was) };
+    Some(done)
+}
+
+/// `screen` in our pixels and in those of a window that Windows scales; `None` if it is per-monitor aware.
+fn scaled(hwnd: HWND, screen: HMONITOR) -> Option<(Bounds, Bounds)> {
+    // SAFETY: plain queries.
+    let (its, awareness) = unsafe {
+        let its = GetWindowDpiAwarenessContext(hwnd);
+        (its, GetAwarenessFromDpiAwarenessContext(its))
+    };
+    if awareness != DPI_AWARENESS_UNAWARE && awareness != DPI_AWARENESS_SYSTEM_AWARE {
+        return None;
+    }
+    let ours = monitor_info(screen)?;
+    // SAFETY: the window's own awareness for this thread, taken back at once.
+    let its = unsafe {
+        let was = SetThreadDpiAwarenessContext(its);
+        let seen = monitor_info(screen);
+        SetThreadDpiAwarenessContext(was);
+        seen?
+    };
+    Some((from_win(ours.rcMonitor), from_win(its.rcMonitor)))
+}
+
+fn placement_of(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query; `placement` outlives it.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }
+        .map_err(|e| format!("GetWindowPlacement: {e}"))?;
+    Ok(placement)
+}
+
+/// Its window rect and visible frame now, in screen coordinates.
+pub fn measure(hwnd: HWND) -> Option<(Bounds, Bounds)> {
+    let frame = anim::frame_bounds(hwnd).map(bounds)?;
+    let mut window = RECT::default();
+    // SAFETY: plain query; `window` outlives it.
+    unsafe { GetWindowRect(hwnd, &mut window) }.ok()?;
+    Some((from_win(window), frame))
+}
+
+/// A workspace window rect (an old place) as the visible frame it gives, with the borders it has now.
+pub fn frame_of(hwnd: HWND, place: Bounds) -> Option<Bounds> {
+    let (window, frame) = measure(hwnd)?;
+    let at = to_screen(place);
+    Some(Bounds {
+        left: at.left + frame.left - window.left,
+        top: at.top + frame.top - window.top,
+        right: at.right + frame.right - window.right,
+        bottom: at.bottom + frame.bottom - window.bottom,
+    })
+}
+
+/// A title drag or border resize of it is under way (its thread is in the move/size loop).
+pub fn in_move_size(hwnd: HWND) -> bool {
+    move_loop(hwnd).flatten() == Some(hwnd)
+}
+
+/// Its monitor's `rcMonitor` and `rcWork`.
+pub fn screen_of(hwnd: HWND) -> Option<(Bounds, Bounds)> {
+    // SAFETY: plain query.
+    let m = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
+    Some((from_win(m.rcMonitor), from_win(m.rcWork)))
+}
+
+/// Moves it so its frame is `frame`, posted (never waits); a maximized window stays so.
+pub fn move_frame(hwnd: HWND, frame: Bounds) {
+    let Some(now) = anim::frame_bounds(hwnd) else {
+        return;
+    };
+    if bounds(now) != frame {
+        correct(hwnd, rect(frame), now);
+    }
 }
 
 /// `WINDOWPLACEMENT` is in workspace coordinates: Windows offsets a rect by its own screen's bars.
@@ -890,13 +1155,26 @@ fn shift(b: Bounds, x: i32, y: i32) -> Bounds {
 /// Invisible resize border of a standard frame: left, right and bottom; the caption has none.
 fn border(hwnd: HWND) -> i32 {
     // SAFETY: plain queries.
-    unsafe {
+    let (border, screen) = unsafe {
         let dpi = match GetDpiForWindow(hwnd) {
             0 => 96,
             dpi => dpi,
         };
-        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-    }
+        (
+            GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi),
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    // In its own pixels so far: Windows scales it with the window.
+    scaled(hwnd, screen).map_or(border, |(ours, its)| {
+        let at = Bounds {
+            right: its.left + border,
+            ..its
+        };
+        let at = on_one_scale(at, its, ours);
+        at.right - at.left
+    })
 }
 
 fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {

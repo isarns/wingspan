@@ -6,13 +6,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_MENU, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_DOWN, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindowRect, HTCAPTION, IsWindow,
     IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NCHITTEST,
     WM_NULL,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::PCWSTR;
 use wingspan::decide::{HIT_LIFE, app_label};
 use wingspan::desktops::version_string;
 
@@ -28,6 +28,7 @@ struct RealApp {
     name: &'static str,
     program: &'static str,
     args: &'static [&'static str],
+    /// How its window class starts: Windows Forms ends it with a number of its own.
     class: &'static str,
     /// Its process's exe file name, any case.
     exe: &'static str,
@@ -55,8 +56,44 @@ const CHROME: RealApp = RealApp {
     exe: "chrome.exe",
 };
 
+const NOTEPAD: RealApp = RealApp {
+    name: "Notepad",
+    program: "notepad.exe",
+    args: &[],
+    class: "Notepad",
+    exe: "Notepad.exe",
+};
+
+/// A Windows Forms window as a script or a small tool makes one: nothing set but its title.
+const WINDOWS_FORMS: RealApp = RealApp {
+    name: "a Windows Forms window",
+    program: "powershell.exe",
+    args: &[
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Application]::Run((New-Object Windows.Forms.Form -Property @{Text='e2e windows forms'}))",
+    ],
+    class: "WindowsForms10.Window.",
+    exe: "powershell.exe",
+};
+
+/// A classic console window, whatever terminal is the default.
+const CONSOLE: RealApp = RealApp {
+    name: "a console window",
+    // Through the shell, which hands it none of the driver's empty input: with that it ends at once.
+    program: "rundll32.exe",
+    args: &[
+        "shell32.dll,ShellExec_RunDLL",
+        "conhost.exe",
+        "cmd.exe",
+        "/k",
+    ],
+    class: "ConsoleWindowClass",
+    exe: "cmd.exe",
+};
+
 /// Closes a real app's window however the scenario ends.
-struct Closes(HWND);
+pub struct Closes(HWND);
 
 impl Drop for Closes {
     fn drop(&mut self) {
@@ -69,18 +106,20 @@ impl Drop for Closes {
 
 /// Its visible top-level windows of a real size.
 fn windows_of(app: &RealApp) -> Vec<HWND> {
-    let class = HSTRING::from(app.class);
     let mut found = Vec::new();
     let mut after = HWND::default();
     // SAFETY: plain queries.
-    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), after, &class, PCWSTR::null()) } {
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, PCWSTR::null(), PCWSTR::null()) }
+    {
         after = next;
         let mut rect = RECT::default();
         // SAFETY: plain queries; `rect` outlives them.
         let shown =
             unsafe { IsWindowVisible(next).as_bool() && GetWindowRect(next, &mut rect).is_ok() };
         if shown
-            && rect.right - rect.left > 300
+            && class_name(next).starts_with(app.class)
+            && rect.right - rect.left > 200
             && rect.bottom - rect.top > 200
             && exe_name(window_pid(next)).eq_ignore_ascii_case(app.exe)
         {
@@ -128,6 +167,11 @@ fn open(app: &RealApp) -> Result<(TestWindow, Closes), String> {
     settle(app.name, &w)?;
     w.activate();
     Ok((w, closes))
+}
+
+/// A new window of Notepad (see [`open`]).
+pub fn open_notepad() -> Result<(TestWindow, Closes), String> {
+    open(&NOTEPAD)
 }
 
 /// Its app answering (within half a second) and its frame still, for a second.
@@ -248,7 +292,7 @@ fn spot_noted(app: &RealApp, w: &TestWindow, when: &str) -> Result<POINT, String
     Ok(at)
 }
 
-/// Filled by this gesture: its frame the work area, one more `fill` line than `fills`, no desktop added.
+/// Filled by this gesture: its frame the work area, one more `fill` line than `fills`, no space added.
 fn filled_again(s: &Start, w: &TestWindow, fills: usize) -> Result<(), String> {
     let id = log_id(w);
     settles(|| {
@@ -260,7 +304,7 @@ fn filled_again(s: &Start, w: &TestWindow, fills: usize) -> Result<(), String> {
             near(frame, work),
             "the window's frame is {frame:?}, want the work area {work:?}"
         );
-        ensure!(desktop_of(w.hwnd()) == Some(s.home), "the window left home");
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         at_start(s)?;
         let enters = logged("enter", &id);
         ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
@@ -291,14 +335,12 @@ fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp, full_screen: bool) -> R
     if full_screen {
         // Past the double-click time, and the middle of the second button from the right.
         thread::sleep(Duration::from_millis(600));
-        let frame = w.frame();
-        click_at(POINT {
-            x: frame.right - 69,
-            y: frame.top + 15,
-        });
-        entered(&w, s.home, &s.desktops).map_err(|e| format!("after the maximize button: {e}"))?;
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("restored: {e}"))?;
+        let old = w.frame();
+        click_maximize_spot(&w);
+        crate::checks::full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+        thread::sleep(Duration::from_millis(600));
+        click_maximize_spot(&w);
+        left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
     }
     note(format!(
         "{}: {:?}",
@@ -312,8 +354,105 @@ fn fills_by_title_double_click(ctx: &Ctx, app: &RealApp, full_screen: bool) -> R
 }
 
 pub fn fill_explorer_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    // Full screen and back (the restore path) is left to M8's new engine.
+    // Full screen and back: `file_explorer_leave_comes_home`.
     fills_by_title_double_click(ctx, &EXPLORER, false)
+}
+
+/// The middle of the second caption button from the right (the app draws its own buttons).
+fn click_maximize_spot(w: &TestWindow) {
+    let frame = w.frame();
+    click_at(POINT {
+        x: frame.right - 69,
+        y: frame.top + 15,
+    });
+}
+
+/// File Explorer goes full screen by its maximize button and comes back home by it, where it was.
+pub fn file_explorer_leave_comes_home(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&EXPLORER)?;
+    let old = w.frame();
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    click_maximize_spot(&w);
+    full_screen(&w).map_err(|e| format!("after the maximize button: {e}"))?;
+    thread::sleep(Duration::from_millis(600));
+    click_maximize_spot(&w);
+    let line =
+        left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
+    let listed = journal();
+    ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+    one_desktop()?;
+    note(line);
+    finish(&s)
+}
+
+/// A Windows Forms window puts its own old bounds back when a maximize ends: full screen stays, and each leave comes home.
+pub fn windows_forms_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
+    full_screen_and_back(ctx, &WINDOWS_FORMS)
+}
+
+/// A classic console window keeps itself within the work area: it covers its screen all the same.
+pub fn console_full_screen_and_back(ctx: &Ctx) -> Result<(), String> {
+    full_screen_and_back(ctx, &CONSOLE)
+}
+
+/// Larger than the work area it does not follow a drag, it only cuts itself to that: let go, it is back at its old place.
+pub fn console_drag_ends_full_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(&CONSOLE)?;
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    let from = spot_noted(&CONSOLE, &w, "full screen")?;
+    let to = POINT {
+        x: from.x - 200,
+        y: from.y + 200,
+    };
+    drag(from, to);
+    settles(|| {
+        left_by(&log_id(&w), "moved")?;
+        let frame = w.frame();
+        ensure!(
+            near_by(frame, old, 2),
+            "the window's frame is {frame:?}, want its old one: {old:?}"
+        );
+        Ok(())
+    })?;
+    finish(&s)
+}
+
+/// In by its maximize button and by a maximize of its app's, still there after 5 s; out by the button and by Win+Down.
+fn full_screen_and_back(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _closes) = open(app)?;
+    let (id, old) = (log_id(&w), w.frame());
+    let stays = |entered: usize| {
+        full_screen(&w)?;
+        // Past every look wingspan still takes at a new full screen.
+        thread::sleep(Duration::from_secs(5));
+        full_screen(&w)?;
+        let (enters, undone) = (logged("enter", &id), logged("undone", &id));
+        ensure!(
+            enters.len() == entered && undone.is_empty(),
+            "enters: {enters:?}, want {entered}; undone: {undone:?}"
+        );
+        Ok(())
+    };
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    w.click_maximize_button();
+    stays(1).map_err(|e| format!("after the maximize button: {e}"))?;
+    w.click_maximize_button();
+    left_full_screen(&w, old).map_err(|e| format!("after the maximize button again: {e}"))?;
+    maximize_by_api(&w);
+    stays(2).map_err(|e| format!("maximized by its app: {e}"))?;
+    win(VK_DOWN);
+    left_full_screen_by(&w, old, "win-down").map_err(|e| format!("after Win+Down: {e}"))?;
+    finish(&s)
 }
 
 pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
@@ -322,12 +461,26 @@ pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
 
 /// File Explorer dragged by its tab row to the top fills; a double-click puts it back where the drag began.
 pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    fills_by_drag_to_top(ctx, &EXPLORER)
+}
+
+pub fn fill_console_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    fills_by_drag_to_top(ctx, &CONSOLE)
+}
+
+/// A Windows Forms window keeps its own bounds over a maximize: filled and back all the same.
+pub fn fill_windows_forms_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
+    fills_by_drag_to_top(ctx, &WINDOWS_FORMS)
+}
+
+/// Dragged to the top it fills; a title double-click puts it back where the drag began.
+fn fills_by_drag_to_top(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (w, _closes) = open(&EXPLORER)?;
+    let (w, _closes) = open(app)?;
     let id = log_id(&w);
     let before = w.frame();
-    let at = spot_noted(&EXPLORER, &w, "normal")?;
+    let at = spot_noted(app, &w, "normal")?;
     let fills = logged("fill", &id).len();
     let monitor = w.monitor();
     drag(
@@ -338,7 +491,7 @@ pub fn fill_explorer_by_drag_to_top(ctx: &Ctx) -> Result<(), String> {
         },
     );
     filled_again(&s, &w, fills).map_err(|e| format!("after the drag: {e}"))?;
-    let at = spot_noted(&EXPLORER, &w, "filled")?;
+    let at = spot_noted(app, &w, "filled")?;
     double_click_at(at);
     unfilled(&s, &w, before, 0).map_err(|e| format!("after the double-click: {e}"))?;
     finish(&s)
@@ -356,9 +509,9 @@ pub fn fill_explorer_drag_moves_as_before(ctx: &Ctx) -> Result<(), String> {
     filled_again(&s, &w, fills).map_err(|e| format!("after the double-click: {e}"))?;
     let at = spot_noted(&EXPLORER, &w, "filled")?;
     let (filled, monitor) = (w.frame(), w.monitor());
-    // To the middle, 250 px down: with the follow moves the pointer stays 150 px or more from every edge.
+    // Down, hardly sideways: half on a screen of another scaling, Windows resizes it. With the follow moves the pointer stays 150 px or more from every edge.
     let to = POINT {
-        x: (monitor.left + monitor.right) / 2,
+        x: at.x.min(monitor.right - 150),
         y: monitor.top + 250,
     };
     let by = (to.x - at.x, to.y - at.y);

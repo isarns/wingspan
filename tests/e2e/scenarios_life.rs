@@ -1,21 +1,24 @@
-//! Life-cycle scenarios: rule 7, rule 8, crash, session end, elevated windows, Explorer away.
+//! Life-cycle scenarios: old desktops folded in (ruling 8), rule 8, crash, session end, elevated windows, Explorer away.
 
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SW_SHOWNOACTIVATE, SendMessageW, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::GUID;
 use wingspan::decide::own_desktop_name;
+use wingspan::layout::{Entry, Hidden};
 use wingspan::settings::Animation;
 
 use crate::checks::*;
 use crate::driver::*;
+use crate::input::{move_to, win_ctrl};
 use crate::scenarios_core::*;
+use crate::scenarios_gates::centre;
 use crate::scenarios_rules::*;
+use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, open_menu};
 use crate::windows::*;
 
 /// How soon after `WM_CLOSE` wingspan must be gone, rule 8 included.
@@ -36,21 +39,45 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 /// wingspan looks every 10 s while it waits for Explorer, then catches up.
 const CATCH_UP: Duration = Duration::from_secs(30);
 
-/// The log's desktop API errors for Explorer away or starting (`StepError::shell_away`).
-const SHELL_AWAY: [&str; 5] = [
-    "ClassNotRegistered",
-    "RpcServerNotAvailable",
-    "ComObjectNotConnected",
-    "0x80004001",
-    "0x80010108",
-];
-
 /// The log lines that start with `start`.
 pub fn lines_starting(start: &str) -> Vec<String> {
     log_lines()
         .into_iter()
         .filter(|l| l.starts_with(start))
         .collect()
+}
+
+/// How many windows the next start's replay must show: the journal's hidden entries, by their own pid, still hidden; a full-screen entry is maximized back, so it does not count.
+pub fn to_show(listed: &[Entry]) -> usize {
+    listed
+        .iter()
+        .filter(|e| {
+            let hwnd = HWND(e.hwnd as *mut _);
+            window_pid(hwnd) == e.pid
+                && match e.hidden {
+                    Some(Hidden::Cloak) => hidden_by_shell(hwnd),
+                    Some(Hidden::Minimize) => true,
+                    None => false,
+                }
+        })
+        .count()
+}
+
+/// The one `start: journal: <n> shown` line, and its `n`.
+pub fn journal_shown() -> Result<(String, usize), String> {
+    let replayed = lines_starting("start: journal: ");
+    let [line] = &replayed[..] else {
+        return Err(format!(
+            "want one `start: journal: <n> shown` line: {:?}",
+            log_lines()
+        ));
+    };
+    let n = line
+        .strip_prefix("start: journal: ")
+        .and_then(|rest| rest.strip_suffix(" shown"))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("want `start: journal: <n> shown`: {line:?}"))?;
+    Ok((line.clone(), n))
 }
 
 /// Creates a desktop (at the end of the row) named `name`.
@@ -68,55 +95,37 @@ fn new_named_desktop(name: &str) -> Result<GUID, String> {
     Ok(desktop)
 }
 
-/// Desktops as at the start, none marked, home on screen, each window on home and still maximized.
-pub fn all_home_maximized(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), String> {
+/// As at the start, each window shown and maximized, restoring to `old` (its rect before full screen).
+pub fn shown_maximized(s: &Start, windows: &[(&str, &TestWindow, RECT)]) -> Result<(), String> {
     at_start(s)?;
-    for (name, w) in windows {
+    for (name, w, old) in windows {
+        ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+        ensure!(w.is_maximized(), "{name} is not maximized");
+        let normal = w.normal_rect();
         ensure!(
-            desktop_of(w.hwnd()) == Some(s.home),
-            "{name} is not on home"
-        );
-        ensure!(w.is_maximized(), "{name} is no longer maximized");
-    }
-    Ok(())
-}
-
-/// [`all_home_maximized`] after a start: each window filled, as one maximized at the start is.
-pub fn all_home_filled(s: &Start, windows: &[(&str, &TestWindow)]) -> Result<(), String> {
-    at_start(s)?;
-    for (name, w) in windows {
-        ensure!(
-            desktop_of(w.hwnd()) == Some(s.home),
-            "{name} is not on home"
-        );
-        ensure!(!w.is_maximized(), "{name} is maximized, not filled");
-        let (frame, work) = (w.frame(), w.work_area());
-        ensure!(
-            near(frame, work),
-            "{name}'s frame is {frame:?}, want the work area {work:?}"
+            near(normal, *old),
+            "{name} restores to {normal:?}, want {old:?} as before full screen"
         );
     }
     Ok(())
 }
 
-/// The one leave line for `w`, which must start with `want`.
-pub fn one_leave(w: &TestWindow, want: &str) -> Result<String, String> {
-    let leaves = logged("leave", &log_id(w));
-    ensure!(
-        leaves.len() == 1 && leaves[0].starts_with(want),
-        "leave lines {leaves:?}, want one starting {want:?}"
-    );
-    Ok(leaves[0].clone())
+/// The last `show all: <why>: <n> shown, <m> maximized` line.
+pub fn show_all_line(why: &str) -> Result<String, String> {
+    let start = format!("show all: {why}: ");
+    lines_starting(&start)
+        .pop()
+        .ok_or_else(|| format!("no `{start}…` line: {:?}", log_lines()))
 }
 
 /// Explorer stopped on purpose while this lives; dropped (a failed scenario), it restarts it.
-struct ShellDown {
+pub struct ShellDown {
     up: bool,
 }
 
 impl ShellDown {
     /// Waits until the taskbar and the desktop API are gone; tells the watchdog it is on purpose.
-    fn kill() -> Result<ShellDown, String> {
+    pub fn kill() -> Result<ShellDown, String> {
         expect_shell_restart();
         let down = ShellDown { up: false };
         let killed = Command::new("taskkill")
@@ -136,7 +145,7 @@ impl ShellDown {
     }
 
     /// Starts Explorer again (see [`start_shell`]).
-    fn start(mut self) -> Result<ShellBack, String> {
+    pub fn start(mut self) -> Result<ShellBack, String> {
         self.up = true;
         start_shell()
     }
@@ -285,75 +294,341 @@ pub fn restart_shell() -> Result<ShellBack, String> {
     ShellDown::kill()?.start()
 }
 
-/// Rule 7: two marked leftovers with a gap; each goes, the desktop left of it taking its windows.
-pub fn startup_sweeps_leftovers(ctx: &Ctx) -> Result<(), String> {
+/// Moves `w` to `desktop` with winvd and waits till Windows says it is there.
+fn move_to_desktop(w: &TestWindow, desktop: GUID) -> Result<(), String> {
+    winvd::move_window_to_desktop(desktop, &w.hwnd())
+        .map_err(|e| format!("set-up: move {}: {e:?}", named(w.hwnd())))?;
+    ensure!(
+        wait_until(TIMEOUT, || desktop_of(w.hwnd()) == Some(desktop)),
+        "set-up: {} did not move to the other desktop",
+        named(w.hwnd())
+    );
+    Ok(())
+}
+
+/// The screen's last `spaces:` line, if it lists `n` normal spaces with the first shown.
+fn normal_spaces(device: &str, n: usize) -> Result<Strip, String> {
+    let strip = strip_of(device).ok_or_else(|| format!("no `spaces: {device}` line"))?;
+    ensure!(
+        strip.spaces.len() == n
+            && strip.spaces.iter().all(|&(_, full)| !full)
+            && strip.shown == strip.spaces[0].0,
+        "the last `spaces: {device}` line says {strip:?}, want {n} normal spaces, the first shown"
+    );
+    Ok(strip)
+}
+
+/// The slide focused `w` (the top window of the space it showed).
+fn focused(w: &TestWindow, name: &str) -> Result<(), String> {
+    ensure!(
+        foreground() == w.hwnd(),
+        "{name} is not focused (foreground: {})",
+        foreground_text()
+    );
+    Ok(())
+}
+
+/// `line` is logged before `ready:`.
+fn before_ready(line: &str) -> Result<(), String> {
+    let lines = log_lines();
+    let ready = lines.iter().position(|l| l.starts_with("ready:"));
+    let at = lines.iter().position(|l| l == line);
+    ensure!(
+        at.is_some() && at < ready,
+        "want {line:?} before `ready:`: {lines:?}"
+    );
+    Ok(())
+}
+
+/// Ruling 8: a marked desktop holding one maximized window becomes its full-screen space right of home.
+pub fn startup_migrates_marked_desktops(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
+    let primary = primary_screen();
+    let n = TestWindow::open("e2e migrate N");
+    let m = TestWindow::open("e2e migrate M");
+    let old = m.frame();
+    maximize_by_api(&m);
     ensure!(
-        s.desktops == [s.home],
-        "set-up: {} desktops, want only home",
-        s.desktops.len()
+        wait_until(TIMEOUT, || m.is_maximized()),
+        "set-up: M did not maximize"
     );
-    let name = own_desktop_name("Left over");
-    let first = new_named_desktop(&name)?;
-    let plain = new_desktop()?;
-    let last = new_named_desktop(&name)?;
-    let w = TestWindow::open("e2e left over");
-    winvd::move_window_to_desktop(last, &w.hwnd())
-        .map_err(|e| format!("move the window to the last leftover: {e:?}"))?;
+    let own = new_named_desktop(&own_desktop_name("Full screen"))?;
+    move_to_desktop(&m, own)?;
     ensure!(
-        wait_until(TIMEOUT, || desktop_of(w.hwnd()) == Some(last)),
-        "set-up: the window did not move to the last leftover"
-    );
-    go_to(first);
-    ensure!(
-        marked() == [first, last],
-        "set-up: marked desktops {}, want the two leftovers",
+        marked() == [own] && desktops() == [s.desktop, own],
+        "set-up: desktops {}, marked {}, want home and one marked",
+        order(&desktops()),
         order(&marked())
     );
 
     let _app = App::start(&ctx.app);
-    let after = [s.home, plain];
-    wait_for(TIMEOUT, || {
-        let now = desktops();
+    let strip = wait_for(TIMEOUT, || {
+        one_desktop()?;
+        ensure!(current() == s.desktop, "home is not on screen");
         ensure!(
-            now == after,
-            "desktops {}, want {}",
-            order(&now),
-            order(&after)
+            desktop_of(m.hwnd()) == Some(s.desktop),
+            "M is not on the one Windows desktop"
         );
+        ensure!(hidden_by_shell(m.hwnd()), "M is not cloaked");
+        ensure!(!m.is_maximized(), "M is maximized, not full screen");
+        let (frame, screen) = (m.frame(), m.monitor());
         ensure!(
-            current() == s.home,
-            "the user is not on home, left of the leftover they were on"
+            covers(frame, screen),
+            "M's frame {frame:?} does not cover its screen {screen:?}"
         );
+        ensure!(!is_cloaked(n.hwnd()), "N is cloaked");
+        let strip = strip_of(&primary.device)
+            .ok_or_else(|| format!("no `spaces: {}` line", primary.device))?;
         ensure!(
-            desktop_of(w.hwnd()) == Some(plain),
-            "the window is not on the plain desktop left of its leftover"
+            matches!(strip.spaces[..], [(home, false), (_, true)] if strip.shown == home),
+            "the last `spaces: {}` line says {strip:?}, want home shown and a full-screen space right of it",
+            primary.device
         );
-        Ok(())
-    })?;
-    go_to(plain);
+        Ok(strip)
+    })
+    .map_err(|e| format!("after the start: {e}"))?;
+    let full = strip.spaces[1].0;
+    before_ready(&format!(
+        "migrate: desktop 2 (wingspan) -> {} space {full}",
+        primary.device
+    ))?;
+    before_ready("migrate: removed 1 desktops")?;
+    let ready = log_lines().into_iter().find(|l| l.starts_with("ready:"));
     ensure!(
-        wait_until(TIMEOUT, || w.is_visible() && !is_cloaked(w.hwnd())),
-        "the window does not show on its new desktop"
+        ready.as_deref() == Some("ready: 1 desktops"),
+        "ready line {ready:?}, want \"ready: 1 desktops\""
     );
 
-    let lines = log_lines();
-    let removed: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].starts_with("leftover removed"))
-        .collect();
-    let ready = lines.iter().position(|l| l.starts_with("ready:"));
-    ensure!(
-        removed.len() == 2 && removed.iter().all(|&at| Some(at) < ready),
-        "want two `leftover removed` lines before `ready:`: {lines:?}"
+    move_to(centre(primary.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = strip_of(&primary.device);
+        ensure!(
+            now.as_ref().is_some_and(|x| x.shown == full),
+            "the last `spaces: {}` line says {now:?}, want space {full} shown",
+            primary.device
+        );
+        ensure!(!is_cloaked(m.hwnd()), "M is cloaked");
+        ensure!(!m.is_maximized(), "M is maximized");
+        ensure!(
+            covers(m.frame(), m.monitor()),
+            "M does not cover its screen"
+        );
+        ensure!(hidden_by_shell(n.hwnd()), "N is not cloaked");
+        ensure!(
+            foreground() == m.hwnd(),
+            "M is not focused (foreground: {})",
+            foreground_text()
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("Win+Ctrl+Right: {e}"))?;
+    m.click_maximize_button();
+    let line = left_full_screen(&m, old).map_err(|e| format!("M's maximize button: {e}"))?;
+    note(line);
+    finish(&s)
+}
+
+/// Ruling 8: a plain desktop becomes a normal space on every screen, each window on its own screen's.
+pub fn startup_migrates_your_desktops(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let primary = primary_screen();
+    let h = TestWindow::open("e2e migrate home");
+    let lh = TestWindow::open("e2e migrate left home");
+    let left = on_left_screen(&lh)?;
+    let mut y = TestWindow::open("e2e migrate Y");
+    let mut z = TestWindow::open("e2e migrate Z");
+    on_left_screen(&z)?;
+    let yours = new_desktop()?;
+    move_to_desktop(&y, yours)?;
+    move_to_desktop(&z, yours)?;
+    ensure!(marked().is_empty(), "set-up: a desktop carries the marker");
+
+    let _app = App::start(&ctx.app);
+    let (on_primary, on_left) = wait_for(TIMEOUT, || {
+        one_desktop()?;
+        for (name, w) in [("Y", &y), ("Z", &z)] {
+            ensure!(
+                desktop_of(w.hwnd()) == Some(s.desktop),
+                "{name} is not on the one Windows desktop"
+            );
+            ensure!(hidden_by_shell(w.hwnd()), "{name} is not cloaked");
+        }
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
+        Ok((
+            normal_spaces(&primary.device, 2)?,
+            normal_spaces(&left.device, 2)?,
+        ))
+    })
+    .map_err(|e| format!("after the start: {e}"))?;
+    let (y_space, z_space) = (on_primary.spaces[1].0, on_left.spaces[1].0);
+    before_ready(&format!(
+        "migrate: desktop 2 (yours) -> {} space {y_space}",
+        primary.device
+    ))?;
+    before_ready(&format!(
+        "migrate: desktop 2 (yours) -> {} space {z_space}",
+        left.device
+    ))?;
+    before_ready("migrate: removed 1 desktops")?;
+
+    move_to(centre(primary.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = (strip_of(&primary.device), strip_of(&left.device));
+        ensure!(
+            now.0.as_ref().is_some_and(|x| x.shown == y_space)
+                && now.1.as_ref().is_some_and(|x| x.shown == on_left.shown),
+            "the last `spaces:` lines say {now:?}, want space {y_space} shown on the primary only"
+        );
+        ensure!(!is_cloaked(y.hwnd()), "Y is cloaked");
+        ensure!(hidden_by_shell(z.hwnd()), "Z is not cloaked");
+        ensure!(hidden_by_shell(h.hwnd()), "the home window is not cloaked");
+        ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
+        focused(&y, "Y")
+    })
+    .map_err(|e| format!("Win+Ctrl+Right on the primary: {e}"))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        ensure!(hidden_by_shell(y.hwnd()), "Y is not cloaked");
+        focused(&h, "the home window")
+    })
+    .map_err(|e| format!("Win+Ctrl+Left back home: {e}"))?;
+    move_to(centre(left.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = (strip_of(&primary.device), strip_of(&left.device));
+        ensure!(
+            now.0.as_ref().is_some_and(|x| x.shown == on_primary.shown)
+                && now.1.as_ref().is_some_and(|x| x.shown == z_space),
+            "the last `spaces:` lines say {now:?}, want space {z_space} shown on the left screen only"
+        );
+        ensure!(!is_cloaked(z.hwnd()), "Z is cloaked");
+        ensure!(hidden_by_shell(y.hwnd()), "Y is not cloaked");
+        ensure!(
+            hidden_by_shell(lh.hwnd()),
+            "the left home window is not cloaked"
+        );
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        focused(&z, "Z")
+    })
+    .map_err(|e| format!("Win+Ctrl+Right on the left screen: {e}"))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(lh.hwnd()), "the left home window is cloaked");
+        ensure!(hidden_by_shell(z.hwnd()), "Z is not cloaked");
+        focused(&lh, "the left home window")
+    })
+    .map_err(|e| format!("Win+Ctrl+Left back on the left screen: {e}"))?;
+    y.close();
+    z.close();
+    finish(&s)
+}
+
+/// P25 (M7.1's intent on spaces): a maximized window folded in from a plain desktop is filled on its hidden space.
+pub fn start_fills_windows_on_other_desktops(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let other = new_desktop()?;
+    go_to(other);
+    let mut w = TestWindow::open_helper(
+        "e2e maximized on another desktop",
+        &Helper {
+            flags: &["--show-maximized"],
+            ..Helper::default()
+        },
     );
     ensure!(
-        lines.get(ready.unwrap_or(0)).map(String::as_str) == Some("ready: 2 desktops"),
-        "ready line {:?}, want \"ready: 2 desktops\"",
-        ready.map(|at| &lines[at])
+        w.is_maximized(),
+        "set-up: the window did not open maximized"
     );
-    note(lines[removed[0]].clone());
-    go_to(s.home);
-    winvd::remove_desktop(plain, s.home).map_err(|e| format!("remove the plain desktop: {e:?}"))?;
+    ensure!(
+        desktop_of(w.hwnd()) == Some(other),
+        "set-up: the window did not open on the other desktop"
+    );
+    go_to(s.desktop);
+    ensure!(
+        wait_until(TIMEOUT, || is_cloaked(w.hwnd())),
+        "set-up: the window still shows on home"
+    );
+    let (work, screen) = (
+        w.work_area(),
+        screen_of(w.hwnd()).ok_or("set-up: no screen")?,
+    );
+    let _app = App::start(&ctx.app);
+    let id = log_id(&w);
+    let story = || {
+        let lines: Vec<String> = log_lines()
+            .into_iter()
+            .filter(|l| {
+                l.starts_with("ready:")
+                    || l.starts_with("migrate:")
+                    || l.split(' ').any(|t| t == id)
+            })
+            .collect();
+        format!(
+            "; maximized {}, cloaked {}, frame {:?}, work area {}; log lines: {lines:?}",
+            w.is_maximized(),
+            is_cloaked(w.hwnd()),
+            frame_of(w.hwnd()).map(rect_text),
+            rect_text(work)
+        )
+    };
+    let filled = || {
+        ensure!(!w.is_maximized(), "the window is still maximized");
+        let frame = frame_of(w.hwnd()).ok_or("DWM gives no frame for it")?;
+        ensure!(
+            near(frame, work),
+            "the window's frame is {}, want the work area {}",
+            rect_text(frame),
+            rect_text(work)
+        );
+        Ok(())
+    };
+    let strip = settles(|| {
+        one_desktop()?;
+        ensure!(current() == s.desktop, "home is not on screen");
+        filled()?;
+        ensure!(hidden_by_shell(w.hwnd()), "the window shows on home");
+        let strip = normal_spaces(&screen.device, 2)?;
+        let enters = logged("enter", &id);
+        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
+        let fills = logged("fill", &id);
+        ensure!(fills.len() == 1, "fill lines {fills:?}, want one");
+        Ok(strip)
+    })
+    .map_err(|e| format!("from home: {e}{}", story()))?;
+    let space = strip.spaces[1].0;
+    move_to(centre(screen.rect));
+    win_ctrl(VK_RIGHT);
+    wait_for(TIMEOUT, || {
+        let now = strip_of(&screen.device);
+        ensure!(
+            now.as_ref().is_some_and(|x| x.shown == space),
+            "the last `spaces: {}` line says {now:?}, want space {space} shown",
+            screen.device
+        );
+        ensure!(
+            w.is_visible() && !is_cloaked(w.hwnd()),
+            "the window does not show on its space"
+        );
+        focused(&w, "the window")?;
+        filled()
+    })
+    .map_err(|e| format!("on its space: {e}{}", story()))?;
+    win_ctrl(VK_LEFT);
+    wait_for(TIMEOUT, || {
+        let now = strip_of(&screen.device);
+        ensure!(
+            now.as_ref().is_some_and(|x| x.shown == strip.shown),
+            "the last `spaces: {}` line says {now:?}, want home shown",
+            screen.device
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("back home: {e}"))?;
+    w.close();
     finish(&s)
 }
 
@@ -393,108 +668,25 @@ pub fn existing_maximized_is_not_entered(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Maximized on another desktop when wingspan starts: filled there; it and the user stay put.
-pub fn start_fills_windows_on_other_desktops(ctx: &Ctx) -> Result<(), String> {
-    let home = current();
-    let other = new_desktop()?;
-    go_to(other);
-    let w = TestWindow::open_helper(
-        "e2e maximized on another desktop",
-        &Helper {
-            flags: &["--show-maximized"],
-            ..Helper::default()
-        },
-    );
-    ensure!(
-        w.is_maximized(),
-        "set-up: the window did not open maximized"
-    );
-    ensure!(
-        desktop_of(w.hwnd()) == Some(other),
-        "set-up: the window did not open on the other desktop"
-    );
-    go_to(home);
-    let s = Start::now();
-    ensure!(
-        s.desktops == [home, other],
-        "set-up: desktops {}, want {}",
-        order(&s.desktops),
-        order(&[home, other])
-    );
-    ensure!(
-        wait_until(TIMEOUT, || is_cloaked(w.hwnd())),
-        "set-up: the window still shows on home"
-    );
-    let work = w.work_area();
-    let _app = App::start(&ctx.app);
-    let id = log_id(&w);
-    // What tells whether wingspan saw it at all (`maximized at start`) and what it did.
-    let story = || {
-        let lines: Vec<String> = log_lines()
-            .into_iter()
-            .filter(|l| l.starts_with("ready:") || l.split(' ').any(|t| t == id))
-            .collect();
-        format!(
-            "; maximized {}, on {:?} (other {:08X}), cloaked {}, frame {:?}, work area {}; log lines: {lines:?}",
-            w.is_maximized(),
-            desktop_of(w.hwnd()).map(|d| format!("{:08X}", d.data1)),
-            other.data1,
-            is_cloaked(w.hwnd()),
-            frame_of(w.hwnd()).map(rect_text),
-            rect_text(work)
-        )
-    };
-    let in_place = || {
-        ensure!(!w.is_maximized(), "the window is still maximized");
-        let frame = frame_of(w.hwnd()).ok_or("DWM gives no frame for it")?;
-        ensure!(
-            near(frame, work),
-            "the window's frame is {}, want the work area {}",
-            rect_text(frame),
-            rect_text(work)
-        );
-        ensure!(
-            desktop_of(w.hwnd()) == Some(other),
-            "the window left its own desktop"
-        );
-        Ok(())
-    };
-    settles(|| {
-        in_place()?;
-        at_start(&s)?;
-        let enters = logged("enter", &id);
-        ensure!(enters.is_empty(), "wingspan entered: {enters:?}");
-        let fills = logged("fill", &id);
-        ensure!(fills.len() == 1, "fill lines {fills:?}, want one");
-        Ok(())
-    })
-    .map_err(|e| format!("from home: {e}{}", story()))?;
-    // Filled as the user will see it there.
-    go_to(other);
-    wait_for(TIMEOUT, || {
-        ensure!(
-            w.is_visible() && !is_cloaked(w.hwnd()),
-            "the window does not show on its desktop"
-        );
-        in_place()
-    })
-    .map_err(|e| format!("on its desktop: {e}{}", story()))?;
-    go_to(home);
-    finish(&s)
-}
-
-pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
+/// Quit shows every window; each full-screen one is maximized again, restoring to its old place.
+pub fn quit_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
+    let h = TestWindow::open("e2e quit home");
     let a = TestWindow::open("e2e quit A");
+    let a_old = a.rect();
     maximize_by_api(&a);
-    entered(&a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
-    go_to(s.home);
+    full_screen(&a).map_err(|e| format!("A: {e}"))?;
+    // B opens on A's space, past its opening grace: a maximize by hand.
     let b = TestWindow::open("e2e quit B");
-    let with_a = desktops();
-    // `open` waited past its opening grace: a maximize by hand, however late wingspan sees it.
+    let b_old = b.rect();
     maximize_by_api(&b);
-    entered(&b, s.home, &with_a).map_err(|e| format!("B: {e}"))?;
+    full_screen(&b).map_err(|e| format!("B: {e}"))?;
+    let listed = journal();
+    ensure!(
+        listed.iter().any(|e| e.hwnd == h.hwnd().0 as isize),
+        "the journal does not list the home window: {listed:?}"
+    );
 
     let pid = app.pid();
     let took = app.quit();
@@ -506,7 +698,8 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
     );
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("A", &a), ("B", &b)])?;
+        shown_maximized(&s, &[("A", &a, a_old), ("B", &b, b_old)])?;
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
         ensure!(
             foreground() == b.hwnd(),
             "B, the window the user was looking at, is not focused (foreground: {})",
@@ -515,37 +708,32 @@ pub fn quit_sends_everything_home(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after the quit: {e}"))?;
-    one_leave(
-        &a,
-        &format!("leave {} reason=quit visible=false", log_id(&a)),
-    )?;
-    let line = one_leave(
-        &b,
-        &format!("leave {} reason=quit visible=true", log_id(&b)),
-    )?;
+    let shown = show_all_line("quit")?;
     let lines = log_lines();
     ensure!(
         lines.last().map(String::as_str) == Some("quit"),
         "last log line {:?}, want \"quit\"",
         lines.last()
     );
-    note(format!("quit took {} ms; {line}", took.as_millis()));
+    note(format!("quit took {} ms; {shown}", took.as_millis()));
     finish(&s)
 }
 
-pub fn quit_elsewhere_stays_put(ctx: &Ctx) -> Result<(), String> {
+/// Quit from a full-screen space with another window on it: all shown, the focus kept.
+pub fn quit_from_full_screen_space(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
+    let h = TestWindow::open("e2e quit elsewhere home");
     let a = TestWindow::open("e2e quit elsewhere A");
+    let a_old = a.rect();
     maximize_by_api(&a);
-    entered(&a, s.home, &s.desktops)?;
-    let third = new_desktop()?;
-    go_to(third);
+    full_screen(&a)?;
     let c = TestWindow::open_in_process("e2e quit elsewhere C");
     ensure!(
-        foreground() == c.hwnd() && desktop_of(c.hwnd()) == Some(third),
-        "set-up: C is not focused on the third desktop"
+        foreground() == c.hwnd() && !is_cloaked(c.hwnd()),
+        "set-up: C is not focused on A's space"
     );
+    let c_frame = c.frame();
 
     let took = app.quit();
     ensure!(
@@ -554,121 +742,99 @@ pub fn quit_elsewhere_stays_put(ctx: &Ctx) -> Result<(), String> {
         took.as_millis(),
         quit_within().as_millis()
     );
-    let want = [s.home, third];
     settles(|| {
-        let now = desktops();
+        shown_maximized(&s, &[("A", &a, a_old)])?;
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
         ensure!(
-            now == want,
-            "desktops {}, want {}",
-            order(&now),
-            order(&want)
-        );
-        ensure!(marked().is_empty(), "a desktop still carries the marker");
-        ensure!(
-            current() == third,
-            "the user was taken off the third desktop"
+            !c.is_maximized() && near(c.frame(), c_frame),
+            "C moved or changed (frame {:?}, want {c_frame:?})",
+            c.frame()
         );
         ensure!(
             foreground() == c.hwnd(),
             "C lost the focus (foreground: {})",
             foreground_text()
         );
-        ensure!(desktop_of(a.hwnd()) == Some(s.home), "A is not on home");
-        ensure!(a.is_maximized(), "A is no longer maximized");
         Ok(())
     })
     .map_err(|e| format!("after the quit: {e}"))?;
-    one_leave(
-        &a,
-        &format!("leave {} reason=quit visible=false", log_id(&a)),
-    )?;
-    go_to(s.home);
-    winvd::remove_desktop(third, s.home).map_err(|e| format!("remove the third desktop: {e:?}"))?;
     finish(&s)
 }
 
-pub fn kill_then_restart_cleans(ctx: &Ctx) -> Result<(), String> {
+/// Maximized back from a full screen, restoring to `old` (its window rect before full screen).
+pub fn maximized_back(name: &str, w: &TestWindow, old: RECT) -> Result<(), String> {
+    ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+    ensure!(
+        w.is_maximized(),
+        "{name} is not maximized (frame {:?})",
+        w.frame()
+    );
+    let normal = w.normal_rect();
+    ensure!(
+        near(normal, old),
+        "{name} restores to {normal:?}, want {old:?} as before full screen"
+    );
+    Ok(())
+}
+
+/// Back from a full screen after another process's start: [`maximized_back`], or filled by rule 7.
+pub fn back_from_full(name: &str, w: &TestWindow, old: RECT) -> Result<&'static str, String> {
+    ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+    if w.is_maximized() {
+        maximized_back(name, w, old)?;
+        return Ok("maximized");
+    }
+    let (frame, work) = (w.frame(), w.work_area());
+    ensure!(
+        near(frame, work),
+        "{name} is neither maximized nor filled: frame {frame:?}, work area {work:?}"
+    );
+    Ok("filled")
+}
+
+/// Killed, wingspan leaves windows cloaked; its next start reads the journal and shows them all.
+pub fn kill_then_restart_shows_every_window(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
+    // No keeper: it would show them before the next start.
+    set_no_keeper(true);
     let app = App::start(&ctx.app);
+    let h = TestWindow::open("e2e killed home");
     let w = TestWindow::open("e2e killed");
+    let old = w.rect();
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     app.kill();
     holds(OBSERVE, || {
-        ensure!(
-            marked() == [own],
-            "marked desktops {}, want the own desktop, left as it was",
-            order(&marked())
-        );
-        ensure!(
-            desktop_of(w.hwnd()) == Some(own) && current() == own,
-            "the window or the user left the own desktop"
-        );
+        ensure!(hidden_by_shell(h.hwnd()), "the home window was shown");
         Ok(())
     })
     .map_err(|e| format!("after the kill: {e}"))?;
-
-    let _again = App::start(&ctx.app);
-    settles(|| all_home_filled(&s, &[("the window", &w)]))
-        .map_err(|e| format!("after the next start: {e}"))?;
-    let removed = lines_starting("leftover removed");
+    let listed = journal();
+    let home_entry = listed.iter().find(|e| e.hwnd == h.hwnd().0 as isize);
+    let full_entry = listed.iter().find(|e| e.hwnd == w.hwnd().0 as isize);
     ensure!(
-        removed.len() == 1 && removed[0].contains(&format!("{own:?}")),
-        "leftover lines {removed:?}, want one for the own desktop {own:?}"
+        home_entry.is_some_and(|e| e.hidden == Some(Hidden::Cloak))
+            && full_entry.is_some_and(|e| e.full.is_some()),
+        "the journal does not list the home window cloaked and the window full screen: {listed:?}"
     );
-    note(&removed[0]);
+    let want = to_show(&listed);
+
+    // The same folders: the journal is in the killed wingspan's LOCALAPPDATA.
+    let _again = App::start_again(&ctx.app);
+    // Ruling P14: the replay maximizes it back and rule 7 leaves it so; never filled.
+    settles(|| {
+        at_start(&s)?;
+        ensure!(!is_cloaked(h.hwnd()), "the home window is cloaked");
+        maximized_back("the window", &w, old)
+    })
+    .map_err(|e| format!("after the next start: {e}"))?;
+    let (line, shown) = journal_shown()?;
+    ensure!(
+        shown == want,
+        "`{line}`, want {want} shown: the journal's windows still cloaked at the kill ({listed:?})"
+    );
+    note(line);
     still_enters(&s, &w).map_err(|e| format!("after the next start: {e}"))?;
-    finish(&s)
-}
-
-/// Windows sends these to the hidden top-level window at a sign-out; the driver sends them.
-pub fn session_end_cleans_nothing(ctx: &Ctx) -> Result<(), String> {
-    /// `lParam` of both messages: the user is signing out.
-    const ENDSESSION_LOGOFF: isize = 0x8000_0000;
-    let s = Start::now();
-    let mut app = App::start(&ctx.app);
-    let w = TestWindow::open("e2e session end");
-    maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
-    let window = app_window()
-        .filter(|&h| window_pid(h) == app.pid())
-        .ok_or("wingspan's window not found")?;
-    // SAFETY: plain messages to wingspan's window; no pointers.
-    let allowed = unsafe {
-        SendMessageW(
-            window,
-            WM_QUERYENDSESSION,
-            WPARAM(0),
-            LPARAM(ENDSESSION_LOGOFF),
-        )
-    };
-    ensure!(allowed.0 != 0, "wingspan refused the end of the session");
-    // SAFETY: as above.
-    unsafe { SendMessageW(window, WM_ENDSESSION, WPARAM(1), LPARAM(ENDSESSION_LOGOFF)) };
-    let took = app.ends_within(patient(TIMEOUT)).ok_or_else(|| {
-        format!(
-            "wingspan still runs {:?} after WM_ENDSESSION",
-            patient(TIMEOUT)
-        )
-    })?;
-    ensure!(
-        marked() == [own] && desktop_of(w.hwnd()) == Some(own) && current() == own,
-        "something was cleaned up: marked {}, window on its own desktop {}, user there {}",
-        order(&marked()),
-        desktop_of(w.hwnd()) == Some(own),
-        current() == own
-    );
-    let lines = log_lines();
-    ensure!(
-        lines.iter().any(|l| l.starts_with("session ends"))
-            && lines.last().map(String::as_str) == Some("quit")
-            && logged("leave", &log_id(&w)).is_empty(),
-        "want a `session ends` line, no leave, and `quit` last: {lines:?}"
-    );
-    note(format!("ended {} ms after WM_ENDSESSION", took.as_millis()));
-    let _again = App::start(&ctx.app);
-    wait_for(TIMEOUT, || all_home_filled(&s, &[("the window", &w)]))
-        .map_err(|e| format!("after the next start: {e}"))?;
     finish(&s)
 }
 
@@ -752,10 +918,7 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
     holds(OBSERVE, || {
         not_entered()?;
         at_start(&s)?;
-        ensure!(
-            desktop_of(hwnd) == Some(s.home),
-            "the Elevated window left home"
-        );
+        ensure!(!is_cloaked(hwnd), "the Elevated window is cloaked");
         ensure!(
             w.is_maximized(),
             "the Elevated window is no longer maximized"
@@ -775,151 +938,6 @@ pub fn elevated_window_is_left_alone(ctx: &Ctx) -> Result<(), String> {
         .is_none()),
         "the Elevated window did not close itself"
     );
-    finish(&s)
-}
-
-pub fn explorer_restart_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let a = TestWindow::open("e2e restart A");
-    maximize_by_api(&a);
-    let own_a = entered(&a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
-    go_to(s.home);
-    let b = TestWindow::open("e2e restart B");
-    let with_a = desktops();
-    maximize_by_api(&b);
-    let own_b = entered(&b, s.home, &with_a).map_err(|e| format!("B: {e}"))?;
-    let before = desktops();
-
-    let away = restart_shell()?;
-    wait_for(TIMEOUT, || {
-        let now = desktops();
-        ensure!(
-            now == before,
-            "desktops {}, want {} as before",
-            order(&now),
-            order(&before)
-        );
-        ensure!(
-            desktop_of(a.hwnd()) == Some(own_a) && desktop_of(b.hwnd()) == Some(own_b),
-            "a window is no longer on its own desktop"
-        );
-        Ok(())
-    })
-    .map_err(|e| format!("set-up, after the restart: {e}"))?;
-    let on_screen = current();
-    for w in [&a, &b] {
-        let id = log_id(w);
-        let let_go: Vec<String> = ["leave", "forget"]
-            .iter()
-            .flat_map(|verb| logged(verb, &id))
-            .collect();
-        ensure!(
-            let_go.is_empty(),
-            "wingspan let go of {id} during the restart: {let_go:?}"
-        );
-    }
-
-    b.show(SW_SHOWNOACTIVATE);
-    a.show(SW_SHOWNOACTIVATE);
-    settles(|| {
-        at_start(&s)?;
-        for (name, w) in [("A", &a), ("B", &b)] {
-            ensure!(!w.is_maximized(), "{name} is still maximized");
-            ensure!(
-                desktop_of(w.hwnd()) == Some(s.home),
-                "{name} is not on home"
-            );
-        }
-        Ok(())
-    })
-    .map_err(|e| format!("after restoring both: {e}"))?;
-    for w in [&a, &b] {
-        one_leave(w, &format!("leave {} reason=restore", log_id(w)))?;
-    }
-    note(format!(
-        "{away}; on screen after it: {}",
-        if on_screen == own_b {
-            "B's own desktop"
-        } else if on_screen == s.home {
-            "home"
-        } else {
-            "another desktop"
-        }
-    ));
-
-    a.activate();
-    maximize_by_api(&a);
-    entered(&a, s.home, &s.desktops).map_err(|e| format!("A, maximized again: {e}"))?;
-    restore_by_api(&a);
-    back_home(&a, s.home, &s.desktops, None).map_err(|e| format!("A, restored again: {e}"))?;
-    finish(&s)
-}
-
-pub fn explorer_away_leaves_finish_later(ctx: &Ctx) -> Result<(), String> {
-    let _app = App::start(&ctx.app);
-    let s = Start::now();
-    let mut a = TestWindow::open("e2e away A");
-    maximize_by_api(&a);
-    entered(&a, s.home, &s.desktops).map_err(|e| format!("A: {e}"))?;
-    go_to(s.home);
-    let b = TestWindow::open("e2e away B");
-    let with_a = desktops();
-    maximize_by_api(&b);
-    entered(&b, s.home, &with_a).map_err(|e| format!("B: {e}"))?;
-    let (id_a, id_b) = (log_id(&a), log_id(&b));
-
-    let shell = ShellDown::kill()?;
-    a.close();
-    restore_by_api(&b);
-    ensure!(
-        wait_until(TIMEOUT, || !b.is_maximized()),
-        "set-up: B did not restore"
-    );
-    let postponed = |id: &str| {
-        logged("leave", id)
-            .into_iter()
-            .find(|l| l.contains(" postponed: "))
-            .ok_or_else(|| format!("no postponed leave line for {id}"))
-    };
-    let lines = wait_for(TIMEOUT, || Ok((postponed(&id_a)?, postponed(&id_b)?)))
-        .map_err(|e| format!("while Explorer is away: {e}"))?;
-    let back = shell.start()?;
-    let caught_up = Instant::now();
-    wait_for(CATCH_UP, || {
-        at_start(&s)?;
-        ensure!(desktop_of(b.hwnd()) == Some(s.home), "B is not on home");
-        ensure!(!b.is_maximized(), "B is maximized again");
-        Ok(())
-    })
-    .map_err(|e| format!("after Explorer is back: {e}"))?;
-    let took = caught_up.elapsed();
-    holds(OBSERVE, || at_start(&s)).map_err(|e| format!("after catching up: {e}"))?;
-    // A catch-up as Explorer starts may log another failure (`WindowNotFound`); outcomes count.
-    for id in [&id_a, &id_b] {
-        let done: Vec<String> = logged("leave", id)
-            .into_iter()
-            .filter(|l| !l.contains(" postponed: "))
-            .collect();
-        ensure!(
-            done.len() == 1,
-            "want one finished leave line for {id}: {:?}",
-            logged("leave", id)
-        );
-        if let Some((_, failed)) = done[0].split_once(" failed: ") {
-            ensure!(
-                !SHELL_AWAY.iter().any(|error| failed.contains(error)),
-                "the leave for {id} finished with Explorer still away: {:?}",
-                done[0]
-            );
-        }
-    }
-    note(format!(
-        "{}; {}; {back}; caught up when looked at {} ms after it settled",
-        lines.0,
-        lines.1,
-        took.as_millis()
-    ));
     finish(&s)
 }
 
@@ -1005,10 +1023,11 @@ pub fn starts_while_explorer_is_down(ctx: &Ctx) -> Result<(), String> {
         took.as_millis()
     ));
     let w = TestWindow::open("e2e after idle");
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None)?;
+    full_screen(&w)?;
+    leave_by_api(&w);
+    left_full_screen(&w, old)?;
     finish(&s)
 }
 
@@ -1025,7 +1044,13 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
         QUIT_WITHIN.as_millis()
     );
     ensure!(!process_alive(pid), "process {pid} still exists");
-    let lines = log_lines();
+    let all = log_lines();
+    let keepers = all
+        .iter()
+        .filter(|l| l.starts_with("keeper: started (pid "))
+        .count();
+    ensure!(keepers == 1, "want one `keeper: started` line: {all:?}");
+    let lines: Vec<&String> = all.iter().filter(|l| !l.starts_with("keeper: ")).collect();
     ensure!(
         lines.len() == 6
             && lines[0].ends_with(" started")
@@ -1034,8 +1059,433 @@ pub fn quit_while_idle_is_clean(ctx: &Ctx) -> Result<(), String> {
             && lines[3].starts_with("tray: not installed: ")
             && lines[4] == "quit: wingspan's window is gone"
             && lines[5] == "quit",
-        "want `started`, `idle: …`, the tray's two lines, the window gone, `quit` and nothing else: {lines:?}"
+        "want `started`, `idle: …`, the tray's two lines, the window gone, `quit` and nothing else (the keeper's line aside): {lines:?}"
     );
     note(shell.start()?.to_string());
+    finish(&s)
+}
+
+/// Killed right after its second cloak, every cloaked window is in the journal; the next start shows them.
+pub fn journal_written_before_cloak(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    set_die_after_cloak(Some(2));
+    set_no_keeper(true);
+    let mut app = App::start(&ctx.app);
+    let homes = [
+        TestWindow::open("e2e journal 1"),
+        TestWindow::open("e2e journal 2"),
+        TestWindow::open("e2e journal 3"),
+    ];
+    let a = TestWindow::open("e2e journal A");
+    maximize_by_api(&a);
+    let died = app.ends_within(patient(TIMEOUT)).ok_or_else(|| {
+        format!(
+            "wingspan still runs {:?} after the enter: it did not die after its second cloak",
+            patient(TIMEOUT)
+        )
+    })?;
+    // Every test window, A too: whichever two the engine hid, the journal must list them.
+    let cloaked: Vec<&TestWindow> = homes
+        .iter()
+        .chain([&a])
+        .filter(|w| hidden_by_shell(w.hwnd()))
+        .collect();
+    ensure!(
+        cloaked.len() == 2,
+        "wingspan died after its second cloak with {} test windows cloaked ({:?}), want 2: {:?}",
+        cloaked.len(),
+        cloaked.iter().map(|w| w.title()).collect::<Vec<_>>(),
+        log_tail(10)
+    );
+    let listed = journal();
+    for w in &cloaked {
+        let entry = listed.iter().find(|e| e.hwnd == w.hwnd().0 as isize);
+        ensure!(
+            entry.is_some_and(|e| e.pid == window_pid(w.hwnd()) && e.hidden == Some(Hidden::Cloak)),
+            "{:?} is cloaked but the journal does not list it as cloaked by its pid: {listed:?}",
+            w.title()
+        );
+    }
+    let want = to_show(&listed);
+
+    set_die_after_cloak(None);
+    let _again = App::start_again(&ctx.app);
+    wait_for(TIMEOUT, || {
+        for w in homes.iter().chain([&a]) {
+            ensure!(!is_cloaked(w.hwnd()), "{:?} is still cloaked", w.title());
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("after the next start: {e}"))?;
+    let (line, shown) = journal_shown()?;
+    ensure!(
+        shown == want,
+        "`{line}`, want {want} shown: the journal's windows still cloaked at the death ({listed:?})"
+    );
+    note(format!(
+        "died {} ms after the enter with {} cloaked; {}",
+        died.as_millis(),
+        cloaked.len(),
+        line
+    ));
+    finish(&s)
+}
+
+/// The pid of the scenario wingspan's last `keeper: started (pid N)` line, waited for.
+pub fn keeper_started(after: Option<u32>) -> Result<u32, String> {
+    wait_for(TIMEOUT, || {
+        keeper_pid(after)
+            .ok_or_else(|| format!("no new `keeper: started (pid N)` line: {:?}", log_lines()))
+    })
+}
+
+/// The last `keeper: started (pid N)` line's pid, unless it is `after`.
+fn keeper_pid(after: Option<u32>) -> Option<u32> {
+    lines_starting("keeper: started (pid ")
+        .last()
+        .and_then(|l| {
+            l.strip_prefix("keeper: started (pid ")?
+                .strip_suffix(')')?
+                .parse()
+                .ok()
+        })
+        .filter(|&pid| Some(pid) != after)
+}
+
+/// After a kill: every window shown and `a` maximized back within 2 s, the journal empty, the keeper gone.
+pub fn keeper_showed(
+    keeper: u32,
+    shown: &[(&str, &TestWindow)],
+    a: &TestWindow,
+    old: RECT,
+) -> Result<Duration, String> {
+    let killed = Instant::now();
+    wait_for(Duration::from_secs(2), || {
+        for (name, w) in shown {
+            ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+        }
+        maximized_back("A", a, old)?;
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        ensure!(
+            !process_alive(keeper),
+            "the keeper (pid {keeper}) still runs"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after the kill: {e}"))?;
+    Ok(killed.elapsed())
+}
+
+/// Killed, wingspan leaves its keeper to show every window and maximize the full screen back.
+pub fn keeper_shows_windows_after_kill(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = keeper_started(None)?;
+    let h1 = TestWindow::open("e2e keeper home 1");
+    let h2 = TestWindow::open("e2e keeper home 2");
+    let a = TestWindow::open("e2e keeper A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    ensure!(
+        hidden_by_shell(h1.hwnd()) && hidden_by_shell(h2.hwnd()),
+        "set-up: the home windows are not cloaked"
+    );
+    app.kill();
+    let took = keeper_showed(keeper, &[("home 1", &h1), ("home 2", &h2)], &a, old)?;
+    let said = lines_starting("keeper: ").join("; ");
+    note(format!(
+        "shown {} ms after the kill; {said}",
+        took.as_millis()
+    ));
+    finish(&s)
+}
+
+/// A keeper that died is started again (a minute after the last start), and does its work.
+pub fn keeper_is_started_again(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let first = keeper_started(None)?;
+    end_process(first, Duration::ZERO);
+    ensure!(
+        wait_until(TIMEOUT, || !process_alive(first)),
+        "set-up: the keeper (pid {first}) does not end"
+    );
+    let killed = Instant::now();
+    // One bound: a minute after the first start, plus the respawn's own start.
+    let second = wait_for(Duration::from_secs(70), || {
+        keeper_pid(Some(first)).ok_or_else(|| {
+            format!(
+                "no new keeper after the first was killed: {:?}",
+                lines_starting("keeper: ")
+            )
+        })
+    })?;
+    let again = killed.elapsed();
+    ensure!(
+        process_alive(second),
+        "the new keeper (pid {second}) does not run"
+    );
+    let h = TestWindow::open("e2e keeper again home");
+    let a = TestWindow::open("e2e keeper again A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    app.kill();
+    keeper_showed(second, &[("home", &h)], &a, old)?;
+    note(format!(
+        "started again {} ms after the kill",
+        again.as_millis()
+    ));
+    finish(&s)
+}
+
+/// When a process ended (100 ns since 1601), opened before it ended.
+struct Watched(windows::Win32::Foundation::HANDLE);
+
+impl Watched {
+    fn open(pid: u32) -> Result<Watched, String> {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        // SAFETY: plain call; the handle is closed on drop.
+        unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .map(Watched)
+        .map_err(|e| format!("open process {pid}: {e}"))
+    }
+
+    fn ended_at(&self) -> Option<u64> {
+        use windows::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{GetProcessTimes, WaitForSingleObject};
+        let (mut created, mut ended, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: a handle this owns; the times outlive the call.
+        unsafe {
+            (WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0
+                && GetProcessTimes(self.0, &mut created, &mut ended, &mut kernel, &mut user)
+                    .is_ok())
+            .then(|| (u64::from(ended.dwHighDateTime) << 32) | u64::from(ended.dwLowDateTime))
+        }
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        // SAFETY: a handle this owns, closed once.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// A clean quit ends the keeper first: no wingspan.exe is left running.
+pub fn keeper_ends_with_a_clean_quit(ctx: &Ctx) -> Result<(), String> {
+    let s = Start::now();
+    let app = App::start(&ctx.app);
+    let keeper = Watched::open(keeper_started(None)?)?;
+    let wingspan = Watched::open(app.pid())?;
+    let took = app.quit();
+    let (keeper_end, wingspan_end) = (keeper.ended_at(), wingspan.ended_at());
+    ensure!(keeper_end.is_some(), "the keeper still runs after the quit");
+    ensure!(
+        keeper_end <= wingspan_end,
+        "the keeper ended after wingspan: {keeper_end:?} > {wingspan_end:?}"
+    );
+    let running = running_wingspans()?;
+    ensure!(running.is_empty(), "wingspans still running: {running:?}");
+    note(format!(
+        "quit took {} ms; the keeper ended {} ms before wingspan",
+        took.as_millis(),
+        wingspan_end
+            .zip(keeper_end)
+            .map_or(0, |(w, k)| (w - k) / 10_000)
+    ));
+    finish(&s)
+}
+
+/// A restarted Explorer's cloaks know nothing of wingspan's: every window is shown, A maximized back.
+pub fn explorer_restart_shows_every_window(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e shell restart B");
+    let c = TestWindow::open("e2e shell restart C");
+    let a = TestWindow::open("e2e shell restart A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    ensure!(
+        hidden_by_shell(b.hwnd()) && hidden_by_shell(c.hwnd()),
+        "set-up: B and C are not cloaked"
+    );
+    let window = app.window()?;
+    let away = restart_shell()?;
+    // G6: the new shell's cloak answers within the 30 s wingspan keeps trying.
+    wait_for(Duration::from_secs(30), || {
+        for (name, w) in [("B", &b), ("C", &c)] {
+            ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+        }
+        maximized_back("A", &a, old)?;
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("after Explorer restarted: {e}"))?;
+    let restarted = lines_starting("shell: restarted");
+    ensure!(
+        restarted == ["shell: restarted; showing every window"],
+        "want one `shell: restarted; showing every window` line: {restarted:?}"
+    );
+    let shown = show_all_line("shell restart")?;
+    wait_for(ICON_BACK, || icon_back(window)).map_err(|e| format!("the tray icon: {e}"))?;
+    open_menu(&app)?;
+    close_menu(&app)?;
+    let answers = lines_starting("shell: cloak answers again").join("; ");
+    note(format!("{away}; {shown}; {answers}"));
+    finish(&s)
+}
+
+/// `TaskbarCreated` with the same taskbar (another program sent it): the spaces stay as they are.
+pub fn taskbar_created_alone_keeps_spaces(ctx: &Ctx) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, RegisterWindowMessageW};
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e taskbar news B");
+    let a = TestWindow::open("e2e taskbar news A");
+    let old = a.frame();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    // SAFETY: plain calls with a static name; no pointers in the message.
+    unsafe {
+        let message = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+        PostMessageW(HWND_BROADCAST, message, WPARAM(0), LPARAM(0))
+    }
+    .map_err(|e| format!("broadcast TaskbarCreated: {e}"))?;
+    holds(OBSERVE, || {
+        ensure!(hidden_by_shell(b.hwnd()), "B is not cloaked");
+        ensure!(
+            !a.is_maximized() && !is_cloaked(a.hwnd()),
+            "A is no longer full screen"
+        );
+        Ok(())
+    })
+    .map_err(|e| format!("after TaskbarCreated: {e}"))?;
+    full_screen(&a).map_err(|e| format!("after TaskbarCreated: {e}"))?;
+    let restarted = lines_starting("shell: ");
+    ensure!(
+        restarted.is_empty(),
+        "wingspan took it for a restart: {restarted:?}"
+    );
+    leave_by_api(&a);
+    left_full_screen(&a, old)?;
+    finish(&s)
+}
+
+/// With Explorer away a leave puts A back at once; the home windows are shown once Explorer is back.
+pub fn explorer_down_leave_finishes_later(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e shell down B");
+    let a = TestWindow::open("e2e shell down A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    ensure!(hidden_by_shell(b.hwnd()), "set-up: B is not cloaked");
+    let id = log_id(&a);
+    let shell = ShellDown::kill()?;
+    leave_by_api(&a);
+    wait_for(TIMEOUT, || {
+        ensure!(!a.is_maximized(), "A is maximized");
+        let rect = a.rect();
+        ensure!(near(rect, old), "A is at {rect:?}, want {old:?}");
+        left_by(&id, "toggle").map(|_| ())
+    })
+    .map_err(|e| format!("with Explorer away: {e}"))?;
+    // Rule 1 paused while the shell is away: a maximize stays a maximize, and Fill still works.
+    let c = TestWindow::open("e2e shell down C");
+    let c_id = log_id(&c);
+    maximize_by_api(&c);
+    holds(OBSERVE, || {
+        ensure!(c.is_maximized(), "C is not maximized");
+        ensure!(!is_cloaked(c.hwnd()), "C is cloaked");
+        let enters = logged("enter", &c_id);
+        ensure!(enters.is_empty(), "wingspan entered C: {enters:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("C maximized with Explorer away: {e}"))?;
+    let skips = logged("skip", &c_id);
+    ensure!(
+        skips.iter().any(|l| l.ends_with("reason=shell-down")),
+        "no `skip {c_id} … reason=shell-down` line: {skips:?}"
+    );
+    let d = TestWindow::open("e2e shell down D");
+    let work = d.work_area();
+    d.double_click_title();
+    filled_shell_away(&d, work)
+        .map_err(|e| format!("D's title double-clicked with Explorer away: {e}"))?;
+    let back = shell.start()?;
+    wait_for(Duration::from_secs(30), || {
+        ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("after Explorer is back: {e}"))?;
+    note(format!("{back}; {}", lines_starting("shell: ").join("; ")));
+    finish(&s)
+}
+
+/// Sign-out asked: every window shown first; called off (`WM_ENDSESSION` false), wingspan runs on.
+pub fn session_end_shows_every_window(ctx: &Ctx) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+    /// `lParam` of both messages: the user is signing out.
+    const ENDSESSION_LOGOFF: isize = 0x8000_0000;
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e session end B");
+    let a = TestWindow::open("e2e session end A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    let window = app.window()?;
+    // SAFETY: plain messages to wingspan's window; no pointers.
+    let allowed = unsafe {
+        SendMessageW(
+            window,
+            WM_QUERYENDSESSION,
+            WPARAM(0),
+            LPARAM(ENDSESSION_LOGOFF),
+        )
+    };
+    ensure!(allowed.0 != 0, "wingspan refused the end of the session");
+    settles(|| {
+        ensure!(!is_cloaked(b.hwnd()), "B is cloaked");
+        maximized_back("A", &a, old)?;
+        let listed = journal();
+        ensure!(listed.is_empty(), "the journal still lists {listed:?}");
+        Ok(())
+    })
+    .map_err(|e| format!("after WM_QUERYENDSESSION: {e}"))?;
+    // SAFETY: as above.
+    unsafe { SendMessageW(window, WM_ENDSESSION, WPARAM(0), LPARAM(ENDSESSION_LOGOFF)) };
+    holds(OBSERVE, || {
+        ensure!(app.is_running(), "wingspan ended");
+        Ok(())
+    })
+    .map_err(|e| format!("after WM_ENDSESSION (called off): {e}"))?;
+    let line = show_all_line("session end")?;
+    still_enters(&s, &a).map_err(|e| format!("after the sign-out was called off: {e}"))?;
+    note(line);
+    app.quit();
     finish(&s)
 }

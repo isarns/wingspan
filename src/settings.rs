@@ -14,15 +14,15 @@ pub struct Settings {
     pub animation: Animation,
     pub start_at_login: bool,
     pub check_for_updates: bool,
-    /// Exe file names whose windows never get their own desktop.
+    /// Exe file names whose windows never go full screen and are never filled.
     pub exclude: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Animation {
-    /// Custom-drawn: enters grow, restores hand over under a freeze-frame; switches are instant.
+    /// Custom-drawn: enters grow over the sliding desktop, leaves slide it back; other switches slide.
     Mac,
-    /// Windows' own desktop slide (`slide`).
+    /// wingspan's per-screen slide (`slide`).
     Slide,
     /// None: the switch is instant (`off`).
     Off,

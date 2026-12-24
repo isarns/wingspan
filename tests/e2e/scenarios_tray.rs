@@ -42,8 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HMENU, IsWindowVisible, MENUITEMINFOW,
     MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_HILITE, MFS_DEFAULT, MIIM_STATE, MN_GETHMENU,
     PostMessageW, RT_GROUP_ICON, RT_MANIFEST, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST,
-    SPIF_SENDCHANGE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_ACTION, SendMessageW,
-    SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
+    SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_ACTION, SendMessageW, SystemParametersInfoW, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use wingspan::look::{Login, Panel, Target, layout};
@@ -60,7 +60,6 @@ use crate::scenarios_autostart::RunValueCleanup;
 use crate::scenarios_core::*;
 use crate::scenarios_life::*;
 use crate::scenarios_rules::*;
-use crate::scenarios_switches::*;
 use crate::windows::*;
 
 /// The driver copy whose window the menu scenarios exclude.
@@ -73,7 +72,7 @@ const EDITOR_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_CHANGE: Duration = Duration::from_secs(30);
 
 /// How long the icon may take to come back once Explorer has settled after a restart.
-const ICON_BACK: Duration = Duration::from_secs(30);
+pub const ICON_BACK: Duration = Duration::from_secs(30);
 
 /// Posts the menu's command `id` to wingspan's window, as the menu hands on what the user picked.
 pub fn command(app: &App, id: u16) -> Result<(), String> {
@@ -376,6 +375,7 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
                 "Updates",
                 "",
                 "Open log",
+                "Show all windows",
                 "Quit wingspan",
             ],
         "menu items {texts:?}"
@@ -407,7 +407,7 @@ pub fn menu_shows(menu: &[Item], settings: &Settings) -> Result<Vec<(String, boo
         .collect();
     let want = [
         ("Mac-style", settings.animation == Animation::Mac),
-        ("Windows slide", settings.animation == Animation::Slide),
+        ("Slide", settings.animation == Animation::Slide),
         ("Off", settings.animation == Animation::Off),
     ];
     ensure!(
@@ -579,37 +579,36 @@ pub fn menu_open_engine_keeps_working(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
     let w = TestWindow::open("e2e menu open");
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     open_menu(&app)?;
     holds(OBSERVE, || {
         ensure!(
-            current() == own,
-            "opening the menu moved the user off the window's own desktop"
+            !is_cloaked(w.hwnd()) && covers(w.frame(), w.monitor()),
+            "opening the menu took the window off its full-screen space"
         );
         Ok(())
     })?;
-    w.show(SW_SHOWNOACTIVATE);
+    // Smaller without taking the focus: it ends full screen where it is.
+    let monitor = w.monitor();
+    w.place(monitor.left + 100, monitor.top + 80, 800, 600);
     ensure!(
         !menus_shown(app.pid()).is_empty(),
-        "set-up: the menu closed before the restore"
+        "set-up: the menu closed before the window shrank"
     );
     let id = log_id(&w);
     wait_for(TIMEOUT, || {
-        ensure!(!logged("leave", &id).is_empty(), "no leave line for {id}");
+        left_by(&id, "moved")?;
         at_start(&s)?;
-        ensure!(
-            desktop_of(w.hwnd()) == Some(s.home),
-            "the window is not on home"
-        );
+        ensure!(!is_cloaked(w.hwnd()), "the window is cloaked");
         ensure!(!w.is_maximized(), "the window is maximized");
         Ok(())
     })
-    .map_err(|e| format!("restored while the menu is open: {e}"))?;
+    .map_err(|e| format!("shrunk while the menu is open: {e}"))?;
     let still_open = !menus_shown(app.pid()).is_empty();
     close_menu(&app)?;
     note(format!(
         "{}; the menu {} open after it",
-        logged("leave", &id).join("; "),
+        leave_lines(&id).join("; "),
         if still_open { "stayed" } else { "did not stay" }
     ));
     app.quit();
@@ -649,21 +648,36 @@ pub fn menu_toggles_enabled(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// Only home exists, so the slide reaches the own desktop; the reload never reads the menu's saves.
+/// The submenu names wingspan's own slide "Slide"; each choice is saved and taken; the reload never reads the menu's saves.
 pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
     let app = App::start(&ctx.app);
     let s = Start::now();
+    let dev = primary_screen().device;
+    let menu = open_menu(&app)?;
+    let labels = shown_menu(menu).map(|(_, items)| {
+        items
+            .get(3)
+            .map(|animation| {
+                animation
+                    .sub
+                    .iter()
+                    .map(|i| i.text.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    close_menu(&app)?;
+    let labels = labels?;
     ensure!(
-        s.desktops == [s.home],
-        "set-up: {} desktops, want only home",
-        s.desktops.len()
+        labels == ["Mac-style", "Slide", "Off"],
+        "the Animation submenu reads {labels:?}, want [\"Mac-style\", \"Slide\", \"Off\"]"
     );
     let w = TestWindow::open("e2e menu animation");
     let mut notes = Vec::new();
-    for (id, animation, path) in [
-        (CMD_ANIM_SLIDE, Animation::Slide, "slide"),
-        (CMD_ANIM_MAC, Animation::Mac, "instant"),
-        (CMD_ANIM_OFF, Animation::Off, "instant"),
+    for (id, animation) in [
+        (CMD_ANIM_SLIDE, Animation::Slide),
+        (CMD_ANIM_MAC, Animation::Mac),
+        (CMD_ANIM_OFF, Animation::Off),
     ] {
         command(&app, id)?;
         file_says(&app, &with(|set| set.animation = animation))?;
@@ -671,19 +685,21 @@ pub fn menu_sets_animation(ctx: &Ctx) -> Result<(), String> {
         if foreground() != w.hwnd() {
             w.activate();
         }
+        let old = w.frame();
         maximize_by_api(&w);
-        let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("{animation:?}: {e}"))?;
-        let line = switched_by(own, path).map_err(|e| format!("{animation:?}: {e}"))?;
+        full_screen(&w).map_err(|e| format!("{animation:?}: {e}"))?;
+        let shown = shown_lines(&dev).pop().unwrap_or_default();
+        ensure!(
+            animation != Animation::Slide || field(&shown, "how") == Some("slide"),
+            "Slide: the enter was not a slide: {shown:?}"
+        );
         notes.push(format!(
-            "{animation:?}: entered {} ms after the command, {}",
+            "{animation:?}: entered {} ms after the command, how={}",
             picked.elapsed().as_millis(),
-            took(&line)
+            field(&shown, "how").unwrap_or("?")
         ));
-        if path == "slide" {
-            thread::sleep(SLIDE_PLAYS);
-        }
-        restore_by_api(&w);
-        back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("{animation:?}: {e}"))?;
+        leave_by_api(&w);
+        left_full_screen(&w, old).map_err(|e| format!("{animation:?}: {e}"))?;
     }
     thread::sleep(2 * RELOAD_EVERY + Duration::from_millis(500));
     let saved = lines_starting("settings saved");
@@ -766,11 +782,6 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     let checking = wingspan::settings::render(&with(|x| x.check_for_updates = true));
     let app = App::start_with(&ctx.app, Some(&checking));
     let s = Start::now();
-    ensure!(
-        s.desktops == [s.home],
-        "set-up: {} desktops, want only home",
-        s.desktops.len()
-    );
     let mut x = TestWindow::open_helper(
         "e2e survive",
         &Helper {
@@ -841,12 +852,11 @@ pub fn settings_survive_restart(ctx: &Ctx) -> Result<(), String> {
     // Out of the way of the next window, which must take the foreground.
     x.close();
     let w = TestWindow::open("e2e survive other");
+    let old = w.frame();
     maximize_by_api(&w);
-    let own = entered(&w, s.home, &s.desktops).map_err(|e| format!("another app: {e}"))?;
-    switched_by(own, "slide").map_err(|e| format!("another app: {e}"))?;
-    thread::sleep(SLIDE_PLAYS);
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("another app: {e}"))?;
+    full_screen(&w).map_err(|e| format!("another app: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("another app: {e}"))?;
     finish(&s)
 }
 
@@ -901,6 +911,12 @@ pub fn settings_file_deleted_is_recreated(ctx: &Ctx) -> Result<(), String> {
     drop(held);
     command(&app, CMD_ENABLED)?;
     file_says(&app, &in_force).map_err(|e| format!("once the file is free: {e}"))?;
+    // The file said so before this save too; its temporary file is gone once the save is over.
+    wait_for(TIMEOUT, || {
+        let saved = lines_starting("settings saved: ").len();
+        ensure!(saved == 2, "{saved} `settings saved` lines, want 2");
+        Ok(())
+    })?;
     let folder = file.parent().ok_or("the settings file has no folder")?;
     let left: Vec<String> = fs::read_dir(folder)
         .map_err(|e| format!("list {}: {e}", folder.display()))?
@@ -920,8 +936,9 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e menu quit");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let pid = app.pid();
     command(&app, CMD_QUIT)?;
     let took = app
@@ -929,7 +946,7 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("the window", &w)])?;
+        shown_maximized(&s, &[("the window", &w, old)])?;
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
@@ -938,10 +955,7 @@ pub fn menu_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after Quit: {e}"))?;
-    let line = one_leave(
-        &w,
-        &format!("leave {} reason=quit visible=true", log_id(&w)),
-    )?;
+    let line = show_all_line("quit")?;
     ensure!(
         log_lines().last().map(String::as_str) == Some("quit"),
         "last log line {:?}, want \"quit\"",
@@ -955,8 +969,9 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e menu quit keys");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     let window = app.window()?;
     let menu = open_menu(&app)?;
     ensure!(
@@ -987,7 +1002,7 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
         .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("the window", &w)])?;
+        shown_maximized(&s, &[("the window", &w, old)])?;
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
@@ -996,16 +1011,69 @@ pub fn menu_quit_from_open_menu(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after Quit: {e}"))?;
-    let line = one_leave(
-        &w,
-        &format!("leave {} reason=quit visible=true", log_id(&w)),
-    )?;
+    let line = show_all_line("quit")?;
     ensure!(
         log_lines().last().map(String::as_str) == Some("quit"),
         "last log line {:?}, want \"quit\"",
         log_lines().last()
     );
     note(format!("ended {} ms after Enter; {line}", took.as_millis()));
+    finish(&s)
+}
+
+/// `Show all windows`, picked by keyboard: everything shown, A maximized back, one space per screen; wingspan runs on.
+pub fn menu_show_all_windows(ctx: &Ctx) -> Result<(), String> {
+    let mut app = App::start(&ctx.app);
+    let s = Start::now();
+    let b = TestWindow::open("e2e show all B");
+    let c = TestWindow::open("e2e show all C");
+    let a = TestWindow::open("e2e show all A");
+    let old = a.rect();
+    maximize_by_api(&a);
+    full_screen(&a)?;
+    let menu = open_menu(&app)?;
+    let (handle, shown) = shown_menu(menu)?;
+    let texts: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
+    ensure!(
+        texts.ends_with(&["Show all windows", "Quit wingspan"]),
+        "the menu does not end with Show all windows, Quit wingspan: {texts:?}"
+    );
+    let at = (shown.len() - 2) as u32;
+    // The first Up picks the last item (Quit), the second the one above it.
+    chord(&[VK_UP]);
+    chord(&[VK_UP]);
+    wait_for(TIMEOUT, || {
+        // SAFETY: plain query; a gone menu answers u32::MAX, MF_HILITE included: never "selected".
+        let state = unsafe { GetMenuState(handle, at, MF_BYPOSITION) };
+        ensure!(
+            state != u32::MAX && state & MF_HILITE.0 != 0,
+            "Up twice does not select Show all windows"
+        );
+        Ok(())
+    })?;
+    chord(&[VK_RETURN]);
+    settles(|| {
+        shown_maximized(&s, &[("A", &a, old)])?;
+        for (name, w) in [("B", &b), ("C", &c)] {
+            ensure!(!is_cloaked(w.hwnd()), "{name} is cloaked");
+        }
+        for screen in screens() {
+            let strip = strip_of(&screen.device);
+            // No line: that screen never had a second space.
+            ensure!(
+                strip.as_ref().is_none_or(|x| x.spaces.len() == 1),
+                "the last `spaces: {}` line says {strip:?}, want one space",
+                screen.device
+            );
+        }
+        ensure!(app.is_running(), "wingspan ended");
+        Ok(())
+    })
+    .map_err(|e| format!("after Show all windows: {e}"))?;
+    let line = show_all_line("menu")?;
+    still_enters(&s, &a).map_err(|e| format!("after Show all windows: {e}"))?;
+    note(line);
+    app.quit();
     finish(&s)
 }
 
@@ -1530,8 +1598,9 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
     let mut app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open("e2e flyout quit");
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops)?;
+    full_screen(&w)?;
     wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     open_flyout(&app)?;
     let pid = app.pid();
@@ -1542,7 +1611,7 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         .ok_or_else(|| format!("still running {:?} after Quit", quit_within()))?;
     ensure!(!process_alive(pid), "process {pid} still exists");
     settles(|| {
-        all_home_maximized(&s, &[("the window", &w)])?;
+        shown_maximized(&s, &[("the window", &w, old)])?;
         ensure!(
             foreground() == w.hwnd(),
             "the window is not focused (foreground: {})",
@@ -1551,10 +1620,7 @@ pub fn flyout_quit_runs_rule_8(ctx: &Ctx) -> Result<(), String> {
         Ok(())
     })
     .map_err(|e| format!("after Quit: {e}"))?;
-    let line = one_leave(
-        &w,
-        &format!("leave {} reason=quit visible=true", log_id(&w)),
-    )?;
+    let line = show_all_line("quit")?;
     let lines = log_lines();
     let closed = lines.iter().position(|l| l == "tray: flyout closed");
     let quit = lines.iter().position(|l| l == "quit");
@@ -1602,7 +1668,7 @@ pub fn right_click_still_opens_menu(ctx: &Ctx) -> Result<(), String> {
 }
 
 /// A second `tray: installed` line, and Explorer knows where the icon is.
-fn icon_back(window: HWND) -> Result<(), String> {
+pub fn icon_back(window: HWND) -> Result<(), String> {
     ensure!(
         count("tray: installed") == 2,
         "{} `tray: installed` lines, want 2",

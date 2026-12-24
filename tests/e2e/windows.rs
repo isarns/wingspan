@@ -4,21 +4,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
+    DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject,
-    EndPaint, FillRect, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
+    EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW, GetPixel, HBRUSH, HDC,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+    ReleaseDC,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, RRF_RT_REG_BINARY, RegGetValueW, RegSetKeyValueW,
@@ -27,35 +32,45 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, NotifyWinEvent, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_NamePropertyId,
+};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_DOWN, VK_ESCAPE,
-    VK_F11, VK_LWIN, VK_UP,
+    INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, SendInput, VK_ESCAPE, VK_F11,
+    VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     ABE_LEFT, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
     ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetPropW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GW_OWNER,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
     IDC_ARROW, ISMEX_CALLBACK, ISMEX_SEND, InSendMessageEx, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RemovePropW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED,
-    SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SendMessageW,
-    SetCursorPos, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
+    IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RemovePropW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED, SIZE_RESTORED, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SendMessageW, SetCursorPos, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TITLEBARINFOEX, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOWPLACEMENT, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO,
+    WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_PAINT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::OPEN_GRACE;
 
 use crate::checks::*;
@@ -69,7 +84,7 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-fn class_name(hwnd: HWND) -> String {
+pub fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 256];
     // SAFETY: the buffer's length is passed along with it.
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
@@ -200,6 +215,11 @@ pub fn start_menu_open() -> bool {
 
 /// As Windows does with the closed Start menu's window and with windows on another desktop.
 pub fn is_cloaked(window: HWND) -> bool {
+    cloak_flags(window) != 0
+}
+
+/// `DWMWA_CLOAKED` as DWM reads it: 0 shown, 1 by its app, 2 by the shell, 4 with its owner.
+pub fn cloak_flags(window: HWND) -> u32 {
     let mut cloaked = 0u32;
     // SAFETY: plain query into a u32 that outlives the call.
     let asked = unsafe {
@@ -210,7 +230,327 @@ pub fn is_cloaked(window: HWND) -> bool {
             size_of::<u32>() as u32,
         )
     };
-    asked.is_ok() && cloaked != 0
+    if asked.is_ok() { cloaked } else { 0 }
+}
+
+/// Hidden by the shell: its cloak (`SetCloak`), or another desktop.
+pub fn cloaked_by_shell(window: HWND) -> bool {
+    cloak_flags(window) == DWM_CLOAKED_SHELL
+}
+
+/// The shell's cloak hides it, alone or with its owner (an owned window can read 2 | 4).
+pub fn hidden_by_shell(window: HWND) -> bool {
+    cloak_flags(window) & DWM_CLOAKED_SHELL != 0
+}
+
+/// The top-level window there, as a click finds it.
+pub fn window_at(at: POINT) -> HWND {
+    // SAFETY: plain queries.
+    unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) }
+}
+
+/// `owner` is the window's owner, or that one's owner and so on.
+pub fn owns(owner: HWND, window: HWND) -> bool {
+    // SAFETY: plain query.
+    let up = |h: &HWND| unsafe { GetWindow(*h, GW_OWNER) }.ok();
+    std::iter::successors(up(&window), up)
+        .take(16)
+        .any(|h| h == owner)
+}
+
+/// The screen's colour there as composed: red, green, blue.
+pub fn pixel(x: i32, y: i32) -> [u8; 3] {
+    // SAFETY: plain calls; the screen's DC is released.
+    let c = unsafe {
+        let screen = GetDC(None);
+        let c = GetPixel(screen, x, y).0;
+        ReleaseDC(None, screen);
+        c
+    };
+    [c as u8, (c >> 8) as u8, (c >> 16) as u8]
+}
+
+pub fn is_window_visible(window: HWND) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsWindowVisible(window) }.as_bool()
+}
+
+/// A window's title; empty if it has none or is gone.
+pub fn window_title(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer's length is passed along with it.
+    let len = unsafe { GetWindowTextW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
+}
+
+/// A screen: its device name (as wingspan logs it), its rectangle and its work area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    pub device: String,
+    pub rect: RECT,
+    pub work: RECT,
+}
+
+fn screen_info(monitor: HMONITOR) -> Option<Screen> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: MONITORINFOEXW begins with MONITORINFO; `cbSize` tells Windows which it is.
+    let found = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool();
+    let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+    found.then(|| Screen {
+        device: String::from_utf16_lossy(&info.szDevice[..end]),
+        rect: info.monitorInfo.rcMonitor,
+        work: info.monitorInfo.rcWork,
+    })
+}
+
+/// Every screen, in the order Windows lists them.
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the `Vec` passed below, alive during the call.
+        unsafe { (*(found.0 as *mut Vec<HMONITOR>)).push(monitor) };
+        TRUE
+    }
+    let mut found: Vec<HMONITOR> = Vec::new();
+    // SAFETY: `add` runs only during this call, while `found` lives.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(add),
+            LPARAM(&raw mut found as isize),
+        )
+    };
+    found.into_iter().filter_map(screen_info).collect()
+}
+
+/// The screen a window is on (the nearest, as Windows counts it).
+pub fn screen_of(window: HWND) -> Option<Screen> {
+    // SAFETY: plain query.
+    screen_info(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The primary screen, whose top-left is (0, 0).
+pub fn primary_screen() -> Screen {
+    // SAFETY: plain query.
+    screen_info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
+        .unwrap_or_else(|| panic!("no primary screen"))
+}
+
+/// The screen left of the primary (found by its place, never its device name), if there is one.
+pub fn left_screen() -> Option<Screen> {
+    let primary = primary_screen();
+    let probe = POINT {
+        x: primary.rect.left - 1,
+        y: (primary.rect.top + primary.rect.bottom) / 2,
+    };
+    // SAFETY: plain query.
+    screen_info(unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) })
+}
+
+/// The main taskbar and the one on each other screen.
+fn taskbars() -> Vec<HWND> {
+    let mut bars = Vec::new();
+    // SAFETY: plain queries with static class names.
+    unsafe {
+        if let Ok(main) = FindWindowExW(
+            HWND::default(),
+            HWND::default(),
+            w!("Shell_TrayWnd"),
+            PCWSTR::null(),
+        ) {
+            bars.push(main);
+        }
+        let mut after = HWND::default();
+        while let Ok(next) = FindWindowExW(
+            HWND::default(),
+            after,
+            w!("Shell_SecondaryTrayWnd"),
+            PCWSTR::null(),
+        ) {
+            bars.push(next);
+            after = next;
+        }
+    }
+    bars
+}
+
+/// A UI Automation element as found: name, control type and rectangle on screen.
+#[derive(Debug, Clone)]
+pub struct Element {
+    pub name: String,
+    pub kind: i32,
+    pub rect: RECT,
+}
+
+/// UI Automation's root object, with COM's process-wide apartment kept up for it.
+fn automation() -> Option<IUIAutomation> {
+    static MTA: Once = Once::new();
+    // SAFETY: plain call; the cookie is kept for the life of the process on purpose.
+    MTA.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+    // SAFETY: plain COM call.
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()
+}
+
+/// The elements under `windows` that match `condition`, in tree order, read in one pass each.
+fn elements(
+    ua: &IUIAutomation,
+    windows: &[HWND],
+    condition: &IUIAutomationCondition,
+) -> Vec<Element> {
+    let mut found = Vec::new();
+    // SAFETY: COM calls on live objects; each result is checked before use.
+    unsafe {
+        let Ok(cache) = ua.CreateCacheRequest() else {
+            return found;
+        };
+        for property in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            let _ = cache.AddProperty(property);
+        }
+        for &window in windows {
+            let Ok(root) = ua.ElementFromHandle(window) else {
+                continue;
+            };
+            let Ok(all) = root.FindAllBuildCache(TreeScope_Descendants, condition, &cache) else {
+                continue;
+            };
+            for i in 0..all.Length().unwrap_or(0) {
+                let Ok(element) = all.GetElement(i) else {
+                    continue;
+                };
+                found.push(Element {
+                    name: element
+                        .CachedName()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default(),
+                    kind: element.CachedControlType().map_or(0, |kind| kind.0),
+                    rect: element.CachedBoundingRectangle().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Every button on every taskbar, through UI Automation.
+pub fn taskbar_buttons() -> Vec<Element> {
+    let Some(ua) = automation() else {
+        return Vec::new();
+    };
+    // SAFETY: plain COM call.
+    let buttons = unsafe {
+        ua.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ButtonControlTypeId.0),
+        )
+    };
+    match buttons {
+        Ok(buttons) => elements(&ua, &taskbars(), &buttons),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The first taskbar button whose name starts with `name`: a window's title, or its app's name.
+pub fn taskbar_button(name: &str) -> Option<RECT> {
+    taskbar_buttons()
+        .into_iter()
+        .find(|button| button.name.starts_with(name))
+        .map(|button| button.rect)
+}
+
+/// The shell's top-level windows that may hold a view (Alt+Tab, Task View, a thumbnail flyout).
+fn shell_views() -> Vec<HWND> {
+    let shell = crate::driver::shell_pid();
+    let bars = taskbars();
+    let front = foreground();
+    let mut views = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain query; every top-level window in turn.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, PCWSTR::null(), PCWSTR::null()) }
+    {
+        after = next;
+        let class = class_name(next);
+        // SAFETY: plain query; a window that went away just fails it.
+        let visible = unsafe { IsWindowVisible(next) }.as_bool();
+        // The foreground window shows, whatever its cloak flags say.
+        let shown = visible && (!is_cloaked(next) || next == front);
+        let of_shell = Some(window_pid(next)) == shell || class == "XamlExplorerHostIslandWindow";
+        if shown && of_shell && !bars.contains(&next) && class != "Progman" && class != "WorkerW" {
+            views.push(next);
+        }
+    }
+    views
+}
+
+/// UI Automation's "has a name" condition.
+fn named(ua: &IUIAutomation) -> Option<IUIAutomationCondition> {
+    // SAFETY: plain COM calls.
+    unsafe {
+        ua.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(""))
+            .and_then(|empty| ua.CreateNotCondition(&empty))
+    }
+    .ok()
+}
+
+/// Named elements of the shell's views that show (Alt+Tab, Task View, a thumbnail flyout).
+pub fn shell_items() -> Vec<Element> {
+    let Some(ua) = automation() else {
+        return Vec::new();
+    };
+    match named(&ua) {
+        Some(named) => elements(&ua, &shell_views(), &named),
+        None => Vec::new(),
+    }
+}
+
+/// For a failure message: every XAML shell host, shown or not, and what UI Automation finds in it.
+pub fn shell_views_text() -> String {
+    let ua = automation();
+    let condition = ua.as_ref().and_then(named);
+    let views = shell_views();
+    let mut hosts = Vec::new();
+    let mut after = HWND::default();
+    // SAFETY: plain query; every top-level window in turn.
+    while let Ok(next) =
+        unsafe { FindWindowExW(HWND::default(), after, PCWSTR::null(), PCWSTR::null()) }
+    {
+        after = next;
+        if class_name(next) != "XamlExplorerHostIslandWindow" {
+            continue;
+        }
+        let found = match (&ua, &condition) {
+            (Some(ua), Some(condition)) => elements(ua, &[next], condition).len().to_string(),
+            _ => "no UI Automation".to_owned(),
+        };
+        hosts.push(format!(
+            "{:?} visible {} cloak {} read {} named {found}",
+            next.0,
+            // SAFETY: plain query.
+            unsafe { IsWindowVisible(next) }.as_bool(),
+            cloak_flags(next),
+            views.contains(&next),
+        ));
+    }
+    format!(
+        "foreground {}; XAML hosts: [{}]",
+        describe(foreground()),
+        hosts.join("; ")
+    )
 }
 
 /// Whether `window` belongs to the Start menu or the search it turns into, open or not.
@@ -277,9 +617,9 @@ impl Owner {
         }
     }
 
-    /// Waits for the pump to end after the window was asked to close.
-    fn wait(mut self) -> bool {
-        if !wait_until(TIMEOUT, || self.finished()) {
+    /// Waits (with the driver's patience) for the pump to end after the window was asked to close.
+    fn wait(mut self, timeout: Duration) -> bool {
+        if !wait_until(timeout, || self.finished()) {
             if let Owner::Process(child) = &mut self {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -320,6 +660,8 @@ pub struct Helper<'a> {
     pub no_wait: bool,
     /// The window takes the foreground itself; clicked only if that fails within [`TIMEOUT`].
     pub takes_foreground: bool,
+    /// Never clicked (with `--no-activate`: it may open hidden on a space not shown).
+    pub no_activate: bool,
 }
 
 impl TestWindow {
@@ -339,7 +681,12 @@ impl TestWindow {
         // A PCWSTR is not Send; its static text is.
         let class = class.0 as usize;
         let pump = thread::spawn(move || {
-            let created = create_window_of(PCWSTR(class as *const u16), &owned, SW_SHOWNORMAL);
+            let created = create_window_of(
+                PCWSTR(class as *const u16),
+                &owned,
+                SW_SHOWNORMAL,
+                HWND::default(),
+            );
             let ok = created.is_ok();
             let _ = sent.send(created.map(|hwnd| hwnd.0 as isize));
             if ok {
@@ -523,7 +870,9 @@ impl TestWindow {
             appeared: Instant::now(),
             owner: Some(Owner::Process(child)),
         };
-        if !(helper.takes_foreground && wait_until(TIMEOUT, || foreground() == window.hwnd)) {
+        if !helper.no_activate
+            && !(helper.takes_foreground && wait_until(TIMEOUT, || foreground() == window.hwnd))
+        {
             window.activate();
         }
         if !helper.no_wait {
@@ -545,6 +894,16 @@ impl TestWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Left-button presses its client area has had (any process's test window).
+    pub fn clicks(&self) -> usize {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, CLICKS_PROP) }.0 as usize
     }
 
     /// Its exe's file stem (the driver's exes have no version resource).
@@ -610,9 +969,21 @@ impl TestWindow {
         if let Some(owner) = self.owner.take() {
             // SAFETY: posting to a window of this test.
             let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            if !owner.wait() {
+            if !owner.wait(TIMEOUT) {
                 panic!("close {:?}: window still open", self.title);
             }
+        }
+    }
+
+    /// Like [`TestWindow::close`] with room for a loaded machine: whether it closed (never panics).
+    pub fn close_within(&mut self, timeout: Duration) -> bool {
+        match self.owner.take() {
+            Some(owner) => {
+                // SAFETY: posting to a window of this test.
+                let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                owner.wait(timeout)
+            }
+            None => true,
         }
     }
 
@@ -636,17 +1007,6 @@ impl TestWindow {
         // SAFETY: plain query.
         let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) } as u32;
         self.rect() == self.monitor() && style & WS_CAPTION.0 != WS_CAPTION.0
-    }
-
-    /// On the window's own thread, re-maximized [`RESTORED_PAUSE`] later; returns its own timings.
-    pub fn restore_and_maximize(&self) -> RestoreAndMaximize {
-        // SAFETY: a window of this test; its thread is always pumping.
-        let packed =
-            unsafe { SendMessageW(self.hwnd, RESTORE_AND_MAXIMIZE, WPARAM(0), LPARAM(0)) }.0 as u64;
-        RestoreAndMaximize {
-            restored: Duration::from_micros(packed & 0xFFFF_FFFF),
-            took: Duration::from_micros(packed >> 32),
-        }
     }
 
     /// On the window's thread when the message comes up: maximize, destroy `after` later; no wait.
@@ -899,6 +1259,80 @@ impl TestWindow {
         rect
     }
 
+    /// `rcNormalPosition` as Windows holds it: in its own screen's workspace coordinates.
+    pub fn normal_placement(&self) -> RECT {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain query into a WINDOWPLACEMENT that outlives it.
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
+            .unwrap_or_else(|e| panic!("placement of {:?}: {e}", self.title));
+        placement.rcNormalPosition
+    }
+
+    /// Where it goes when restored (`rcNormalPosition`), in screen coordinates.
+    pub fn normal_rect(&self) -> RECT {
+        let r = self.normal_placement();
+        // SAFETY: plain query.
+        let screen = screen_info(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
+            .unwrap_or_else(primary_screen);
+        // Workspace coordinates: screen ones less the bars on the left or top of the rect's own screen.
+        let (x, y) = (
+            screen.work.left - screen.rect.left,
+            screen.work.top - screen.rect.top,
+        );
+        RECT {
+            left: r.left + x,
+            top: r.top + y,
+            right: r.right + x,
+            bottom: r.bottom + y,
+        }
+    }
+
+    /// On the window's own thread: 800x600, then its rect again [`RESIZED_PAUSE`] later.
+    pub fn shrink_and_cover(&self) -> Transient {
+        // SAFETY: a window of this test; its thread is always pumping.
+        let packed =
+            unsafe { SendMessageW(self.hwnd, SHRINK_AND_COVER, WPARAM(0), LPARAM(0)) }.0 as u64;
+        Transient {
+            restored: Duration::from_micros(packed & 0xFFFF_FFFF),
+            took: Duration::from_micros(packed >> 32),
+        }
+    }
+
+    /// Its own program brings it to the front (`SetForegroundWindow`, tried every 50 ms till it works).
+    pub fn take_foreground_itself(&self) {
+        // SAFETY: posting to a window of this test; no pointers.
+        let _ = unsafe { PostMessageW(self.hwnd, TAKE_FOREGROUND, WPARAM(0), LPARAM(0)) };
+    }
+
+    /// A `--resize-after-ms` helper says it shrank its window to 800x600.
+    pub fn resized(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, RESIZED_PROP) }.0.is_null()
+    }
+
+    /// How many times a `--undo-cover` helper put its window back at its maximized rect.
+    pub fn undone(&self) -> usize {
+        // SAFETY: plain query; a window property is readable from any process.
+        unsafe { GetPropW(self.hwnd, UNDONE_PROP) }.0 as usize
+    }
+
+    /// A `--busy-in` helper says it was busy there.
+    pub fn was_busy(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, BUSY_PROP) }.0.is_null()
+    }
+
+    /// A `--maximize-again-after-ms` helper says it maximized its window again.
+    pub fn maximized_again(&self) -> bool {
+        // SAFETY: plain query; a window property is readable from any process.
+        !unsafe { GetPropW(self.hwnd, MAXIMIZED_AGAIN_PROP) }
+            .0
+            .is_null()
+    }
+
     /// Its thread pumps again: busy no longer, or its steps after showing are over.
     pub fn awake(&self) -> bool {
         // SAFETY: plain query.
@@ -1029,11 +1463,6 @@ impl TestWindow {
         send(&[key(VK_LWIN, true)], "keys");
     }
 
-    pub fn win_down(&self) {
-        self.expect_focused();
-        chord(&[VK_LWIN, VK_DOWN]);
-    }
-
     pub fn double_click_title(&self) {
         double_click_at(self.caption_point());
     }
@@ -1084,7 +1513,7 @@ impl Drop for TestWindow {
         if let Some(owner) = self.owner.take() {
             // SAFETY: posting to a window of this test.
             let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            owner.wait();
+            owner.wait(TIMEOUT);
         }
     }
 }
@@ -1128,10 +1557,43 @@ pub struct HelperFlags {
     pub hit_test: Option<Duration>,
     /// `--captionless`, with `--custom-frame`: no `WS_CAPTION` either; it maximizes itself.
     pub captionless: bool,
+    /// `--owned-by <hwnd>`: the window is owned by that window (another process's).
+    pub owned_by: Option<isize>,
+    /// `--self-close-after-ms <n>`: with `--self-activate`, close after `n` ms, not [`SELF_CLOSE_AFTER`].
+    pub self_close_after: Option<Duration>,
+    /// `--resize-after-ms <n>`: shrinks itself to 800x600 `n` ms after its first restore from maximized.
+    pub resize_after: Option<Duration>,
+    /// `--maximize-again-after-ms <n>`: maximizes again, once, `n` ms after its first restore from maximized.
+    pub maximize_again_after: Option<Duration>,
+    /// `--empty`: a visible 0x0 window, as old Delphi apps own their main window with.
+    pub empty: bool,
+    /// `--popup`: with `WS_POPUP`, as most dialogs have.
+    pub popup: bool,
+    /// `--no-activate`: shown without taking the foreground.
+    pub no_activate: bool,
+    /// `--busy-in <point>`: busy for [`BUSY_FOR`], once, there.
+    pub busy_in: Option<BusyIn>,
+    /// `--undo-cover <n>`: covering its monitor for 200 ms, back at its maximized rect (not maximized), `n` times.
+    pub undo_cover: i32,
+    /// `--max-size <px>`: never wider or higher than that.
+    pub max_size: Option<i32>,
+    /// `--dpi unaware|system`: a window Windows scales, as an app's that does not know about scaling.
+    pub dpi: Option<Dpi>,
+}
+
+/// `--dpi`: how much its app knows about scaling, less than the driver's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dpi {
+    Unaware,
+    System,
 }
 
 /// `--custom-frame`, in this helper process.
 static CUSTOM_FRAME: AtomicBool = AtomicBool::new(false);
+/// `--popup`, in this helper process.
+static POPUP: AtomicBool = AtomicBool::new(false);
+/// `--empty`, in this helper process.
+static EMPTY: AtomicBool = AtomicBool::new(false);
 /// Where a `--custom-frame` helper says its window draws its own frame (non-zero: it does).
 const CUSTOM_FRAME_PROP: PCWSTR = w!("e2e-custom-frame");
 /// A `--custom-frame` window's caption band: its top this many pixels, below the resize edge.
@@ -1150,6 +1612,42 @@ static SENT_HIT_TESTS: AtomicUsize = AtomicUsize::new(0);
 /// Where a `--hit-test-ms` helper says how many it got ([`TestWindow::sent_hit_tests`]).
 const SENT_HIT_TESTS_PROP: PCWSTR = w!("e2e-sent-hit-tests");
 
+/// `--resize-after-ms`, in this helper process (0: not given).
+static RESIZE_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+/// `--maximize-again-after-ms`, in this helper process (0: not given).
+static MAXIMIZE_AGAIN_MS: AtomicU64 = AtomicU64::new(0);
+/// The first restore from maximized started the helper's timers already.
+static RESTORED_ONCE: AtomicBool = AtomicBool::new(false);
+/// Where a `--resize-after-ms` helper says it shrank its window (non-zero: it did).
+const RESIZED_PROP: PCWSTR = w!("e2e-resized");
+/// Where a `--maximize-again-after-ms` helper says it maximized again (non-zero: it did).
+const MAXIMIZED_AGAIN_PROP: PCWSTR = w!("e2e-maximized-again");
+
+/// Where a `--busy-in` helper is busy, other threads' calls let in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyIn {
+    /// In its first restore: no longer maximized, its rect not changed yet.
+    Restore = 1,
+    /// In the maximize that ends its full screen: maximized already, still at its monitor's rect.
+    Leave,
+}
+
+/// Longer than wingspan's two looks at a full screen take.
+const BUSY_FOR: Duration = Duration::from_millis(400);
+/// `--busy-in`, in this helper process (0: not given, or done).
+static BUSY_IN: AtomicI32 = AtomicI32::new(0);
+/// Where a `--busy-in` helper says it was busy at that very point (non-zero: it was).
+const BUSY_PROP: PCWSTR = w!("e2e-busy-in");
+/// `--undo-cover`, in this helper process: how many times it still does.
+static UNDO_COVER: AtomicI32 = AtomicI32::new(0);
+/// Where a `--undo-cover` helper says how many times it did.
+const UNDONE_PROP: PCWSTR = w!("e2e-undone");
+const UNDO_TIMER: usize = 8;
+/// Once wingspan's own correcting move has landed.
+const UNDO_AFTER_MS: u32 = 200;
+/// `--max-size`, in this helper process (0: not given).
+static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
+
 /// `--slow-double-click-ms`, in this helper process (0: not given).
 static SLOW_DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -1161,6 +1659,8 @@ static REMAXIMIZED: AtomicBool = AtomicBool::new(false);
 const REMAXIMIZED_PROP: PCWSTR = w!("e2e-remaximized");
 /// Where a window of [`TestWindow::open_busy_after_maximize`] says it is busy no longer.
 const AWAKE_PROP: PCWSTR = w!("e2e-awake");
+/// How many left-button presses a test window's client area had.
+const CLICKS_PROP: PCWSTR = w!("e2e-clicks");
 /// Long enough for wingspan to pass over a hidden window's creation.
 const HIDDEN_FOR: Duration = Duration::from_millis(300);
 
@@ -1185,23 +1685,29 @@ const SELF_CLOSE_TIMER: usize = 4;
 const BORDERLESS_TIMER: usize = 5;
 /// Where a `--borderless-after-ms` helper says when it dropped its caption ([`say_since`]).
 const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
+const RESIZE_TIMER: usize = 6;
+const MAXIMIZE_AGAIN_TIMER: usize = 7;
 /// How long a `--self-activate` helper's window stays open.
 pub const SELF_CLOSE_AFTER: Duration = Duration::from_secs(10);
 /// How often a `--self-activate` helper asks for the foreground until it has it.
 const SELF_ACTIVATE_EVERY: Duration = Duration::from_millis(50);
-/// Result: both steps' µs in the high 32 bits, the restored µs in the low 32 bits.
-const RESTORE_AND_MAXIMIZE: u32 = WM_APP + 1;
 /// Posted: the window's thread maximizes it and destroys it `wParam` µs later.
 const MAXIMIZE_THEN_DESTROY: u32 = WM_APP + 2;
 /// Posted by a `--remaximize-ms` helper to itself: maximize again.
 const REMAXIMIZE: u32 = WM_APP + 3;
+/// Result: both steps' µs in the high 32 bits, the small µs in the low 32 bits.
+const SHRINK_AND_COVER: u32 = WM_APP + 4;
+/// Posted to a test window: it takes the foreground itself, as a program activating itself would.
+const TAKE_FOREGROUND: u32 = WM_APP + 5;
+/// How long [`TestWindow::shrink_and_cover`] keeps the window small: well short of `RESTORE_SETTLE`.
+const RESIZED_PAUSE: Duration = Duration::from_millis(30);
 
-/// What [`TestWindow::restore_and_maximize`] measured on the window's own thread.
+/// What [`TestWindow::shrink_and_cover`] measured on the window's own thread.
 #[derive(Debug, Clone, Copy)]
-pub struct RestoreAndMaximize {
-    /// Between the `WM_SIZE`s saying restored and maximized (the moves we see); else `took`.
+pub struct Transient {
+    /// From the shrink to the move back.
     pub restored: Duration,
-    /// From before the restore to after the maximize.
+    /// From before the shrink to after the move back.
     pub took: Duration,
 }
 
@@ -1212,8 +1718,6 @@ thread_local! {
     static SIZED: std::cell::Cell<(Option<Instant>, Option<Instant>)> =
         const { std::cell::Cell::new((None, None)) };
 }
-/// Longer than wingspan takes to see a restore (1 to 8 ms, VM), well short of `RESTORE_SETTLE`.
-const RESTORED_PAUSE: Duration = Duration::from_millis(30);
 
 /// Longer `--maximize-after-ms` delays, whose timing does not matter, use a timer.
 const SPIN_UP_TO: Duration = Duration::from_millis(500);
@@ -1289,6 +1793,179 @@ unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayPath {
+    adapter: [u32; 2],
+    source: u32,
+    rest: [u32; 15],
+}
+
+#[repr(C)]
+struct DisplayQuery {
+    kind: i32,
+    size: u32,
+    adapter: [u32; 2],
+    source: u32,
+}
+
+#[repr(C)]
+struct SourceName {
+    query: DisplayQuery,
+    device: [u16; 32],
+}
+
+/// Steps from the screen's recommended scaling.
+#[repr(C)]
+struct ScaleSteps {
+    query: DisplayQuery,
+    least: i32,
+    now: i32,
+    most: i32,
+}
+
+#[repr(C)]
+struct SetScale {
+    query: DisplayQuery,
+    step: i32,
+}
+
+// The calls Settings changes a screen's scaling with (kinds -3 and -4 are not documented).
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDisplayConfigBufferSizes(flags: u32, paths: *mut u32, modes: *mut u32) -> i32;
+    fn QueryDisplayConfig(
+        flags: u32,
+        paths: *mut u32,
+        path: *mut DisplayPath,
+        modes: *mut u32,
+        mode: *mut [u64; 8],
+        topology: *mut u32,
+    ) -> i32;
+    fn DisplayConfigGetDeviceInfo(query: *mut DisplayQuery) -> i32;
+    fn DisplayConfigSetDeviceInfo(query: *mut DisplayQuery) -> i32;
+}
+
+/// Windows' scalings, in percent; a [`ScaleSteps`] counts along them.
+const SCALES: [i32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+fn display_query<T>(path: &DisplayPath, kind: i32) -> DisplayQuery {
+    DisplayQuery {
+        kind,
+        size: size_of::<T>() as u32,
+        adapter: path.adapter,
+        source: path.source,
+    }
+}
+
+fn display_path(device: &str) -> Result<DisplayPath, String> {
+    const ACTIVE: u32 = 2;
+    let (mut paths, mut modes) = (0, 0);
+    // SAFETY: Windows writes at most the counts it is given, into vectors that long; `name` outlives its query.
+    unsafe {
+        let sizes = GetDisplayConfigBufferSizes(ACTIVE, &mut paths, &mut modes);
+        ensure!(sizes == 0, "GetDisplayConfigBufferSizes: {sizes}");
+        let mut path = vec![DisplayPath::default(); paths as usize];
+        let mut mode = vec![[0u64; 8]; modes as usize];
+        let read = QueryDisplayConfig(
+            ACTIVE,
+            &mut paths,
+            path.as_mut_ptr(),
+            &mut modes,
+            mode.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        ensure!(read == 0, "QueryDisplayConfig: {read}");
+        path.truncate(paths as usize);
+        path.into_iter()
+            .find(|p| {
+                let mut name = SourceName {
+                    query: display_query::<SourceName>(p, 1),
+                    device: [0; 32],
+                };
+                DisplayConfigGetDeviceInfo(&raw mut name.query) == 0
+                    && String::from_utf16_lossy(&name.device).trim_end_matches('\0') == device
+            })
+            .ok_or_else(|| format!("no active screen {device}"))
+    }
+}
+
+/// A screen's scaling now and the most it offers, in percent.
+pub fn scaling(device: &str) -> Result<(i32, i32), String> {
+    let path = display_path(device)?;
+    let mut steps = ScaleSteps {
+        query: display_query::<ScaleSteps>(&path, -3),
+        least: 0,
+        now: 0,
+        most: 0,
+    };
+    // SAFETY: `steps` is as long as its query says and outlives the call.
+    let read = unsafe { DisplayConfigGetDeviceInfo(&raw mut steps.query) };
+    ensure!(read == 0, "scaling of {device}: {read}");
+    let percent = |step: i32| {
+        SCALES
+            .get((step - steps.least) as usize)
+            .copied()
+            .ok_or_else(|| format!("scaling of {device}: step {step} from {}", steps.least))
+    };
+    Ok((
+        percent(steps.now.clamp(steps.least, steps.most))?,
+        percent(steps.most)?,
+    ))
+}
+
+fn set_scaling(device: &str, percent: i32) -> Result<(), String> {
+    let path = display_path(device)?;
+    let mut steps = ScaleSteps {
+        query: display_query::<ScaleSteps>(&path, -3),
+        least: 0,
+        now: 0,
+        most: 0,
+    };
+    let at = SCALES.iter().position(|&s| s == percent);
+    let at = at.ok_or_else(|| format!("{percent} % is no scaling of Windows'"))? as i32;
+    // SAFETY: both are as long as their queries say and outlive the calls.
+    let set = unsafe {
+        let read = DisplayConfigGetDeviceInfo(&raw mut steps.query);
+        ensure!(read == 0, "scaling of {device}: {read}");
+        let mut to = SetScale {
+            query: display_query::<SetScale>(&path, -4),
+            step: at + steps.least,
+        };
+        DisplayConfigSetDeviceInfo(&raw mut to.query)
+    };
+    ensure!(set == 0, "set {device} to {percent} %: {set}");
+    Ok(())
+}
+
+/// A screen's scaling changed as Settings does; the old one again when dropped, even in a panic.
+pub struct Scaled {
+    device: String,
+    was: i32,
+}
+
+impl Scaled {
+    pub fn to(device: &str, percent: i32) -> Result<Scaled, String> {
+        let (was, _) = scaling(device)?;
+        let scaled = Scaled {
+            device: device.to_owned(),
+            was,
+        };
+        if was != percent {
+            set_scaling(device, percent)?;
+        }
+        Ok(scaled)
+    }
+}
+
+impl Drop for Scaled {
+    fn drop(&mut self) {
+        if let Err(e) = set_scaling(&self.device, self.was) {
+            println!("e2e: {e}");
+        }
+    }
+}
+
 /// A whole process paused, as a stalled guest holds it; resumed when dropped, even in a panic.
 pub struct Suspended {
     /// `None` once resumed.
@@ -1352,6 +2029,82 @@ fn say_maximized(hwnd: HWND) {
     }
 }
 
+/// The rect a maximize gives it, if it covers its monitor without being maximized.
+fn uncovering(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries of this thread's own window; `rect` outlives the call.
+    let normal = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        !IsZoomed(hwnd).as_bool()
+    };
+    let screen = screen_of(hwnd)?;
+    (normal && crate::checks::covers(rect, screen.rect)).then_some(RECT {
+        left: screen.work.left - 8,
+        top: screen.work.top - 8,
+        right: screen.work.right + 8,
+        bottom: screen.work.bottom + 8,
+    })
+}
+
+fn undo_cover(hwnd: HWND) {
+    let Some(to) = uncovering(hwnd).filter(|_| UNDO_COVER.load(Ordering::Relaxed) > 0) else {
+        return;
+    };
+    UNDO_COVER.fetch_sub(1, Ordering::Relaxed);
+    let (width, height) = (to.right - to.left, to.bottom - to.top);
+    // SAFETY: calls on this thread's own window; the property is a count, no handle.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            to.left,
+            to.top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let times = GetPropW(hwnd, UNDONE_PROP).0 as usize + 1;
+        let _ = SetPropW(hwnd, UNDONE_PROP, HANDLE(times as *mut _));
+    }
+}
+
+/// `--busy-in`: what a busy app does by chance. The event is one Windows sends too, so that wingspan looks now.
+fn busy_in(hwnd: HWND) {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries of this thread's own window; `rect` outlives the call.
+    let zoomed = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        IsZoomed(hwnd).as_bool()
+    };
+    let Some(on) = screen_of(hwnd) else { return };
+    let at = if zoomed && crate::checks::covers(rect, on.rect) {
+        BusyIn::Leave
+    } else if !zoomed && crate::checks::covers(rect, on.work) {
+        BusyIn::Restore
+    } else {
+        return;
+    };
+    let point = at as i32;
+    if BUSY_IN
+        .compare_exchange(point, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: a property of this thread's own window; an event about it.
+    unsafe {
+        let _ = SetPropW(hwnd, BUSY_PROP, HANDLE(std::ptr::dangling_mut()));
+        NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_WINDOW.0, 0);
+    }
+    let began = Instant::now();
+    let mut msg = MSG::default();
+    while began.elapsed() < BUSY_FOR {
+        // SAFETY: only looks, removing nothing: other threads' calls run meanwhile, as in any app that peeks.
+        let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
@@ -1361,19 +2114,42 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     if let Some(busy) = flags.slow_double_click {
         SLOW_DOUBLE_CLICK_MS.store(busy.as_millis() as u64, Ordering::Relaxed);
     }
+    BUSY_IN.store(flags.busy_in.map_or(0, |b| b as i32), Ordering::Relaxed);
+    UNDO_COVER.store(flags.undo_cover, Ordering::Relaxed);
+    MAX_SIZE.store(flags.max_size.unwrap_or(0), Ordering::Relaxed);
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
+    POPUP.store(flags.popup, Ordering::Relaxed);
+    EMPTY.store(flags.empty, Ordering::Relaxed);
     SIZE_STEP.store(flags.size_step.unwrap_or(0), Ordering::Relaxed);
     let captionless = flags.custom_frame && flags.captionless;
     CAPTIONLESS.store(captionless, Ordering::Relaxed);
     if let Some(late) = flags.hit_test {
         HIT_TEST_MS.store(late.as_millis().max(1) as u64, Ordering::Relaxed);
     }
+    if let Some(after) = flags.resize_after {
+        RESIZE_AFTER_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+    if let Some(after) = flags.maximize_again_after {
+        MAXIMIZE_AGAIN_MS.store(after.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
     let show = if flags.show_maximized || flags.borderless_after.is_some() {
         SW_SHOWMAXIMIZED
+    } else if flags.no_activate {
+        SW_SHOWNOACTIVATE
     } else {
         SW_SHOWNORMAL
     };
-    match create_window(title, show) {
+    let owner = HWND(flags.owned_by.unwrap_or(0) as *mut _);
+    if let Some(dpi) = flags.dpi {
+        // SAFETY: plain call for this thread, before its window, which takes it on.
+        unsafe {
+            SetThreadDpiAwarenessContext(match dpi {
+                Dpi::Unaware => DPI_AWARENESS_CONTEXT_UNAWARE,
+                Dpi::System => DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+            })
+        };
+    }
+    match create_window_of(TEST_CLASS, title, show, owner) {
         Ok(hwnd) => {
             if flags.custom_frame || flags.size_step.is_some() {
                 own_frame(hwnd, flags.custom_frame, captionless);
@@ -1411,7 +2187,10 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
                     SetTimer(
                         hwnd,
                         SELF_CLOSE_TIMER,
-                        SELF_CLOSE_AFTER.as_millis() as u32,
+                        flags
+                            .self_close_after
+                            .unwrap_or(SELF_CLOSE_AFTER)
+                            .as_millis() as u32,
                         None,
                     );
                 }
@@ -1631,7 +2410,7 @@ fn toggle_fullscreen(hwnd: HWND) {
 
 /// Each new one opens a little lower and to the right of the last, so they are told apart.
 fn create_window(title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
-    create_window_of(TEST_CLASS, title, show)
+    create_window_of(TEST_CLASS, title, show, HWND::default())
 }
 
 /// A process's first test window's normal rect; each next one steps right and down.
@@ -1642,8 +2421,13 @@ pub const FIRST_PLACE: RECT = RECT {
     bottom: 540,
 };
 
-/// [`create_window`] with the static window class `class`, registered on first use.
-fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result<HWND, String> {
+/// [`create_window`] with the static window class `class`, registered on first use, and `owner`.
+fn create_window_of(
+    class: PCWSTR,
+    title: &str,
+    show: SHOW_WINDOW_CMD,
+    owner: HWND,
+) -> Result<HWND, String> {
     static OFFSET: AtomicI32 = AtomicI32::new(0);
     // SAFETY: static class name; `test_window_proc` matches WNDPROC.
     unsafe {
@@ -1659,16 +2443,31 @@ fn create_window_of(class: PCWSTR, title: &str, show: SHOW_WINDOW_CMD) -> Result
         };
         RegisterClassW(&registration);
         let step = OFFSET.fetch_add(1, Ordering::Relaxed) % 8;
+        let empty = EMPTY.load(Ordering::Relaxed);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
             &HSTRING::from(title),
-            WS_OVERLAPPEDWINDOW,
+            if empty {
+                WS_POPUP
+            } else if POPUP.load(Ordering::Relaxed) {
+                WS_OVERLAPPEDWINDOW | WS_POPUP
+            } else {
+                WS_OVERLAPPEDWINDOW
+            },
             FIRST_PLACE.left + 40 * step,
             FIRST_PLACE.top + 30 * step,
-            FIRST_PLACE.right - FIRST_PLACE.left,
-            FIRST_PLACE.bottom - FIRST_PLACE.top,
-            HWND::default(),
+            if empty {
+                0
+            } else {
+                FIRST_PLACE.right - FIRST_PLACE.left
+            },
+            if empty {
+                0
+            } else {
+                FIRST_PLACE.bottom - FIRST_PLACE.top
+            },
+            owner,
             None,
             instance,
             None,
@@ -1687,6 +2486,20 @@ fn fight_restore(hwnd: HWND, maximized: Option<Instant>, restored: Instant) {
     if !within.is_zero() && soon && !REMAXIMIZED.swap(true, Ordering::Relaxed) {
         // SAFETY: posting to this thread's own window.
         let _ = unsafe { PostMessageW(hwnd, REMAXIMIZE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// `--resize-after-ms` and `--maximize-again-after-ms`: their timers start at the first restore.
+fn after_first_restore(hwnd: HWND) {
+    for (ms, timer) in [
+        (&RESIZE_AFTER_MS, RESIZE_TIMER),
+        (&MAXIMIZE_AGAIN_MS, MAXIMIZE_AGAIN_TIMER),
+    ] {
+        let ms = ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            // SAFETY: a timer of this thread's own window; WM_TIMER comes through its pump.
+            unsafe { SetTimer(hwnd, timer, ms as u32, None) };
+        }
     }
 }
 
@@ -1717,6 +2530,11 @@ extern "system" fn test_window_proc(
             let _ = RemovePropW(hwnd, CUSTOM_FRAME_PROP);
             let _ = RemovePropW(hwnd, BORDERLESS_AFTER_PROP);
             let _ = RemovePropW(hwnd, SENT_HIT_TESTS_PROP);
+            let _ = RemovePropW(hwnd, CLICKS_PROP);
+            let _ = RemovePropW(hwnd, RESIZED_PROP);
+            let _ = RemovePropW(hwnd, MAXIMIZED_AGAIN_PROP);
+            let _ = RemovePropW(hwnd, BUSY_PROP);
+            let _ = RemovePropW(hwnd, UNDONE_PROP);
             PostQuitMessage(0);
         }
         forget_moves(hwnd);
@@ -1724,6 +2542,16 @@ extern "system" fn test_window_proc(
     }
     if msg == WM_WINDOWPOSCHANGED {
         note_move(hwnd);
+        if UNDO_COVER.load(Ordering::Relaxed) > 0 && uncovering(hwnd).is_some() {
+            // SAFETY: a timer of this thread's own window, started again by each move.
+            let _ = unsafe { SetTimer(hwnd, UNDO_TIMER, UNDO_AFTER_MS, None) };
+        }
+    }
+    if msg == WM_TIMER && wparam.0 == UNDO_TIMER {
+        // SAFETY: a timer of this thread's own window.
+        let _ = unsafe { KillTimer(hwnd, UNDO_TIMER) };
+        undo_cover(hwnd);
+        return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
         answer_late(hwnd);
@@ -1755,6 +2583,15 @@ extern "system" fn test_window_proc(
         if step > 0 {
             in_steps(hwnd, lparam, step);
         }
+        busy_in(hwnd);
+    }
+    let max = MAX_SIZE.load(Ordering::Relaxed);
+    if msg == WM_GETMINMAXINFO && max > 0 {
+        // SAFETY: its lParam is the MINMAXINFO to fill in, ours to change.
+        let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+        info.ptMaxSize = POINT { x: max, y: max };
+        info.ptMaxTrackSize = info.ptMaxSize;
+        return LRESULT(0);
     }
     if msg == WM_KEYDOWN
         && wparam.0 == usize::from(VK_F11.0)
@@ -1762,6 +2599,13 @@ extern "system" fn test_window_proc(
     {
         toggle_fullscreen(hwnd);
         return LRESULT(0);
+    }
+    if msg == WM_LBUTTONDOWN {
+        // SAFETY: a property of this thread's own window; the value is a count, not a handle.
+        unsafe {
+            let clicks = GetPropW(hwnd, CLICKS_PROP).0 as usize;
+            let _ = SetPropW(hwnd, CLICKS_PROP, HANDLE((clicks + 1) as *mut _));
+        }
     }
     if msg == WM_SIZE {
         let now = Instant::now();
@@ -1771,6 +2615,9 @@ extern "system" fn test_window_proc(
                 SIZE_RESTORED => {
                     sized.set((Some(now), maximized));
                     fight_restore(hwnd, maximized, now);
+                    if maximized.is_some() && !RESTORED_ONCE.swap(true, Ordering::Relaxed) {
+                        after_first_restore(hwnd);
+                    }
                 }
                 SIZE_MAXIMIZED => sized.set((restored, Some(now))),
                 _ => {}
@@ -1790,26 +2637,53 @@ extern "system" fn test_window_proc(
         }
         return LRESULT(0);
     }
-    if msg == RESTORE_AND_MAXIMIZE {
-        SIZED.set((None, None));
+    if msg == SHRINK_AND_COVER {
         let started = Instant::now();
-        // SAFETY: calls on this thread's own window.
+        let mut rect = RECT::default();
+        // SAFETY: calls on this thread's own window; `rect` outlives them.
         unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            spin_for(RESTORED_PAUSE);
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                800,
+                600,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let small = Instant::now();
+            spin_for(RESIZED_PAUSE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let us = |d: Duration| {
+                u64::try_from(d.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .min(0xFFFF_FFFF)
+            };
+            return LRESULT(((us(started.elapsed()) << 32) | us(small.elapsed())) as isize);
         }
-        let took = started.elapsed();
-        let restored = match SIZED.get() {
-            (Some(restored), Some(maximized)) if maximized >= restored => maximized - restored,
-            _ => took,
-        };
-        let us = |d: Duration| {
-            u64::try_from(d.as_micros())
-                .unwrap_or(u64::MAX)
-                .min(0xFFFF_FFFF)
-        };
-        return LRESULT(((us(took) << 32) | us(restored)) as isize);
+    }
+    if msg == TAKE_FOREGROUND {
+        if !take_foreground(hwnd) {
+            // SAFETY: a timer of this thread's own window; WM_TIMER comes through its pump.
+            unsafe {
+                SetTimer(
+                    hwnd,
+                    SELF_ACTIVATE_TIMER,
+                    SELF_ACTIVATE_EVERY.as_millis() as u32,
+                    None,
+                )
+            };
+        }
+        return LRESULT(0);
     }
     if msg == MAXIMIZE_THEN_DESTROY {
         // SAFETY: calls on this thread's own window.
@@ -1846,6 +2720,24 @@ extern "system" fn test_window_proc(
                 BORDERLESS_TIMER => {
                     let _ = KillTimer(hwnd, BORDERLESS_TIMER);
                     drop_caption(hwnd);
+                }
+                RESIZE_TIMER => {
+                    let _ = KillTimer(hwnd, RESIZE_TIMER);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        800,
+                        600,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let _ = SetPropW(hwnd, RESIZED_PROP, HANDLE(std::ptr::dangling_mut()));
+                }
+                MAXIMIZE_AGAIN_TIMER => {
+                    let _ = KillTimer(hwnd, MAXIMIZE_AGAIN_TIMER);
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    let _ = SetPropW(hwnd, MAXIMIZED_AGAIN_PROP, HANDLE(std::ptr::dangling_mut()));
                 }
                 _ => {}
             }
@@ -2269,9 +3161,9 @@ static AUTOHIDE_ON: AtomicBool = AtomicBool::new(false);
 /// Where Explorer keeps the taskbar across restarts: byte 8 of `Settings` is its `ABS_*` state.
 const STUCK_RECTS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
 
-/// `state` where a new Explorer reads it: a `--fresh-explorer` kill loses an unsaved `ABM_SETSTATE`.
-fn save_taskbar_state(state: u32) -> Result<(), String> {
-    let mut bytes = [0u8; 256];
+/// `StuckRects3`'s `Settings`, as many bytes as it has.
+fn stuck_rects() -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; 256];
     let mut size = bytes.len() as u32;
     // SAFETY: `bytes` holds `size` bytes; both outlive the call.
     unsafe {
@@ -2287,11 +3179,24 @@ fn save_taskbar_state(state: u32) -> Result<(), String> {
     }
     .ok()
     .map_err(|e| format!("read StuckRects3: {e}"))?;
-    let Some(byte) = bytes.get_mut(8).filter(|_| size > 8) else {
+    if size <= 8 {
         return Err(format!("StuckRects3 Settings is {size} bytes"));
-    };
-    *byte = state as u8;
-    // SAFETY: `bytes` holds `size` bytes and outlives the call.
+    }
+    bytes.truncate(size as usize);
+    Ok(bytes)
+}
+
+/// The taskbar's whole state: `ABM_GETSTATE` tells auto-hide only, the saved byte the other bits.
+fn full_taskbar_state() -> Result<u32, String> {
+    let live = taskbar_state(None)?;
+    Ok(live | (u32::from(stuck_rects()?[8]) & !ABS_AUTOHIDE))
+}
+
+/// `state` where a new Explorer reads it: a `--fresh-explorer` kill loses an unsaved `ABM_SETSTATE`.
+fn save_taskbar_state(state: u32) -> Result<(), String> {
+    let mut bytes = stuck_rects()?;
+    bytes[8] = state as u8;
+    // SAFETY: `bytes` outlives the call.
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -2299,7 +3204,7 @@ fn save_taskbar_state(state: u32) -> Result<(), String> {
             w!("Settings"),
             REG_BINARY.0,
             Some(bytes.as_ptr().cast()),
-            size,
+            bytes.len() as u32,
         )
     }
     .ok()
@@ -2338,7 +3243,7 @@ impl AutoHide {
     /// Returns once the primary's work area is its whole monitor; marked for a killed driver.
     pub fn primary() -> Result<AutoHide, String> {
         let monitor = primary_monitor().ok_or("set-up: auto-hide: no primary monitor")?;
-        let before = taskbar_state(None).map_err(|e| format!("set-up: auto-hide: {e}"))?;
+        let before = full_taskbar_state().map_err(|e| format!("set-up: auto-hide: {e}"))?;
         let work = monitor.rcWork;
         let marker = format!(
             "{before} {} {} {} {}",
