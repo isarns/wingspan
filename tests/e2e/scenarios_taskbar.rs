@@ -19,6 +19,7 @@ use wingspan::dock::{DWELL, HIDE_AFTER, Marked, parse_journal};
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
+use crate::scenarios_anim::settled_anim_lines;
 use crate::scenarios_apps::{
     CALCULATOR, CHROME, EXPLORER, NOTEPAD, RealApp, click_maximize_spot, open,
 };
@@ -328,9 +329,21 @@ fn first_within(
     }
 }
 
+/// A's frame once its animation is over and its title bar is where it stays: the same for 300 ms.
+fn settled_frame(a: &TestWindow) -> Result<RECT, String> {
+    settled_anim_lines()?;
+    wait_for(TIMEOUT, || {
+        let frame = a.frame();
+        thread::sleep(Duration::from_millis(300));
+        let now = a.frame();
+        ensure!(now == frame, "A still moves: {frame:?}, then {now:?}");
+        Ok(frame)
+    })
+}
+
 /// The pointer rests on the bottom row: not shown by [`EARLY`], shown by `DWELL` + 500 ms, A's frame held.
 fn reveal(s: &Screen, a: &TestWindow) -> Result<Duration, String> {
-    let frame = a.frame();
+    let frame = settled_frame(a)?;
     let at = Instant::now();
     move_to(edge_of(s));
     let early = first_within(at, EARLY, || bar_shown(&s.device));

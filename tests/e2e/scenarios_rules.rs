@@ -18,7 +18,7 @@ use wingspan::watch::RESTORE_SETTLE;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_anim::anim_lines;
+use crate::scenarios_anim::{anim_lines, settled_anim_lines};
 use crate::scenarios_core::*;
 use crate::scenarios_life::{keeper_done, keeper_started};
 use crate::windows::*;
@@ -179,7 +179,7 @@ pub fn fullscreen_keeps_tracking(ctx: &Ctx) -> Result<(), String> {
     let old = w.frame();
     maximize_by_api(&w);
     full_screen(&w)?;
-    let animated = anim_lines();
+    let animated = settled_anim_lines()?;
     w.press_f11();
     ensure!(
         wait_until(TIMEOUT, || w.is_fullscreen()),
@@ -212,7 +212,7 @@ pub fn transient_resize_keeps_full_screen(ctx: &Ctx) -> Result<(), String> {
         let old = w.frame();
         maximize_by_api(&w);
         full_screen(&w)?;
-        let animated = anim_lines();
+        let animated = settled_anim_lines()?;
         let timing = w.shrink_and_cover();
         if timing.restored < RESTORE_SETTLE {
             return Ok(Ok((w, old, timing, animated)));
@@ -640,7 +640,7 @@ pub fn paused_does_not_enter(ctx: &Ctx) -> Result<(), String> {
     left_alone(&s, &w, 0).map_err(|e| format!("paused: {e}"))?;
     let line = app.write_settings("enabled = true\n")?;
     still_enters(&s, &w).map_err(|e| format!("unpaused: {e}"))?;
-    let want = "settings: enabled=false animation=off exclude=0";
+    let want = "settings: enabled=false animation=mac exclude=0";
     ensure!(
         log_lines().iter().any(|l| l == want),
         "no {want:?} line at the start: {:?}",
@@ -1063,7 +1063,7 @@ pub fn settings_torn_write_is_survived(ctx: &Ctx) -> Result<(), String> {
         .filter(|l| l.starts_with("settings: "))
         .collect();
     ensure!(
-        since == ["settings: enabled=true animation=off exclude=1"],
+        since == ["settings: enabled=true animation=mac exclude=1"],
         "settings taken since the first write: {since:?}"
     );
     note(format!(

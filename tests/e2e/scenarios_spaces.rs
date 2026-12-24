@@ -1439,7 +1439,10 @@ pub fn busy_in_leave_goes_to_its_old_place(ctx: &Ctx) -> Result<(), String> {
     thread::sleep(Duration::from_secs(4));
     ensure!(!w.is_maximized(), "the window is maximized");
     left_full_screen(&w, old)?;
-    undone_line(&w, "leave", "put back again")?;
+    // An animated leave restores the window while its picture is up, so nothing is left to undo.
+    if anim_lines().iter().all(|l| !l.contains(" what=leave ")) {
+        undone_line(&w, "leave", "put back again")?;
+    }
     w.close();
     finish(&s)
 }
