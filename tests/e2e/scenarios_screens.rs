@@ -43,9 +43,10 @@ fn old_size_on(w: &TestWindow, size: (i32, i32), screen: RECT) -> Result<(), Str
             && now.1.abs_diff(size.1) <= 1
             && frame.top >= screen.top
             && screen_of(w.hwnd()).is_some_and(|on| on.rect == screen),
-        "{} is at {}, want {size:?} on the primary, its title bar in view",
+        "{} is at {}, want {size:?} on {}, its title bar in view",
         named(w.hwnd()),
-        rect_text(w.rect())
+        rect_text(w.rect()),
+        rect_text(screen)
     );
     Ok(())
 }
@@ -251,7 +252,7 @@ pub fn unplugged_screen_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> R
     finish(&s)
 }
 
-/// The left screen unplugged with its shown window, a hidden full screen and one shown whose owner is on the primary: all show there, both full screens at their old size; plugged in again, it has one normal space.
+/// The left screen unplugged with its shown window, a hidden full screen and one shown whose owner is on the primary: all show there, none minimized, both full screens at their old size; plugged in again, it has its spaces, its windows and both full screens back.
 pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
@@ -278,6 +279,8 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
         maximize_by_api(w);
         full_screen(w)?;
     }
+    let place = l.rect();
+    let before = strip_of(&left.device).ok_or("set-up: no strip for the left screen")?;
     let one_normal = |device: &str| {
         let strip = strip_of(device);
         ensure!(
@@ -301,23 +304,52 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
             one_normal(&main.device)?;
             for (w, size) in [(&a, size), (&o, size_owned)] {
                 left_by(&log_id(w), "screen")?;
-                // Windows minimizes a gone screen's windows, but for one moved at that moment.
-                if w.is_minimized() {
-                    w.restore();
-                }
                 old_size_on(w, size, main.rect)?;
             }
+            ensure!(!l.is_minimized(), "the home's window is minimized");
             Ok(())
         };
         wait_for(TIMEOUT, handed_over).map_err(|e| format!("unplugged: {e}"))?;
         holds(OBSERVE, handed_over).map_err(|e| format!("unplugged, later: {e}"))?;
     }
     settles(|| {
-        all_shown()?;
         one_normal(&main.device)?;
-        one_normal(&left.device)
+        let now = strip_of(&left.device);
+        ensure!(
+            now.as_ref() == Some(&before),
+            "the left strip is {now:?}, want {before:?} as before"
+        );
+        for w in [&a, &o] {
+            ensure!(
+                covers(w.frame(), left.rect),
+                "{} does not cover the left screen",
+                named(w.hwnd())
+            );
+        }
+        old_size_on(&l, size_of_rect(place), left.rect)?;
+        ensure!(
+            l.rect().left.abs_diff(place.left) <= 1 && l.rect().top.abs_diff(place.top) <= 1,
+            "the home's window is at {}, want {}",
+            rect_text(l.rect()),
+            rect_text(place)
+        );
+        for (w, shown) in [(&h, true), (&l, false), (&a, false), (&o, true)] {
+            ensure!(
+                is_cloaked(w.hwnd()) != shown,
+                "{} shown: {}, want {shown}",
+                named(w.hwnd()),
+                !shown
+            );
+        }
+        Ok(())
     })
     .map_err(|e| format!("plugged in again: {e}"))?;
+    for (w, size) in [(&o, size_owned), (&a, size)] {
+        w.activate_hidden();
+        full_screen(w).map_err(|e| format!("back: {e}"))?;
+        leave_by_api(w);
+        wait_for(TIMEOUT, || old_size_on(w, size, left.rect)).map_err(|e| format!("left: {e}"))?;
+    }
     o.close();
     finish(&s)
 }

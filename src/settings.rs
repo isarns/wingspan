@@ -45,7 +45,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             enabled: true,
-            animation: Animation::Off,
+            animation: Animation::Mac,
             start_at_login: false,
             check_for_updates: true,
             exclude: Vec::new(),
@@ -671,7 +671,7 @@ mod tests {
     fn defaults_when_empty() {
         let defaults = Settings::default();
         assert!(defaults.enabled);
-        assert_eq!(defaults.animation, Animation::Off);
+        assert_eq!(defaults.animation, Animation::Mac);
         assert!(!defaults.start_at_login);
         assert!(defaults.check_for_updates);
         assert!(defaults.exclude.is_empty());
@@ -875,7 +875,7 @@ mod tests {
     fn describe_names_what_matters_to_the_log() {
         assert_eq!(
             Settings::default().describe(),
-            "enabled=true animation=off exclude=0"
+            "enabled=true animation=mac exclude=0"
         );
         let two = Settings {
             exclude: vec!["a.exe".to_owned(), "b.exe".to_owned()],

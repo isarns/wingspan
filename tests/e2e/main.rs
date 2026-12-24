@@ -119,7 +119,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms> [--insist]] [--busy-in restore|leave|unminimize] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd> | --late-call <hwnd>|drop\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave|unminimize] [--empty] [--undo-cover <times>] [--max-size <px>] [--scroll-bars left|right] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd> | --late-call <hwnd>|drop\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -177,8 +177,8 @@ mod driver {
             snapped_moved_then_filled_goes_back,
         ),
         (
-            "snapped_window_fills_at_the_second_double_click",
-            snapped_window_fills_at_the_second_double_click,
+            "snapped_window_fills_at_the_first_double_click",
+            snapped_window_fills_at_the_first_double_click,
         ),
         (
             "full_screen_with_an_appbar_on_the_primary",
@@ -207,8 +207,8 @@ mod driver {
             fill_busy_explorer_by_title_double_click,
         ),
         (
-            "fill_explorer_drag_moves_as_before",
-            fill_explorer_drag_moves_as_before,
+            "fill_explorer_drag_sized_when_let_go",
+            fill_explorer_drag_sized_when_let_go,
         ),
         (
             "fill_chrome_by_title_double_click",
@@ -241,8 +241,12 @@ mod driver {
         ),
         ("fill_drag_away_second_screen", fill_drag_away_second_screen),
         (
-            "fill_drag_away_held_press_moves_as_before",
-            fill_drag_away_held_press_moves_as_before,
+            "fill_drag_away_held_press_sized_when_let_go",
+            fill_drag_away_held_press_sized_when_let_go,
+        ),
+        (
+            "fill_drag_cancelled_stays_filled",
+            fill_drag_cancelled_stays_filled,
         ),
         (
             "fill_drag_away_late_first_move",
@@ -473,6 +477,8 @@ mod driver {
             "keys_inside_overview_to_a_minimized_full_screen",
             keys_inside_overview_to_a_minimized_full_screen,
         ),
+        ("touchpad_swipes", touchpad_swipes),
+        ("overview_is_said", overview_is_said),
         ("overview_sees_spaces_changed", overview_sees_spaces_changed),
         (
             "dialog_over_overview_shows_its_owner",
@@ -582,28 +588,24 @@ mod driver {
             owned_window_full_screen_on_its_own_screen,
         ),
         (
-            "maximized_owned_window_is_put_back",
-            maximized_owned_window_is_put_back,
+            "owned_full_screen_stays_visible",
+            owned_full_screen_stays_visible,
         ),
         (
-            "maximized_owned_popup_is_put_back",
-            maximized_owned_popup_is_put_back,
+            "owned_popup_full_screen_stays_visible",
+            owned_popup_full_screen_stays_visible,
         ),
         (
-            "owned_window_that_insists_stays_maximized",
-            owned_window_that_insists_stays_maximized,
+            "dialog_of_owned_full_screen_stays",
+            dialog_of_owned_full_screen_stays,
         ),
         (
-            "owner_moved_beside_its_full_screen_ends_it",
-            owner_moved_beside_its_full_screen_ends_it,
+            "owner_of_full_screen_goes_home_and_back",
+            owner_of_full_screen_goes_home_and_back,
         ),
         (
-            "owner_moved_beside_its_full_screen_popup_ends_it",
-            owner_moved_beside_its_full_screen_popup_ends_it,
-        ),
-        (
-            "owner_moved_beside_its_minimized_full_screen_leaves_it_minimized",
-            owner_moved_beside_its_minimized_full_screen_leaves_it_minimized,
+            "owner_moved_beside_its_full_screen_keeps_it",
+            owner_moved_beside_its_full_screen_keeps_it,
         ),
         (
             "second_window_goes_with_its_main_window",
@@ -634,6 +636,10 @@ mod driver {
         ("follow_alt_tab", follow_alt_tab),
         ("follow_mission_control", follow_mission_control),
         ("follow_activation", follow_activation),
+        (
+            "picked_window_brings_its_space_beside",
+            picked_window_brings_its_space_beside,
+        ),
         (
             "second_full_screen_goes_right_of_shown",
             second_full_screen_goes_right_of_shown,
@@ -697,8 +703,16 @@ mod driver {
             transient_resize_keeps_full_screen,
         ),
         (
-            "fullscreen_alone_does_not_enter",
-            fullscreen_alone_does_not_enter,
+            "own_full_screen_gets_a_space_while_it_lasts",
+            own_full_screen_gets_a_space_while_it_lasts,
+        ),
+        (
+            "borderless_window_opened_full_screen_gets_a_space",
+            borderless_window_opened_full_screen_gets_a_space,
+        ),
+        (
+            "show_all_leaves_an_own_full_screen_as_it_is",
+            show_all_leaves_an_own_full_screen_as_it_is,
         ),
         (
             "moved_to_other_screen_ends_full_screen",
@@ -1717,7 +1731,6 @@ mod driver {
                 }
                 "--popup" => options.helper.popup = true,
                 "--empty" => options.helper.empty = true,
-                "--insist" => options.helper.insist = true,
                 "--list" => options.list = true,
                 "--task-view-facts" => options.facts = true,
                 "--fresh-explorer" => options.fresh_explorer = true,

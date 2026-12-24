@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXDRAG};
 use wingspan::decide::drag_away;
 
@@ -253,19 +253,6 @@ fn drag_title<'a>(
 /// From `press` by `by`, as a user drags.
 fn away_path(press: POINT, by: (i32, i32)) -> Vec<POINT> {
     steps(press, plus(press, by), STEPS)
-}
-
-/// Its title dragged from `press` by `by`: at `want` on its grip, following; let go, `dragged` drag-away lines.
-pub fn drags_and_rests(
-    s: &Start,
-    w: &TestWindow,
-    press: POINT,
-    by: (i32, i32),
-    want: (i32, i32),
-    dragged: usize,
-) -> Result<(), String> {
-    let d = drag_title(w, press, &away_path(press, by), want, STILL, || Ok(()))?;
-    rests(s, &d, dragged)
 }
 
 /// Let go: normal at the size it wants, shown, never entered; `dragged` drag-away lines.
@@ -607,11 +594,33 @@ pub fn fill_drag_away_second_screen(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// A press held past Windows' wait, then a drag: the move loop runs, so it moves as it is (C21).
-pub fn fill_drag_away_held_press_moves_as_before(ctx: &Ctx) -> Result<(), String> {
+/// Let go: its size from before the Fill, its title still at the pointer; at least one drag-away line.
+fn let_go_at_old_size(
+    s: &Start,
+    w: &TestWindow,
+    press: POINT,
+    want: (i32, i32),
+) -> Result<(), String> {
+    sized(s, w, want).map_err(|e| format!("let go: {e}"))?;
+    let (frame, at) = (w.frame(), cursor());
+    ensure!(
+        frame.left <= at.x
+            && at.x < frame.right
+            && (at.y - frame.top - (press.y - w.work_area().top)).abs() <= POINTER_SLACK,
+        "let go at ({}, {}), it is at {}, not under the pointer",
+        at.x,
+        at.y,
+        rect_text(frame)
+    );
+    ensure!(!dragged_lines(w).is_empty(), "no `fill: dragged away` line");
+    Ok(())
+}
+
+/// A press held past Windows' wait, then a drag: its move loop moves it at full size (C21); let go, it has its old size.
+pub fn fill_drag_away_held_press_sized_when_let_go(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
-    let (w, _) = open_filled(&s, "e2e drag away held press")?;
+    let (w, before) = open_filled(&s, "e2e drag away held press")?;
     let d = set_up_tries(&s, || {
         let press = w.caption_point();
         let looping = Cell::new(false);
@@ -636,40 +645,92 @@ pub fn fill_drag_away_held_press_moves_as_before(ctx: &Ctx) -> Result<(), String
             dragged => dragged.map(Ok),
         }
     })?;
-    rests(&s, &d, 0)?;
+    let_go_at_old_size(&s, &w, d.press, size(before))?;
     finish(&s)
 }
 
-/// Its app busy as it is pressed: the first move comes past the double-click time, yet before Windows' move loop.
+/// Its title, a window of its own, dragged by `by` at full size; let go, it is at `want`.
+pub fn sized_when_let_go(
+    s: &Start,
+    w: &TestWindow,
+    press: POINT,
+    by: (i32, i32),
+    want: RECT,
+) -> Result<(), String> {
+    drag_title(
+        w,
+        press,
+        &away_path(press, by),
+        size(w.frame()),
+        STILL,
+        || Ok(()),
+    )?;
+    let_go_at_old_size(s, w, press, size(want))
+}
+
+/// The same drag, ended by Esc: Windows puts the window back, still filled.
+pub fn fill_drag_cancelled_stays_filled(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, _) = open_filled(&s, "e2e drag cancelled")?;
+    let work = w.work_area();
+    let press = w.caption_point();
+    drag_path(
+        press,
+        HELD,
+        &away_path(press, AWAY),
+        STEP,
+        || Ok(()),
+        || {
+            ensure!(w.in_move_loop(), "set-up: the window is not being dragged");
+            chord(&[VK_ESCAPE]);
+            wait_for(TIMEOUT, || {
+                ensure!(!w.in_move_loop(), "Esc did not end the drag");
+                Ok(())
+            })
+        },
+    )?;
+    let still = || {
+        ensure!(near(w.frame(), work), "it is at {}", rect_text(w.frame()));
+        let lines = dragged_lines(&w);
+        ensure!(lines.is_empty(), "drag-away lines {lines:?}");
+        Ok(())
+    };
+    wait_for(TIMEOUT, still)?;
+    holds(OBSERVE, still)?;
+    finish(&s)
+}
+
+/// Its app busy as it is pressed: the first move comes past the double-click time, yet before Windows' move loop. That may put the full size back meanwhile; let go, it has its old size.
 pub fn fill_drag_away_late_first_move(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let (w, before) = open_filled(&s, "e2e drag away late")?;
     // SAFETY: plain query.
     let wait = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
-    let d = set_up_tries(&s, || {
+    let press = set_up_tries(&s, || {
         let press = w.caption_point();
         let looping = Cell::new(false);
         // Windows' own wait starts once the app takes the press, this much later.
         w.freeze(wait * 4 / 5);
-        let dragged = drag_title(
-            &w,
+        let dragged = drag_path(
             press,
-            &away_path(press, AWAY),
-            size(before),
             wait + Duration::from_millis(100),
+            &away_path(press, AWAY),
+            STEP,
             || {
                 looping.set(w.in_move_loop());
                 ensure!(!looping.get(), "its move loop runs before the first move");
                 Ok(())
             },
+            || Ok(()),
         );
         match dragged {
             Err(why) if looping.get() => Ok(Err(why)),
-            dragged => dragged.map(Ok),
+            dragged => dragged.map(|()| Ok(press)),
         }
     })?;
-    rests(&s, &d, 1)?;
+    let_go_at_old_size(&s, &w, press, size(before))?;
     finish(&s)
 }
 
