@@ -50,6 +50,8 @@ mod scenarios_gates;
 #[cfg(windows)]
 mod scenarios_life;
 #[cfg(windows)]
+mod scenarios_overview;
+#[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
 mod scenarios_scaling;
@@ -93,6 +95,7 @@ mod driver {
     use crate::scenarios_drag::*;
     use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
+    use crate::scenarios_overview::*;
     use crate::scenarios_rules::*;
     use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
@@ -100,7 +103,7 @@ mod driver {
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -274,6 +277,169 @@ mod driver {
         ),
         ("log_tells_the_story", log_tells_the_story),
         ("driver_sees_start_menu", driver_sees_start_menu),
+        ("win_tab_is_taken", win_tab_is_taken),
+        ("win_ctrl_up_down_are_taken", win_ctrl_up_down_are_taken),
+        ("win_tab_repeat_toggles_once", win_tab_repeat_toggles_once),
+        ("win_tab_paused_is_stock", win_tab_paused_is_stock),
+        ("alt_tab_untouched", alt_tab_untouched),
+        ("keys_hook_failure_falls_back", keys_hook_failure_falls_back),
+        ("keys_hook_lost_is_set_again", keys_hook_lost_is_set_again),
+        ("task_view_is_replaced", task_view_is_replaced),
+        (
+            "win_tab_without_hook_is_replaced",
+            win_tab_without_hook_is_replaced,
+        ),
+        (
+            "task_view_over_elevated_window_is_replaced",
+            task_view_over_elevated_window_is_replaced,
+        ),
+        ("alt_tab_is_not_replaced", alt_tab_is_not_replaced),
+        ("task_view_paused_stays", task_view_paused_stays),
+        (
+            "task_view_after_desktop_click_only_dismissed",
+            task_view_after_desktop_click_only_dismissed,
+        ),
+        (
+            "overview_opens_on_every_screen",
+            overview_opens_on_every_screen,
+        ),
+        ("overview_closes_every_way", overview_closes_every_way),
+        (
+            "overview_keys_do_not_reach_the_app_behind",
+            overview_keys_do_not_reach_the_app_behind,
+        ),
+        ("overview_skips_minimized", overview_skips_minimized),
+        (
+            "overview_shows_windows_of_unseen_owners",
+            overview_shows_windows_of_unseen_owners,
+        ),
+        (
+            "overview_hung_app_still_closes",
+            overview_hung_app_still_closes,
+        ),
+        ("show_all_closes_overview", show_all_closes_overview),
+        ("quit_while_overview_open", quit_while_overview_open),
+        ("killed_while_overview_open", killed_while_overview_open),
+        ("bar_collapsed_then_expanded", bar_collapsed_then_expanded),
+        (
+            "bar_is_per_screen_and_lists_fullscreen_by_app",
+            bar_is_per_screen_and_lists_fullscreen_by_app,
+        ),
+        (
+            "bar_names_a_store_app_as_start_does",
+            bar_names_a_store_app_as_start_does,
+        ),
+        ("taskbar_preview_gets_no_card", taskbar_preview_gets_no_card),
+        ("bar_plus_adds_desktop", bar_plus_adds_desktop),
+        (
+            "bar_click_shows_space_and_closes",
+            bar_click_shows_space_and_closes,
+        ),
+        ("bar_close_desktop", bar_close_desktop),
+        ("bar_alt_shows_close_buttons", bar_alt_shows_close_buttons),
+        ("bar_drag_reorders", bar_drag_reorders),
+        ("bar_exit_fullscreen_button", bar_exit_fullscreen_button),
+        ("bar_plus_gone_at_sixteen", bar_plus_gone_at_sixteen),
+        ("bar_preview_follows_drag", bar_preview_follows_drag),
+        ("card_hover_shows_title", card_hover_shows_title),
+        ("card_click_activates", card_click_activates),
+        ("card_drag_to_desktop", card_drag_to_desktop),
+        ("card_drag_to_other_screen", card_drag_to_other_screen),
+        ("card_drag_to_plus", card_drag_to_plus),
+        (
+            "card_drag_to_fullscreen_refused",
+            card_drag_to_fullscreen_refused,
+        ),
+        ("card_drag_esc_cancels", card_drag_esc_cancels),
+        ("card_space_enlarges", card_space_enlarges),
+        ("overview_flies_in_and_out", overview_flies_in_and_out),
+        (
+            "overview_moves_only_the_windows",
+            overview_moves_only_the_windows,
+        ),
+        (
+            "overview_instant_when_animation_off",
+            overview_instant_when_animation_off,
+        ),
+        (
+            "overview_follows_a_closing_window",
+            overview_follows_a_closing_window,
+        ),
+        (
+            "overview_follows_a_new_window",
+            overview_follows_a_new_window,
+        ),
+        ("app_windows_shows_one_app", app_windows_shows_one_app),
+        ("app_windows_keys", app_windows_keys),
+        ("app_windows_tab_next_app", app_windows_tab_next_app),
+        ("app_windows_minimized_row", app_windows_minimized_row),
+        (
+            "app_windows_switch_with_mission",
+            app_windows_switch_with_mission,
+        ),
+        (
+            "app_windows_none_for_an_app_without_windows",
+            app_windows_none_for_an_app_without_windows,
+        ),
+        (
+            "app_windows_right_after_a_close",
+            app_windows_right_after_a_close,
+        ),
+        (
+            "overview_real_fullscreen_space",
+            overview_real_fullscreen_space,
+        ),
+        (
+            "bar_click_switches_real_space",
+            bar_click_switches_real_space,
+        ),
+        ("bar_plus_then_close_real", bar_plus_then_close_real),
+        ("bar_exit_fullscreen_real", bar_exit_fullscreen_real),
+        (
+            "win_ctrl_arrow_inside_overview",
+            win_ctrl_arrow_inside_overview,
+        ),
+        ("overview_sees_spaces_changed", overview_sees_spaces_changed),
+        (
+            "dialog_over_overview_shows_its_owner",
+            dialog_over_overview_shows_its_owner,
+        ),
+        (
+            "popup_dialog_over_overview_shows_its_owner",
+            popup_dialog_over_overview_shows_its_owner,
+        ),
+        ("card_drag_to_desktop_real", card_drag_to_desktop_real),
+        (
+            "alt_tab_inside_overview_goes_to_hidden_space",
+            alt_tab_inside_overview_goes_to_hidden_space,
+        ),
+        ("alt_tab_held_inside_overview", alt_tab_held_inside_overview),
+        (
+            "win_key_shortcuts_reach_windows_inside_overview",
+            win_key_shortcuts_reach_windows_inside_overview,
+        ),
+        (
+            "card_drag_to_other_screen_real",
+            card_drag_to_other_screen_real,
+        ),
+        (
+            "card_drag_cut_to_other_screen",
+            card_drag_cut_to_other_screen,
+        ),
+        ("card_drag_to_plus_real", card_drag_to_plus_real),
+        (
+            "owned_card_drag_takes_its_owner",
+            owned_card_drag_takes_its_owner,
+        ),
+        (
+            "owned_card_drag_to_plus_takes_its_owner",
+            owned_card_drag_to_plus_takes_its_owner,
+        ),
+        ("app_windows_other_space_real", app_windows_other_space_real),
+        (
+            "quit_after_moves_shows_everything_real",
+            quit_after_moves_shows_everything_real,
+        ),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
         ("drag_ends_full_screen", drag_ends_full_screen),
@@ -380,7 +546,7 @@ mod driver {
         ("follow_taskbar_click", follow_taskbar_click),
         ("follow_taskbar_group_click", follow_taskbar_group_click),
         ("follow_alt_tab", follow_alt_tab),
-        ("follow_task_view", follow_task_view),
+        ("follow_mission_control", follow_mission_control),
         ("follow_activation", follow_activation),
         (
             "second_full_screen_goes_right_of_shown",
@@ -769,19 +935,21 @@ mod driver {
         ("gate_owned_window_cloaks", gate_owned_window_cloaks),
     ];
 
-    /// Whether `--only` picks scenario `name`; a gate only when `--only` names it (`gate_…`).
-    fn picked(name: &str, only: Option<&str>) -> bool {
-        match only {
-            None => !is_gate(name),
-            Some(only) => name.contains(only) && (!is_gate(name) || only.contains("gate_")),
+    /// Whether `--only` picks scenario `name`; a gate only when an `--only` names it (`gate_…`).
+    fn picked(name: &str, only: &[String]) -> bool {
+        if only.is_empty() {
+            return !is_gate(name);
         }
+        only.iter()
+            .any(|o| name.contains(o.as_str()) && (!is_gate(name) || o.contains("gate_")))
     }
 
     /// The command line, parsed.
     #[derive(Default)]
     struct Options {
         app: Option<PathBuf>,
-        only: Option<String>,
+        /// `--only`, as often as wanted: scenarios whose name contains any of them.
+        only: Vec<String>,
         task_view: Option<Duration>,
         window: Option<String>,
         helper: HelperFlags,
@@ -805,7 +973,11 @@ mod driver {
         attach: Option<Attach>,
         /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
         cloak_hold: Option<isize>,
+        /// `--task-view-facts`: the Task View gate's diagnostic (no wingspan runs).
+        facts: bool,
         fixtures: Option<PathBuf>,
+        /// `--shoot`: where scenarios save pictures of every screen.
+        shoot: Option<PathBuf>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
     }
@@ -833,13 +1005,38 @@ mod driver {
                         "the path to wingspan.exe",
                     )?));
                 }
-                "--only" => options.only = Some(value(&mut args, "--only", "a substring")?),
+                "--only" => options
+                    .only
+                    .push(value(&mut args, "--only", "a substring")?),
                 "--fixtures" => {
                     options.fixtures = Some(PathBuf::from(value(
                         &mut args,
                         "--fixtures",
                         "the folder tests/update-fixtures.sh made",
                     )?));
+                }
+                "--shoot" => {
+                    options.shoot = Some(PathBuf::from(value(
+                        &mut args,
+                        "--shoot",
+                        "a folder for the pictures",
+                    )?));
+                }
+                "--colour" => {
+                    let rgb = value(&mut args, "--colour", "RRGGBB")?;
+                    match u32::from_str_radix(&rgb, 16) {
+                        Ok(rgb) if rgb <= 0xFF_FFFF => options.helper.colour = Some(rgb),
+                        _ => return Err(format!("--colour needs RRGGBB in hex, not {rgb:?}")),
+                    }
+                }
+                "--hang-after-ms" => {
+                    let ms = value(&mut args, "--hang-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => options.helper.hang_after = Some(Duration::from_millis(ms)),
+                        Err(_) => {
+                            return Err(format!("--hang-after-ms needs milliseconds, not {ms:?}"));
+                        }
+                    }
                 }
                 "--pause-in-task-view" => {
                     let secs = value(&mut args, "--pause-in-task-view", "seconds")?;
@@ -987,7 +1184,9 @@ mod driver {
                 "--popup" => options.helper.popup = true,
                 "--empty" => options.helper.empty = true,
                 "--list" => options.list = true,
+                "--task-view-facts" => options.facts = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
+                "--diag" => DIAG.store(true, Ordering::Relaxed),
                 flag @ ("--hold-menu"
                 | "--hold-flyout"
                 | "--hover-icon"
@@ -1148,19 +1347,36 @@ mod driver {
                 }
             };
         }
+        if options.facts {
+            record_panics();
+            // It only logs what it sees; whatever happens, it passes.
+            let outcome = guarded(|| {
+                reset();
+                task_view_facts();
+                Ok(())
+            });
+            if let Err(e) = outcome.and(guarded(|| {
+                reset();
+                Ok(())
+            })) {
+                println!("e2e: facts: {e}");
+            }
+            println!("e2e: facts done");
+            return 0;
+        }
         // The gates test Windows, not wingspan: run by name, they need no wingspan.exe.
-        let gates_only = options.only.as_deref().is_some_and(|only| {
+        let gates_only = !options.only.is_empty() && {
             let mut chosen = SCENARIOS
                 .iter()
-                .filter(|(name, _)| picked(name, Some(only)))
+                .filter(|(name, _)| picked(name, &options.only))
                 .peekable();
             chosen.peek().is_some() && chosen.all(|(name, _)| is_gate(name))
-        });
+        };
         let app = match options.app {
             Some(app) => app,
             None if gates_only => PathBuf::new(),
             None => {
-                if options.only.is_some()
+                if !options.only.is_empty()
                     || options.task_view.is_some()
                     || options.repeat.is_some()
                     || options.poll.is_some()
@@ -1169,6 +1385,7 @@ mod driver {
                     || options.patience.is_some()
                     || options.show.is_some()
                     || options.fixtures.is_some()
+                    || options.shoot.is_some()
                 {
                     println!("e2e: no --app given");
                     println!("{USAGE}");
@@ -1200,6 +1417,7 @@ mod driver {
             fixtures: options.fixtures,
         };
         record_panics();
+        set_shots(options.shoot);
         if let Some(poll) = options.poll {
             set_poll_interval(poll);
         }
@@ -1241,11 +1459,13 @@ mod driver {
         let only = options.only;
         let chosen: Vec<_> = SCENARIOS
             .iter()
-            .filter(|(name, _)| picked(name, only.as_deref()))
+            .filter(|(name, _)| picked(name, &only))
             .collect();
         let gates_skipped = SCENARIOS
             .iter()
-            .filter(|(name, _)| is_gate(name) && only.as_deref().is_none_or(|o| name.contains(o)))
+            .filter(|(name, _)| {
+                is_gate(name) && (only.is_empty() || only.iter().any(|o| name.contains(o.as_str())))
+            })
             .count()
             - chosen.iter().filter(|(name, _)| is_gate(name)).count();
         if gates_skipped > 0 {
@@ -1254,7 +1474,7 @@ mod driver {
             );
         }
         if chosen.is_empty() {
-            println!("e2e: no scenario name contains {only:?}");
+            println!("e2e: no scenario name contains any of {only:?}");
             return 1;
         }
         let (mut passed, mut failed) = (0usize, 0usize);
@@ -1356,7 +1576,7 @@ mod driver {
             })
     }
 
-    /// `anim: asked` and `anim: slide` count too: an overlay can show before `shown`, or without it if killed.
+    /// `anim: asked` and `anim: slide` count too: an overlay can show before `shown`, or without it if killed; so does the overview's.
     fn log_shows_overlay(path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| {
             text.lines().any(|line| {
@@ -1365,12 +1585,15 @@ mod driver {
                 msg.starts_with("anim: shown ")
                     || msg.starts_with("anim: asked ")
                     || msg.starts_with("anim: slide ")
+                    || msg.starts_with("overview: open ")
             })
         })
     }
 
     /// A log [`App::launch_here`] deleted said the overlay was shown.
     static OVERLAY_IN_REPLACED_LOG: AtomicBool = AtomicBool::new(false);
+    /// `--diag`: every scenario notes wingspan's chord, open, close and hook lines, passed or not.
+    static DIAG: AtomicBool = AtomicBool::new(false);
 
     /// In the GPU-less VM a shown overlay leaves Explorer burning CPU on each switch until restart.
     fn fresh_explorer() {
@@ -1406,6 +1629,10 @@ mod driver {
         set_fill_hook_fail_sets(0);
         set_die_after_cloak(None);
         set_no_keeper(false);
+        set_no_keys_hook(false);
+        set_keys_hook_lost(false);
+        set_no_task_view(false);
+        set_scenario(name);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1417,6 +1644,22 @@ mod driver {
             // What wingspan did last, for finding out what went wrong (or what Explorer choked on).
             for line in log_tail(20) {
                 note(format!("log: {line}"));
+            }
+        }
+        if DIAG.load(Ordering::Relaxed) {
+            const SAID: [&str; 6] = [
+                "overview: asked ",
+                "overview: open ",
+                "overview: close by=",
+                "overview: close took ",
+                "overview: swept ",
+                "keys: ",
+            ];
+            for line in log_text()
+                .lines()
+                .filter(|l| SAID.iter().any(|w| l.contains(w)))
+            {
+                note(format!("diag: {line}"));
             }
         }
         let cleanup = guarded(after_scenario);
@@ -1462,6 +1705,9 @@ mod driver {
         }
         if left.start_menu {
             problems.push("had to close the Start menu".to_owned());
+        }
+        if left.task_view {
+            problems.push("had to close Task View".to_owned());
         }
         if let Some(value) = left.run_value {
             problems.push(format!("had to remove the `wingspan` Run value {value:?}"));
@@ -1831,6 +2077,30 @@ mod driver {
         NO_KEEPER.store(on, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_NO_KEYS_HOOK=1` to the wingspans the scenario starts ([`set_no_keys_hook`]).
+    static NO_KEYS_HOOK: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan starts as if its keyboard hook could not be set.
+    pub fn set_no_keys_hook(on: bool) {
+        NO_KEYS_HOOK.store(on, Ordering::Relaxed);
+    }
+
+    /// Gives `WINGSPAN_TEST_NO_TASK_VIEW=1` to the wingspans the scenario starts ([`set_no_task_view`]).
+    static NO_TASK_VIEW: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan leaves native Task View alone.
+    pub fn set_no_task_view(on: bool) {
+        NO_TASK_VIEW.store(on, Ordering::Relaxed);
+    }
+
+    /// Gives `WINGSPAN_TEST_KEYS_HOOK_LOST=1` to the wingspans the scenario starts.
+    static KEYS_HOOK_LOST: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: Windows removes wingspan's keyboard hook right after it is set.
+    pub fn set_keys_hook_lost(on: bool) {
+        KEYS_HOOK_LOST.store(on, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1882,6 +2152,21 @@ mod driver {
             command.env("WINGSPAN_TEST_NO_KEEPER", "1");
         } else {
             command.env_remove("WINGSPAN_TEST_NO_KEEPER");
+        }
+        if NO_KEYS_HOOK.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_KEYS_HOOK", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_KEYS_HOOK");
+        }
+        if KEYS_HOOK_LOST.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_KEYS_HOOK_LOST", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_KEYS_HOOK_LOST");
+        }
+        if NO_TASK_VIEW.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_TASK_VIEW", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_TASK_VIEW");
         }
         command
             .stdin(Stdio::null())

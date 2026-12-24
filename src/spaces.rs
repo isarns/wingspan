@@ -15,12 +15,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
+    EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -32,7 +32,8 @@ use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
     Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_maximized_rect,
-    at_old_size, away_after, covers, is_console, may_request_focus, shell_gone, view_late,
+    at_old_size, away_after, carried, covers, frame_to_window, is_console, may_request_focus,
+    shell_gone, view_late,
 };
 use crate::desktops;
 use crate::fill;
@@ -320,7 +321,7 @@ pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesErr
     apply(before, change, rule, how).map(|_| ())
 }
 
-/// To a normal space; across screens the window is moved by the work areas' offset, clamped.
+/// To a normal space; across screens the window is moved by the work areas' offset, kept inside and cut to the new one if larger.
 pub fn move_window(hwnd: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), SpacesError> {
     let from = space_of(hwnd).ok_or(SpacesError::NoWindow)?.0;
     let (before, change) = change(|l| l.move_window(hwnd, screen, space))?;
@@ -1484,8 +1485,8 @@ fn owner_chain(hwnd: HWND) -> impl Iterator<Item = Hwnd> {
         .map(raw)
 }
 
-/// Those on a space.
-fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
+/// Those on a space, nearest first.
+pub(crate) fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
     owner_chain(hwnd)
         .filter(|&h| space_of(h).is_some())
         .collect()
@@ -2356,6 +2357,17 @@ pub(crate) fn empty(hwnd: HWND) -> bool {
     known && (rect.right <= rect.left || rect.bottom <= rect.top)
 }
 
+/// Visible and not empty: an owner to go by.
+fn real(h: &Hwnd) -> bool {
+    // SAFETY: plain query; a stale handle answers no.
+    unsafe { IsWindowVisible(handle(*h)) }.as_bool() && !empty(handle(*h))
+}
+
+/// Its owners to go by, nearest first; none: it stands alone, also behind a hidden or empty one. Any thread may ask.
+pub(crate) fn real_owners(hwnd: HWND) -> impl Iterator<Item = Hwnd> {
+    owner_chain(hwnd).filter(real)
+}
+
 /// [`member`]; `elsewhere`, a shell cloak is the other desktop's, not a reason to leave it out.
 fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
     let ours = |h: HWND| with(|s| s.cloaked.contains(&raw(h))).unwrap_or(false);
@@ -2378,9 +2390,8 @@ fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
         let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let root = GetAncestor(hwnd, GA_ROOTOWNER);
         // Behind an empty root (an old Delphi app's) a window's owner is the last real one.
-        let real = |h: &Hwnd| IsWindowVisible(handle(*h)).as_bool() && !empty(handle(*h));
         let owner = (owned && root != hwnd).then(|| match raw(root) {
-            root if empty(handle(root)) => owner_chain(hwnd).filter(real).last().unwrap_or(root),
+            root if empty(handle(root)) => real_owners(hwnd).last().unwrap_or(root),
             root => root,
         });
         classify(Traits {
@@ -2504,32 +2515,23 @@ fn follow_screen(hwnd: HWND, known: &ScreenId) {
     check_owners();
 }
 
-/// By the work areas' offset, clamped into the new one; posted, never waits.
+/// By the work areas' offset, kept inside the new one and cut to it if larger; posted, never waits.
 fn move_across(hwnd: HWND, from: &ScreenId, to: &ScreenId) {
     let works = with(|s| Some((s.screen(from)?.work, s.screen(to)?.work))).flatten();
-    let (Some((old, new)), Some((window, _))) = (works, fill::measure(hwnd)) else {
+    let (Some((old, new)), Some((window, frame))) = (works, fill::measure(hwnd)) else {
         return;
     };
-    let (dx, dy) = (new.left - old.left, new.top - old.top);
-    let moved = Bounds {
-        left: window.left + dx,
-        top: window.top + dy,
-        right: window.right + dx,
-        bottom: window.bottom + dy,
-    };
-    let at = at_old_size(moved, moved, new);
+    // SAFETY: plain query.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let to = carried(frame, old, new, style & WS_THICKFRAME.0 != 0);
+    let at = frame_to_window(to, window, frame);
+    let (width, height) = (at.right - at.left, at.bottom - at.top);
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if (width, height) == (window.right - window.left, window.bottom - window.top) {
+        flags |= SWP_NOSIZE;
+    }
     // SAFETY: plain call, posted to the window's thread.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND::default(),
-            at.left,
-            at.top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
-    };
+    let _ = unsafe { SetWindowPos(hwnd, HWND::default(), at.left, at.top, width, height, flags) };
 }
 
 /// Show-all's maximizes may take the foreground: once they landed (or 300 ms) it goes back.

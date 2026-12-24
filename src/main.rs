@@ -18,7 +18,7 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{fill, keys, log, tray, update, watch};
+    use wingspan::{fill, keys, log, overview, taskview, tray, update, watch};
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -121,9 +121,11 @@ fn run() -> u32 {
         autostart::set_window(window);
         fill::start(window);
         keys::start(window);
+        overview::start(window);
         watch::start(window, login);
         // Before any cloak: the first comes with a window event, after this returns.
         keeper::start(window);
+        taskview::start(window);
         tray::install(window);
         update::start(window);
         update::started(updated.as_deref(), failed);
@@ -137,6 +139,8 @@ fn run() -> u32 {
         }
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
+    taskview::stop();
+    overview::stop();
     watch::stop();
     keys::stop();
     fill::stop();
@@ -268,11 +272,14 @@ fn main() {
 mod window {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
         PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
         WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
     };
     use windows::core::w;
 
@@ -309,6 +316,8 @@ mod window {
             )
             .map_err(|e| format!("create window: {e}"))?
         };
+        // SAFETY: plain call; without the news the hooks' own checks still find a lost hook.
+        let _ = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) };
 
         ready(window);
 
@@ -341,6 +350,8 @@ mod window {
         match msg {
             // Quit (rule 8): every window shown, then end the loop; if busy, `WM_CLOSE` comes again.
             WM_CLOSE => {
+                // The overview goes before anything else.
+                wingspan::overview::close_now("quit");
                 // An update in the worker's hands finishes first (it posts `WM_CLOSE` again then).
                 if wingspan::update::puts_off_quit() {
                     return LRESULT(0);
@@ -378,7 +389,8 @@ mod window {
             }
             WM_DESTROY => {
                 wingspan::tray::remove();
-                wingspan::fill::closing(hwnd);
+                // SAFETY: plain call; no more session news for a window that goes.
+                let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
                 // SAFETY: plain call on the window's thread.
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
@@ -407,12 +419,18 @@ mod window {
                 wingspan::keeper::on_timer();
                 LRESULT(0)
             }
+            // A Task View being closed (`taskview`).
+            WM_TIMER if wparam.0 == wingspan::taskview::TIMER => {
+                wingspan::taskview::on_timer();
+                LRESULT(0)
+            }
             WM_TIMER => {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
             }
-            // Screens added, removed or moved: `spaces` reads them again (ruling 15).
+            // Screens added, removed or moved: the overview's windows no longer fit them, so it closes first; `spaces` reads them again (ruling 15).
             WM_DISPLAYCHANGE => {
+                wingspan::overview::close_now("display");
                 wingspan::watch::display_changed();
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -432,18 +450,39 @@ mod window {
                 use wingspan::triggers::Chord;
                 wingspan::keys::read_one();
                 match Chord::from_wparam(wparam.0) {
+                    Some(chord @ (Chord::Mission | Chord::AppWindows)) => {
+                        wingspan::overview::toggle(chord, "keys");
+                    }
                     Some(
                         chord @ (Chord::SpaceLeft
                         | Chord::SpaceRight
                         | Chord::LeaveFullScreen
                         | Chord::KeepFullScreen),
                     ) => wingspan::watch::on_chord(chord),
-                    Some(Chord::Mission | Chord::AppWindows) | None => {}
+                    None => {}
                 }
                 LRESULT(0)
             }
-            // Unlock and resume: both hooks are set again; then the default handling.
+            wingspan::keys::WM_ROUTED => {
+                let key = wingspan::triggers::Routed::from_wparam(wparam.0);
+                wingspan::overview::on_key(key);
+                LRESULT(0)
+            }
+            // Alt+Tab went to Windows' switcher: the overview closes, and the pick decides the foreground.
+            wingspan::keys::WM_HANDED => {
+                wingspan::overview::close_now("alt-tab");
+                LRESULT(0)
+            }
+            // The overview thread's news: asks to apply, snapshots wanted.
+            wingspan::overview::WM_OVERVIEW => {
+                wingspan::overview::on_news();
+                LRESULT(0)
+            }
+            // Unlock and resume: both hooks are set again; a lock closes the overview.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
+                if msg == WM_WTSSESSION_CHANGE && wparam.0 as u32 == WTS_SESSION_LOCK {
+                    wingspan::overview::close_now("lock");
+                }
                 wingspan::fill::on_session(msg, wparam.0);
                 wingspan::keys::on_session(msg, wparam.0);
                 // SAFETY: default handling, as for every other message.

@@ -37,6 +37,7 @@ use crate::fill;
 use crate::layout::{By, Causes};
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
+use crate::overview;
 use crate::settings::{self, Animation, Settings};
 use crate::spaces::{self, How, Why};
 use crate::tray::{self, TrayState};
@@ -307,6 +308,7 @@ pub fn start(window: HWND, at_login: bool) {
             // Once: the looks that find it still so say nothing.
             log!("idle: {why}");
             tray::set_state(TrayState::Unavailable);
+            arm_keys();
             start_probe();
         }
     });
@@ -331,6 +333,8 @@ fn begin() -> Result<(), String> {
     STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
     // No window event is handled before this returns, so every decision sees these settings.
     settings::start_reload(window);
+    // After the settings: paused from the start, the chords are never taken.
+    arm_keys();
     fill_existing();
     crate::autostart::ask_if_first_run(window);
     Ok(())
@@ -399,6 +403,18 @@ pub fn set_settings(settings: &Settings) {
         });
         arm_filled();
     }
+    arm_keys();
+}
+
+/// Mission Control's chords are wingspan's only while it runs enabled; else stock Windows.
+fn arm_keys() {
+    let (usable, animate) = STATE.with_borrow(|s| {
+        (
+            s.settings.enabled && s.phase == Phase::Ready,
+            s.settings.animation != Animation::Off,
+        )
+    });
+    overview::set_settings(usable, animate);
 }
 
 /// Paused, no drag gives a size back (stock Windows); on again, every filled window is armed.
@@ -567,6 +583,7 @@ fn halt() {
         s.animator.take()
     });
     anim::serve(None, false);
+    arm_keys();
     if let Some(animator) = animator {
         animator.stop();
     }

@@ -13,8 +13,7 @@ use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    ReleaseDC,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::{
     FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
@@ -2072,7 +2071,7 @@ const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Th
 const SYSTEM_LIGHT: PCWSTR = w!("SystemUsesLightTheme");
 
 /// Windows mode as the registry says; `None` when the value is missing.
-fn windows_light() -> Option<u32> {
+pub(crate) fn windows_light() -> Option<u32> {
     let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
     // SAFETY: `value` holds `size` bytes; both outlive the call.
     let read = unsafe {
@@ -2117,18 +2116,6 @@ impl Drop for ThemeBack {
     }
 }
 
-/// The colour on screen at `at`, as 0xRRGGBB.
-fn pixel(at: POINT) -> u32 {
-    // SAFETY: the screen's device context, released at once.
-    let colour = unsafe {
-        let dc = GetDC(HWND::default());
-        let colour = GetPixel(dc, at.x, at.y);
-        ReleaseDC(HWND::default(), dc);
-        colour.0
-    };
-    ((colour & 0xFF) << 16) | (colour & 0xFF00) | ((colour >> 16) & 0xFF)
-}
-
 fn looks_dark(rgb: u32) -> bool {
     let channel = |shift: u32| (rgb >> shift) & 0xFF;
     channel(16) + channel(8) + channel(0) < 3 * 128
@@ -2137,7 +2124,7 @@ fn looks_dark(rgb: u32) -> bool {
 /// Inside the window's 1 px edge, away from any item.
 fn background(window: HWND) -> Result<u32, String> {
     let rect = window_rect(window)?;
-    Ok(pixel(POINT {
+    Ok(colour_at(POINT {
         x: rect.left + 4,
         y: rect.top + 4,
     }))
