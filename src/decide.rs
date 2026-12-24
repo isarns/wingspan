@@ -415,6 +415,20 @@ pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i3
     frame_to_window(target, window, frame)
 }
 
+/// The border a maximized window has once normal: Windows lets it hang over by one pixel more (8 for 7). None if the app draws the whole window (`client`: its size). `None`: its bottom is at the screen's edge, where the frame is cut off.
+pub fn border_from_maximized(
+    window: Bounds,
+    frame: Bounds,
+    client: (i32, i32),
+    monitor: Bounds,
+) -> Option<i32> {
+    if client == (window.right - window.left, window.bottom - window.top) {
+        return Some(0);
+    }
+    let over = window.bottom - frame.bottom;
+    (frame.bottom < monitor.bottom && over >= 0).then(|| (over - 1).max(0))
+}
+
 /// A (window, frame) pair whose difference is the borders: `measured` if believable, else standard.
 fn borders(measured: Option<(Bounds, Bounds)>, border: i32) -> (Bounds, Bounds) {
     // `border` on every side but the caption's.
@@ -2648,6 +2662,37 @@ mod tests {
                 "{was_normal} {to_normal}"
             );
         }
+    }
+
+    #[test]
+    fn border_from_maximized_as_windows_draws_it() {
+        let monitor = rect(0, 0, 1024, 768);
+        let window = rect(-8, -8, 1032, 728);
+        let border = |frame, client| border_from_maximized(window, frame, client, monitor);
+        // A standard frame, Notepad's, and two the app draws itself.
+        assert_eq!(border(rect(0, 0, 1024, 720), (1024, 697)), Some(7));
+        assert_eq!(border(rect(0, 0, 1024, 722), (1028, 730)), Some(5));
+        assert_eq!(border(rect(0, 0, 1024, 728), (1024, 728)), Some(0));
+        assert_eq!(border(rect(0, 0, 1024, 728), (1040, 736)), Some(0));
+        // At 125 %.
+        let window = rect(-9, -9, 1033, 717);
+        let frame = rect(0, 0, 1024, 708);
+        assert_eq!(
+            border_from_maximized(window, frame, (1024, 679), monitor),
+            Some(8)
+        );
+        // Without a caption, or without a taskbar there: the frame ends at the screen's edge, whatever the border.
+        let window = rect(-7, -7, 1031, 775);
+        let maximized = |client| border_from_maximized(window, monitor, client, monitor);
+        assert_eq!(maximized((1024, 768)), None);
+        assert_eq!(maximized((1038, 782)), Some(0));
+        // A frame from another moment.
+        let window = rect(100, 100, 500, 400);
+        let frame = rect(0, 0, 1024, 720);
+        assert_eq!(
+            border_from_maximized(window, frame, (386, 270), monitor),
+            None
+        );
     }
 
     #[test]
