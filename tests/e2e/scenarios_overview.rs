@@ -363,7 +363,7 @@ fn said_keys_by_focus() -> bool {
 }
 
 /// Win+Tab, then settled (see [`overview_opened`]).
-fn open_overview() -> Result<bool, String> {
+pub(crate) fn open_overview() -> Result<bool, String> {
     overview_opened(
         || {
             chord(&[VK_LWIN, VK_TAB]);
@@ -1457,7 +1457,7 @@ fn on_disc(preview: RECT) -> POINT {
     }
 }
 
-fn close_with_esc() -> Result<(), String> {
+pub(crate) fn close_with_esc() -> Result<(), String> {
     let closes = close_lines().len();
     chord(&[VK_ESCAPE]);
     closed("esc", closes)

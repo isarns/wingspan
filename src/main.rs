@@ -18,7 +18,7 @@ fn run() -> u32 {
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
     use wingspan::keeper::{self, KEEPER_ARG};
-    use wingspan::{fill, keys, log, overview, taskview, tray, update, watch};
+    use wingspan::{arrival, fill, keys, log, overview, taskbar, taskview, tray, update, watch};
 
     // First: the keeper's replay runs the hooks too (P8).
     register_hooks();
@@ -118,7 +118,11 @@ fn run() -> u32 {
     }
     // Rule 7's start or idle till the API answers (PRD section 4); then the tray, then updates.
     let code = match window::run(|window| {
+        // A crash's leftover marks go before anything can hide a taskbar.
+        taskbar::start(window);
+        taskbar::recover();
         autostart::set_window(window);
+        arrival::set_window(window);
         fill::start(window);
         keys::start(window);
         overview::start(window);
@@ -138,6 +142,8 @@ fn run() -> u32 {
             1
         }
     };
+    // Every taskbar back as it was, if quit's show-all did not already (idle, a session's end).
+    taskbar::stop();
     // However the loop ended (after a quit or the session's end it was stopped already).
     taskview::stop();
     overview::stop();
@@ -161,7 +167,11 @@ fn run() -> u32 {
 
 /// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
 #[cfg(windows)]
-fn register_hooks() {}
+fn register_hooks() {
+    // The taskbar and new windows follow `spaces`, by hooks only: worker and timers start with wingspan's window, which the keeper never makes; its `after_replay` unmarks a dead wingspan's marks.
+    wingspan::taskbar::wire();
+    wingspan::arrival::wire();
+}
 
 /// A test build says so first (see `update`), then the version.
 #[cfg(windows)]
@@ -341,6 +351,14 @@ mod window {
     }
 
     extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // The taskbar's reveal and re-mark timers; it sees `TaskbarCreated` and passes it on.
+        if wingspan::taskbar::handle(hwnd, msg, wparam) {
+            return LRESULT(0);
+        }
+        // A new window on a full-screen space: its normal space shown, or its own entered.
+        if wingspan::arrival::handle(hwnd, msg, wparam, lparam) {
+            return LRESULT(0);
+        }
         // The tray's clicks, commands, new taskbar, retry timer; the first-run question's answer.
         if wingspan::tray::handle(hwnd, msg, wparam, lparam)
             || wingspan::autostart::handle(hwnd, msg, wparam)

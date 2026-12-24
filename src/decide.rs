@@ -146,6 +146,11 @@ pub fn workspace_offset(monitor: Bounds, work: Bounds) -> (i32, i32) {
     (work.left - monitor.left, work.top - monitor.top)
 }
 
+/// The pointer on the bottom row counts for the taskbar's reveal; under Mission Control only to keep one already `up`.
+pub fn bottom_edge_counts(at_edge: bool, up: bool, overview: bool) -> bool {
+    at_edge && (up || !overview)
+}
+
 /// Every edge of `frame` at or beyond `monitor`'s, within a pixel: "still full screen" (oversize allowed).
 pub fn covers(frame: Bounds, monitor: Bounds) -> bool {
     frame.left <= monitor.left + 1
@@ -408,6 +413,20 @@ pub fn on_one_scale(at: Bounds, from: Bounds, to: Bounds) -> Bounds {
 pub fn window_for(target: Bounds, measured: Option<(Bounds, Bounds)>, border: i32) -> Bounds {
     let (window, frame) = borders(measured, border);
     frame_to_window(target, window, frame)
+}
+
+/// The border a maximized window has once normal: Windows lets it hang over by one pixel more (8 for 7). None if the app draws the whole window (`client`: its size). `None`: its bottom is at the screen's edge, where the frame is cut off.
+pub fn border_from_maximized(
+    window: Bounds,
+    frame: Bounds,
+    client: (i32, i32),
+    monitor: Bounds,
+) -> Option<i32> {
+    if client == (window.right - window.left, window.bottom - window.top) {
+        return Some(0);
+    }
+    let over = window.bottom - frame.bottom;
+    (frame.bottom < monitor.bottom && over >= 0).then(|| (over - 1).max(0))
 }
 
 /// A (window, frame) pair whose difference is the borders: `measured` if believable, else standard.
@@ -2646,6 +2665,37 @@ mod tests {
     }
 
     #[test]
+    fn border_from_maximized_as_windows_draws_it() {
+        let monitor = rect(0, 0, 1024, 768);
+        let window = rect(-8, -8, 1032, 728);
+        let border = |frame, client| border_from_maximized(window, frame, client, monitor);
+        // A standard frame, Notepad's, and two the app draws itself.
+        assert_eq!(border(rect(0, 0, 1024, 720), (1024, 697)), Some(7));
+        assert_eq!(border(rect(0, 0, 1024, 722), (1028, 730)), Some(5));
+        assert_eq!(border(rect(0, 0, 1024, 728), (1024, 728)), Some(0));
+        assert_eq!(border(rect(0, 0, 1024, 728), (1040, 736)), Some(0));
+        // At 125 %.
+        let window = rect(-9, -9, 1033, 717);
+        let frame = rect(0, 0, 1024, 708);
+        assert_eq!(
+            border_from_maximized(window, frame, (1024, 679), monitor),
+            Some(8)
+        );
+        // Without a caption, or without a taskbar there: the frame ends at the screen's edge, whatever the border.
+        let window = rect(-7, -7, 1031, 775);
+        let maximized = |client| border_from_maximized(window, monitor, client, monitor);
+        assert_eq!(maximized((1024, 768)), None);
+        assert_eq!(maximized((1038, 782)), Some(0));
+        // A frame from another moment.
+        let window = rect(100, 100, 500, 400);
+        let frame = rect(0, 0, 1024, 720);
+        assert_eq!(
+            border_from_maximized(window, frame, (386, 270), monitor),
+            None
+        );
+    }
+
+    #[test]
     fn window_for_edge_cases() {
         let target = Bounds {
             left: 0,
@@ -2977,6 +3027,17 @@ mod tests {
         assert_eq!(carried(new, new, new, true), new);
         // A window the user can't resize keeps its size, its top-left on the screen.
         assert_eq!(carried(wide, old, new, false), rect(-1024, 90, 176, 390));
+    }
+
+    #[test]
+    fn mission_control_starts_no_taskbar_reveal() {
+        assert!(!bottom_edge_counts(true, false, true));
+        // One already up ends the normal way: the pointer leaves the row.
+        assert!(bottom_edge_counts(true, true, true));
+        assert!(!bottom_edge_counts(false, true, true));
+        assert!(bottom_edge_counts(true, false, false));
+        assert!(bottom_edge_counts(true, true, false));
+        assert!(!bottom_edge_counts(false, false, false));
     }
 
     #[test]

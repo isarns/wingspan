@@ -24,10 +24,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION, IsZoomed, MSG,
-    MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    CallNextHookEx, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTCAPTION,
+    IsZoomed, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostThreadMessageW, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYDOUBLECLK, SM_CYDRAG, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
     SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOZORDER,
@@ -40,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::anim;
 use crate::decide::{
-    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, covers,
-    drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
+    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, border_from_maximized,
+    covers, drag_away_rects, drag_in_time, fill_plan, frame_to_window, gesture_on, hit_pending_on,
     hook_lost, is_console, is_double_click, may_drag_away, note_gesture, on_button, on_one_scale,
     pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed, resolve,
     standard_frame, told_twice, window_for, within_a_pixel,
@@ -946,7 +946,15 @@ pub fn cover_monitor(hwnd: HWND) -> Result<Covered, String> {
         Some((window, _)) if !holding(measured) => (to_workspace(window), "measured"),
         _ => (from_win(placement.rcNormalPosition), "normal"),
     };
-    let window = to_workspace(window_for(target, measured, border(hwnd)));
+    // Right at once: moved to the exact screen later, a window without borders flashes the taskbar.
+    let border = maximized
+        .then(|| measure(hwnd))
+        .flatten()
+        .and_then(|(window, frame)| {
+            border_from_maximized(window, frame, client_size(hwnd)?, target)
+        })
+        .unwrap_or_else(|| border(hwnd));
+    let window = to_workspace(window_for(target, measured, border));
     set_place(hwnd, placement, window, SW_SHOWNOACTIVATE.0 as u32)?;
     Ok(Covered {
         frame: target,
@@ -1075,6 +1083,13 @@ pub fn measure(hwnd: HWND) -> Option<(Bounds, Bounds)> {
     // SAFETY: plain query; `window` outlives it.
     unsafe { GetWindowRect(hwnd, &mut window) }.ok()?;
     Some((from_win(window), frame))
+}
+
+fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut client = RECT::default();
+    // SAFETY: plain query; `client` outlives it.
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    Some((client.right, client.bottom))
 }
 
 /// A workspace window rect (an old place) as the visible frame it gives, with the borders it has now.

@@ -36,9 +36,13 @@ mod frames;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod probe_taskbar;
+#[cfg(windows)]
 mod scenarios_anim;
 #[cfg(windows)]
 mod scenarios_apps;
+#[cfg(windows)]
+mod scenarios_arrival;
 #[cfg(windows)]
 mod scenarios_autostart;
 #[cfg(windows)]
@@ -58,9 +62,13 @@ mod scenarios_scaling;
 #[cfg(windows)]
 mod scenarios_spaces;
 #[cfg(windows)]
+mod scenarios_taskbar;
+#[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
 mod scenarios_update;
+#[cfg(windows)]
+mod taskbar;
 #[cfg(windows)]
 mod windows;
 
@@ -90,6 +98,7 @@ mod driver {
     use crate::input::*;
     use crate::scenarios_anim::*;
     use crate::scenarios_apps::*;
+    use crate::scenarios_arrival::*;
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_drag::*;
@@ -99,11 +108,12 @@ mod driver {
     use crate::scenarios_rules::*;
     use crate::scenarios_scaling::*;
     use crate::scenarios_spaces::*;
+    use crate::scenarios_taskbar::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>]... [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--shoot <dir>] [--diag] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--kind dialog|tool|popup] [--owned-after-ms <ms>] [--second-window-after-ms <ms> [--second-maximized]] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>\n       e2e --task-view-facts\n       e2e --probe-taskbar [only <gate,gate> | glue | mark|unmark <hwnd> | hide-and-exit <hwnd> <device>]";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -121,6 +131,7 @@ mod driver {
         ("second_copy_exits", second_copy_exits),
         ("marker_round_trip", marker_round_trip),
         ("driver_controls_windows", driver_controls_windows),
+        ("driver_reads_taskbars", driver_reads_taskbars),
         ("maximize_by_api_enters", maximize_by_api_enters),
         ("maximize_by_win_up", maximize_by_win_up),
         ("fill_by_title_double_click", fill_by_title_double_click),
@@ -924,6 +935,121 @@ mod driver {
             "redirect_to_other_host_is_refused",
             redirect_to_other_host_is_refused,
         ),
+        (
+            "taskbar_hides_on_fullscreen_screen",
+            taskbar_hides_on_fullscreen_screen,
+        ),
+        (
+            "taskbar_hides_on_left_screen_only",
+            taskbar_hides_on_left_screen_only,
+        ),
+        (
+            "taskbar_both_screens_fullscreen",
+            taskbar_both_screens_fullscreen,
+        ),
+        (
+            "taskbar_returns_on_normal_space",
+            taskbar_returns_on_normal_space,
+        ),
+        (
+            "taskbar_returns_when_fullscreen_ends",
+            taskbar_returns_when_fullscreen_ends,
+        ),
+        (
+            "taskbar_returns_when_fullscreen_window_closes",
+            taskbar_returns_when_fullscreen_window_closes,
+        ),
+        (
+            "taskbar_stays_hidden_with_focus_elsewhere",
+            taskbar_stays_hidden_with_focus_elsewhere,
+        ),
+        (
+            "taskbar_reveal_at_bottom_edge",
+            taskbar_reveal_at_bottom_edge,
+        ),
+        (
+            "taskbar_reveal_on_left_screen",
+            taskbar_reveal_on_left_screen,
+        ),
+        (
+            "taskbar_edge_quiet_under_mission_control",
+            taskbar_edge_quiet_under_mission_control,
+        ),
+        ("taskbar_reveal_needs_dwell", taskbar_reveal_needs_dwell),
+        (
+            "taskbar_reveal_keeps_for_start",
+            taskbar_reveal_keeps_for_start,
+        ),
+        ("taskbar_back_after_quit", taskbar_back_after_quit),
+        ("taskbar_back_after_crash", taskbar_back_after_crash),
+        (
+            "taskbar_back_after_crash_and_restart",
+            taskbar_back_after_crash_and_restart,
+        ),
+        (
+            "taskbar_shown_after_explorer_restart",
+            taskbar_shown_after_explorer_restart,
+        ),
+        ("taskbar_hides_under_notepad", taskbar_hides_under_notepad),
+        (
+            "taskbar_hides_under_file_explorer",
+            taskbar_hides_under_file_explorer,
+        ),
+        (
+            "taskbar_hides_under_calculator",
+            taskbar_hides_under_calculator,
+        ),
+        ("taskbar_hides_under_chrome", taskbar_hides_under_chrome),
+        (
+            "taskbar_gives_notepad_its_property_back",
+            taskbar_gives_notepad_its_property_back,
+        ),
+        (
+            "taskbar_leaves_the_apps_last_property",
+            taskbar_leaves_the_apps_last_property,
+        ),
+        (
+            "taskbar_file_explorer_f11_leaves_nothing",
+            taskbar_file_explorer_f11_leaves_nothing,
+        ),
+        (
+            "arrival_other_app_goes_to_normal",
+            arrival_other_app_goes_to_normal,
+        ),
+        (
+            "arrival_other_app_on_left_screen",
+            arrival_other_app_on_left_screen,
+        ),
+        (
+            "arrival_dialogs_tools_popups_stay",
+            arrival_dialogs_tools_popups_stay,
+        ),
+        ("arrival_owned_window_stays", arrival_owned_window_stays),
+        (
+            "arrival_window_of_an_unseen_owner_goes_to_normal",
+            arrival_window_of_an_unseen_owner_goes_to_normal,
+        ),
+        (
+            "arrival_same_app_gets_own_fullscreen",
+            arrival_same_app_gets_own_fullscreen,
+        ),
+        (
+            "arrival_same_app_opened_maximized_gets_own_fullscreen",
+            arrival_same_app_opened_maximized_gets_own_fullscreen,
+        ),
+        (
+            "arrival_beside_a_normal_screen_stays",
+            arrival_beside_a_normal_screen_stays,
+        ),
+        ("arrival_excluded_stays", arrival_excluded_stays),
+        (
+            "arrival_opened_maximized_fills_on_normal",
+            arrival_opened_maximized_fills_on_normal,
+        ),
+        (
+            "arrival_background_waits_for_focus",
+            arrival_background_waits_for_focus,
+        ),
         ("gate_elevated_cloaks", gate_elevated_cloaks),
         ("gate_store_cloaks", gate_store_cloaks),
         ("gate_winui_cloaks", gate_winui_cloaks),
@@ -1056,6 +1182,12 @@ mod driver {
                 }
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
+                "--second-maximized" => options.helper.second_maximized = true,
+                "--borderless" => options.helper.borderless = true,
+                "--frame" => {
+                    let text = value(&mut args, "--frame", "<x>,<y>,<w>,<h>")?;
+                    options.helper.frame = Some(parse_frame(&text)?);
+                }
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
                 "--self-activate" => options.helper.self_activate = true,
                 "--self-close-after-ms" => {
@@ -1139,16 +1271,20 @@ mod driver {
                     }
                 }
                 "--captionless" => options.helper.captionless = true,
-                flag @ ("--resize-after-ms" | "--maximize-again-after-ms") => {
+                flag @ ("--resize-after-ms"
+                | "--maximize-again-after-ms"
+                | "--owned-after-ms"
+                | "--second-window-after-ms") => {
                     let ms = value(&mut args, flag, "milliseconds")?;
-                    let ms = Duration::from_millis(
-                        ms.parse()
-                            .map_err(|_| format!("{flag} needs milliseconds, not {ms:?}"))?,
-                    );
-                    if flag == "--resize-after-ms" {
-                        options.helper.resize_after = Some(ms);
-                    } else {
-                        options.helper.maximize_again_after = Some(ms);
+                    let ms =
+                        Some(Duration::from_millis(ms.parse().map_err(|_| {
+                            format!("{flag} needs milliseconds, not {ms:?}")
+                        })?));
+                    match flag {
+                        "--resize-after-ms" => options.helper.resize_after = ms,
+                        "--maximize-again-after-ms" => options.helper.maximize_again_after = ms,
+                        "--owned-after-ms" => options.helper.owned_after = ms,
+                        _ => options.helper.second_after = ms,
                     }
                 }
                 "--busy-in" => {
@@ -1171,6 +1307,10 @@ mod driver {
                         .parse()
                         .map_err(|_| format!("--max-size needs pixels, not {px:?}"))?;
                     options.helper.max_size = Some(px);
+                }
+                "--kind" => {
+                    let word = value(&mut args, "--kind", "dialog, tool or popup")?;
+                    options.helper.kind = Some(Kind::parse(&word)?);
                 }
                 "--dpi" => {
                     let dpi = value(&mut args, "--dpi", "unaware or system")?;
@@ -1299,6 +1439,9 @@ mod driver {
 
     pub fn main() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "--probe-taskbar") {
+            return crate::probe_taskbar::run(&args[1..]);
+        }
         if args.is_empty() {
             println!("e2e: no --app given; nothing to run");
             println!("{USAGE}");
@@ -1508,6 +1651,15 @@ mod driver {
                         );
                         break 'rounds;
                     }
+                    Ran::Stopped => {
+                        failed += 1;
+                        // Later scenarios would only fail on that window, hiding this one.
+                        println!(
+                            "e2e: stopping: a window that is not a test window came to the front; {} scenarios not run",
+                            total - passed - failed
+                        );
+                        break 'rounds;
+                    }
                 }
             }
         }
@@ -1528,7 +1680,7 @@ mod driver {
     }
 
     /// An earlier run's folders would mix with this run's: the error names each file still in use.
-    fn empty_scratch() -> Result<(), String> {
+    pub fn empty_scratch() -> Result<(), String> {
         let folder = scratch();
         let mut error = None;
         // A file only just let go of (an exe Windows still scans) can go a moment later.
@@ -1615,12 +1767,24 @@ mod driver {
         Failed,
         /// It failed, and Explorer restarted while it ran.
         ShellRestarted,
+        /// It failed through [`stop_the_run`].
+        Stopped,
+    }
+
+    /// Set by [`stop_the_run`] during a scenario.
+    static STOP_THE_RUN: AtomicBool = AtomicBool::new(false);
+
+    /// `reason`, and the run stops after this scenario: what it left would fail every later one.
+    pub fn stop_the_run(reason: String) -> String {
+        STOP_THE_RUN.store(true, Ordering::Relaxed);
+        reason
     }
 
     /// Runs one scenario between two resets and prints its line.
     fn run_one(ctx: &Ctx, name: &str, scenario: Scenario) -> Ran {
         let shell = shell_at_start();
         SHELL_RESTART_EXPECTED.store(false, Ordering::Relaxed);
+        STOP_THE_RUN.store(false, Ordering::Relaxed);
         // From here on the log is that of the wingspan this scenario starts.
         *FOLDERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
         set_update_url(None);
@@ -1684,6 +1848,8 @@ mod driver {
             println!("FAIL {name}: {}", problems.join("; "));
             if shell_restarted {
                 Ran::ShellRestarted
+            } else if STOP_THE_RUN.load(Ordering::Relaxed) {
+                Ran::Stopped
             } else {
                 Ran::Failed
             }
@@ -1772,7 +1938,7 @@ mod driver {
     static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
     /// Keeps the last panic's message and place instead of printing it.
-    fn record_panics() {
+    pub fn record_panics() {
         panic::set_hook(Box::new(|info| {
             let message = info
                 .payload()
@@ -1789,7 +1955,7 @@ mod driver {
     }
 
     /// Runs `f`, turning a panic into an error.
-    fn guarded(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    pub fn guarded(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
             let message = PANIC.lock().unwrap_or_else(PoisonError::into_inner).take();
             Err(message.unwrap_or_else(|| "panicked".to_owned()))
