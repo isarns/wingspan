@@ -1092,6 +1092,10 @@ mod driver {
             titlebar_fullscreen_chrome_keeps_strip,
         ),
         (
+            "titlebar_wpf_window_fills_its_screen",
+            titlebar_wpf_window_fills_its_screen,
+        ),
+        (
             "titlebar_scroll_bars_stay_on_screen",
             titlebar_scroll_bars_stay_on_screen,
         ),

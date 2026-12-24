@@ -21,7 +21,7 @@ use wingspan::watch::RESTORE_SETTLE;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::*;
-use crate::scenarios_apps::{CHROME, CONSOLE, click_maximize_spot, open};
+use crate::scenarios_apps::{CHROME, CONSOLE, WPF, click_maximize_spot, open};
 use crate::scenarios_core::{maximize_by_api, restore_by_api};
 use crate::scenarios_life::{QUIT_WITHIN, lines_starting, maximized_back, shown_maximized};
 use crate::scenarios_tray::{open_menu, shown_menu};
@@ -303,6 +303,33 @@ pub fn titlebar_fullscreen_chrome_keeps_strip(ctx: &Ctx) -> Result<(), String> {
         ensure!(at == before, "the window moved to {at:?} from {before:?}");
         none_of(&w, &["reveal"])
     })?;
+    drop(closes);
+    finish(&s)
+}
+
+/// WPF lays its content out no taller than Windows' largest window, which a hidden caption goes past: it still reaches the screen's bottom.
+pub fn titlebar_wpf_window_fills_its_screen(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let (w, closes) = open(&WPF)?;
+    // Past the double-click time of `open`'s click.
+    thread::sleep(Duration::from_millis(600));
+    hide_caption(&w)?;
+    let monitor = w.monitor();
+    let bottom = POINT {
+        x: (monitor.left + monitor.right) / 2,
+        y: monitor.bottom - 1,
+    };
+    let filled = || {
+        let colour = colour_at(bottom);
+        ensure!(
+            colour == 0x00_FF00,
+            "the screen's last row is {colour:06x}, want the window's 00ff00"
+        );
+        Ok(())
+    };
+    wait_for(TIMEOUT, filled)?;
+    holds(OBSERVE, filled)?;
     drop(closes);
     finish(&s)
 }

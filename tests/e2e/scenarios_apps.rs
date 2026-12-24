@@ -87,6 +87,19 @@ const WINDOWS_FORMS: RealApp = RealApp {
     exe: "powershell.exe",
 };
 
+/// A WPF window as a script makes one, its content one colour.
+pub(crate) const WPF: RealApp = RealApp {
+    name: "a WPF window",
+    program: "powershell.exe",
+    args: &[
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName PresentationFramework; (New-Object Windows.Window -Property @{Title='e2e wpf'; Background='Lime'}).ShowDialog()",
+    ],
+    class: "HwndWrapper[",
+    exe: "powershell.exe",
+};
+
 /// A classic console window, whatever terminal is the default.
 pub(crate) const CONSOLE: RealApp = RealApp {
     name: "a console window",

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -15,21 +16,23 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::{STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
+    MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MENUEND,
     EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
-    GUI_SYSTEMMENUMODE, GWL_STYLE, GetClientRect, GetScrollBarInfo, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, OBJECT_IDENTIFIER, OBJID_HSCROLL, OBJID_MENU,
-    OBJID_SYSMENU, OBJID_VSCROLL, OBJID_WINDOW, SCROLLBARINFO, SET_WINDOW_POS_FLAGS, SM_CYCAPTION,
-    SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPlacement,
-    SetWindowPos, USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
+    GUI_SYSTEMMENUMODE, GWL_STYLE, GetClientRect, GetScrollBarInfo, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, MINMAXINFO, OBJECT_IDENTIFIER, OBJID_HSCROLL,
+    OBJID_MENU, OBJID_SYSMENU, OBJID_VSCROLL, OBJID_WINDOW, SCROLLBARINFO, SET_WINDOW_POS_FLAGS,
+    SIZE_RESTORED, SM_CXMINTRACK, SM_CYCAPTION, SM_CYMINTRACK, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetTimer,
+    SetWindowPlacement, SetWindowPos, USER_TIMER_MINIMUM, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_GETMINMAXINFO, WM_SIZE, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
 };
 
 use crate::anim;
@@ -53,6 +56,12 @@ pub const TITLEBAR_TIMER: usize = 20;
 
 /// Judges a placement once `PLACE_SETTLE` has passed with no event to do it (Ruling A).
 pub const SETTLE_TIMER: usize = 21;
+
+/// How the window class of a WPF app starts.
+const WPF_CLASS: &str = "HwndWrapper[";
+
+/// How long a WPF app gets to answer, in ms.
+const WPF_MS: u32 = 5000;
 
 /// How often [`TITLEBAR_TIMER`] fires, in ms.
 const TICK: u32 = 15;
@@ -1300,6 +1309,10 @@ fn check(key: isize) {
         }
     }
     let (placing, verdict) = placed(held.placing, matches, held.tries, Instant::now());
+    let landed = verdict == Verdict::Fine && held.placing != Placing::Placed;
+    if landed && height_of(&held) > 0 && desktops::class_name(hwnd).starts_with(WPF_CLASS) {
+        show_whole(key);
+    }
     match verdict {
         Verdict::Fine | Verdict::Wait => update(key, |h| h.placing = placing),
         Verdict::Again => again(hwnd, &held),
@@ -1310,6 +1323,63 @@ fn check(key: isize) {
                 after_change();
             }
         }
+    }
+}
+
+/// A WPF window lays its content out no taller than Windows' largest window, which a hidden caption goes past: told of a larger one, then to lay out again.
+fn show_whole(key: isize) {
+    // On a thread of its own: a busy app never holds up wingspan.
+    let told = thread::Builder::new()
+        .name("wpf layout".to_owned())
+        .spawn(move || {
+            let hwnd = HWND(key as *mut _);
+            let large = POINT {
+                x: i16::MAX.into(),
+                y: i16::MAX.into(),
+            };
+            // SAFETY: the window's own awareness, for this thread only; plain queries.
+            let min = unsafe {
+                SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd));
+                POINT {
+                    x: GetSystemMetrics(SM_CXMINTRACK),
+                    y: GetSystemMetrics(SM_CYMINTRACK),
+                }
+            };
+            let mut info = MINMAXINFO {
+                ptMaxSize: large,
+                ptMinTrackSize: min,
+                ptMaxTrackSize: large,
+                ..Default::default()
+            };
+            let send = |message, wparam, lparam| {
+                // SAFETY: `info` outlives the call, and Windows copies it across processes for its message.
+                unsafe {
+                    SendMessageTimeoutW(
+                        hwnd,
+                        message,
+                        WPARAM(wparam),
+                        LPARAM(lparam),
+                        SMTO_ABORTIFHUNG,
+                        WPF_MS,
+                        None,
+                    )
+                }
+                .0 != 0
+            };
+            let heard = send(WM_GETMINMAXINFO, 0, &raw mut info as isize);
+            let mut client = RECT::default();
+            // SAFETY: plain queries; `client` outlives them.
+            let normal = unsafe {
+                GetClientRect(hwnd, &mut client).is_ok()
+                    && !IsZoomed(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+            };
+            let size = (client.bottom << 16 | client.right) as isize;
+            let laid = heard && normal && send(WM_SIZE, SIZE_RESTORED as usize, size);
+            log!("caption whole hwnd={key:#x} laid_out={laid}");
+        });
+    if let Err(e) = told {
+        log!("caption: no thread for a WPF window: {e}");
     }
 }
 
