@@ -416,6 +416,10 @@ mod driver {
         ("card_space_enlarges", card_space_enlarges),
         ("overview_flies_in_and_out", overview_flies_in_and_out),
         (
+            "overview_click_slides_to_the_space",
+            overview_click_slides_to_the_space,
+        ),
+        (
             "overview_moves_only_the_windows",
             overview_moves_only_the_windows,
         ),

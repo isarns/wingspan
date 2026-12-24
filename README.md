@@ -79,7 +79,7 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 
 `Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The button, and a swipe up that Windows acts on, show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows. To get every swipe as on a Mac, see [Mac-like setup](#mac-like-setup).
 
-- **Cards:** the windows on the space each screen shows, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of spaces. A normal space is called **Desktop** there, and a full-screen one has its app's name.
+- **Cards:** the windows on the space each screen shows, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of spaces. A normal space is called **Desktop** there, and a full-screen one has its app's name. Click a space to go there: the screen slides to it, unless **Animation** is **Off**.
 - **Drag a card** to a desktop in the bar, to **+** for a new one, or to the other screen. On the same screen, a window that belongs to another window takes it along. A window larger than that screen is cut to fit it, as on a Mac.
 - **×** on a desktop removes it. A full-screen space has an exit button instead, which takes its window out of full screen.
 - **Quick Look:** `Space` on a card enlarges it.

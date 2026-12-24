@@ -1,5 +1,6 @@
 //! Mission Control's state machine (spec M10): input and snapshots in, asks out; pure.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use crate::arrange::{
@@ -446,6 +447,21 @@ impl Overview {
         let view = self.snapshot.screens.get(screen);
         let space = view.and_then(|v| v.spaces.get(space.unwrap_or(v.shown)));
         space.map(|s| s.seen.clone()).unwrap_or_default()
+    }
+
+    /// From how far to the side `space`'s windows come in as Mission Control closes, the shown ones going the other way: a Mac slides to the space clicked in the bar. 0: no other space.
+    pub fn slides_from(&self, screen: usize, space: Option<usize>) -> i32 {
+        let view = self.snapshot.screens.get(screen);
+        let (Some(view), Some(space)) = (view, space) else {
+            return 0;
+        };
+        let width = view.monitor.right - view.monitor.left;
+        match space.cmp(&view.shown) {
+            _ if self.mode != Mode::Mission => 0,
+            Ordering::Less => -width,
+            Ordering::Equal => 0,
+            Ordering::Greater => width,
+        }
     }
 
     /// What the screen's cards window shows over its resting cards, and which of those hide.
@@ -1027,7 +1043,7 @@ fn dip(v: i32, scale: f32) -> i32 {
     (v as f32 * scale).round() as i32
 }
 
-fn shifted(a: Rect, dx: i32) -> Rect {
+pub fn shifted(a: Rect, dx: i32) -> Rect {
     Rect {
         left: a.left + dx,
         right: a.right + dx,
@@ -3518,6 +3534,41 @@ mod tests {
         assert_eq!(o.seen_on(0, Some(1)), [(9, frame)]);
         assert_eq!(o.seen_on(0, Some(5)), []);
         assert_eq!(o.seen_on(5, None), []);
+    }
+
+    #[test]
+    fn a_space_clicked_in_the_bar_slides_in_from_its_side() {
+        let mut snap = with_n_spaces(two_screens(), 0, 3);
+        snap.screens[0].shown = 1;
+        let o = Overview::open(Mode::Mission, snap.clone());
+        // Right of the shown one, left of it, the shown one, none.
+        assert_eq!(o.slides_from(0, Some(2)), 1024);
+        assert_eq!(o.slides_from(0, Some(0)), -1024);
+        assert_eq!(o.slides_from(0, Some(1)), 0);
+        assert_eq!(o.slides_from(0, None), 0);
+        // The other screen shows what it showed.
+        assert_eq!(o.slides_from(1, None), 0);
+        assert_eq!(o.slides_from(9, Some(2)), 0);
+        // App windows shows every space's cards at once: nothing to slide past.
+        let app = Overview::open(Mode::AppWindows, snap);
+        assert_eq!(app.slides_from(0, Some(2)), 0);
+        // Side by side all the way: what goes and what comes stay one screen apart.
+        let (card, home) = (r(100, 100, 300, 200), r(60, 80, 460, 380));
+        let mut m = Motion::new(false);
+        m.aim(Part::Card(1), shifted(card, -1024), card, 0);
+        m.aim(Part::Card(2), home, shifted(home, 1024), 0);
+        for t in (0..=ANIM_MS).step_by(20) {
+            let (goes, comes) = (
+                m.at(Part::Card(1), t).unwrap(),
+                m.at(Part::Card(2), t).unwrap(),
+            );
+            assert_eq!(
+                comes.left - home.left - (goes.left - card.left),
+                1024,
+                "{t}"
+            );
+            assert_eq!((goes.top, comes.top), (card.top, home.top));
+        }
     }
 
     #[test]

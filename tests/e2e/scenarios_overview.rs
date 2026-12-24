@@ -3996,6 +3996,42 @@ pub fn overview_moves_only_the_windows(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// With `animation = mac` a click on another space in the bar slides the screen there: the shown space's card goes one screen's width aside as the other space comes in from the other side.
+pub fn overview_click_slides_to_the_space(ctx: &Ctx) -> Result<(), String> {
+    let ((d1, work1), (d2, _)) = two_screens()?;
+    let _app = App::start_with(&ctx.app, Some(&animated(Animation::Mac)));
+    let s = Start::now();
+    let h = off_centre("e2e slides h", work1)?;
+    let mut a = TestWindow::open("e2e slides a");
+    go_full_screen(&a)?;
+    // Home is left of A's space.
+    let bar = open_expanded(&d1, work1)?;
+    a_alone(&d1, &d2, &a)?;
+    // The expanded bar's layout is at rest.
+    thread::sleep(OBSERVE);
+    let monitor = a.monitor();
+    let card = rel(card_now(&d1, &a)?, monitor);
+    let closes = close_lines().len();
+    click_at(centre(bar.previews[0]));
+    closed("preview", closes)?;
+    let slid = first_frames("overview: close by=")?;
+    let width = monitor.right - monitor.left;
+    flew(&a, &slid, card, expose::shifted(card, width), "click")?;
+    ensure!(
+        slid.1
+            .iter()
+            .all(|r| (r.top, r.bottom) == (card.top, card.bottom)),
+        "the card did not only go sideways: {slid:?}"
+    );
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(h.hwnd()), "home is still hidden");
+        ensure!(hidden_by_shell(a.hwnd()), "A is not hidden");
+        Ok(())
+    })?;
+    a.close();
+    finish(&s)
+}
+
 /// With `animation = off` the open, a new layout and the close each draw one frame.
 pub fn overview_instant_when_animation_off(ctx: &Ctx) -> Result<(), String> {
     let ((d1, work1), (d2, _)) = two_screens()?;
