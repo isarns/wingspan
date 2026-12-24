@@ -50,7 +50,7 @@ The owner uses a Mac daily and wants the same habit on their Windows PC. They tr
 
 - New hotkeys. wingspan only answers Windows' own `Win+Ctrl+←/→`, and `Win+↓` and `Win+↑` on a full-screen window.
 - Windows 10, and Windows 11 older than 24H2 build 26100.2605.
-- Giving a window its own space because it went true fullscreen (F11, games, video).
+- Changing the size or style of a window that made itself full screen (F11, games, video). It gets a space (rule 5), no more.
 - Changing the user's Windows settings.
 - Telemetry of any kind.
 
@@ -76,6 +76,9 @@ Terms: a **space** is a set of windows on one screen. Each screen has an ordered
 3. **Close.** A tracked window is destroyed or hidden (hide-to-tray apps hide instead of closing): show home if its own space was shown, remove that space, stop tracking.
 4. **Minimize.** A tracked window is minimized: keep tracking it and keep its space, but if that space is shown, show home, so no empty space is left on the screen (the Mac has no minimize in full screen). It does not matter when wingspan notices: at the end of an animation or on the way back from another Windows desktop too. A home that is itself a minimized full screen is passed, for where that one came from, in the end the normal space; a leave goes the same way. Restored, it is followed back to its space; its space shown again by key, from Mission Control or by picking another window on it restores it, and is left again if it does not come back within a second. It comes back active only if it is in front already: another window picked there stays over it, and Mission Control stays open.
 5. **Fullscreen.** A tracked window that covers its whole monitor counts as still maximized: do nothing. This stops a browser being thrown home when a video goes fullscreen.
+   - **By itself.** An untracked window that covers exactly its whole monitor, with no caption, for `OWN_SETTLE` (500 ms) and is in front (a browser's video, F11, a game or slide show in a borderless window) gets a full-screen space of its own as in rule 1, at once and with no animation, since it covers the screen already. On the owner's Mac a video takes Chrome's whole window to a Space of its own. wingspan never changes its size, style or place, so it has no old place, hides no title bar and takes no `Win+↓`.
+   - It ends when the window no longer covers its monitor (looked at twice, `RESTORE_SETTLE` apart), closes, or is on another screen: its space goes and the window stays as its app has it, on the space it came from. On another screen it gets a new one there. Rule 4 holds for it. **Show all windows** and Mission Control's exit button take the space away and leave the window full screen; it gets none again until its next time.
+   - **Not for** excluded apps, tool windows, the desktop, a window clicks go through, or one covering its screen when wingspan starts. A window never seen smaller must also have a taskbar button, not look like an overlay (layered, or always on top and drawn by the compositor), and not be Explorer's, a screen saver's or the screenshot tool's.
 6. **Reality disagrees.** The window no longer covers its monitor, or is on another one: full screen ends and nothing is put back. Resized, it stays as it is. Moved at full size, or to another screen, it takes its old size where it now is, and on another screen it joins the space shown there. Home is gone: the normal space to the left stands in.
 7. **Startup.** In this order, at every start, after an update or a crash too:
    - **Journal.** Show every window an earlier wingspan left hidden.
@@ -298,6 +301,7 @@ On the owner's PC, with their PowerToys remaps active:
 - [ ] Two full-screen windows at once, left in either order: both return correctly.
 - [ ] Minimize a tracked window: home is shown, its space stays; restored, it is back on it.
 - [ ] Fullscreen video in a tracked browser: browser stays on its own space.
+- [ ] Fullscreen video and F11 in a browser on the desktop: a space of its own, and back when it ends, at the same size. The same for a borderless game and a slide show.
 - [ ] `Win+Ctrl+←/→` switches the screen under the pointer; the other screen does not change.
 - [ ] A hidden window picked in the taskbar or `Alt+Tab`: its screen goes to its space.
 - [ ] App that opens already maximized, and a window maximized when wingspan starts: filled where it is.

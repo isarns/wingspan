@@ -77,7 +77,7 @@ pub fn decide(facts: Facts) -> Action {
     } = facts;
 
     if !tracked {
-        // Fullscreen is out of scope (PRD section 3), even when Windows also reports it maximized.
+        // Full screen by itself is [`own_step`]'s, even when Windows also reports it maximized.
         let base = enabled
             && !excluded
             && !gone
@@ -288,6 +288,79 @@ pub fn seen_fullscreen(
     let filled_there =
         frame.is_some() && target.is_some_and(|target| filled_still(flag, frame, target, settled));
     fullscreen && !filled_there
+}
+
+/// How long a window covers its screen by itself before it gets a space: one that does for a moment gets none.
+pub const OWN_SETTLE: Duration = Duration::from_millis(500);
+
+/// A window that covers its screen by itself, as [`takes_space`] weighs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Covering {
+    /// Seen smaller before: a browser's video, F11; else it opened so.
+    pub turned: bool,
+    /// Clicks go through it.
+    pub click_through: bool,
+    /// Made as see-through overlays are: layered, or always on top and drawn by the compositor.
+    pub see_through: bool,
+    /// The taskbar has a button for it: no owner, or `WS_EX_APPWINDOW`.
+    pub button: bool,
+    /// Windows' own cover: Explorer's (Task View), a screen saver, a screenshot being taken.
+    pub shell: bool,
+}
+
+/// By its exe's file name: a screen saver or the screenshot tools' dimmed screen.
+pub fn is_shell_cover(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    exe.ends_with(".scr") || ["snippingtool.exe", "screenclippinghost.exe"].contains(&exe.as_str())
+}
+
+/// A video, a game or a slide show, no overlay; tool windows and the desktop are on no space, so never asked about.
+pub fn takes_space(w: Covering) -> bool {
+    !w.click_through && (w.turned || (w.button && !w.see_through && !w.shell))
+}
+
+/// What [`own_step`] needs of a window that may cover its screen by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnFacts {
+    /// On a space of its own for that.
+    pub tracked: bool,
+    /// On one of wingspan's spaces.
+    pub listed: bool,
+    pub gone: bool,
+    pub minimized: bool,
+    pub covers: bool,
+    /// On another screen than when it was first seen covering one.
+    pub moved_screen: bool,
+    pub foreground: bool,
+    /// Since when it was seen covering its screen, and whether its one try at a space is over.
+    pub seen: Option<(Duration, bool)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnStep {
+    Nothing,
+    /// Covering its screen from now on: looked at again after [`OWN_SETTLE`].
+    Wait,
+    Enter,
+    /// Its own space goes, the window as it is to the one it came from.
+    Leave,
+    /// No longer covering: the next time is a new one.
+    Drop,
+}
+
+/// A window's own full screen, as on a Mac: a space while it lasts. Shown-all or left in Mission Control, it gets none till the next time.
+pub fn own_step(f: OwnFacts) -> OwnStep {
+    let over = f.gone || (!f.minimized && (!f.covers || f.moved_screen));
+    match f.seen {
+        _ if f.tracked && over => OwnStep::Leave,
+        _ if f.tracked || (f.minimized && !f.gone) => OwnStep::Nothing,
+        Some(_) if f.gone || !f.covers => OwnStep::Drop,
+        _ if f.gone || !f.covers || !f.listed => OwnStep::Nothing,
+        None => OwnStep::Wait,
+        Some(_) if f.moved_screen => OwnStep::Wait,
+        Some((since, false)) if since >= OWN_SETTLE && f.foreground => OwnStep::Enter,
+        Some(_) => OwnStep::Nothing,
+    }
 }
 
 /// How a Fill puts a window back later.
@@ -3963,6 +4036,150 @@ mod tests {
         assert_eq!(workspace_offset(left, left), (0, 0));
         assert_eq!(workspace_offset(left, rect(-1024, 40, 0, 720)), (0, 40));
         assert_eq!(workspace_offset(left, rect(-974, 0, 0, 720)), (50, 0));
+    }
+
+    #[test]
+    fn a_video_a_game_or_a_slide_show_takes_a_space_an_overlay_does_not() {
+        let opened = Covering {
+            button: true,
+            ..Covering::default()
+        };
+        assert!(takes_space(opened), "a game or a slide show");
+        let turned = Covering {
+            turned: true,
+            ..Covering::default()
+        };
+        assert!(takes_space(turned), "a browser's video or F11");
+        // File Explorer's F11, and an app that draws its own window.
+        assert!(takes_space(Covering {
+            shell: true,
+            see_through: true,
+            ..turned
+        }));
+        for overlay in [
+            Covering::default(),
+            Covering {
+                see_through: true,
+                ..opened
+            },
+            Covering {
+                shell: true,
+                ..opened
+            },
+            Covering {
+                click_through: true,
+                ..opened
+            },
+            Covering {
+                click_through: true,
+                ..turned
+            },
+        ] {
+            assert!(!takes_space(overlay), "{overlay:?}");
+        }
+        assert!(is_shell_cover("Bubbles.SCR") && is_shell_cover("SnippingTool.exe"));
+        assert!(!is_shell_cover("chrome.exe") && !is_shell_cover(""));
+    }
+
+    #[test]
+    fn a_windows_own_full_screen_has_a_space_while_it_lasts() {
+        let covers = OwnFacts {
+            listed: true,
+            covers: true,
+            foreground: true,
+            ..OwnFacts::default()
+        };
+        let seen = |ms, over| Some((Duration::from_millis(ms), over));
+        assert_eq!(own_step(covers), OwnStep::Wait);
+        let early = OwnFacts {
+            seen: seen(499, false),
+            ..covers
+        };
+        assert_eq!(own_step(early), OwnStep::Nothing);
+        let due = OwnFacts {
+            seen: seen(500, false),
+            ..covers
+        };
+        assert_eq!(own_step(due), OwnStep::Enter);
+        // Behind another window: once it comes in front.
+        let behind = OwnFacts {
+            foreground: false,
+            ..due
+        };
+        assert_eq!(own_step(behind), OwnStep::Nothing);
+        // For a moment only: the next time starts anew.
+        let ended = OwnFacts {
+            covers: false,
+            ..early
+        };
+        assert_eq!(own_step(ended), OwnStep::Drop);
+        let closed = OwnFacts {
+            gone: true,
+            ..early
+        };
+        assert_eq!(own_step(closed), OwnStep::Drop);
+
+        let tracked = OwnFacts {
+            tracked: true,
+            seen: seen(5000, true),
+            ..covers
+        };
+        assert_eq!(own_step(tracked), OwnStep::Nothing);
+        let minimized = OwnFacts {
+            minimized: true,
+            covers: false,
+            ..tracked
+        };
+        assert_eq!(own_step(minimized), OwnStep::Nothing, "its space stays");
+        for over in [
+            OwnFacts {
+                covers: false,
+                ..tracked
+            },
+            OwnFacts {
+                moved_screen: true,
+                ..tracked
+            },
+            OwnFacts {
+                gone: true,
+                ..tracked
+            },
+            OwnFacts {
+                gone: true,
+                ..minimized
+            },
+        ] {
+            assert_eq!(own_step(over), OwnStep::Leave, "{over:?}");
+        }
+        // Still so after show-all or an exit in Mission Control: not again, till it is on another screen.
+        let left = OwnFacts {
+            tracked: false,
+            ..tracked
+        };
+        assert_eq!(own_step(left), OwnStep::Nothing);
+        let elsewhere = OwnFacts {
+            moved_screen: true,
+            ..left
+        };
+        assert_eq!(own_step(elsewhere), OwnStep::Wait);
+    }
+
+    #[test]
+    fn a_window_on_no_space_and_one_not_covering_get_none() {
+        assert_eq!(own_step(OwnFacts::default()), OwnStep::Nothing);
+        let unlisted = OwnFacts {
+            covers: true,
+            foreground: true,
+            ..OwnFacts::default()
+        };
+        assert_eq!(own_step(unlisted), OwnStep::Nothing);
+        let iconic = OwnFacts {
+            listed: true,
+            minimized: true,
+            seen: Some((Duration::ZERO, false)),
+            ..OwnFacts::default()
+        };
+        assert_eq!(own_step(iconic), OwnStep::Nothing, "still to come back");
     }
 
     #[test]

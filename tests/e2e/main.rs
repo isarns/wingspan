@@ -707,8 +707,16 @@ mod driver {
             transient_resize_keeps_full_screen,
         ),
         (
-            "fullscreen_alone_does_not_enter",
-            fullscreen_alone_does_not_enter,
+            "own_full_screen_gets_a_space_while_it_lasts",
+            own_full_screen_gets_a_space_while_it_lasts,
+        ),
+        (
+            "borderless_window_opened_full_screen_gets_a_space",
+            borderless_window_opened_full_screen_gets_a_space,
+        ),
+        (
+            "show_all_leaves_an_own_full_screen_as_it_is",
+            show_all_leaves_an_own_full_screen_as_it_is,
         ),
         (
             "moved_to_other_screen_ends_full_screen",

@@ -16,27 +16,30 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, GetAncestor, GetForegroundWindow, GetMessageTime, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW, SW_RESTORE, SetTimer,
-    ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
-    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetMessageTime, GetShellWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW,
+    SW_RESTORE, SetTimer, ShowWindowAsync, WINDOW_EX_STYLE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX,
 };
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
-    Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, PutBacks,
-    SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with, at_maximized_rect, correctable, covers,
-    decide, earliest, filled_after, is_fullscreen, just_filled, maximize_unheard, maximized_late,
-    opening_at, pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture,
-    still_landing, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    Above, Action, Bounds, Covering, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks,
+    OWN_SETTLE, OwnFacts, OwnStep, PutBacks, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
+    at_maximized_rect, correctable, covers, decide, earliest, filled_after, is_fullscreen,
+    is_shell_cover, just_filled, maximize_unheard, maximized_late, opening_at, own_step,
+    pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_landing,
+    takes_space, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
 use crate::fill;
-use crate::layout::{By, Causes};
+use crate::layout::{By, Causes, ScreenId};
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Stage, Watchdog};
 use crate::overview;
@@ -180,6 +183,17 @@ struct State {
     errands: VecDeque<Errand>,
     /// What [`LAND_TIMER`] is for ([`look_later`]).
     looks: Looks,
+    /// Windows covering their screen by themselves ([`own_full`]).
+    own: Vec<Own>,
+}
+
+/// A window seen covering its screen by itself, till it no longer does.
+struct Own {
+    key: isize,
+    screen: Option<ScreenId>,
+    since: Instant,
+    /// Its one try at a space is over.
+    tried: bool,
 }
 
 /// Work for `spaces` from outside the window events ([`show_all`], [`taskbar_created`], a desktop change).
@@ -588,6 +602,7 @@ fn halt() {
         s.waiting.clear();
         s.dragged.clear();
         s.chords.clear();
+        s.own.clear();
         s.animator.take()
     });
     anim::serve(None, false);
@@ -850,6 +865,9 @@ unsafe extern "system" fn on_event(
                     happened(time),
                     Causes::of(By::Foreground),
                 );
+            } else if own_waiting().contains(&(hwnd.0 as isize)) {
+                // Full screen by itself behind another window till now.
+                observe(hwnd, false, None, happened(time), Causes::default());
             }
         }
         return;
@@ -1479,7 +1497,11 @@ fn handle(hwnd: HWND, seen: Seen) {
     }
     belongs(hwnd, destroyed);
     forget_dragged(key);
-    let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
+    let known = STATE.with_borrow(|s| s.windows.get(&key).cloned());
+    if own_full(hwnd, known.as_ref(), destroyed) {
+        return;
+    }
+    let Some(mut known) = known else {
         if !destroyed && counts(hwnd) {
             let maximized = read(hwnd, false).maximized;
             // M9's own full screen is on its way: no open-big fill, no late maximize.
@@ -1742,6 +1764,167 @@ fn handle(hwnd: HWND, seen: Seen) {
     record(pending);
 }
 
+/// The windows covering their screen by themselves whose try at a space is still to come.
+fn own_waiting() -> Vec<isize> {
+    STATE.with_borrow(|s| s.own.iter().filter(|o| !o.tried).map(|o| o.key).collect())
+}
+
+/// A video, a game or a slide show that made itself full screen: a space of its own while it is so ([`own_step`]). True: it is on it, nothing else this turn.
+fn own_full(hwnd: HWND, known: Option<&WindowState>, destroyed: bool) -> bool {
+    let key = hwnd.0 as isize;
+    let look = || known.map_or_else(|| read(hwnd, destroyed), |k| read_known(hwnd, destroyed, k));
+    let decide = |now: &Now| {
+        let tracked = spaces::is_own(key);
+        let here = spaces::screen_of(hwnd);
+        let (seen, moved) = STATE.with_borrow(|s| {
+            let own = s.own.iter().find(|o| o.key == key);
+            let seen = own.map(|o| (o.since.elapsed(), o.tried));
+            (seen, own.is_some_and(|o| o.screen != here))
+        });
+        own_step(OwnFacts {
+            tracked,
+            listed: spaces::space_of(key).is_some(),
+            gone: now.gone,
+            minimized: now.minimized,
+            covers: now.fullscreen && !(now.maximized && no_taskbar(hwnd)),
+            moved_screen: if tracked {
+                found_moved_screen(hwnd)
+            } else {
+                moved
+            },
+            foreground: now.foreground,
+            seen,
+        })
+    };
+    let forget = || STATE.with_borrow_mut(|s| s.own.retain(|o| o.key != key));
+    if spaces::is_full(key) && !spaces::is_own(key) {
+        // Full screen by wingspan: rule 5 keeps it so.
+        forget();
+        return false;
+    }
+    let mut now = look();
+    let mut step = decide(&now);
+    if step == OwnStep::Leave {
+        if !now.gone {
+            if fill::in_move_size(hwnd) || spaces::screens_stale() {
+                return true;
+            }
+            thread::sleep(RESTORE_SETTLE);
+            now = look();
+        }
+        now = shown_again(hwnd, now, destroyed);
+        step = decide(&now);
+    }
+    match step {
+        OwnStep::Nothing => {}
+        OwnStep::Wait => note_own(hwnd, false),
+        OwnStep::Drop => forget(),
+        OwnStep::Enter => enter_own(hwnd, known),
+        OwnStep::Leave => {
+            let (why, how) = if now.gone {
+                (Why::Closed, How::Slide)
+            } else if found_moved_screen(hwnd) {
+                (Why::Screen, How::Instant)
+            } else {
+                (Why::Own, How::Instant)
+            };
+            if spaces::end_full_screen(hwnd, why, how).is_ok() {
+                forget();
+                if why == Why::Screen {
+                    // Still covering, another screen: a new one there.
+                    note_own(hwnd, false);
+                }
+            }
+        }
+    }
+    if spaces::is_own(key) {
+        if now.minimized {
+            spaces::minimized(hwnd);
+        } else {
+            spaces::awake(hwnd);
+        }
+        return true;
+    }
+    false
+}
+
+/// Seen covering its screen by itself from now on; `tried`: left as it is.
+fn note_own(hwnd: HWND, tried: bool) {
+    let own = Own {
+        key: hwnd.0 as isize,
+        screen: spaces::screen_of(hwnd),
+        since: Instant::now(),
+        tried,
+    };
+    let due = own.since + OWN_SETTLE;
+    STATE.with_borrow_mut(|s| {
+        s.own.retain(|o| o.key != own.key);
+        s.own.push(own);
+    });
+    if !tried {
+        look_later(due);
+    }
+}
+
+/// Its one try, unless something passing stands in the way (paused, away, Explorer gone): then the next look.
+fn enter_own(hwnd: HWND, known: Option<&WindowState>) {
+    let key = hwnd.0 as isize;
+    let (enabled, excluded) = enabled_and_excluded(hwnd);
+    if !enabled || spaces::is_away() || spaces::shell_down() || arrival::entering(hwnd) {
+        return;
+    }
+    STATE.with_borrow_mut(|s| {
+        for own in s.own.iter_mut().filter(|o| o.key == key) {
+            own.tried = true;
+        }
+    });
+    if excluded {
+        return;
+    }
+    let turned = known.is_some_and(|k| k.frames.restored.is_some());
+    let why = if !takes_space(covering(hwnd, turned)) {
+        "overlay"
+    } else if spaces::owner_beside(hwnd) {
+        "owner"
+    } else {
+        let _ = spaces::enter_own(hwnd);
+        return;
+    };
+    log!(
+        "skip hwnd={key:#x} app={} reason={why}",
+        desktops::app_name(hwnd)
+    );
+}
+
+fn covering(hwnd: HWND, turned: bool) -> Covering {
+    // SAFETY: plain queries; a stale handle reads as zero.
+    let (ex, owned, desktop) = unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        (ex, owned, GetShellWindow())
+    };
+    let pid = |h: HWND| {
+        let mut pid = 0;
+        // SAFETY: plain query; `pid` outlives it.
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid
+    };
+    let has = |bits: WINDOW_EX_STYLE| ex & bits.0 != 0;
+    let exe = desktops::exe_file_name(hwnd).unwrap_or_default();
+    Covering {
+        turned,
+        click_through: has(WS_EX_TRANSPARENT),
+        see_through: has(WS_EX_LAYERED) || has(WS_EX_TOPMOST) && has(WS_EX_NOREDIRECTIONBITMAP),
+        button: !owned || has(WS_EX_APPWINDOW),
+        shell: is_shell_cover(&exe) || pid(hwnd) == pid(desktop),
+    }
+}
+
+/// Its screen's work area is the whole screen: a maximized window covers it like any other.
+fn no_taskbar(hwnd: HWND) -> bool {
+    fill::screen_of(hwnd).is_some_and(|(monitor, work)| monitor == work)
+}
+
 /// Right after an enter, a frame off its monitor, or a cover undone (not maximized, but at its maximized rect), is placed again once (true: nothing else this turn); covering, settled.
 fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
     let Some(full) = spaces::full_view(hwnd) else {
@@ -1851,7 +2034,7 @@ fn on_land_timer() {
     if !exclusive(|| spaces::put_back_again(LAND_WAIT)) {
         look_later(Instant::now() + LAND_RETRY);
     }
-    for h in spaces::unsettled() {
+    for h in spaces::unsettled().into_iter().chain(own_waiting()) {
         observe(
             HWND(h as *mut _),
             false,
@@ -2348,6 +2531,10 @@ pub fn record_existing(at_login: bool) {
     // SAFETY: `collect` only runs during this call, while `found` lives.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
     for hwnd in found {
+        // Rule 7: full screen by itself already, it stays on the space shown.
+        if spaces::space_of(hwnd.0 as isize).is_some() && fullscreen(hwnd) {
+            note_own(hwnd, true);
+        }
         if counts(hwnd) {
             let state = WindowState::first_sight(hwnd, first_seen);
             STATE.with_borrow_mut(|s| {

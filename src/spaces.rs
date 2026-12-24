@@ -109,8 +109,8 @@ const FOCUS_GAP: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Copy)]
 struct Full {
     hwnd: Hwnd,
-    /// Its old place (`rcNormalPosition`, workspace coordinates).
-    back: Bounds,
+    /// Its old place (`rcNormalPosition`, workspace coordinates); `None`: it made itself full screen, so wingspan never places it.
+    back: Option<Bounds>,
     entered: Instant,
     /// When the enter was done, or its cover placed again: what may still land counts from here.
     done: Instant,
@@ -145,6 +145,8 @@ struct Went {
     work: Bounds,
     /// Where its windows stood on it.
     stood: Vec<(Hwnd, Bounds)>,
+    /// Full screen by themselves ([`enter_own`]): wingspan never covers a screen with them.
+    own: Vec<Hwnd>,
 }
 
 struct State {
@@ -484,7 +486,7 @@ pub fn show_all(why: &str) {
     let Some((before, change, ended)) = with(|s| {
         let before = s.layout.clone();
         let (change, ended) = s.layout.show_all();
-        let ended: Vec<(Hwnd, Bounds)> = ended
+        let ended: Vec<(Hwnd, Option<Bounds>)> = ended
             .into_iter()
             .filter_map(|h| s.full.iter().find(|f| f.hwnd == h).map(|f| (h, f.back)))
             .collect();
@@ -505,6 +507,10 @@ pub fn show_all(why: &str) {
     let now = Instant::now();
     let mut maximized: Vec<Hwnd> = Vec::new();
     for &(h, back) in &ended {
+        let Some(back) = back else {
+            log!("leave {} reason=show-all", id(h));
+            continue;
+        };
         // Shown first, then sized: a window resized while hidden repaints late (m8-gates G3).
         match fill::maximize_back(handle(h), back) {
             Ok(done) => {
@@ -956,9 +962,10 @@ impl State {
         }
     }
 
-    /// Every window hidden by wingspan, about to be or perhaps still to be, and every full screen with its old place.
+    /// Every window hidden by wingspan, about to be or perhaps still to be, and every full screen wingspan made with its old place.
     fn entries(&self) -> Vec<Entry> {
-        let full: Vec<(Hwnd, Bounds)> = self.full.iter().map(|f| (f.hwnd, f.back)).collect();
+        let old_place = |f: &Full| Some((f.hwnd, f.back?));
+        let full: Vec<(Hwnd, Bounds)> = self.full.iter().filter_map(old_place).collect();
         let mut hidden = self.cloaked.clone();
         hidden.extend(self.late.windows().filter(|h| !self.cloaked.contains(h)));
         journal_entries(&self.layout, &hidden, &full, |h| pid_of(handle(h)))
@@ -1005,6 +1012,9 @@ impl State {
                 back: None,
                 work: screen.work,
                 stood: stood.collect(),
+                own: (self.full.iter().filter(|f| f.back.is_none()))
+                    .map(|f| f.hwnd)
+                    .collect(),
                 gone,
             };
             log!(
@@ -1352,6 +1362,8 @@ pub(crate) enum Why {
     Screen,
     /// Its owner has come to its screen.
     Owner,
+    /// Its own full screen is over: its app has sized it already.
+    Own,
 }
 
 impl Why {
@@ -1363,12 +1375,22 @@ impl Why {
             Why::Moved(_) => "moved",
             Why::Screen => "screen",
             Why::Owner => "owner",
+            Why::Own => "own",
         }
     }
 }
 
 /// Full screen, logged `enter <id> screen=<dev> space=<n>`; `asked`: when its maximize was seen.
 pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, SpacesError> {
+    enter_as(hwnd, how, asked, false)
+}
+
+/// A space for a window that covers its screen by itself: wingspan never sizes it; logged as [`enter`] with `back=own`.
+pub(crate) fn enter_own(hwnd: HWND) -> Result<SpaceId, SpacesError> {
+    enter_as(hwnd, How::Instant, Instant::now(), true)
+}
+
+fn enter_as(hwnd: HWND, how: How, asked: Instant, own: bool) -> Result<SpaceId, SpacesError> {
     let h = raw(hwnd);
     ready()?;
     if is_away() {
@@ -1387,11 +1409,19 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
             slide_up(planned.map(|p| p.without(h)))
         })
         .flatten();
-    let covered = fill::cover_monitor(hwnd).map_err(|e| {
-        cancel(slide);
-        log!("enter failed {} at cover: {e}", id(h));
-        SpacesError::Refused(e)
-    })?;
+    let covered = (!own)
+        .then(|| fill::cover_monitor(hwnd))
+        .transpose()
+        .map_err(|e| {
+            cancel(slide);
+            log!("enter failed {} at cover: {e}", id(h));
+            SpacesError::Refused(e)
+        })?;
+    let undo = || {
+        if let Some(covered) = &covered {
+            uncover(hwnd, covered);
+        }
+    };
     let mut made = None;
     let (before, change) = change(|l| {
         let (space, change) = l.enter_full_screen(h)?;
@@ -1400,7 +1430,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     })
     .inspect_err(|e| {
         cancel(slide);
-        uncover(hwnd, &covered);
+        undo();
         log!("enter failed {} at layout: {e:?}", id(h));
     })?;
     let Some(space) = made else {
@@ -1410,11 +1440,11 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
     with(|s| {
         s.full.push(Full {
             hwnd: h,
-            back: covered.back,
+            back: covered.as_ref().map(|c| c.back),
             entered: asked,
             done: Instant::now(),
-            settled: false,
-            landed: false,
+            settled: own,
+            landed: own,
             corrected: false,
             again: false,
             unfit: false,
@@ -1435,7 +1465,8 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
                     f.done = Instant::now();
                 }
             });
-            let waited = covered.waited.map_or_else(String::new, |(spent, landed)| {
+            let waited = covered.as_ref().and_then(|c| c.waited);
+            let waited = waited.map_or_else(String::new, |(spent, landed)| {
                 let landed = if landed { "yes" } else { "no" };
                 format!(" waited_ms={} landed={landed}", spent.as_millis())
             });
@@ -1444,7 +1475,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
                 id(h),
                 space.0,
                 desktops::app_name(hwnd),
-                covered.back_from,
+                covered.as_ref().map_or("own", |c| c.back_from),
                 note(&applied.focused)
             );
             Ok(space)
@@ -1452,7 +1483,7 @@ pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, Spa
         Err(e) => {
             with(|s| s.full.retain(|f| f.hwnd != h));
             arm_keys();
-            uncover(hwnd, &covered);
+            undo();
             log!("enter failed {} at switch: {e:?}; put back", id(h));
             Err(e)
         }
@@ -1482,23 +1513,23 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
         })
         .flatten();
     let mut refused = None;
-    match why {
+    match (why, full.back) {
         // Nobody asked for the window itself: it stays minimized.
-        Why::Owner if is_minimized(h) => {
-            refused = fill::restore_to(hwnd, full.back).err();
+        (Why::Owner, Some(back)) if is_minimized(h) => {
+            refused = fill::restore_to(hwnd, back).err();
         }
-        Why::Toggle | Why::WinDown | Why::Owner => {
-            refused = fill::put_back(hwnd, full.back).err();
+        (Why::Toggle | Why::WinDown | Why::Owner, Some(back)) => {
+            refused = fill::put_back(hwnd, back).err();
             // Landed before a queued look reads it: still maximized, it would enter again.
             if refused.is_none() {
                 wait_restored(hwnd);
-                with(|s| s.left.push((h, full.back, Instant::now())));
+                with(|s| s.left.push((h, back, Instant::now())));
                 crate::watch::look_at_leave();
             }
         }
-        Why::Moved(Some(frame)) => fill::move_frame(hwnd, frame),
-        Why::Screen => to_old_size(hwnd, full.back),
-        Why::Moved(None) | Why::Closed => {}
+        (Why::Moved(Some(frame)), Some(_)) => fill::move_frame(hwnd, frame),
+        (Why::Screen, Some(back)) => to_old_size(hwnd, back),
+        (Why::Moved(None) | Why::Closed | Why::Own, _) | (_, None) => {}
     }
     let now_on = screen_of(hwnd);
     // SAFETY: plain query.
@@ -1518,7 +1549,7 @@ pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), Spac
     let rule = match why {
         Why::Toggle | Why::WinDown => FocusRule::Window(raw(hwnd)),
         Why::Closed => FocusRule::Top,
-        Why::Moved(_) | Why::Screen | Why::Owner => FocusRule::Keep,
+        Why::Moved(_) | Why::Screen | Why::Owner | Why::Own => FocusRule::Keep,
     };
     let refused = refused.map_or_else(String::new, |e| format!(" failed: {e}"));
     let say = |focused: &Option<Result<Focused, String>>| {
@@ -1586,10 +1617,10 @@ fn give_way(h: Hwnd, rule: FocusRule, how: How) {
     }
 }
 
-/// The full screens not seen covering their monitor yet.
+/// The full screens not seen covering their monitor yet, and those whose app sizes them.
 pub(crate) fn unsettled() -> Vec<Hwnd> {
     with(|s| {
-        let open = s.full.iter().filter(|f| !f.settled);
+        let open = s.full.iter().filter(|f| !f.settled || f.back.is_none());
         open.map(|f| f.hwnd).collect()
     })
     .unwrap_or_default()
@@ -1649,7 +1680,7 @@ pub(crate) fn put_back_again(after: Duration) {
 
 /// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`) or could not move, its old size after a move at full size.
 pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
-    let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd)).map(|f| f.back)).flatten()?;
+    let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd))?.back).flatten()?;
     let old = fill::frame_of(hwnd, back)?;
     if never {
         return Some(old);
@@ -1679,6 +1710,12 @@ pub(crate) struct FullView {
 
 pub(crate) fn is_full(h: Hwnd) -> bool {
     with(|s| s.full.iter().any(|f| f.hwnd == h)).unwrap_or(false)
+}
+
+/// On a space of its own because it made itself full screen ([`enter_own`]).
+pub(crate) fn is_own(h: Hwnd) -> bool {
+    let own = |s: &mut State| s.full.iter().any(|f| f.hwnd == h && f.back.is_none());
+    with(own).unwrap_or(false)
 }
 
 pub(crate) fn full_view(hwnd: HWND) -> Option<FullView> {
@@ -1736,7 +1773,7 @@ pub(crate) fn settled(hwnd: HWND) {
     let found = with(|s| {
         let f = s.full.iter_mut().find(|f| f.hwnd == h && !f.settled)?;
         f.settled = true;
-        let back = f.back;
+        let back = f.back?;
         Some((s.layout.space_of(h)?.0, back))
     });
     if let Some(Some((screen, back))) = found {
@@ -1986,8 +2023,9 @@ pub(crate) fn arm_keys() {
     let foreground = raw(unsafe { GetForegroundWindow() });
     let Some(now) = with(|s| {
         s.note_used(foreground);
-        let full = s.full.iter().any(|f| f.hwnd == foreground);
-        armed(&s.layout, s.away, full)
+        // Its own full screen is its app's to end: Windows gets the chord.
+        let full = |f: &Full| f.hwnd == foreground && f.back.is_some();
+        armed(&s.layout, s.away, s.full.iter().any(full))
     }) else {
         return;
     };
@@ -2010,7 +2048,7 @@ pub(crate) fn on_chord(chord: Chord) {
     let (pointer, foreground) =
         unsafe { (GetCursorPos(&mut at).map(|()| at), GetForegroundWindow()) };
     let under = pointer.ok().and_then(|p| screen_at(p.x, p.y));
-    let full = is_full(raw(foreground));
+    let full = is_full(raw(foreground)) && !is_own(raw(foreground));
     let can = with(|s| under.as_ref().map(|x| can_step(&s.layout, x)))
         .flatten()
         .unwrap_or_default();
@@ -2390,7 +2428,7 @@ pub(crate) fn migrate() -> Result<usize, String> {
         match maximized.then(|| fill::cover_monitor(handle(h))) {
             Some(Ok(covered)) => full.push(Full {
                 hwnd: h,
-                back: covered.back,
+                back: Some(covered.back),
                 entered: Instant::now(),
                 done: Instant::now(),
                 settled: false,
@@ -2557,8 +2595,8 @@ fn forget(h: Hwnd) {
     }) {
         log!("away: forget {}: {e:?}", id(h));
     }
-    if let Some(f) = full
-        && fill::maximize_back(handle(h), f.back) == Ok(true)
+    if let Some(back) = full.and_then(|f| f.back)
+        && fill::maximize_back(handle(h), back) == Ok(true)
     {
         with(|s| s.maximized.push((h, Instant::now())));
     }
@@ -2766,7 +2804,9 @@ fn screens_changed() {
     }
     // Shown first, then sized: a window resized while hidden repaints late (m8-gates G3).
     for f in &ended {
-        to_old_size(handle(f.hwnd), f.back);
+        if let Some(back) = f.back {
+            to_old_size(handle(f.hwnd), back);
+        }
     }
     show_minimized(went, changing.unwrap_or_else(Instant::now), &ended);
     // Another work area alone leaves them as they are.
@@ -2828,7 +2868,7 @@ fn bring_back() {
         let covered: Vec<(Hwnd, fill::Covered)> = went
             .gone
             .full_screens()
-            .filter(|(_, h)| here.contains(h))
+            .filter(|(_, h)| here.contains(h) && !went.own.contains(h))
             .filter_map(|(_, h)| Some((h, cover_again(h, &screen)?)))
             .collect();
         put_together(&went, &screen, &here, &covered);
@@ -2910,7 +2950,7 @@ fn put_together(went: &Went, screen: &Screen, here: &[Hwnd], covered: &[(Hwnd, f
     with(|s| {
         s.full.extend(covered.iter().map(|&(hwnd, c)| Full {
             hwnd,
-            back: c.back,
+            back: Some(c.back),
             entered: now,
             done: now,
             settled: false,
@@ -3003,6 +3043,11 @@ fn fit_full_screens() {
 /// A full screen on its screen as that is now, and settled anew: a changed screen brought its title bar back. One still held by `titlebar` is that one's to place, a minimized one waits for [`awake`].
 fn fit(hwnd: HWND) {
     let h = raw(hwnd);
+    if is_own(h) {
+        // Its app fits it; whether it still covers its screen is looked at.
+        crate::watch::look_at_leave();
+        return;
+    }
     if is_minimized(h) {
         with(|s| {
             if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == h) {
