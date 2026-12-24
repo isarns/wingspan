@@ -4015,7 +4015,7 @@ fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32, curve_ms: u32) -> Result<St
 /// A slide's last line may round its time down by under a frame.
 const RUN_MARGIN_MS: u64 = 17;
 
-/// Each slide in `lines` ran to its end (`anim: slide done`, 2 frames or more over its curve); `want` or more.
+/// Each slide in `lines` ran to its end (`anim: slide done`), at least half its frames on time, and left every window where it had shown it; `want` or more.
 fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
     let ups: Vec<&String> = lines
         .iter()
@@ -4051,7 +4051,24 @@ fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
             frames > 1 && run_ms + RUN_MARGIN_MS >= u64::from(length),
             "slide seq={seq} ran {frames} frames over {run_ms} ms, want 2 or more over {length} ms: {end}"
         );
-        runs.push(format!("seq={seq} frames={frames} run_ms={run_ms}"));
+        let (Some(drawn), Some(late), Some(off)) = (number("drawn"), number("late"), number("off"))
+        else {
+            return Err(format!(
+                "slide seq={seq} does not say how it was drawn: {end}"
+            ));
+        };
+        ensure!(
+            late * 2 <= drawn,
+            "slide seq={seq}: {late} of {drawn} frames came late: {end}"
+        );
+        ensure!(
+            off <= 1,
+            "slide seq={seq}: a window jumped {off} px as the slide went: {end}"
+        );
+        let worst_us = number("worst_us").unwrap_or(0);
+        runs.push(format!(
+            "seq={seq} frames={frames} run_ms={run_ms} late={late} worst_us={worst_us}"
+        ));
     }
     Ok(runs.join(", "))
 }

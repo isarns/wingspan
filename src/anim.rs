@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, RDW_ERASE,
-    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, HBRUSH, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -45,7 +45,7 @@ use crate::fill::bounds;
 use crate::layout::Step;
 use crate::log;
 pub use crate::motion::Curve;
-use crate::motion::{self, Event, Grow, Rect, WindowsAnimates};
+use crate::motion::{self, Event, Grow, Pace, Rect, WindowsAnimates};
 
 /// 60 Hz if DWM won't say: the longest usual interval (longer only puts the grow further ahead).
 const FRAME_GUESS: Duration = Duration::from_micros(16_667);
@@ -165,6 +165,7 @@ const UP: usize = 1;
 const AT_END: usize = 2;
 const DONE: usize = 3;
 const FAILED: usize = 4;
+const LANDED: usize = 5;
 
 /// `None` if not one of [`WM_ANIM`]'s values.
 pub fn news(wparam: usize) -> Option<Event> {
@@ -173,6 +174,7 @@ pub fn news(wparam: usize) -> Option<Event> {
         AT_END => Some(Event::AtEnd),
         DONE => Some(Event::Done),
         FAILED => Some(Event::Failed),
+        LANDED => Some(Event::Landed),
         _ => None,
     }
 }
@@ -187,6 +189,8 @@ enum Command {
         to: Rect,
         monitor: Rect,
         event_at: Instant,
+        /// Its title bar will go above the screen.
+        hides: bool,
         asked: Instant,
         /// Under the grow, from the overlay's first frame.
         slide: Option<SlidePlan>,
@@ -429,7 +433,7 @@ impl Animator {
         &self,
         hwnd: HWND,
         (from, to, monitor): (Rect, Rect, Rect),
-        event_at: Instant,
+        (event_at, hides): (Instant, bool),
         slide: Option<Slide>,
     ) -> Result<(u64, Instant), String> {
         let (worker, seq, asked) = self.next(monitor)?;
@@ -441,6 +445,7 @@ impl Animator {
             to,
             monitor,
             event_at,
+            hides,
             asked,
             slide: slide.map(SlidePlan::of),
         })?;
@@ -807,6 +812,7 @@ fn run(engine: isize, n: usize, commands: Receiver<Command>, shared: Arc<Shared>
         slide: None,
         deadline: Instant::now(),
         flusher: Flusher::start(),
+        pace: Pace::from(Instant::now(), FRAME_GUESS),
     };
     let mut msg = MSG::default();
     loop {
@@ -954,6 +960,15 @@ impl Kind {
         }
     }
 
+    /// The share of its title bar out of the picture now; 0 if it does not hide (`hides`).
+    fn caption_gone(&self, hides: bool) -> f64 {
+        match self {
+            _ if !hides => 0.0,
+            Kind::Enter { grow, .. } => grow.progress(),
+            Kind::Leave { since, .. } => 1.0 - motion::shrink(since.elapsed()),
+        }
+    }
+
     /// The rectangle of its first frame.
     fn first_rect(&self) -> Rect {
         let (Kind::Enter { from, frames, .. } | Kind::Leave { from, frames, .. }) = self;
@@ -982,6 +997,8 @@ struct Running {
     monitor: Rect,
     /// What the thumbnail draws of it now ([`shown_part`]).
     part: Option<Rect>,
+    /// Its title bar goes above the screen (an enter) or comes from there (a leave).
+    hides: bool,
     shown: Instant,
     kind: Kind,
     /// An enter's: how long the engine took to create, name and move to the desktop (`MOVED`).
@@ -1001,6 +1018,25 @@ impl Running {
             Kind::Enter { .. } => "enter",
             Kind::Leave { .. } => "leave",
         }
+    }
+
+    /// How far what it shows is from the window beneath: more than a pixel is a jump as it goes; `?` if that is gone.
+    fn off(&self) -> String {
+        let (Kind::Enter { frames, .. } | Kind::Leave { frames, .. }) = &self.kind;
+        let there = frame_bounds(HWND(self.source as *mut _));
+        // A title bar above the screen is not seen.
+        let seen = there.map(|r| Rect {
+            top: if self.hides && matches!(self.kind, Kind::Enter { .. }) {
+                r.top + caption_height(self.source, r)
+            } else {
+                r.top
+            },
+            ..r
+        });
+        seen.zip(frames.last()).map_or_else(
+            || "?".to_owned(),
+            |(at, &drawn)| motion::off(at, drawn).to_string(),
+        )
     }
 
     /// What it drew, for its last log line: `frames=… … up_ms=…`.
@@ -1101,6 +1137,8 @@ struct Overlay {
     deadline: Instant,
     /// Waits on the compositor in its own thread ([`Overlay::composed`]); `None` if not started.
     flusher: Option<Flusher>,
+    /// Of the animation on screen, or the last one.
+    pace: Pace,
 }
 
 /// Waits for the compositor (`DwmFlush`) so the animation thread keeps placing the thumbnail.
@@ -1179,16 +1217,21 @@ impl Overlay {
             return false;
         };
         // SAFETY: plain query; a window that is gone is not maximized.
-        if running.landed.is_none()
-            && !unsafe { IsZoomed(HWND(running.source as *mut _)) }.as_bool()
-        {
+        let landed = running.landed.is_none()
+            && !unsafe { IsZoomed(HWND(running.source as *mut _)) }.as_bool();
+        if landed {
             running.landed = Some(Instant::now());
         }
-        motion::cover_settled(
+        let settled = motion::cover_settled(
             switched.elapsed(),
             running.landed.map(|at| at.elapsed()),
             self.deadline.saturating_duration_since(Instant::now()),
-        )
+        );
+        let seq = running.seq;
+        if landed && matches!(running.kind, Kind::Enter { .. }) {
+            self.tell(LANDED, seq);
+        }
+        settled
     }
 
     fn message(&mut self, msg: &MSG) {
@@ -1209,12 +1252,14 @@ impl Overlay {
                 to,
                 monitor,
                 event_at,
+                hides,
                 asked,
                 slide,
             } => self.begin(
                 seq,
                 (source, monitor, asked),
                 Plan::Enter { from, to, event_at },
+                hides,
                 slide,
             ),
             Command::Leave {
@@ -1229,6 +1274,8 @@ impl Overlay {
                 seq,
                 (source, monitor, asked),
                 Plan::Leave { from, to },
+                // Its title bar is above the screen: it comes back on the way.
+                frame_bounds(HWND(source as *mut _)).is_some_and(|f| f.top < monitor.top),
                 Some(slide),
             ),
             Command::Slide {
@@ -1279,6 +1326,7 @@ impl Overlay {
         seq: u64,
         (source, monitor, asked): (isize, Rect, Instant),
         plan: Plan,
+        hides: bool,
         slide: Option<SlidePlan>,
     ) {
         // One at a time.
@@ -1295,7 +1343,7 @@ impl Overlay {
             .and_then(|sliding| {
                 self.put_up(seq, HWND(source as *mut _), monitor)?;
                 let kind = Kind::first(plan, sliding.is_some());
-                let part = shown_part(source, monitor, false);
+                let part = shown_part(source, monitor, kind.caption_gone(hides), false);
                 self.place(kind.first_rect(), monitor, part, true)
                     .map_err(|e| format!("place the thumbnail: {e}"))?;
                 Ok((kind, sliding, part))
@@ -1378,6 +1426,7 @@ impl Overlay {
             source,
             monitor,
             part,
+            hides,
             shown,
             kind,
             moved_in: None,
@@ -1392,6 +1441,7 @@ impl Overlay {
         }
         // On screen: home, and a leaving window with it, moves from here.
         let on_screen = Instant::now();
+        self.pace = Pace::from(on_screen, frame_interval());
         if let Some(slide) = self.slide.as_mut() {
             slide.started = Some(on_screen);
         }
@@ -1544,7 +1594,13 @@ impl Overlay {
 
     /// The next rects for the composition that shows them; `AT_END` at the grow's end, [`Self::slid`] at the slide's.
     fn frame(&mut self) {
-        if !self.follow_part() || self.moving() && !self.step_window() {
+        let moved = self.moving() || self.sliding();
+        let drawn = if self.moving() {
+            self.step_window()
+        } else {
+            self.follow_part()
+        };
+        if !drawn {
             return;
         }
         if self.sliding() && !self.step_slide() {
@@ -1554,6 +1610,7 @@ impl Overlay {
             // No compositor clock to keep to: about a frame at 60 Hz.
             thread::sleep(Duration::from_millis(16));
         }
+        self.pace.frame(Instant::now(), moved);
         if self.grow_ended() {
             self.reached();
         }
@@ -1576,7 +1633,8 @@ impl Overlay {
             return true;
         };
         let monitor = running.monitor;
-        let part = shown_part(running.source, monitor, running.part.is_some());
+        let gone = running.kind.caption_gone(running.hides);
+        let part = shown_part(running.source, monitor, gone, running.part.is_some());
         if part.is_none() || part == running.part {
             return true;
         }
@@ -1596,7 +1654,6 @@ impl Overlay {
             return true;
         };
         let monitor = running.monitor;
-        let part = running.part;
         let (rect, frames) = match &mut running.kind {
             Kind::Enter {
                 grow,
@@ -1619,8 +1676,14 @@ impl Overlay {
                 (motion::lerp_rect(*from, *to, p), frames)
             }
         };
-        let changed = frames.last() != Some(&rect);
+        let mut changed = frames.last() != Some(&rect);
         frames.push(rect);
+        let gone = running.kind.caption_gone(running.hides);
+        // Gone meanwhile: the last of it stays.
+        let part =
+            shown_part(running.source, monitor, gone, running.part.is_some()).or(running.part);
+        changed |= part != running.part;
+        running.part = part;
         if changed && let Err(e) = self.place(rect, monitor, part, false) {
             self.cut(&format!("move the thumbnail: {e}"), true);
             return false;
@@ -1915,6 +1978,7 @@ impl Overlay {
                 let mut within = WATCHDOG;
                 if let Some(slide) = self.slide.as_mut().filter(|s| s.plan.at_once) {
                     slide.started = Some(Instant::now());
+                    self.pace = Pace::from(Instant::now(), frame_interval());
                     within += slide.plan.curve.length();
                 }
                 self.arm_guard(within);
@@ -1949,6 +2013,7 @@ impl Overlay {
         slide.made = true;
         if slide.started.is_none() {
             slide.started = Some(Instant::now());
+            self.pace = Pace::from(Instant::now(), frame_interval());
             let length = slide.plan.curve.length();
             self.arm_guard(WATCHDOG + length);
         } else if slide.ended {
@@ -1964,12 +2029,24 @@ impl Overlay {
         let run_ms = slide
             .started
             .map_or_else(|| "-".to_owned(), |at| at.elapsed().as_millis().to_string());
+        // How far what comes in rests from its window: more than a pixel is a jump as it goes.
+        let off = slide
+            .parts
+            .iter()
+            .filter(|p| p.lane == Lane::To && p.source.is_none())
+            .filter_map(|p| {
+                let at = frame_bounds(HWND(p.window as *mut _))?;
+                Some(motion::off(at.relative_to(slide.plan.screen), p.rest))
+            })
+            .max()
+            .unwrap_or(0);
         log!(
-            "anim: slide {how} seq={} us={} frames={} up_ms={} run_ms={run_ms}{}",
+            "anim: slide {how} seq={} us={} frames={} up_ms={} run_ms={run_ms} {} off={off}{}",
             slide.seq,
             log::micros(),
             slide.frames,
             slide.shown.elapsed().as_millis(),
+            self.pace,
             if why.is_empty() {
                 String::new()
             } else {
@@ -2013,7 +2090,7 @@ impl Overlay {
         let Some(running) = self.running.take() else {
             return;
         };
-        let story = running.story();
+        let story = format!("{} {} off={}", running.story(), self.pace, running.off());
         self.end_slide("done", "");
         let mine = self.hide();
         let how = if mine { "done" } else { "cut" };
@@ -2202,13 +2279,26 @@ fn window_rect(window: isize) -> Option<Rect> {
     Some(from_rect(rect))
 }
 
-/// The part of `window`'s thumbnail to draw ([`motion::shown_part`]); `None`: all of it, or it is gone.
-fn shown_part(window: isize, monitor: Rect, cut: bool) -> Option<Rect> {
+/// The part of `window`'s thumbnail to draw ([`motion::shown_part`]), `gone` of its title bar left out; `None`: all of it, or it is gone.
+fn shown_part(window: isize, monitor: Rect, gone: f64, cut: bool) -> Option<Rect> {
     let hwnd = HWND(window as *mut _);
     let frame = frame_bounds(hwnd)?;
     // SAFETY: plain query.
     let full = unsafe { IsZoomed(hwnd) }.as_bool() || covers(bounds(frame), bounds(monitor));
-    motion::shown_part(window_rect(window)?, frame, monitor, full, cut)
+    let caption = (f64::from(caption_height(window, frame)) * gone).round() as i32;
+    motion::shown_part(window_rect(window)?, frame, monitor, full, caption, cut)
+}
+
+/// From the top of what is seen of it to its client area.
+fn caption_height(window: isize, frame: Rect) -> i32 {
+    let mut client = POINT::default();
+    // SAFETY: plain query into a POINT that outlives it.
+    let known = unsafe { ClientToScreen(HWND(window as *mut _), &mut client) }.as_bool();
+    if known {
+        (client.y - frame.top).max(0)
+    } else {
+        0
+    }
 }
 
 /// Where a window that just left full screen is; none while it is still maximized, or gone.

@@ -1,6 +1,7 @@
 //! Mac-style motion (PRD section 5): easing, catch-up, enter/leave choreography ([`step`]); pure.
 
-use std::time::Duration;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 /// Measured from a screen recording of the Mac's green button (both directions).
 pub const DURATION_MS: u32 = 465;
@@ -59,19 +60,91 @@ impl Rect {
     }
 }
 
-/// The part of its thumbnail to ask for so that a window at `window`, drawn at `frame`, shows what is seen of it: `full` (maximized or covering `monitor`), nothing past the screen. `None`: all of it, as DWM draws it unasked, `cut` never having been set; a part counts from `window` (measured), all of it is `frame`.
-pub fn shown_part(window: Rect, frame: Rect, monitor: Rect, full: bool, cut: bool) -> Option<Rect> {
+/// The part of its thumbnail to ask for so that a window at `window`, drawn at `frame`, shows what is seen of it, without `caption` rows of its title bar: `full` (maximized or covering `monitor`), nothing past the screen. `None`: all of it, as DWM draws it unasked, `cut` never having been set; a part counts from `window` (measured), all of it is `frame`.
+pub fn shown_part(
+    window: Rect,
+    frame: Rect,
+    monitor: Rect,
+    full: bool,
+    caption: i32,
+    cut: bool,
+) -> Option<Rect> {
+    let below = Rect {
+        top: frame.top + caption,
+        ..frame
+    };
     let seen = if full {
         Rect {
-            left: frame.left.max(monitor.left),
-            top: frame.top.max(monitor.top),
-            right: frame.right.min(monitor.right),
-            bottom: frame.bottom.min(monitor.bottom),
+            left: below.left.max(monitor.left),
+            top: below.top.max(monitor.top),
+            right: below.right.min(monitor.right),
+            bottom: below.bottom.min(monitor.bottom),
         }
     } else {
-        frame
+        below
     };
     (cut || seen != frame).then(|| seen.relative_to(window))
+}
+
+/// How far apart the farthest edges of `a` and `b` are.
+pub fn off(a: Rect, b: Rect) -> i32 {
+    [
+        a.left - b.left,
+        a.top - b.top,
+        a.right - b.right,
+        a.bottom - b.bottom,
+    ]
+    .into_iter()
+    .map(i32::abs)
+    .max()
+    .unwrap_or(0)
+}
+
+/// How evenly an animation is drawn: when each frame came, while something moved.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// The screen shows a frame this often.
+    every: Duration,
+    last: Instant,
+    frames: u32,
+    late: u32,
+    worst: Duration,
+}
+
+impl Pace {
+    /// Its first frame came at `at`.
+    pub fn from(at: Instant, every: Duration) -> Pace {
+        Pace {
+            every,
+            last: at,
+            frames: 0,
+            late: 0,
+            worst: Duration::ZERO,
+        }
+    }
+
+    /// One more came at `at`; `moved`: it was to show something move. Late: half a frame or more after its turn.
+    pub fn frame(&mut self, at: Instant, moved: bool) {
+        let gap = at.saturating_duration_since(self.last);
+        self.last = at;
+        if moved {
+            self.frames += 1;
+            self.late += u32::from(gap >= self.every * 3 / 2);
+            self.worst = self.worst.max(gap);
+        }
+    }
+}
+
+impl fmt::Display for Pace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "drawn={} late={} worst_us={}",
+            self.frames,
+            self.late,
+            self.worst.as_micros()
+        )
+    }
 }
 
 /// Every edge moves by the same share `p`, rounded to the nearest pixel.
@@ -184,6 +257,11 @@ impl Grow {
             self.base_t = ease_inverse(p);
             self.base = on_screen(now, self.frame);
         }
+    }
+
+    /// The progress last drawn.
+    pub fn progress(&self) -> f64 {
+        self.last
     }
 
     pub fn is_moved(&self) -> bool {
@@ -394,6 +472,8 @@ pub enum Event {
     Up,
     /// `AT_END` (animation thread): the grow reached the maximized frame.
     AtEnd,
+    /// `LANDED` (animation thread): the window is on its cover, the overlay still over it.
+    Landed,
     /// `DONE` (animation thread): an enter's overlay is gone; a leave's knows of the switch and runs on by itself.
     Done,
     /// `FAILED` (animation thread): a DWM call failed or its guard fired; the overlay is gone.
@@ -414,6 +494,8 @@ pub enum Effect {
     Move,
     /// Enter: switch to the own desktop, tell the thread (`SWITCHED`), focus the window.
     Switch,
+    /// Enter: what is left to place, its title bar out of sight, while the overlay still hides it.
+    Settle,
     /// Leave: move home, switch home (`SWITCHED`), focus, remove the own desktop.
     GoHome,
     /// It is over; the overlay went by itself.
@@ -441,9 +523,10 @@ pub fn step(stage: Stage, event: Event) -> (Stage, Effect) {
         (_, E::Ended) => (S::Idle, F::Release),
         (S::EnterAsked, E::Up) => (S::EnterMoved, F::Move),
         (S::EnterMoved, E::AtEnd) => (S::EnterSwitched, F::Switch),
+        (S::EnterSwitched, E::Landed) => (S::EnterSwitched, F::Settle),
         (S::LeaveAsked, E::Up) => (S::LeaveSwitched, F::GoHome),
         (S::EnterSwitched | S::LeaveSwitched, E::Done) => (S::Idle, F::Finish),
-        (_, E::Up | E::AtEnd | E::Done) => (stage, F::Nothing),
+        (_, E::Up | E::AtEnd | E::Landed | E::Done) => (stage, F::Nothing),
     }
 }
 
@@ -954,23 +1037,90 @@ mod tests {
         let monitor = r(0, 0, 3840, 2160);
         // Measured at 150 %: normal, half off the screen, maximized: all of it, which is its frame.
         let normal = (r(300, 200, 1500, 1000), r(309, 200, 1491, 991));
-        assert_eq!(shown_part(normal.0, normal.1, monitor, false, false), None);
+        assert_eq!(
+            shown_part(normal.0, normal.1, monitor, false, 0, false),
+            None
+        );
         let off = (r(-600, 200, 600, 1000), r(-591, 200, 591, 991));
-        assert_eq!(shown_part(off.0, off.1, monitor, false, false), None);
+        assert_eq!(shown_part(off.0, off.1, monitor, false, 0, false), None);
         let maximized = r(-11, -11, 3851, 2171);
-        assert_eq!(shown_part(maximized, monitor, monitor, true, false), None);
+        assert_eq!(
+            shown_part(maximized, monitor, monitor, true, 0, false),
+            None
+        );
         // Full screen, its title bar above the screen: without it.
         let window = r(-11, -45, 3851, 2171);
         let frame = r(0, -45, 3840, 2160);
         assert_eq!(
-            shown_part(window, frame, monitor, true, false),
+            shown_part(window, frame, monitor, true, 0, false),
             Some(r(11, 45, 3851, 2205))
         );
         // Cut before, normal by now: its frame, asked for.
         assert_eq!(
-            shown_part(normal.0, normal.1, monitor, false, true),
+            shown_part(normal.0, normal.1, monitor, false, 0, true),
             Some(r(9, 0, 1191, 791))
         );
+    }
+
+    #[test]
+    fn the_picture_stays_when_the_title_bar_goes_above_the_screen() {
+        let r = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = r(0, 0, 3840, 2160);
+        // Measured at 150 %: on its cover with 45 px of title bar, then placed 45 px higher.
+        let covered = shown_part(
+            r(-9, 0, 3849, 2169),
+            r(0, 0, 3840, 2160),
+            monitor,
+            true,
+            45,
+            true,
+        );
+        let hidden = shown_part(
+            r(-9, -45, 3849, 2169),
+            r(0, -45, 3840, 2160),
+            monitor,
+            true,
+            45,
+            true,
+        );
+        // The app's own first row is on top in both.
+        assert_eq!(covered.map(|p| p.top), Some(45));
+        assert_eq!(hidden.map(|p| p.top), Some(45));
+        // Half way through the grow, half of it is gone.
+        let maximized = r(-11, -11, 3851, 2171);
+        assert_eq!(
+            shown_part(maximized, monitor, monitor, true, 17, false),
+            Some(r(11, 28, 3851, 2171))
+        );
+    }
+
+    #[test]
+    fn a_pace_counts_the_late_frames_of_what_moves() {
+        let start = Instant::now();
+        let every = Duration::from_micros(4166);
+        let at = |us| start + Duration::from_micros(us);
+        let mut pace = Pace::from(start, every);
+        pace.frame(at(4_166), true);
+        pace.frame(at(8_400), true);
+        assert_eq!(pace.to_string(), "drawn=2 late=0 worst_us=4234");
+        // Two frames missed.
+        pace.frame(at(20_900), true);
+        assert_eq!(pace.to_string(), "drawn=3 late=1 worst_us=12500");
+        // At rest nothing is late.
+        pace.frame(at(90_000), false);
+        assert_eq!(pace.to_string(), "drawn=3 late=1 worst_us=12500");
+    }
+
+    #[test]
+    fn off_is_the_farthest_edge() {
+        let end = Rect { top: -45, ..TO };
+        assert_eq!(off(TO, TO), 0);
+        assert_eq!(off(TO, end), (TO.top + 45).abs());
     }
 
     #[test]
@@ -1148,9 +1298,10 @@ mod tests {
         Stage::LeaveAsked,
         Stage::LeaveSwitched,
     ];
-    const ALL_EVENTS: [Event; 7] = [
+    const ALL_EVENTS: [Event; 8] = [
         Event::Up,
         Event::AtEnd,
+        Event::Landed,
         Event::Done,
         Event::Failed,
         Event::Abort,
@@ -1166,6 +1317,11 @@ mod tests {
         assert_eq!(
             step(S::EnterMoved, Event::AtEnd),
             (S::EnterSwitched, F::Switch)
+        );
+        // The title bar goes while the overlay is still up.
+        assert_eq!(
+            step(S::EnterSwitched, Event::Landed),
+            (S::EnterSwitched, F::Settle)
         );
         assert_eq!(step(S::EnterSwitched, Event::Done), (S::Idle, F::Finish));
     }
@@ -1229,6 +1385,7 @@ mod tests {
             (S::EnterAsked, E::AtEnd),
             (S::EnterAsked, E::Done),
             (S::EnterMoved, E::Up),
+            (S::EnterMoved, E::Landed),
             (S::EnterMoved, E::Done),
             (S::EnterSwitched, E::Up),
             (S::EnterSwitched, E::AtEnd),
@@ -1236,6 +1393,7 @@ mod tests {
             (S::LeaveAsked, E::Done),
             (S::LeaveSwitched, E::Up),
             (S::LeaveSwitched, E::AtEnd),
+            (S::LeaveSwitched, E::Landed),
         ];
         for (stage, event) in late {
             assert_eq!(
