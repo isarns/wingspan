@@ -3,16 +3,16 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromRect, MonitorFromWindow,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
     THREAD_PRIORITY_HIGHEST,
@@ -34,19 +34,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYDOUBLECLK, SM_CYDRAG, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_SHOWMAXIMIZED,
     SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOSENDCHANGING, SWP_NOZORDER, SendMessageCallbackW, SendMessageTimeoutW, SetTimer,
-    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, TITLEBARINFOEX, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
+    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindowAsync, TITLEBARINFOEX,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWPLACEMENT, WM_APP, WM_GETTITLEBARINFOEX,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WPF_ASYNCWINDOWPLACEMENT, WTS_SESSION_UNLOCK, WindowFromPoint,
 };
+use windows::core::{s, w};
 
 use crate::anim;
 use crate::decide::{
-    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, back_to, border_from_maximized,
-    covers, drag_away_rects, fill_plan, frame_before, frame_to_window, gesture_on, hit_pending_on,
-    hook_lost, is_console, is_double_click, let_go_rects, may_drag_away, note_gesture, on_button,
-    on_one_scale, pack_frame, past_drag_rect, press_caption, rearm, remembered_size_framed,
-    resolve, standard_frame, told_twice, window_for, within_a_pixel,
+    Armed, Back, Bounds, Click, Gesture, HIT_LIFE, Hit, Hits, Plan, Unsnapped, back_to,
+    border_from_maximized, covers, drag_away_rects, fill_plan, frame_before, frame_to_window,
+    gesture_on, hit_pending_on, hook_lost, is_console, is_double_click, let_go_rects,
+    may_drag_away, note_gesture, on_button, on_one_scale, pack_frame, past_drag_rect,
+    press_caption, rearm, remembered_size_framed, resolve, standard_frame, told_twice, window_for,
+    within_a_pixel,
 };
 use crate::log;
 use crate::motion::Rect;
@@ -86,6 +88,9 @@ static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
 
 /// The armed window last pressed on, as it was then, for a drag Windows moves at full size ([`let_go`]).
 static HELD: Mutex<Option<Armed>> = Mutex::new(None);
+
+/// The last double-click if its window was snapped then: its root window, when the hook saw it, its rect.
+static SNAPPED: Mutex<Option<(isize, Instant, Bounds)>> = Mutex::new(None);
 
 /// wingspan's window, for [`WM_FILL_DRAG`].
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -379,6 +384,68 @@ pub fn let_go(hwnd: HWND) -> Option<Bounds> {
     Some(frame)
 }
 
+type IsWindowArranged = unsafe extern "system" fn(HWND) -> BOOL;
+
+/// In no import library, as its documentation says; `None` where user32 lacks it: a double-click then only ends the snap.
+fn is_window_arranged() -> Option<IsWindowArranged> {
+    static FOUND: OnceLock<Option<IsWindowArranged>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        // SAFETY: lookups in user32, loaded in every process with windows; the type is IsWindowArranged's.
+        let found = unsafe {
+            GetModuleHandleW(w!("user32.dll"))
+                .ok()
+                .and_then(|user32| GetProcAddress(user32, s!("IsWindowArranged")))
+                .map(|found| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, IsWindowArranged>(
+                        found,
+                    )
+                })
+        };
+        if found.is_none() {
+            log!("fill: no IsWindowArranged; a snapped window fills at the second double-click");
+        }
+        found
+    })
+}
+
+/// Snapped to a part of its screen.
+fn is_snapped(hwnd: HWND) -> bool {
+    // SAFETY: a plain query; a stale handle just answers no.
+    is_window_arranged().is_some_and(|arranged| unsafe { arranged(hwnd) }.as_bool())
+}
+
+/// See [`crate::decide::unsnapped`]; `spent`: its Fill gestures up to then are.
+pub fn unsnapped(hwnd: HWND, spent: Option<Instant>) -> Unsnapped {
+    let key = hwnd.0 as isize;
+    let snapped = *SNAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((_, pressed, was)) = snapped.filter(|&(on, ..)| on == key) else {
+        return Unsnapped::No;
+    };
+    let moved = measure(hwnd).is_some_and(|(now, _)| !within_a_pixel(now, was));
+    // Before the gesture: an answer notes it first, then closes its ticket.
+    let pending = hit_pending(key);
+    crate::decide::unsnapped(
+        Some(pressed),
+        moved,
+        is_snapped(hwnd),
+        pending,
+        gesture(key).map(|(_, at)| at),
+        spent,
+        Instant::now(),
+    )
+}
+
+/// The maximize that Windows leaves to the next double-click, posted; its gesture makes it a Fill.
+pub fn maximize_unsnapped(hwnd: HWND) {
+    *SNAPPED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    log!(
+        "fill: double-click on snapped hwnd={:#x}; maximized for its Fill",
+        hwnd.0 as isize
+    );
+    // SAFETY: plain call, posted to the window's own thread.
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) };
+}
+
 /// Sends its thread id once the hook is set (or why not), then pumps until `WM_QUIT`.
 fn run(sent: Sender<Result<u32, String>>) {
     let mut msg = MSG::default();
@@ -573,6 +640,11 @@ fn pressed(event: &MSLLHOOKSTRUCT) {
     if unsafe { IsZoomed(window) }.as_bool() {
         return;
     }
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    let read = unsafe { GetWindowRect(window, &mut rect) }.is_ok();
+    *SNAPPED.lock().unwrap_or_else(PoisonError::into_inner) =
+        (read && is_snapped(window)).then(|| (window.0 as isize, Instant::now(), from_win(rect)));
     ask_caption(next_ticket(), under, window, at, Ask::DoubleClick);
 }
 

@@ -895,6 +895,41 @@ pub const HIT_WAIT: Duration = Duration::from_millis(30);
 /// An answer later than this names no gesture: the hit-test is dropped.
 pub const HIT_LIFE: Duration = Duration::from_secs(1);
 
+/// What a double-click on a snapped window still needs ([`unsnapped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsnapped {
+    No,
+    /// Its hit-test or the end of its snap is still on its way.
+    Wait,
+    Maximize,
+}
+
+/// Windows only ends the snap at a title bar's first double-click; a Mac fills, so wingspan asks for the maximize Windows leaves to the next. `pressed`: the second press on the snapped window, `moved` since, still `arranged`; `gesture` and `spent` as for [`trigger_for`].
+pub fn unsnapped(
+    pressed: Option<Instant>,
+    moved: bool,
+    arranged: bool,
+    hit_pending: bool,
+    gesture: Option<Instant>,
+    spent: Option<Instant>,
+    now: Instant,
+) -> Unsnapped {
+    // Not later: the maximize must still find the gesture ([`GESTURE_WINDOW`]).
+    let recent = |at: &Instant| now.saturating_duration_since(*at) < HIT_LIFE;
+    let Some(pressed) = pressed.filter(|at| moved && recent(at)) else {
+        return Unsnapped::No;
+    };
+    if arranged || hit_pending {
+        return Unsnapped::Wait;
+    }
+    let on_title = gesture.is_some_and(|at| at >= pressed && spent.is_none_or(|spent| at > spent));
+    if on_title {
+        Unsnapped::Maximize
+    } else {
+        Unsnapped::No
+    }
+}
+
 /// One window's answer to a caption hit-test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -1947,6 +1982,48 @@ mod tests {
         assert_eq!(let_go_rects(&same, moved, at, armed.work), None);
         let big = rect(0, 0, 1920, 1040);
         assert_eq!(let_go_rects(&same, moved, at, big), None);
+    }
+
+    #[test]
+    fn a_double_click_on_a_snapped_title_maximizes_once_the_snap_has_ended() {
+        let pressed = Instant::now();
+        let ms = |n| pressed + Duration::from_millis(n);
+        let after = |moved, arranged, pending, gesture, spent, now| {
+            unsnapped(Some(pressed), moved, arranged, pending, gesture, spent, now)
+        };
+        let title = Some(ms(1));
+        assert_eq!(
+            after(true, false, false, title, None, ms(40)),
+            Unsnapped::Maximize
+        );
+        // Not moved yet: Windows has not ended the snap.
+        assert_eq!(after(false, true, false, title, None, ms(5)), Unsnapped::No);
+        assert_eq!(
+            after(true, true, false, title, None, ms(9)),
+            Unsnapped::Wait
+        );
+        assert_eq!(after(true, false, true, None, None, ms(9)), Unsnapped::Wait);
+        // Not on the title bar, a gesture from before, or one spent by a maximize since.
+        assert_eq!(after(true, false, false, None, None, ms(40)), Unsnapped::No);
+        let before = pressed.checked_sub(Duration::from_millis(700));
+        assert_eq!(
+            after(true, false, false, before, None, ms(40)),
+            Unsnapped::No
+        );
+        assert_eq!(
+            after(true, false, false, title, Some(ms(20)), ms(40)),
+            Unsnapped::No
+        );
+        // Moved long after it.
+        assert_eq!(
+            after(true, false, false, title, None, ms(1000)),
+            Unsnapped::No
+        );
+        // It was not snapped.
+        assert_eq!(
+            unsnapped(None, true, false, false, title, None, ms(40)),
+            Unsnapped::No
+        );
     }
 
     #[test]

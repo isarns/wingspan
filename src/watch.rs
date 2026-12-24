@@ -28,8 +28,8 @@ use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
     Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks, PutBacks,
-    SETTLE_CAP, Settle, Trigger, arm_with, at_maximized_rect, correctable, covers, decide,
-    earliest, filled_after, is_fullscreen, just_filled, maximize_unheard, maximized_late,
+    SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with, at_maximized_rect, correctable, covers,
+    decide, earliest, filled_after, is_fullscreen, just_filled, maximize_unheard, maximized_late,
     opening_at, pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture,
     still_landing, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
 };
@@ -1620,6 +1620,32 @@ fn handle(hwnd: HWND, seen: Seen) {
         // Nothing recorded: decided again once the double-click's hit-test has had its time.
         return;
     }
+    // The un-snap of a snapped window's double-click; its maximize is the next turn's.
+    let unsnapped = if action == Action::Nothing
+        && !tracked
+        && found.enabled
+        && !found.excluded
+        && now.foreground
+        && !(now.gone || now.maximized || now.minimized || now.fullscreen)
+        && counts(hwnd)
+    {
+        fill::unsnapped(hwnd, known.gesture_spent)
+    } else {
+        Unsnapped::No
+    };
+    if unsnapped == Unsnapped::Wait
+        && !seen.waited
+        && decide_later(
+            key,
+            Seen {
+                follow: Causes::default(),
+                ..seen
+            },
+            &format!("fill: un-snap of hwnd={key:#x} pending"),
+        )
+    {
+        return;
+    }
     let gesture = fill::gesture(key);
     if action == Action::Enter
         && let Some(age) = stale_gesture(gesture.map(|(_, at)| at), known.gesture_spent, seen.first)
@@ -1707,6 +1733,7 @@ fn handle(hwnd: HWND, seen: Seen) {
             let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
         Action::Nothing if tracked && pending.now.minimized => spaces::minimized(hwnd),
+        Action::Nothing if unsnapped == Unsnapped::Maximize => fill::maximize_unsnapped(hwnd),
         Action::Nothing | Action::Enter | Action::Leave | Action::Forget => {}
     }
     if spaces::is_full(key) {
