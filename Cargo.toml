@@ -3,7 +3,7 @@ name = "wingspan"
 version = "0.1.0-rc.5"
 edition = "2024"
 license = "MIT"
-description = "Mac-style maximize-to-own-desktop for Windows 11"
+description = "Mac-style full screen spaces, per screen, for Windows 11"
 repository = "https://github.com/isarns/wingspan"
 publish = false
 
@@ -35,6 +35,8 @@ windows = { version = "0.58", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    # PrintWindow: the driver's WinUI repaint gate (M8).
+    "Win32_Storage_Xps",
     # The tray opens files in a COM apartment of their own (ShellExecute wants one).
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
@@ -50,10 +52,19 @@ windows = { version = "0.58", features = [
     "Win32_UI_Controls",
     # Per-monitor DPI: real pixels on scaled displays, for rule 5's exact rectangle check.
     "Win32_UI_HiDpi",
+    # Raw keyboard input: keys seen with no call to the keyboard hook mean Windows removed it.
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     # The tray icon (Shell_NotifyIcon) and opening files (ShellExecute).
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+
+# The driver only: reads the frames Windows puts on a screen (tests/e2e/frames.rs).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
 ] }
 
 [build-dependencies]

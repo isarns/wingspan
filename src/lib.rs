@@ -1,6 +1,8 @@
 #[cfg(windows)]
 pub mod anim;
 pub mod autostart;
+#[cfg(windows)]
+pub mod cloak;
 pub mod decide;
 #[cfg(windows)]
 pub mod desktops;
@@ -8,15 +10,23 @@ pub mod desktops;
 pub mod fill;
 #[cfg(windows)]
 pub mod flyout;
+pub mod hooks;
 #[cfg(windows)]
 pub mod http;
+#[cfg(windows)]
+pub mod keeper;
+#[cfg(windows)]
+pub mod keys;
+pub mod layout;
 pub mod log;
 pub mod look;
 pub mod motion;
 pub mod settings;
-pub mod switches;
+#[cfg(windows)]
+pub mod spaces;
 #[cfg(windows)]
 pub mod tray;
+pub mod triggers;
 pub mod update;
 #[cfg(windows)]
 pub mod watch;

@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#EAF1FB" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#18222F" media="(prefers-color-scheme: dark)">
   <title>wingspan: the Mac's green button for Windows 11</title>
-  <meta name="description" content="Maximize a window on Windows 11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac.">
+  <meta name="description" content="Maximize a window on Windows 11 and it goes full screen on a space of its own, like the green button on a Mac. Each screen switches on its own.">
   <link rel="icon" href="media/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -27,7 +27,7 @@
     <div class="hero">
       <img class="logo" src="media/icon.svg" width="56" height="56" alt="">
       <h1><span>The Mac's green&nbsp;button,</span> <span>for Windows&nbsp;11</span></h1>
-      <p class="pitch">Maximize a window on Windows&nbsp;11 and it gets its own virtual desktop, right next to the one you were on, like the green button on a Mac. Restore it and it comes back; close it and you come back. Either way the extra desktop goes away.</p>
+      <p class="pitch">Maximize a window on Windows&nbsp;11 and it goes full screen on a space of its own, right next to the one you were on, like the green button on a Mac. Press the button again and it comes back; close it and you come back. Each screen has its own spaces and switches on its own.</p>
       <p class="actions">
         <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download wingspan</a>
         <a class="button secondary" href="https://github.com/isarns/wingspan/releases">All releases</a>
@@ -37,27 +37,24 @@
 
     <!-- No autoplay: everyone sees the still first; the browser's own controls play the video. -->
     <figure class="demo">
-      <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="720" controls loop muted playsinline preload="none">
+      <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="600" controls loop muted playsinline preload="none">
         <p>This browser cannot play the video. <a href="media/demo-still.png">Here is a still from it</a>.</p>
       </video>
-      <figcaption>Notepad is maximized and moves to a desktop of its own, named Notepad.exe. Restored, it is back on Desktop 1 next to File Explorer.</figcaption>
+      <figcaption>Notepad is maximized and goes to a space of its own. Then it is back at its old size, next to File Explorer.</figcaption>
     </figure>
 
     <section aria-labelledby="behaves">
       <h2 id="behaves">How it behaves</h2>
       <ul>
-        <li><strong>Full screen</strong> (the maximize button, <kbd class="keys"><kbd>Win</kbd>+<kbd>↑</kbd></kbd>): the window gets a new desktop, named after the app, next to the one you were on, and you go there.</li>
-        <li><strong>Fill</strong> (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its desktop, like a double-click on a Mac. Double-click it again for its old size. A window that opens maximized opens filled.</li>
-        <li><strong>Restore:</strong> the window goes back to its old desktop at its old size, you go back with it if you were on its desktop, and its desktop is removed.</li>
-        <li><strong>Close, or hide to the tray:</strong> its desktop is removed. If you were looking at it, you go back to where the window came from.</li>
-        <li><strong>Minimize, or fullscreen:</strong> nothing happens. The window keeps its desktop.</li>
-        <li><strong>Left alone:</strong> windows of programs running as administrator, and apps you exclude.</li>
+        <li><strong>Full screen</strong> (the maximize button, <kbd class="keys"><kbd>Win</kbd>+<kbd>↑</kbd></kbd>): the window covers its screen on a new space, right of the one you were on, and that screen goes there. The other screens stay as they are.</li>
+        <li><strong>Switch:</strong> <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd> switch the screen under the pointer. Pick a hidden window in the taskbar or <kbd class="keys"><kbd>Alt</kbd>+<kbd>Tab</kbd></kbd> and its screen goes to it.</li>
+        <li><strong>Fill</strong> (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. Double-click it again for its old size. A window that opens maximized opens filled.</li>
+        <li><strong>Leave full screen</strong> (the maximize button again, a double-click on the title bar, or <kbd class="keys"><kbd>Win</kbd>+<kbd>↓</kbd></kbd>): the window goes back to the space it came from, at its old size, and its own space is removed.</li>
+        <li><strong>Close, or hide to the tray:</strong> its space is removed. If you were looking at it, you go back to where the window came from.</li>
+        <li><strong>Minimize, or fullscreen:</strong> nothing happens. The window keeps its space.</li>
+        <li><strong>Never full screen or filled:</strong> windows of programs running as administrator, and apps you exclude.</li>
       </ul>
-      <p>Click the tray icon for its settings: the animation (Mac-style, Slide or Off), the apps to exclude, start at login and the update check. Right-click it, or use the keyboard, for a menu with the same settings. <strong>Quit</strong> sends every window back and removes wingspan's desktops.</p>
-      <figure>
-        <img src="media/task-view.webp" width="960" height="720" alt="Task View with Desktop 1, the desktop wingspan made for Notepad, and New desktop.">
-        <figcaption>In Task View, the new desktop carries the app's name and sits next to the desktop the window came from.</figcaption>
-      </figure>
+      <p>Click the tray icon for its settings: the animation (Mac-style, Slide or Off), the apps to exclude, start at login and the update check. Right-click it, or use the keyboard, for a menu with the same settings. <strong>Quit</strong> shows every hidden window, and so does wingspan's keeper process if wingspan crashes. <strong>Show all windows</strong> in the menu does it at any time.</p>
     </section>
 
     <section aria-labelledby="install">
@@ -76,29 +73,28 @@
       <h2 id="setup">Mac-like setup</h2>
       <p>None of this is needed, but it makes Windows with wingspan feel closer to a Mac.</p>
       <ul>
-        <li><strong>Taskbar and <kbd class="keys"><kbd>Alt</kbd>+<kbd>Tab</kbd></kbd> on every desktop:</strong> under Settings → System → Multitasking → Desktops, set <strong>On the taskbar, show all the open windows</strong> and <strong>Show all open windows when I press Alt+Tab</strong> to <strong>On all desktops</strong>.</li>
         <li><strong>Hide the taskbar:</strong> Settings → Personalization → Taskbar → Taskbar behaviors → <strong>Automatically hide the taskbar</strong>.</li>
-        <li><strong>Desktop keys:</strong> Windows switches desktops with <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd>. The <a href="https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager">Keyboard Manager</a> in PowerToys can remap shortcuts, for example <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>→</kbd></kbd> to those, as on a Mac.</li>
-        <li><strong>Touchpad:</strong> on a PC with a precision touchpad, Settings → Bluetooth &amp; devices → Touchpad sets the swipe gestures, which can switch desktops.</li>
-        <li><strong>Windows slide</strong> needs <strong>Animation effects</strong> turned on under Settings → Accessibility → Visual effects. With it off, pick <strong>Off</strong> instead.</li>
+        <li><strong>Keys:</strong> wingspan switches spaces with <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd>. The <a href="https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager">Keyboard Manager</a> in PowerToys can remap shortcuts, for example <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>→</kbd></kbd> to those, as on a Mac.</li>
+        <li><strong>Animation:</strong> pick <strong>Mac-style</strong> in the tray, and keep <strong>Animation effects</strong> on under Settings → Accessibility → Visual effects. With it off, every switch is instant.</li>
       </ul>
     </section>
 
     <section aria-labelledby="limits">
       <h2 id="limits">Limits</h2>
       <ul>
-        <li>All monitors switch desktops together. That is how Windows' virtual desktops work.</li>
+        <li>The taskbar stays on top of a full-screen window's bottom edge, unless Windows hides it automatically.</li>
+        <li>Windows' touchpad swipe switches Windows desktops, not spaces.</li>
         <li>wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.</li>
         <li>The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it.</li>
-        <li>Windows of programs running as administrator are skipped.</li>
-        <li>Restarting wingspan after a crash sends the windows that had their own desktop to a neighbouring desktop, where wingspan fills them.</li>
+        <li>Windows of programs running as administrator never go full screen and are never filled.</li>
+        <li>When Explorer restarts, every window is shown and the spaces start over, one per screen.</li>
       </ul>
     </section>
   </main>
 
   <footer>
     <p><a href="https://github.com/isarns/wingspan">Source code and documentation</a> on GitHub. <a href="https://github.com/isarns/wingspan/blob/main/LICENSE">MIT licence</a>.</p>
-    <p>wingspan reaches Windows' virtual desktops through <a href="https://github.com/Ciantic/VirtualDesktopAccessor"><code>winvd</code> / VirtualDesktopAccessor</a> by Jari Pennanen.</p>
+    <p>wingspan turns old Windows desktops into spaces through <a href="https://github.com/Ciantic/VirtualDesktopAccessor"><code>winvd</code> / VirtualDesktopAccessor</a> by Jari Pennanen.</p>
   </footer>
 </body>
 </html>

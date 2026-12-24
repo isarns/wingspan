@@ -455,23 +455,25 @@ pub fn first_run_yes_hands_over_after_quit(ctx: &Ctx) -> Result<(), String> {
         "set-up: the window is not in the foreground (foreground: {})",
         foreground_text()
     );
+    let old = w.rect();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("set-up: {e}"))?;
-    go_to(s.home);
+    full_screen(&w).map_err(|e| format!("set-up: {e}"))?;
     answer(dialog, true)?;
     let handed = app.follow_handover()?;
-    let leave = format!("leave {} reason=quit", log_id(&w));
     let lines = log_lines();
-    let left = lines.iter().position(|l| l.starts_with(&leave));
+    let shown = lines.iter().position(|l| l.starts_with("show all: "));
     let started = lines
         .iter()
         .position(|l| l.starts_with("hand-over: started "));
     ensure!(
-        left.is_some() && started > left,
-        "want the window sent home (rule 8), then the installed copy started: {lines:?}"
+        shown.is_some() && started > shown,
+        "want every window shown (rule 8), then the installed copy started: {lines:?}"
     );
-    settles(|| all_home_filled(&s, &[("the window", &w)]))
-        .map_err(|e| format!("after the hand-over: {e}"))?;
+    settles(|| {
+        at_start(&s)?;
+        back_from_full("the window", &w, old).map(|_| ())
+    })
+    .map_err(|e| format!("after the hand-over: {e}"))?;
     note(handed.join("; "));
     app.quit();
     finish(&s)
@@ -520,10 +522,11 @@ pub fn first_run_does_not_block_core(ctx: &Ctx) -> Result<(), String> {
         "set-up: the window is not in the foreground (foreground: {})",
         foreground_text()
     );
+    let old = w.frame();
     maximize_by_api(&w);
-    entered(&w, s.home, &s.desktops).map_err(|e| format!("with the question open: {e}"))?;
-    restore_by_api(&w);
-    back_home(&w, s.home, &s.desktops, None).map_err(|e| format!("with the question open: {e}"))?;
+    full_screen(&w).map_err(|e| format!("with the question open: {e}"))?;
+    leave_by_api(&w);
+    left_full_screen(&w, old).map_err(|e| format!("with the question open: {e}"))?;
     ensure!(
         question_of(app.pid()) == Some(dialog),
         "the question is no longer open"
@@ -1009,10 +1012,11 @@ pub fn attach(action: Attach) -> Result<(), String> {
             }
             let s = Start::now();
             let w = TestWindow::open("e2e attached");
+            let old = w.frame();
             maximize_by_api(&w);
-            entered(&w, s.home, &s.desktops)?;
-            restore_by_api(&w);
-            back_home(&w, s.home, &s.desktops, None)?;
+            full_screen(&w)?;
+            leave_by_api(&w);
+            left_full_screen(&w, old)?;
             note(logged("enter", &log_id(&w)).join("; "));
             drop(w);
             finish(&s)

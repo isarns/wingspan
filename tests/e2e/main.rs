@@ -32,6 +32,8 @@ fn main() {
 #[cfg(windows)]
 mod checks;
 #[cfg(windows)]
+mod frames;
+#[cfg(windows)]
 mod input;
 #[cfg(windows)]
 mod scenarios_anim;
@@ -44,11 +46,15 @@ mod scenarios_core;
 #[cfg(windows)]
 mod scenarios_drag;
 #[cfg(windows)]
+mod scenarios_gates;
+#[cfg(windows)]
 mod scenarios_life;
 #[cfg(windows)]
 mod scenarios_rules;
 #[cfg(windows)]
-mod scenarios_switches;
+mod scenarios_scaling;
+#[cfg(windows)]
+mod scenarios_spaces;
 #[cfg(windows)]
 mod scenarios_tray;
 #[cfg(windows)]
@@ -85,14 +91,16 @@ mod driver {
     use crate::scenarios_autostart::*;
     use crate::scenarios_core::*;
     use crate::scenarios_drag::*;
+    use crate::scenarios_gates::*;
     use crate::scenarios_life::*;
     use crate::scenarios_rules::*;
-    use crate::scenarios_switches::*;
+    use crate::scenarios_scaling::*;
+    use crate::scenarios_spaces::*;
     use crate::scenarios_tray::*;
     use crate::scenarios_update::*;
     use crate::windows::*;
 
-    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login";
+    const USAGE: &str = "usage: e2e --app <path-to-wingspan.exe> [--only <substring>] [--repeat <n>] [--animation off|slide|mac] [--fresh-explorer] [--patience <n>] [--poll-ms <ms>] [--pause-in-task-view <secs>] [--fixtures <dir>] [--list]\n       e2e --only gate_ [--repeat <n>]   (the gates test Windows, not wingspan: run only when named)\n       e2e --app <path-to-wingspan.exe> --hold-menu <secs> [--submenu animation|excluded|updates] | --hold-flyout <secs> [--press excluded|start-at-login] | --theme-switch <secs> | --high-contrast <secs> | --hover-icon <secs> | --show-exe <secs> | --fixtures <dir> --hold-update-menu <secs> | --fixtures <dir> --hold-update-flyout <secs>\n       e2e --attach maximize|answer-yes|start-at-login\n       e2e --window <title> [--owned-by <hwnd>] [--no-activate] [--popup] [--resize-after-ms <ms>] [--maximize-again-after-ms <ms>] [--busy-in restore|leave] [--empty] [--undo-cover <times>] [--max-size <px>] [--dpi unaware|system] [--self-activate [--self-close-after-ms <ms>]] | --cloak-hold <hwnd>";
 
     pub struct Ctx {
         /// The wingspan.exe under test.
@@ -143,6 +151,10 @@ mod driver {
         ),
         ("fill_with_left_appbar", fill_with_left_appbar),
         ("fill_with_top_appbar", fill_with_top_appbar),
+        (
+            "full_screen_with_an_appbar_on_the_primary",
+            full_screen_with_an_appbar_on_the_primary,
+        ),
         ("filled_then_button_enters", filled_then_button_enters),
         (
             "filled_then_quick_button_enters",
@@ -156,6 +168,11 @@ mod driver {
             fill_explorer_by_title_double_click,
         ),
         ("fill_explorer_by_drag_to_top", fill_explorer_by_drag_to_top),
+        ("fill_console_by_drag_to_top", fill_console_by_drag_to_top),
+        (
+            "fill_windows_forms_by_drag_to_top",
+            fill_windows_forms_by_drag_to_top,
+        ),
         (
             "fill_busy_explorer_by_title_double_click",
             fill_busy_explorer_by_title_double_click,
@@ -203,6 +220,19 @@ mod driver {
             "fill_click_with_tiny_move_keeps_it_filled",
             fill_click_with_tiny_move_keeps_it_filled,
         ),
+        ("console_full_screen_and_back", console_full_screen_and_back),
+        (
+            "console_drag_ends_full_screen",
+            console_drag_ends_full_screen,
+        ),
+        (
+            "windows_forms_full_screen_and_back",
+            windows_forms_full_screen_and_back,
+        ),
+        (
+            "file_explorer_leave_comes_home",
+            file_explorer_leave_comes_home,
+        ),
         ("hook_failure_falls_back", hook_failure_falls_back),
         ("hook_lost_is_set_again", hook_lost_is_set_again),
         ("hook_reset_is_retried", hook_reset_is_retried),
@@ -210,15 +240,16 @@ mod driver {
             "unseen_moves_set_the_hook_again_once",
             unseen_moves_set_the_hook_again_once,
         ),
-        ("restore_returns_home", restore_returns_home),
-        ("restore_by_win_down", restore_by_win_down),
-        (
-            "restore_by_title_double_click",
-            restore_by_title_double_click,
-        ),
+        ("leave_by_button_returns_home", leave_by_button_returns_home),
+        ("leave_by_title_double_click", leave_by_title_double_click),
         ("close_returns_home", close_returns_home),
         ("hide_returns_home", hide_returns_home),
-        ("own_desktop_is_right_of_home", own_desktop_is_right_of_home),
+        (
+            "full_screen_space_is_right_of_shown",
+            full_screen_space_is_right_of_shown,
+        ),
+        ("two_screens_switch_alone", two_screens_switch_alone),
+        ("full_screen_on_left_screen", full_screen_on_left_screen),
         (
             "background_maximize_is_ignored",
             background_maximize_is_ignored,
@@ -232,18 +263,10 @@ mod driver {
             "close_during_enter_leaves_nothing",
             close_during_enter_leaves_nothing,
         ),
-        (
-            "own_desktop_removed_during_enter",
-            own_desktop_removed_during_enter,
-        ),
-        (
-            "forget_when_own_desktop_removed",
-            forget_when_own_desktop_removed,
-        ),
         ("two_windows_either_order", two_windows_either_order),
         (
-            "background_restore_does_not_pull_user",
-            background_restore_does_not_pull_user,
+            "background_leave_does_not_pull_user",
+            background_leave_does_not_pull_user,
         ),
         (
             "late_click_is_never_overridden",
@@ -253,73 +276,160 @@ mod driver {
         ("driver_sees_start_menu", driver_sees_start_menu),
         ("win_held_while_entering", win_held_while_entering),
         ("mouse_moving_while_entering", mouse_moving_while_entering),
-        ("restore_by_title_drag", restore_by_title_drag),
+        ("drag_ends_full_screen", drag_ends_full_screen),
         (
-            "other_window_on_own_desktop_goes_home",
-            other_window_on_own_desktop_goes_home,
-        ),
-        ("slide_enter_arrives", slide_enter_arrives),
-        ("slide_with_win_held_arrives", slide_with_win_held_arrives),
-        (
-            "slide_with_modifiers_held_arrives",
-            slide_with_modifiers_held_arrives,
+            "full_screen_from_fill_is_not_dragged_away",
+            full_screen_from_fill_is_not_dragged_away,
         ),
         (
-            "slide_leave_during_slide_stays_home",
-            slide_leave_during_slide_stays_home,
+            "other_window_on_full_screen_space_goes_home",
+            other_window_on_full_screen_space_goes_home,
+        ),
+        ("new_window_joins_shown_space", new_window_joins_shown_space),
+        ("dialog_follows_owner", dialog_follows_owner),
+        (
+            "activating_dialog_shows_its_owner",
+            activating_dialog_shows_its_owner,
         ),
         (
-            "slide_falls_back_when_not_adjacent",
-            slide_falls_back_when_not_adjacent,
+            "activating_popup_dialog_shows_its_owner",
+            activating_popup_dialog_shows_its_owner,
         ),
         (
-            "move_desktop_index_is_the_new_place",
-            move_desktop_index_is_the_new_place,
+            "busy_in_restore_stays_full_screen",
+            busy_in_restore_stays_full_screen,
         ),
         (
-            "reorder_is_skipped_after_quick_leave",
-            reorder_is_skipped_after_quick_leave,
+            "owned_busy_window_stays_full_screen",
+            owned_busy_window_stays_full_screen,
         ),
         (
-            "late_reorder_places_two_windows",
-            late_reorder_places_two_windows,
+            "busy_in_leave_goes_to_its_old_place",
+            busy_in_leave_goes_to_its_old_place,
+        ),
+        ("empty_owner_is_no_owner", empty_owner_is_no_owner),
+        ("undone_cover_is_placed_again", undone_cover_is_placed_again),
+        (
+            "undone_cover_of_an_owned_window_is_placed_again",
+            undone_cover_of_an_owned_window_is_placed_again,
         ),
         (
-            "late_reorder_moves_one_desktop_a_pass",
-            late_reorder_moves_one_desktop_a_pass,
+            "cover_undone_twice_ends_full_screen",
+            cover_undone_twice_ends_full_screen,
         ),
         (
-            "late_reorder_waits_after_a_leave",
-            late_reorder_waits_after_a_leave,
+            "scaled_windows_beside_another_scaling",
+            scaled_windows_beside_another_scaling,
         ),
         (
-            "late_reorder_leaves_placed_desktops_alone",
-            late_reorder_leaves_placed_desktops_alone,
+            "own_resize_right_after_enter_stands",
+            own_resize_right_after_enter_stands,
         ),
-        ("unasked_switch_is_logged", unasked_switch_is_logged),
+        (
+            "own_resize_during_mac_enter_stands",
+            own_resize_during_mac_enter_stands,
+        ),
+        (
+            "window_that_never_covers_is_let_go",
+            window_that_never_covers_is_let_go,
+        ),
+        (
+            "owned_window_full_screen_on_its_own_screen",
+            owned_window_full_screen_on_its_own_screen,
+        ),
+        (
+            "maximized_owned_window_is_put_back",
+            maximized_owned_window_is_put_back,
+        ),
+        (
+            "maximized_owned_popup_is_put_back",
+            maximized_owned_popup_is_put_back,
+        ),
+        (
+            "owner_moved_beside_its_full_screen_ends_it",
+            owner_moved_beside_its_full_screen_ends_it,
+        ),
+        (
+            "owner_moved_beside_its_full_screen_popup_ends_it",
+            owner_moved_beside_its_full_screen_popup_ends_it,
+        ),
+        (
+            "second_window_goes_with_its_main_window",
+            second_window_goes_with_its_main_window,
+        ),
+        ("hidden_app_reopened_is_shown", hidden_app_reopened_is_shown),
+        (
+            "hidden_full_screen_reopened_is_shown",
+            hidden_full_screen_reopened_is_shown,
+        ),
+        (
+            "closed_hidden_window_leaves_the_journal",
+            closed_hidden_window_leaves_the_journal,
+        ),
+        (
+            "keys_switch_screen_under_pointer",
+            keys_switch_screen_under_pointer,
+        ),
+        ("keys_pass_through_at_end", keys_pass_through_at_end),
+        ("keys_while_paused_switch", keys_while_paused_switch),
+        ("leave_by_win_down", leave_by_win_down),
+        (
+            "win_up_on_full_screen_does_nothing",
+            win_up_on_full_screen_does_nothing,
+        ),
+        ("follow_taskbar_click", follow_taskbar_click),
+        ("follow_taskbar_group_click", follow_taskbar_group_click),
+        ("follow_alt_tab", follow_alt_tab),
+        ("follow_task_view", follow_task_view),
+        ("follow_activation", follow_activation),
+        (
+            "second_full_screen_goes_right_of_shown",
+            second_full_screen_goes_right_of_shown,
+        ),
+        ("focus_moves_off_before_cloak", focus_moves_off_before_cloak),
+        (
+            "window_shown_late_is_hidden_again",
+            window_shown_late_is_hidden_again,
+        ),
+        ("keys_there_and_back_at_once", keys_there_and_back_at_once),
+        (
+            "keys_there_and_back_as_windows_come_forward",
+            keys_there_and_back_as_windows_come_forward,
+        ),
+        (
+            "hidden_helper_told_late_moves_nothing",
+            hidden_helper_told_late_moves_nothing,
+        ),
+        ("windows_desktop_away", windows_desktop_away),
+        (
+            "window_moved_to_other_desktop_is_shown",
+            window_moved_to_other_desktop_is_shown,
+        ),
+        (
+            "keys_work_while_the_overlay_shows",
+            keys_work_while_the_overlay_shows,
+        ),
+        ("keys_work_during_the_slide", keys_work_during_the_slide),
         ("minimize_keeps_tracking", minimize_keeps_tracking),
         ("fullscreen_keeps_tracking", fullscreen_keeps_tracking),
         (
-            "restore_then_maximize_within_settle_stays",
-            restore_then_maximize_within_settle_stays,
+            "transient_resize_keeps_full_screen",
+            transient_resize_keeps_full_screen,
         ),
         (
             "fullscreen_alone_does_not_enter",
             fullscreen_alone_does_not_enter,
         ),
-        ("own_deleted_forgets", own_deleted_forgets),
-        ("moved_off_own_forgets", moved_off_own_forgets),
-        ("home_deleted_leave_goes_left", home_deleted_leave_goes_left),
+        (
+            "moved_to_other_screen_ends_full_screen",
+            moved_to_other_screen_ends_full_screen,
+        ),
         ("opens_maximized_fills", opens_maximized_fills),
         (
             "opens_maximized_then_borderless",
             opens_maximized_then_borderless,
         ),
         ("maximized_at_start_is_filled", maximized_at_start_is_filled),
-        (
-            "start_fills_windows_on_other_desktops",
-            start_fills_windows_on_other_desktops,
-        ),
         (
             "opens_maximized_excluded_stays",
             opens_maximized_excluded_stays,
@@ -336,6 +446,10 @@ mod driver {
         ("paused_does_not_enter", paused_does_not_enter),
         ("paused_still_leaves", paused_still_leaves),
         ("excluded_app_is_left_alone", excluded_app_is_left_alone),
+        (
+            "excluded_window_hides_with_its_space",
+            excluded_window_hides_with_its_space,
+        ),
         ("store_app_is_itself", store_app_is_itself),
         (
             "store_app_opens_maximized_excluded_stays",
@@ -349,27 +463,58 @@ mod driver {
             "settings_torn_write_is_survived",
             settings_torn_write_is_survived,
         ),
-        ("slide_setting_selects_slide", slide_setting_selects_slide),
-        ("startup_sweeps_leftovers", startup_sweeps_leftovers),
+        (
+            "startup_migrates_marked_desktops",
+            startup_migrates_marked_desktops,
+        ),
+        (
+            "startup_migrates_your_desktops",
+            startup_migrates_your_desktops,
+        ),
+        (
+            "start_fills_windows_on_other_desktops",
+            start_fills_windows_on_other_desktops,
+        ),
         (
             "existing_maximized_is_not_entered",
             existing_maximized_is_not_entered,
         ),
-        ("quit_sends_everything_home", quit_sends_everything_home),
-        ("quit_elsewhere_stays_put", quit_elsewhere_stays_put),
-        ("kill_then_restart_cleans", kill_then_restart_cleans),
-        ("session_end_cleans_nothing", session_end_cleans_nothing),
+        ("quit_shows_every_window", quit_shows_every_window),
+        ("quit_from_full_screen_space", quit_from_full_screen_space),
+        (
+            "kill_then_restart_shows_every_window",
+            kill_then_restart_shows_every_window,
+        ),
+        ("journal_written_before_cloak", journal_written_before_cloak),
+        (
+            "keeper_shows_windows_after_kill",
+            keeper_shows_windows_after_kill,
+        ),
+        ("keeper_is_started_again", keeper_is_started_again),
+        (
+            "keeper_ends_with_a_clean_quit",
+            keeper_ends_with_a_clean_quit,
+        ),
+        (
+            "explorer_restart_shows_every_window",
+            explorer_restart_shows_every_window,
+        ),
+        (
+            "taskbar_created_alone_keeps_spaces",
+            taskbar_created_alone_keeps_spaces,
+        ),
+        (
+            "explorer_down_leave_finishes_later",
+            explorer_down_leave_finishes_later,
+        ),
+        (
+            "session_end_shows_every_window",
+            session_end_shows_every_window,
+        ),
+        ("menu_show_all_windows", menu_show_all_windows),
         (
             "elevated_window_is_left_alone",
             elevated_window_is_left_alone,
-        ),
-        (
-            "explorer_restart_keeps_tracking",
-            explorer_restart_keeps_tracking,
-        ),
-        (
-            "explorer_away_leaves_finish_later",
-            explorer_away_leaves_finish_later,
         ),
         (
             "starts_while_explorer_is_down",
@@ -478,7 +623,7 @@ mod driver {
             thumbnail_failure_goes_instant,
         ),
         ("close_during_animation", close_during_animation),
-        ("restore_during_animation", restore_during_animation),
+        ("leave_during_animation", leave_during_animation),
         (
             "enter_then_leave_back_to_back",
             enter_then_leave_back_to_back,
@@ -494,6 +639,26 @@ mod driver {
         ),
         ("watchdog_is_armed_every_time", watchdog_is_armed_every_time),
         (
+            "late_animations_run_their_course",
+            late_animations_run_their_course,
+        ),
+        (
+            "animation_up_too_late_is_instant",
+            animation_up_too_late_is_instant,
+        ),
+        (
+            "given_up_on_as_it_comes_up_shows_nothing",
+            given_up_on_as_it_comes_up_shows_nothing,
+        ),
+        (
+            "hung_animation_comes_down_by_itself",
+            hung_animation_comes_down_by_itself,
+        ),
+        (
+            "next_animation_after_a_hang_keeps_its_backdrop",
+            next_animation_after_a_hang_keeps_its_backdrop,
+        ),
+        (
             "animation_survives_explorer_restart",
             animation_survives_explorer_restart,
         ),
@@ -501,6 +666,31 @@ mod driver {
         (
             "open_maximized_during_animation_fills",
             open_maximized_during_animation_fills,
+        ),
+        ("slide_by_keys_ends_on_target", slide_by_keys_ends_on_target),
+        ("slide_covers_one_screen_only", slide_covers_one_screen_only),
+        (
+            "kill_during_slide_leaves_nothing",
+            kill_during_slide_leaves_nothing,
+        ),
+        (
+            "slide_setting_slides_one_screen",
+            slide_setting_slides_one_screen,
+        ),
+        ("mac_enter_slides_home_away", mac_enter_slides_home_away),
+        ("mac_leave_slides_home_back", mac_leave_slides_home_back),
+        ("enter_shows_no_desktop", enter_shows_no_desktop),
+        (
+            "notepad_enter_shows_no_desktop",
+            notepad_enter_shows_no_desktop,
+        ),
+        (
+            "mac_leaves_keep_no_gdi_objects",
+            mac_leaves_keep_no_gdi_objects,
+        ),
+        (
+            "last_act_during_an_enter_counts",
+            last_act_during_an_enter_counts,
         ),
         (
             "opens_maximized_while_held_up",
@@ -542,8 +732,8 @@ mod driver {
             read_only_folder_changes_nothing,
         ),
         (
-            "update_during_tracking_sends_windows_home",
-            update_during_tracking_sends_windows_home,
+            "update_during_full_screen_shows_every_window",
+            update_during_full_screen_shows_every_window,
         ),
         ("power_loss_repair", power_loss_repair),
         ("kill_mid_swap_leaves_an_exe", kill_mid_swap_leaves_an_exe),
@@ -568,7 +758,24 @@ mod driver {
             "redirect_to_other_host_is_refused",
             redirect_to_other_host_is_refused,
         ),
+        ("gate_elevated_cloaks", gate_elevated_cloaks),
+        ("gate_store_cloaks", gate_store_cloaks),
+        ("gate_winui_cloaks", gate_winui_cloaks),
+        ("gate_follow_taskbar", gate_follow_taskbar),
+        ("gate_follow_alt_tab", gate_follow_alt_tab),
+        ("gate_follow_task_view", gate_follow_task_view),
+        ("gate_other_process_uncloaks", gate_other_process_uncloaks),
+        ("gate_explorer_restart", gate_explorer_restart),
+        ("gate_owned_window_cloaks", gate_owned_window_cloaks),
     ];
+
+    /// Whether `--only` picks scenario `name`; a gate only when `--only` names it (`gate_…`).
+    fn picked(name: &str, only: Option<&str>) -> bool {
+        match only {
+            None => !is_gate(name),
+            Some(only) => name.contains(only) && (!is_gate(name) || only.contains("gate_")),
+        }
+    }
 
     /// The command line, parsed.
     #[derive(Default)]
@@ -596,6 +803,8 @@ mod driver {
         press: Option<Press>,
         /// `--attach`: what to do with the wingspan that runs already.
         attach: Option<Attach>,
+        /// `--cloak-hold <hwnd>`: hide that window with the shell's cloak, then wait to be killed.
+        cloak_hold: Option<isize>,
         fixtures: Option<PathBuf>,
         /// Anything else, such as the test-name filters `cargo test` passes on.
         other: Vec<String>,
@@ -640,10 +849,31 @@ mod driver {
                     options.task_view = Some(Duration::from_secs(secs));
                 }
                 "--window" => options.window = Some(value(&mut args, "--window", "a title")?),
+                "--owned-by" => {
+                    let hwnd = value(&mut args, "--owned-by", "a window handle")?;
+                    options.helper.owned_by = Some(hwnd_value(&hwnd)?);
+                }
+                "--cloak-hold" => {
+                    let hwnd = value(&mut args, "--cloak-hold", "a window handle")?;
+                    options.cloak_hold = Some(hwnd_value(&hwnd)?);
+                }
                 "--post" => options.post = Some(value(&mut args, "--post", "close or an id")?),
                 "--show-maximized" => options.helper.show_maximized = true,
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
                 "--self-activate" => options.helper.self_activate = true,
+                "--self-close-after-ms" => {
+                    let ms = value(&mut args, "--self-close-after-ms", "milliseconds")?;
+                    match ms.parse() {
+                        Ok(ms) => {
+                            options.helper.self_close_after = Some(Duration::from_millis(ms));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "--self-close-after-ms needs milliseconds, not {ms:?}"
+                            ));
+                        }
+                    }
+                }
                 "--maximize-after-ms" => {
                     let ms = value(&mut args, "--maximize-after-ms", "milliseconds")?;
                     match ms.parse() {
@@ -712,6 +942,50 @@ mod driver {
                     }
                 }
                 "--captionless" => options.helper.captionless = true,
+                flag @ ("--resize-after-ms" | "--maximize-again-after-ms") => {
+                    let ms = value(&mut args, flag, "milliseconds")?;
+                    let ms = Duration::from_millis(
+                        ms.parse()
+                            .map_err(|_| format!("{flag} needs milliseconds, not {ms:?}"))?,
+                    );
+                    if flag == "--resize-after-ms" {
+                        options.helper.resize_after = Some(ms);
+                    } else {
+                        options.helper.maximize_again_after = Some(ms);
+                    }
+                }
+                "--busy-in" => {
+                    let at = value(&mut args, "--busy-in", "restore or leave")?;
+                    options.helper.busy_in = match at.as_str() {
+                        "restore" => Some(BusyIn::Restore),
+                        "leave" => Some(BusyIn::Leave),
+                        _ => return Err(format!("--busy-in: not {at:?}")),
+                    };
+                }
+                "--undo-cover" => {
+                    let times = value(&mut args, "--undo-cover", "a number")?;
+                    options.helper.undo_cover = times
+                        .parse()
+                        .map_err(|_| format!("--undo-cover needs a number, not {times:?}"))?;
+                }
+                "--max-size" => {
+                    let px = value(&mut args, "--max-size", "pixels")?;
+                    let px = px
+                        .parse()
+                        .map_err(|_| format!("--max-size needs pixels, not {px:?}"))?;
+                    options.helper.max_size = Some(px);
+                }
+                "--dpi" => {
+                    let dpi = value(&mut args, "--dpi", "unaware or system")?;
+                    options.helper.dpi = match dpi.as_str() {
+                        "unaware" => Some(Dpi::Unaware),
+                        "system" => Some(Dpi::System),
+                        _ => return Err(format!("--dpi: not {dpi:?}")),
+                    };
+                }
+                "--no-activate" => options.helper.no_activate = true,
+                "--popup" => options.helper.popup = true,
+                "--empty" => options.helper.empty = true,
                 "--list" => options.list = true,
                 "--fresh-explorer" => options.fresh_explorer = true,
                 flag @ ("--hold-menu"
@@ -842,6 +1116,9 @@ mod driver {
         if let Some(title) = &options.window {
             return host_window(title, &options.helper);
         }
+        if let Some(hwnd) = options.cloak_hold {
+            return cloak_hold(hwnd);
+        }
         if let Some(what) = &options.post {
             return post_to_wingspan(what);
         }
@@ -871,31 +1148,43 @@ mod driver {
                 }
             };
         }
-        let Some(app) = options.app else {
-            if options.only.is_some()
-                || options.task_view.is_some()
-                || options.repeat.is_some()
-                || options.poll.is_some()
-                || options.animation.is_some()
-                || options.fresh_explorer
-                || options.patience.is_some()
-                || options.show.is_some()
-                || options.fixtures.is_some()
-            {
-                println!("e2e: no --app given");
-                println!("{USAGE}");
-                return 1;
+        // The gates test Windows, not wingspan: run by name, they need no wingspan.exe.
+        let gates_only = options.only.as_deref().is_some_and(|only| {
+            let mut chosen = SCENARIOS
+                .iter()
+                .filter(|(name, _)| picked(name, Some(only)))
+                .peekable();
+            chosen.peek().is_some() && chosen.all(|(name, _)| is_gate(name))
+        });
+        let app = match options.app {
+            Some(app) => app,
+            None if gates_only => PathBuf::new(),
+            None => {
+                if options.only.is_some()
+                    || options.task_view.is_some()
+                    || options.repeat.is_some()
+                    || options.poll.is_some()
+                    || options.animation.is_some()
+                    || options.fresh_explorer
+                    || options.patience.is_some()
+                    || options.show.is_some()
+                    || options.fixtures.is_some()
+                {
+                    println!("e2e: no --app given");
+                    println!("{USAGE}");
+                    return 1;
+                }
+                // Only arguments `cargo test` passed along: nothing was asked of us.
+                println!("e2e: no --app given; nothing to run");
+                return 0;
             }
-            // Only arguments `cargo test` passed along: nothing was asked of us.
-            println!("e2e: no --app given; nothing to run");
-            return 0;
         };
         if !options.other.is_empty() {
             println!("e2e: unknown arguments {:?}", options.other);
             println!("{USAGE}");
             return 1;
         }
-        if !app.is_file() {
+        if !gates_only && !app.is_file() {
             println!("e2e: --app {}: no such file", app.display());
             return 1;
         }
@@ -952,8 +1241,18 @@ mod driver {
         let only = options.only;
         let chosen: Vec<_> = SCENARIOS
             .iter()
-            .filter(|(name, _)| only.as_deref().is_none_or(|o| name.contains(o)))
+            .filter(|(name, _)| picked(name, only.as_deref()))
             .collect();
+        let gates_skipped = SCENARIOS
+            .iter()
+            .filter(|(name, _)| is_gate(name) && only.as_deref().is_none_or(|o| name.contains(o)))
+            .count()
+            - chosen.iter().filter(|(name, _)| is_gate(name)).count();
+        if gates_skipped > 0 {
+            println!(
+                "e2e: {gates_skipped} gate_ scenarios skipped (they test Windows; --only gate_ runs them)"
+            );
+        }
         if chosen.is_empty() {
             println!("e2e: no scenario name contains {only:?}");
             return 1;
@@ -992,8 +1291,20 @@ mod driver {
                 }
             }
         }
+        if chosen.iter().any(|(name, _)| is_gate(name)) {
+            sweep_gate_cloaks();
+        }
         println!("e2e: {passed} passed, {failed} failed");
         failed as i32
+    }
+
+    /// A window handle as printed (`0x…`) or in decimal.
+    fn hwnd_value(text: &str) -> Result<isize, String> {
+        let parsed = match text.strip_prefix("0x") {
+            Some(hex) => isize::from_str_radix(hex, 16),
+            None => text.parse(),
+        };
+        parsed.map_err(|_| format!("not a window handle: {text:?}"))
     }
 
     /// An earlier run's folders would mix with this run's: the error names each file still in use.
@@ -1045,13 +1356,15 @@ mod driver {
             })
     }
 
-    /// `anim: asked` counts too: an overlay can show before `shown`, or without it if killed.
+    /// `anim: asked` and `anim: slide` count too: an overlay can show before `shown`, or without it if killed.
     fn log_shows_overlay(path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| {
             text.lines().any(|line| {
                 let line = line.trim_start();
                 let msg = line.split_once(' ').map_or(line, |(_, msg)| msg);
-                msg.starts_with("anim: shown ") || msg.starts_with("anim: asked ")
+                msg.starts_with("anim: shown ")
+                    || msg.starts_with("anim: asked ")
+                    || msg.starts_with("anim: slide ")
             })
         })
     }
@@ -1091,6 +1404,8 @@ mod driver {
         set_no_fill_hook(false);
         set_fill_hook_lost(false);
         set_fill_hook_fail_sets(0);
+        set_die_after_cloak(None);
+        set_no_keeper(false);
         let outcome = guarded(|| {
             reset();
             scenario(ctx)
@@ -1156,6 +1471,12 @@ mod driver {
         }
         if let Some(what) = left.taskbar {
             problems.push(format!("had to put the taskbar back: {what}"));
+        }
+        if left.cloaked > 0 {
+            problems.push(format!(
+                "had to show {} test windows the shell's cloak still hid",
+                left.cloaked
+            ));
         }
         if let Some(panic) = log_lines().into_iter().find(|l| l.starts_with("panic:")) {
             problems.push(format!("wingspan logged {panic:?}"));
@@ -1269,6 +1590,8 @@ mod driver {
             listed.status,
             String::from_utf8_lossy(&listed.stdout)
         );
+        // After the list: a keeper started meanwhile has logged its pid by now.
+        let keepers = keeper_pids();
         // `"wingspan.exe","1234","Console","1","10,000 K"` per process; one other line for none.
         Ok(String::from_utf8_lossy(&listed.stdout)
             .lines()
@@ -1278,8 +1601,34 @@ mod driver {
                 let pid = fields.next()?.parse().ok()?;
                 name.eq_ignore_ascii_case("wingspan.exe").then_some(pid)
             })
-            .filter(|&pid| process_alive(pid))
+            .filter(|&pid| process_alive(pid) && !keepers.contains(&pid))
             .collect())
+    }
+
+    /// Keepers the scenario's wingspans logged (`keeper: started (pid N)`), gathered before a log goes.
+    static KEEPERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    /// Every keeper logged so far this scenario, the current log's included.
+    pub fn keeper_pids() -> Vec<u32> {
+        let mut known = KEEPERS.lock().unwrap_or_else(PoisonError::into_inner);
+        for pid in log_lines()
+            .iter()
+            .filter_map(|l| l.strip_prefix("keeper: started (pid "))
+            .filter_map(|rest| rest.strip_suffix(')')?.parse().ok())
+        {
+            if !known.contains(&pid) {
+                known.push(pid);
+            }
+        }
+        known.clone()
+    }
+
+    /// After `reset` ended them: the next scenario's pids are its own.
+    pub fn forget_keepers() {
+        KEEPERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Waits for a process to end, killing it if it has not after `timeout`.
@@ -1466,6 +1815,22 @@ mod driver {
         FILL_HOOK_FAIL_SETS.store(n, Ordering::Relaxed);
     }
 
+    /// Gives `WINGSPAN_TEST_DIE_AFTER_CLOAK=<n>` to the wingspans the scenario starts (0: none).
+    static DIE_AFTER_CLOAK: AtomicU32 = AtomicU32::new(0);
+
+    /// Until the scenario ends: wingspan aborts right after its `n`-th hide by the shell's cloak.
+    pub fn set_die_after_cloak(n: Option<u32>) {
+        DIE_AFTER_CLOAK.store(n.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Gives `WINGSPAN_TEST_NO_KEEPER=1` to the wingspans the scenario starts ([`set_no_keeper`]).
+    static NO_KEEPER: AtomicBool = AtomicBool::new(false);
+
+    /// Until the scenario ends: wingspan starts no keeper (the journal's own scenarios).
+    pub fn set_no_keeper(on: bool) {
+        NO_KEEPER.store(on, Ordering::Relaxed);
+    }
+
     /// No console handles: a copy outliving the driver would hold the VM job's output open.
     pub fn launch(path: &Path) -> std::io::Result<Child> {
         launch_args(path, &[])
@@ -1509,6 +1874,15 @@ mod driver {
             0 => command.env_remove("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS"),
             n => command.env("WINGSPAN_TEST_FILL_HOOK_FAIL_SETS", n.to_string()),
         };
+        match DIE_AFTER_CLOAK.load(Ordering::Relaxed) {
+            0 => command.env_remove("WINGSPAN_TEST_DIE_AFTER_CLOAK"),
+            n => command.env("WINGSPAN_TEST_DIE_AFTER_CLOAK", n.to_string()),
+        };
+        if NO_KEEPER.load(Ordering::Relaxed) {
+            command.env("WINGSPAN_TEST_NO_KEEPER", "1");
+        } else {
+            command.env_remove("WINGSPAN_TEST_NO_KEEPER");
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1609,6 +1983,8 @@ mod driver {
                 .map(|f| f.appdata.clone())
                 .unwrap_or_else(|| panic!("start: no folders made for wingspan"));
             if let Some(log) = app_log() {
+                // Its keepers stay known after the log goes: `reset` ends any still running.
+                keeper_pids();
                 if log_shows_overlay(&log) {
                     OVERLAY_IN_REPLACED_LOG.store(true, Ordering::Relaxed);
                 }
@@ -1628,13 +2004,24 @@ mod driver {
             }
         }
 
-        /// Panics if it says `idle:` instead, ends, or says neither in time; returns the log then.
+        /// Waits for `ready:` and the tray's line; panics if it says `idle:`, ends, or is late; returns the log then.
         pub fn ready(&mut self) -> Vec<String> {
             let lines = self.settled();
             if let Some(idle) = lines.iter().find(|l| l.starts_with("idle:")) {
                 panic!("wingspan started idle: {idle}");
             }
-            lines
+            // It handles window events only after the tray's answer, and a busy Explorer takes seconds.
+            let tray = |l: &String| {
+                l.starts_with("tray: installed") || l.starts_with("tray: not installed")
+            };
+            if !wait_until(READY_TIMEOUT, || log_lines().iter().any(tray)) {
+                panic!(
+                    "ready, but no tray line within {:?}; log: {:?}",
+                    patient(READY_TIMEOUT),
+                    log_lines()
+                );
+            }
+            log_lines()
         }
 
         /// Waits for `ready:` or `idle:`; panics if it ended or logged neither in time.

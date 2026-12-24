@@ -13,43 +13,39 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EnumWindows,
-    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, OBJID_WINDOW, PostMessageW, SetForegroundWindow,
-    SetTimer, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
-    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, OBJID_WINDOW, PostMessageW, SW_RESTORE, SetTimer, ShowWindowAsync, WINDOWPLACEMENT,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
 };
-
-use windows::core::GUID;
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::decide::{
-    Above, Action, Back, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP,
-    Trigger, arm_with, correct_wanted, decide, earliest, filled_after, is_fullscreen, just_filled,
-    maximized_late, may_request_focus, opening_at, seen_fullscreen, spends_gesture, stale_gesture,
-    ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    Above, Action, Bounds, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, SETTLE_CAP, Trigger,
+    arm_with, at_maximized_rect, correct_wanted, correctable, covers, decide, earliest,
+    filled_after, is_fullscreen, just_filled, maximized_late, opening_at, seen_fullscreen,
+    spends_gesture, stale_gesture, still_landing, ticks_ago, trigger_for, unpack_frame,
+    was_maximized_after,
 };
-use crate::desktops::{self, Pair};
+use crate::desktops;
 use crate::fill;
+use crate::layout::{By, Causes};
 use crate::log;
 use crate::motion::{self, Effect, Event, Rect, Skip, Stage, Watchdog};
 use crate::settings::{self, Animation, Settings};
-use crate::switches::REORDER_DELAY;
+use crate::spaces::{self, How, Why};
 use crate::tray::{self, TrayState};
+use crate::triggers::Chord;
 
 #[derive(Debug, Clone)]
 struct WindowState {
     /// See [`Facts::was_maximized`].
     was_maximized: bool,
-    tracked: Option<Pair>,
-    /// Leave postponed (Explorer away): stays tracked even if gone; retried next event or look.
-    postponed: bool,
-    /// Enter count at its enter: the late reorder places those since its last pass, in order.
-    entered: u64,
     /// Its exe's file name, read once, for the exclusion list; `None` if Windows does not say.
     exe: Option<Rc<str>>,
     /// Read once at first sight ([`desktops::runs_above`]): left alone like an excluded app's.
@@ -60,7 +56,7 @@ struct WindowState {
     first_seen: Option<Instant>,
     frames: Frames,
     /// Where wingspan filled it from, for a Fill on the filled window to put back.
-    filled: Option<Back>,
+    filled: Option<crate::decide::Back>,
     /// When wingspan last filled it (or put it back): see [`Facts::just_filled`].
     filled_at: Option<Instant>,
     /// The frame its last Fill asked for; kept (stale) once the flag clears: "filled" is `filled_now`.
@@ -97,17 +93,11 @@ impl WindowState {
             .flatten();
         WindowState {
             was_maximized,
-            tracked: None,
-            postponed: false,
-            entered: 0,
             exe: desktops::exe_file_name(hwnd).map(Rc::from),
             above: desktops::runs_above(hwnd),
             above_logged: false,
             first_seen,
-            frames: Frames {
-                restored,
-                maximized: None,
-            },
+            frames: Frames { restored },
             filled: None,
             filled_at: None,
             fill_target: None,
@@ -124,8 +114,6 @@ impl WindowState {
 pub struct Frames {
     /// Where it restores to, as last seen neither maximized, minimized nor fullscreen.
     pub restored: Option<Rect>,
-    /// While it is tracked and maximized: its frame then.
-    pub maximized: Option<Rect>,
 }
 
 /// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
@@ -135,25 +123,17 @@ fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
 }
 
 /// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`].
-fn frames_after(known: Frames, now: &Now, frame: Option<Rect>, tracked: bool) -> Frames {
+fn frames_after(known: Frames, now: &Now, frame: Option<Rect>) -> Frames {
     let restored = match frame {
         Some(frame) if !now.maximized => Some(frame),
         _ => known.restored,
     };
-    let maximized = match (tracked, frame) {
-        (false, _) => None,
-        (true, Some(frame)) if now.maximized => Some(frame),
-        (true, _) => known.maximized,
-    };
-    Frames {
-        restored,
-        maximized,
-    }
+    Frames { restored }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
-    /// The desktop API did not answer (or hooking failed): stock Windows until the look succeeds.
+    /// The shell cloak did not answer (or hooking failed): stock Windows until a probe finds it.
     #[default]
     Idle,
     Ready,
@@ -167,13 +147,15 @@ struct State {
     settings: Settings,
     windows: HashMap<isize, WindowState>,
     hooks: Vec<HWINEVENTHOOK>,
-    /// A window (or the late reorder, the start, the look, or a quit) holds the turn.
+    /// A window (or the start, a probe of the shell, or a quit) holds the turn.
     busy: bool,
     /// Windows whose events arrived while busy (see [`Seen`]).
     queue: VecDeque<(isize, Seen)>,
     /// Maximizes waiting for a double-click's hit-test ([`wait_for_hit`]), with when they are due.
     waiting: Vec<(isize, Seen, Instant)>,
     hit_timer_set: bool,
+    /// Spaces chords that arrived while busy, in order: each is done in its turn.
+    chords: VecDeque<Chord>,
     /// Doing an action's work now, not waiting in the message loop for an animation's next message.
     working: bool,
     /// The animated enter or leave under way; it holds the turn (`busy`) until it is over.
@@ -182,18 +164,7 @@ struct State {
     quit_asked: bool,
     /// wingspan's window: its message loop gets the timers.
     timer_window: HWND,
-    /// The late reorder's timer is running.
-    timer_set: bool,
     probe_set: bool,
-    /// Failed enters' desktops Explorer was away to remove, with each home; the look removes them.
-    strays: Vec<Pair>,
-    /// The start's sweep was put off (Explorer away or starting); the look runs it once it answers.
-    sweep_due: bool,
-    enters: u64,
-    /// `enters` when the late reorder last finished: the next pass places windows entered since.
-    placed: u64,
-    /// Passes since `placed` moved on or a window entered: each made one move of a longer plan.
-    passes: usize,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
     /// Apps seen in front or maximized, most recent first (see [`recent_apps`]).
@@ -203,6 +174,17 @@ struct State {
     watchdog_set: bool,
     /// Windows the hook dragged away ([`on_dragged`]): their next turn forgets their Fill first.
     dragged: Vec<isize>,
+    /// Show-alls and taskbar news that came while busy, done in order once the turn is free.
+    errands: VecDeque<Errand>,
+}
+
+/// Work for `spaces` from outside the window events ([`show_all`], [`taskbar_created`], a desktop change).
+#[derive(Debug, Clone, Copy)]
+enum Errand {
+    ShowAll(&'static str),
+    Taskbar,
+    /// Away or back: the windows are looked at again ([`spaces::rescan`]).
+    Desktop,
 }
 
 /// A turn's events: when the first happened (later ones are often ours), and if one said destroyed.
@@ -216,10 +198,12 @@ struct Seen {
     moved: Option<Instant>,
     /// It waited once for a double-click's hit-test already ([`wait_for_hit`]).
     waited: bool,
+    /// A window wingspan hid came up ([`spaces::wants_follow`]): its space is shown first.
+    follow: Causes,
 }
 
 impl Seen {
-    /// A turn no event asked for (a postponed leave tried again).
+    /// A turn no event asked for (a drag-away, a flight's last look).
     fn now() -> Seen {
         Seen {
             destroyed: false,
@@ -227,6 +211,7 @@ impl Seen {
             moved_first: None,
             moved: None,
             waited: false,
+            follow: Causes::default(),
         }
     }
 
@@ -237,6 +222,7 @@ impl Seen {
         self.moved_first = earliest(self.moved_first, other.moved_first);
         self.moved = self.moved.max(other.moved);
         self.waited |= other.waited;
+        self.follow = self.follow.and(other.follow);
     }
 }
 
@@ -246,49 +232,36 @@ struct Flight {
     seq: u64,
     stage: Stage,
     hwnd: HWND,
-    /// When it was asked for: the watchdog counts from here.
+    /// When it was asked for: the watchdog counts from here until it is up.
     asked: Instant,
+    /// When its overlay was on screen (`UP`): the watchdog counts from here then.
+    up: Option<Instant>,
     job: Job,
+    /// Its maximize button, read before the cover: for when it does not answer after.
+    button: Option<RECT>,
     /// What [`record`] notes about the window once it is over.
     pending: Pending,
 }
 
-/// What an animated action has to do, and what came of it so far.
-enum Job {
-    Enter {
-        /// The window's home, looked up once, before the overlay came up.
-        home: GUID,
-        app: String,
-        pair: Option<Pair>,
-        /// `Some(Some(pair))` tracked, `Some(None)` failed and undone, `None` not over yet.
-        outcome: Option<Option<Pair>>,
-    },
-    Leave {
-        pair: Pair,
-        /// `Some(true)` done, `Some(false)` postponed (Explorer away), `None` not run yet.
-        outcome: Option<bool>,
-    },
-}
-
 impl Flight {
-    fn entering(&self) -> bool {
-        matches!(self.job, Job::Enter { .. })
-    }
-
-    fn outcome(&self) -> Outcome {
-        match &self.job {
-            Job::Enter { outcome, .. } => Outcome::entered(outcome.flatten()),
-            Job::Leave { pair, outcome } => match outcome {
-                Some(done) => Outcome::left(*done, *pair),
-                // Never run: still tracked; its next event decides again.
-                None => Outcome {
-                    tracked: Some(*pair),
-                    entered: false,
-                    postponed: false,
-                },
+    fn age(&self) -> motion::Age {
+        motion::Age {
+            asked: self.asked.elapsed(),
+            up: self.up.map(|up| up.elapsed()),
+            length: match self.job {
+                Job::Enter => motion::ENTER_LENGTH,
+                // Its picture stands still; the slide after it has its own watchdog.
+                Job::Leave => Duration::ZERO,
             },
         }
     }
+}
+
+/// What an animated action has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Enter,
+    Leave,
 }
 
 /// What [`handle`] found, for [`record`] once the action is over.
@@ -297,45 +270,30 @@ struct Pending {
     known: WindowState,
     now: Now,
     above_logged: bool,
-}
-
-struct Outcome {
-    tracked: Option<Pair>,
-    entered: bool,
-    postponed: bool,
-}
-
-impl Outcome {
-    fn entered(pair: Option<Pair>) -> Outcome {
-        Outcome {
-            tracked: pair,
-            entered: pair.is_some(),
-            postponed: false,
-        }
-    }
-
-    /// A leave of the window tracked with `pair`: `done`, or postponed.
-    fn left(done: bool, pair: Pair) -> Outcome {
-        Outcome {
-            tracked: (!done).then_some(pair),
-            entered: false,
-            postponed: !done,
-        }
-    }
+    /// Full screen when the turn or flight began.
+    tracked: bool,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-const REORDER_TIMER: usize = 1;
-/// The look's timer; ids share our window (settings reload 2, tray 4, updater 6).
+/// The probe's timer; ids share our window (settings reload 2, tray 4, updater 6).
 const PROBE_TIMER: usize = 3;
 const WATCHDOG_TIMER: usize = 5;
 /// Maximizes waiting for a hit-test ([`wait_for_hit`]); M7.1's range is 7 to 19.
 const HIT_TIMER: usize = 7;
+/// A full screen not landed is looked at again ([`look_later`]); in M8's range, 30 to 49.
+const LAND_TIMER: usize = 38;
+/// Past [`FILL_SETTLE`] for certain.
+const LAND_END: Duration = FILL_SETTLE.saturating_add(Duration::from_millis(50));
+/// A cover never seen to land may still wait in the app's queue: it is placed again only after this.
+const LAND_WAIT: Duration = Duration::from_millis(700);
 
-/// How often wingspan looks at the desktop API while idle, or while waiting for Explorer.
+/// While something is under way, or one window is due later than another.
+const LAND_RETRY: Duration = Duration::from_millis(100);
+
+/// How often wingspan looks at the shell again while idle, or while waiting for Explorer.
 pub const PROBE_EVERY: Duration = Duration::from_secs(10);
 
 /// This thread must run a message loop; `window` passes `watch`'s `WM_TIMER`s to [`on_timer`].
@@ -345,13 +303,7 @@ pub fn start(window: HWND, at_login: bool) {
         s.at_login = at_login;
     });
     exclusive(|| {
-        let idle = match desktops::api_ok() {
-            Ok(count) => begin(count)
-                .err()
-                .map(|e| format!("window events unavailable: {e}")),
-            Err(e) => Some(format!("virtual desktop API unavailable: {e}")),
-        };
-        if let Some(why) = idle {
+        if let Some(why) = begin().err() {
             // Once: the looks that find it still so say nothing.
             log!("idle: {why}");
             tray::set_state(TrayState::Unavailable);
@@ -360,19 +312,23 @@ pub fn start(window: HWND, at_login: bool) {
     });
 }
 
-/// Fails silently if hooking fails (stays idle); a sweep finding Explorer away is left to the look.
-fn begin(count: u32) -> Result<(), String> {
-    let swept = desktops::sweep_leftovers(&[]);
-    STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
-    if let Some(why) = &swept.put_off {
-        log!("leftover sweep put off: {why}; Explorer is away, trying again later");
-        start_probe();
-    }
-    record_existing(STATE.with_borrow(|s| s.at_login));
-    hook()?;
-    log!("ready: {} desktops", count.saturating_sub(swept.removed));
-    STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
+/// Ruling 17: ready once the shell cloak answers; winvd only folds old desktops in and tells when away (ruling 8).
+fn begin() -> Result<(), String> {
     let window = STATE.with_borrow(|s| s.timer_window);
+    spaces::start(window).map_err(|e| format!("shell cloak unavailable: {e}"))?;
+    spaces::replay_journal();
+    let count = spaces::migrate();
+    spaces::record_existing();
+    record_existing(STATE.with_borrow(|s| s.at_login));
+    if let Err(e) = hook() {
+        // The start may have hidden folded-in windows: shown again before wingspan stops.
+        spaces::show_all("hook failed");
+        spaces::stop();
+        return Err(format!("window events unavailable: {e}"));
+    }
+    log!("ready: {count} desktops");
+    log!("spaces: ready ({} screens)", spaces::screens().len());
+    STATE.with_borrow_mut(|s| s.phase = Phase::Ready);
     // No window event is handled before this returns, so every decision sees these settings.
     settings::start_reload(window);
     fill_existing();
@@ -380,13 +336,14 @@ fn begin(count: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Cloaking events show at once a tracked window moved to another desktop by hand (rule 6).
+/// Shows, hides, moves, cloaks and the foreground: membership, rules 1 to 6 and the recent apps.
 fn hook() -> Result<(), String> {
     for (first, last) in [
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
     ] {
         // SAFETY: `on_event` is a WINEVENTPROC; out-of-context events come via our message loop.
         let hook = unsafe {
@@ -418,11 +375,11 @@ fn unhook() {
     }
 }
 
-/// Moves no window; the first `animation = mac` starts the animation thread without waiting.
+/// Moves no window; the first `animation` other than `off` starts the animation thread without waiting.
 pub fn set_settings(settings: &Settings) {
     let (phase, start_animator) = STATE.with_borrow_mut(|s| {
         s.settings = settings.clone();
-        let start = (settings.animation == Animation::Mac
+        let start = (settings.animation != Animation::Off
             && s.animator.is_none()
             && s.phase != Phase::Stopped)
             .then_some(s.timer_window);
@@ -432,6 +389,8 @@ pub fn set_settings(settings: &Settings) {
         let animator = anim::start(window);
         STATE.with_borrow_mut(|s| s.animator = Some(Rc::new(animator)));
     }
+    let animator = STATE.with_borrow(|s| s.animator.clone());
+    anim::serve(animator, settings.animation != Animation::Off);
     if phase == Phase::Ready {
         tray::set_state(if settings.enabled {
             TrayState::Running
@@ -448,7 +407,7 @@ fn arm_filled() {
         let filled: Vec<(isize, WindowState)> = s
             .windows
             .iter()
-            .filter(|(_, w)| w.filled_now)
+            .filter(|&(&key, w)| w.filled_now && !spaces::is_full(key))
             .map(|(&key, w)| (key, w.clone()))
             .collect();
         (s.settings.enabled, filled)
@@ -556,7 +515,7 @@ fn seen_recently(exe: Option<&str>, above: Option<Above>) {
     }
 }
 
-/// Rule 8: windows home (newest first), marked desktops gone; if busy, false and `WM_CLOSE` again.
+/// Rule 8: every window shown, full screens maximized; if busy, false and `WM_CLOSE` again.
 pub fn shutdown() -> bool {
     if STATE.with_borrow(|s| s.phase == Phase::Stopped) {
         return true;
@@ -577,36 +536,24 @@ pub fn shutdown() -> bool {
 
 fn quit() {
     let was = STATE.with_borrow(|s| s.phase);
-    stop();
-    if was != Phase::Ready {
-        return;
+    spaces::hold_focus(false);
+    halt();
+    if was == Phase::Ready {
+        spaces::show_all("quit");
     }
-    let mut tracked: Vec<(u64, isize, Pair)> = STATE.with_borrow(|s| {
-        s.windows
-            .iter()
-            .filter_map(|(&key, w)| w.tracked.map(|pair| (w.entered, key, pair)))
-            .collect()
-    });
-    // Newest first: a window maximized on another's desktop goes there before that desktop goes.
-    tracked.sort_by_key(|&(entered, _, _)| std::cmp::Reverse(entered));
-    let leaves = tracked.len();
-    for (_, key, pair) in tracked {
-        let hwnd = HWND(key as *mut _);
-        // SAFETY: plain queries; a stale handle just answers false.
-        let there = unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
-        leave(hwnd, &pair, !there, Why::Quit, false, || {});
-    }
-    if let Some(why) = desktops::sweep_leftovers(&[]).put_off {
-        log!("leftover sweep put off: {why}; Explorer is away, left for the next start");
-    }
-    log!("quit: rule 8 done ({leaves} leaves)");
+    spaces::stop();
 }
 
-/// Stops watching for good without moving anything (the session's end, rule 8); safe to call twice.
+/// Stops watching for good without moving anything (the session's end); safe to call twice.
 pub fn stop() {
+    halt();
+    spaces::stop();
+}
+
+/// No more events, timers or animations; the spaces stay as they are.
+fn halt() {
     abort_flight("wingspan stops");
     unhook();
-    stop_reorder_timer();
     stop_probe();
     stop_watchdog();
     stop_hit_timer();
@@ -616,14 +563,16 @@ pub fn stop() {
         s.queue.clear();
         s.waiting.clear();
         s.dragged.clear();
+        s.chords.clear();
         s.animator.take()
     });
+    anim::serve(None, false);
     if let Some(animator) = animator {
         animator.stop();
     }
 }
 
-/// `asked` is the time the animator stamped; the timer fires [`WATCHDOG`] after it.
+/// `asked` is the time the animator stamped; the timer fires [`WATCHDOG`] after it, and goes on if it is up by then.
 fn arm_watchdog(asked: Instant) {
     set_watchdog(WATCHDOG.saturating_sub(asked.elapsed()));
 }
@@ -634,7 +583,7 @@ fn set_watchdog(after: Duration) {
     let ms = u32::try_from(after.as_micros().div_ceil(1000))
         .unwrap_or(u32::MAX)
         .max(1);
-    // SAFETY: as in `start_reorder_timer`; a timer with this id is replaced.
+    // SAFETY: a window of this thread; a timer with this id is replaced.
     let set = unsafe { SetTimer(window, WATCHDOG_TIMER, ms, None) } != 0;
     if !set {
         log!(
@@ -664,7 +613,7 @@ fn on_watchdog_timer() {
         set_watchdog(Duration::from_millis(10));
         return;
     }
-    let age = STATE.with_borrow(|s| s.flight.as_ref().map(|f| f.asked.elapsed()));
+    let age = STATE.with_borrow(|s| s.flight.as_ref().map(Flight::age));
     match motion::watchdog(age, WATCHDOG) {
         Watchdog::Wait(left) => set_watchdog(left),
         Watchdog::Done => stop_watchdog(),
@@ -687,47 +636,17 @@ fn on_watchdog_timer() {
     }
 }
 
-fn overlay_up() -> bool {
-    STATE
-        .with_borrow(|s| s.animator.clone())
-        .is_some_and(|animator| animator.is_up())
-}
-
-/// One-shot, [`REORDER_DELAY`] from now, replacing any earlier one.
-fn start_reorder_timer() {
-    let window = STATE.with_borrow(|s| s.timer_window);
-    let ms = REORDER_DELAY.as_millis() as u32;
-    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
-    let set = unsafe { SetTimer(window, REORDER_TIMER, ms, None) } != 0;
-    if !set {
-        log!(
-            "reorder failed: no timer: {}",
-            windows::core::Error::from_win32()
-        );
-    }
-    STATE.with_borrow_mut(|s| s.timer_set = set);
-}
-
-fn stop_reorder_timer() {
-    let (window, set) =
-        STATE.with_borrow_mut(|s| (s.timer_window, std::mem::take(&mut s.timer_set)));
-    if set {
-        // SAFETY: a timer this thread set on its own window.
-        let _ = unsafe { KillTimer(window, REORDER_TIMER) };
-    }
-}
-
 fn start_probe() {
     let (window, set) = STATE.with_borrow(|s| (s.timer_window, s.probe_set));
     if set {
         return;
     }
     let ms = PROBE_EVERY.as_millis() as u32;
-    // SAFETY: as in `start_reorder_timer`.
+    // SAFETY: a window of this thread; no callback, so `WM_TIMER` arrives through its message loop.
     let set = unsafe { SetTimer(window, PROBE_TIMER, ms, None) } != 0;
     if !set {
         log!(
-            "no timer to look at the desktop API again: {}",
+            "no timer to look at the shell again: {}",
             windows::core::Error::from_win32()
         );
     }
@@ -743,13 +662,19 @@ fn stop_probe() {
     }
 }
 
+/// `spaces`' timers too (display change, cloak retries, expected uncloaks).
 pub fn on_timer(id: usize) {
     match id {
-        REORDER_TIMER => on_reorder_timer(),
         PROBE_TIMER => on_probe_timer(),
         WATCHDOG_TIMER => on_watchdog_timer(),
         HIT_TIMER => on_hit_timer(),
-        _ => {}
+        LAND_TIMER => on_land_timer(),
+        // In its turn; busy, the timer just comes again (each repeats till `spaces` kills it).
+        _ => {
+            exclusive(|| {
+                spaces::on_timer(id);
+            });
+        }
     }
 }
 
@@ -784,7 +709,7 @@ fn set_hit_timer(after: Duration) -> bool {
     let ms = u32::try_from(after.as_micros().div_ceil(1000))
         .unwrap_or(u32::MAX)
         .max(1);
-    // SAFETY: as in `start_reorder_timer`; a timer with this id is replaced.
+    // SAFETY: a window of this thread; a timer with this id is replaced.
     let set = unsafe { SetTimer(window, HIT_TIMER, ms, None) } != 0;
     if !set {
         log!(
@@ -840,119 +765,26 @@ fn on_hit_timer() {
     }
 }
 
-/// Retried while busy or under the overlay; a `WM_TIMER` stale after `KillTimer` finds no pass.
-fn on_reorder_timer() {
-    if !STATE.with_borrow(|s| s.timer_set) {
-        return;
-    }
-    stop_reorder_timer();
-    let mut again = false;
-    let ran = !overlay_up()
-        && exclusive(|| {
-            let (enters, pairs) = entered_since_last_pass();
-            let more = !pairs.is_empty() && desktops::reorder(&pairs);
-            STATE.with_borrow_mut(|s| {
-                // Each pass moves one desktop; a plan never has more moves than pairs.
-                again = more && s.passes < pairs.len();
-                if again {
-                    s.passes += 1;
-                } else {
-                    s.placed = enters;
-                    s.passes = 0;
-                }
-            });
-            desktops::look_at_screen();
-        });
-    // The next move comes a whole delay after this one.
-    if !ran || again {
-        start_reorder_timer();
+/// `WM_DISPLAYCHANGE`: the screens are read again once they settle (ruling 15).
+pub fn display_changed() {
+    if STATE.with_borrow(|s| s.phase == Phase::Ready) {
+        spaces::display_changed();
     }
 }
 
-/// Idle: starts work once the API answers; ready: retries what waited for Explorer; busy: skipped.
+/// Idle: starts work once the shell answers; busy: skipped.
 fn on_probe_timer() {
     if !STATE.with_borrow(|s| s.probe_set) {
         return;
     }
     exclusive(|| match STATE.with_borrow(|s| s.phase) {
         Phase::Idle => {
-            if let Ok(count) = desktops::api_ok()
-                && begin(count).is_ok()
-                && !waiting_for_explorer()
-            {
+            if begin().is_ok() {
                 stop_probe();
             }
         }
-        Phase::Ready => {
-            desktops::look_at_screen();
-            if desktops::api_ok().is_ok() {
-                catch_up();
-            }
-            if !waiting_for_explorer() {
-                stop_probe();
-            }
-        }
-        Phase::Stopped => stop_probe(),
+        Phase::Ready | Phase::Stopped => stop_probe(),
     });
-}
-
-fn waiting_for_explorer() -> bool {
-    STATE.with_borrow(|s| {
-        s.sweep_due
-            || !s.strays.is_empty()
-            || s.windows
-                .values()
-                .any(|w| w.postponed && w.tracked.is_some())
-    })
-}
-
-/// What still finds Explorer away waits for the next look, without a new log line.
-fn catch_up() {
-    let strays = STATE.with_borrow_mut(|s| std::mem::take(&mut s.strays));
-    for stray in strays {
-        match desktops::remove_stray(&stray) {
-            Ok(()) => log!("stray removed own={:?}", stray.own),
-            Err(e) if e.shell_away() => STATE.with_borrow_mut(|s| s.strays.push(stray)),
-            Err(e) => log!("stray not removed own={:?}: {e}", stray.own),
-        }
-    }
-    let postponed: Vec<isize> = STATE.with_borrow(|s| {
-        s.windows
-            .iter()
-            .filter(|(_, w)| w.postponed && w.tracked.is_some())
-            .map(|(&key, _)| key)
-            .collect()
-    });
-    for key in postponed {
-        handle(HWND(key as *mut _), Seen::now());
-    }
-    if STATE.with_borrow(|s| s.sweep_due) {
-        let in_use: Vec<_> = STATE.with_borrow(|s| {
-            s.windows
-                .values()
-                .filter_map(|w| w.tracked.map(|pair| pair.own))
-                .collect()
-        });
-        let swept = desktops::sweep_leftovers(&in_use);
-        STATE.with_borrow_mut(|s| s.sweep_due = swept.put_off.is_some());
-    }
-}
-
-/// The enter count now, and the windows still tracked that entered since the last finished pass.
-fn entered_since_last_pass() -> (u64, Vec<Pair>) {
-    STATE.with_borrow(|s| {
-        let mut tracked: Vec<(u64, Pair)> = s
-            .windows
-            .values()
-            .filter(|w| w.entered > s.placed)
-            .filter_map(|w| w.tracked.map(|pair| (w.entered, pair)))
-            .collect();
-        tracked.sort_by_key(|&(entered, _)| entered);
-        (
-            s.enters,
-            tracked.into_iter().map(|(_, pair)| pair).collect(),
-        )
-    })
 }
 
 unsafe extern "system" fn on_event(
@@ -967,31 +799,42 @@ unsafe extern "system" fn on_event(
     if hwnd.is_invalid() || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
-    if matches!(
-        event,
-        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
-    ) {
-        look_at_screen();
-    }
     if event == EVENT_SYSTEM_FOREGROUND {
-        // Not in exclusive(): it decides nothing, only reads the state and notes the app as seen.
+        // Not in exclusive(): it reads the state, notes the app as seen and arms the keys; a desktop change waits its turn.
         if STATE.with_borrow(|s| s.phase == Phase::Ready) {
+            if spaces::check_desktop() {
+                errand(Errand::Desktop);
+            }
             foreground_seen(hwnd);
+            spaces::arm_keys();
+            if spaces::wants_follow(hwnd, By::Foreground) {
+                observe(
+                    hwnd,
+                    false,
+                    None,
+                    happened(time),
+                    Causes::of(By::Foreground),
+                );
+            }
         }
         return;
     }
+    let mut follow = Causes::default();
+    if (event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED)
+        && STATE.with_borrow(|s| s.phase == Phase::Ready)
+    {
+        spaces::cloak_changed(hwnd, event == EVENT_OBJECT_CLOAKED);
+    }
+    if event == EVENT_OBJECT_UNCLOAKED {
+        // Before it is no longer expected: wingspan's own uncloak is never followed.
+        if spaces::wants_follow(hwnd, By::Uncloak) {
+            follow = Causes::of(By::Uncloak);
+        }
+        spaces::uncloaked(hwnd);
+    }
     let at = happened(time);
     let moved = (event == EVENT_OBJECT_LOCATIONCHANGE).then_some(at);
-    observe(hwnd, event == EVENT_OBJECT_DESTROY, moved, at);
-}
-
-/// Never mid-work or mid-animation: the read calls Explorer, and animation steps must not wait.
-fn look_at_screen() {
-    let between =
-        STATE.with_borrow(|s| s.phase == Phase::Ready && !s.working && s.flight.is_none());
-    if between {
-        desktops::look_at_screen();
-    }
+    observe(hwnd, event == EVENT_OBJECT_DESTROY, moved, at, follow);
 }
 
 /// A stamp over [`STALE_EVENT`] old or in the future counts as now.
@@ -1009,7 +852,7 @@ fn happened(time: u32) -> Instant {
 const STALE_EVENT: Duration = Duration::from_secs(60);
 
 /// Queues the event if the turn is taken; ends this window's animation if it no longer stands.
-fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant) {
+fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant, follow: Causes) {
     if STATE.with_borrow(|s| s.phase != Phase::Ready) {
         return;
     }
@@ -1021,6 +864,7 @@ fn observe(hwnd: HWND, destroyed: bool, moved: Option<Instant>, at: Instant) {
             moved_first: moved,
             moved,
             waited: false,
+            follow,
         },
     );
 }
@@ -1038,32 +882,41 @@ fn take_turn(hwnd: HWND, seen: Seen) {
     abort_if_changed(hwnd, seen.destroyed);
 }
 
-/// Events from wingspan's own steps (cloak and uncloak by the move and switch) end nothing.
+/// Events from wingspan's own steps (the cover, the cloak, the old place put back) end nothing.
 fn abort_if_changed(hwnd: HWND, destroyed: bool) {
-    let entering = STATE.with_borrow(|s| {
+    let stage = STATE.with_borrow(|s| {
         s.flight
             .as_ref()
             .filter(|f| !s.working && f.hwnd == hwnd)
-            .map(Flight::entering)
+            .map(|f| f.stage)
     });
-    let Some(entering) = entering else {
+    let Some(stage) = stage else {
         return;
     };
     let now = read(hwnd, destroyed);
-    if motion::stands(entering, now.gone, now.maximized, now.minimized) {
+    if motion::stands(stage, now.gone, now.maximized, now.minimized) {
+        note_landed(hwnd);
         return;
     }
     let why = if now.gone {
         "the window closed or hid"
     } else if now.minimized {
         "the window was minimized"
-    } else if now.maximized {
-        "the window was maximized again"
     } else {
         "the window was restored"
     };
     abort_flight(why);
     carry_on();
+}
+
+/// A window's own resize before the animation ends comes after a cover that did land.
+fn note_landed(hwnd: HWND) {
+    let landed = spaces::full_view(hwnd)
+        .zip(anim::frame_bounds(hwnd))
+        .is_some_and(|(full, frame)| covers(bounds(frame), full.monitor));
+    if landed {
+        spaces::landed(hwnd);
+    }
 }
 
 /// Runs `f` unless the turn is taken (then false), then what queued meanwhile ([`carry_on`]).
@@ -1093,16 +946,25 @@ fn carry_on() {
         if flying() {
             return;
         }
-        let next = STATE.with_borrow_mut(|s| {
+        let (next, chord, errand) = STATE.with_borrow_mut(|s| {
             if s.phase == Phase::Stopped {
                 s.queue.clear();
+                s.chords.clear();
+                s.errands.clear();
             }
-            s.queue.pop_front()
+            let next = s.queue.pop_front();
+            let chord = next.is_none().then(|| s.chords.pop_front()).flatten();
+            let errand = (next.is_none() && chord.is_none())
+                .then(|| s.errands.pop_front())
+                .flatten();
+            (next, chord, errand)
         });
-        let Some((key, seen)) = next else {
-            break;
-        };
-        working(|| handle(HWND(key as *mut _), seen));
+        match (next, chord, errand) {
+            (Some((key, seen)), ..) => working(|| handle(HWND(key as *mut _), seen)),
+            (None, Some(chord), _) => working(|| spaces::on_chord(chord)),
+            (None, None, Some(errand)) => working(|| run_errand(errand)),
+            (None, None, None) => break,
+        }
     }
     if STATE.with_borrow_mut(|s| std::mem::take(&mut s.quit_asked)) {
         working(quit);
@@ -1131,6 +993,55 @@ pub fn on_anim(what: usize, seq: isize) {
     }
 }
 
+/// Every window shown, one space per screen, wingspan still running (menu, session end): a flight under way ends first.
+pub fn show_all(why: &'static str) {
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        return;
+    }
+    abort_flight(&format!("show all: {why}"));
+    errand(Errand::ShowAll(why));
+}
+
+/// `TaskbarCreated`: in its turn, `spaces` looks whether Explorer restarted.
+pub fn taskbar_created() {
+    if STATE.with_borrow(|s| s.phase == Phase::Ready) {
+        errand(Errand::Taskbar);
+    }
+}
+
+/// Free: done now; held by a flight just aborted: done here; mid-work or flying: when the turn ends.
+fn errand(what: Errand) {
+    STATE.with_borrow_mut(|s| s.errands.push_back(what));
+    if !exclusive(|| {}) && STATE.with_borrow(|s| !s.working && s.flight.is_none()) {
+        carry_on();
+    }
+}
+
+fn run_errand(what: Errand) {
+    match what {
+        Errand::ShowAll(why) => spaces::show_all(why),
+        Errand::Taskbar => spaces::on_taskbar_created(),
+        Errand::Desktop => spaces::rescan(),
+    }
+}
+
+/// A spaces chord the keyboard hook took: done in its turn, after a flight under way, none lost.
+pub fn on_chord(chord: Chord) {
+    if STATE.with_borrow(|s| s.phase != Phase::Ready) {
+        log!("keys: pass");
+        return;
+    }
+    if !exclusive(|| spaces::on_chord(chord)) {
+        STATE.with_borrow_mut(|s| s.chords.push_back(chord));
+    }
+}
+
+/// A chord came while busy and is still to be done.
+pub(crate) fn chord_waits() -> bool {
+    // Lent out, the state is being changed by a turn whose end arms the keys again.
+    STATE.with(|s| s.try_borrow().is_ok_and(|s| !s.chords.is_empty()))
+}
+
 /// Only if the engine waits for the animation (not mid-work); the caller goes on with the turn.
 fn abort_flight(why: &str) {
     let flight = STATE.with_borrow_mut(|s| if s.working { None } else { s.flight.take() });
@@ -1149,6 +1060,9 @@ fn abort_flight(why: &str) {
 
 /// Returns whether it is over (then recorded); if not, it waits for the thread's next message.
 fn drive(mut flight: Flight, event: Event) -> bool {
+    if event == Event::Up {
+        flight.up = Some(Instant::now());
+    }
     let mut event = event;
     loop {
         let (stage, effect) = motion::step(flight.stage, event);
@@ -1167,65 +1081,123 @@ fn drive(mut flight: Flight, event: Event) -> bool {
     }
 }
 
-/// [`Event::Ended`] if its own step ended it (failed and undone, or a leave that did not switch).
+/// [`Event::Ended`] if its own step ended it (the enter or the leave not done).
 fn perform(flight: &mut Flight, effect: Effect) -> Option<Event> {
     let animator = STATE.with_borrow(|s| s.animator.clone());
     let (hwnd, seq) = (flight.hwnd, flight.seq);
-    match (effect, &mut flight.job) {
-        (
-            Effect::Move,
-            Job::Enter {
-                home,
-                app,
-                pair,
-                outcome,
-            },
-        ) => {
-            let started = Instant::now();
-            match place_window(hwnd, app, *home) {
-                Some(placed) => {
-                    *pair = Some(placed);
-                    if let Some(animator) = animator {
-                        animator.moved(seq, started.elapsed());
-                    }
-                    None
-                }
-                None => {
-                    *outcome = Some(None);
-                    Some(Event::Ended)
-                }
+    let done = match (effect, flight.job) {
+        // Nothing moves under the grow: the cover at the switch puts the window where it ends.
+        (Effect::Move, Job::Enter) => {
+            if let Some(animator) = animator {
+                animator.moved(seq, Duration::ZERO);
             }
+            return None;
         }
-        (
-            Effect::Switch,
-            Job::Enter {
-                app, pair, outcome, ..
-            },
-        ) => {
-            let Some(placed) = *pair else {
-                *outcome = Some(None);
-                return Some(Event::Ended);
-            };
-            let entered = switch_and_focus(hwnd, placed, app, false, || {
-                if let Some(animator) = &animator {
-                    animator.switched(seq);
-                }
-            });
-            *outcome = Some(entered);
-            entered.is_none().then_some(Event::Ended)
+        (Effect::Switch, Job::Enter) => enter_standing(
+            hwnd,
+            "switch",
+            How::Instant,
+            flight.asked,
+            &mut flight.button,
+        ),
+        (Effect::GoHome, Job::Leave) => {
+            spaces::end_full_screen(hwnd, Why::Toggle, How::Instant).is_ok()
         }
-        (Effect::GoHome, Job::Leave { pair, outcome }) => {
-            let mut switched = false;
-            let done = leave(hwnd, pair, false, Why::Restore, false, || {
-                switched = true;
-                if let Some(animator) = &animator {
-                    animator.switched(seq);
-                }
-            });
-            *outcome = Some(done);
-            (!switched).then_some(Event::Ended)
+        _ => return None,
+    };
+    if !done {
+        return Some(Event::Ended);
+    }
+    if let Some(animator) = animator {
+        animator.switched(seq);
+    }
+    None
+}
+
+/// Entered unless it no longer stands (logged); false too if its maximize button was clicked as it entered.
+fn enter_standing(
+    hwnd: HWND,
+    at: &str,
+    how: How,
+    asked: Instant,
+    button: &mut Option<RECT>,
+) -> bool {
+    let key = hwnd.0 as isize;
+    // Read while maximized: a press there toggles the window on release.
+    *button = fill::maximize_button(hwnd);
+    let button = *button;
+    let toggled = |since| fill::pressed_on(key, since, button);
+    // Pressed since the maximize: its restore lands first; if it has not yet, it comes after the cover.
+    let mut pending = toggled(asked) && !until(CLICK_SETTLE, || !read(hwnd, false).maximized);
+    let checked = Instant::now();
+    let now = read(hwnd, false);
+    if !motion::stands(Stage::EnterMoved, now.gone, now.maximized, now.minimized) {
+        let why = if now.gone {
+            "the window is gone"
+        } else if now.minimized {
+            "the window was minimized"
+        } else {
+            "the window was restored"
+        };
+        log!(
+            "enter failed hwnd={:#x} at {at}: {why}; nothing done",
+            hwnd.0 as isize
+        );
+        return false;
+    }
+    if spaces::enter(hwnd, how, asked).is_err() {
+        return false;
+    }
+    pending |= toggled(checked);
+    // On the cover it maximizes the window (a leave by its event) or, pressed while maximized, does nothing.
+    !(pending
+        && !until(CLICK_SETTLE, || read(hwnd, false).maximized)
+        && leave_for_click(hwnd, asked, button))
+}
+
+/// Its maximize button clicked since `since` with no maximize (Windows may call it caption then): left.
+fn left_if_clicked(hwnd: HWND, since: Instant, button: Option<RECT>) {
+    let key = hwnd.0 as isize;
+    if !fill::pressed_on(key, since, button) {
+        return;
+    }
+    let waited = fill::last_press(key).map_or(Duration::ZERO, |at| at.elapsed());
+    let left = CLICK_SETTLE.saturating_sub(waited);
+    if !until(left, || {
+        read(hwnd, false).maximized || !spaces::is_full(key)
+    }) {
+        leave_for_click(hwnd, since, button);
+    }
+}
+
+/// Left for a click on its button that brought no maximize: let go there, the window still up, not moving.
+fn leave_for_click(hwnd: HWND, since: Instant, button: Option<RECT>) -> bool {
+    let key = hwnd.0 as isize;
+    let now = read(hwnd, false);
+    if now.gone
+        || now.minimized
+        || fill::in_move_size(hwnd)
+        || !fill::clicked_on(key, since, button)
+    {
+        return false;
+    }
+    log!("click hwnd={key:#x} during the enter: leave");
+    // With the press before it made a title double-click: no Fill for the next maximize.
+    fill::spend_gesture(key);
+    spaces::end_full_screen(hwnd, Why::Toggle, How::Instant).is_ok()
+}
+
+/// Polls every 10 ms until `done` or `limit`; whether it came.
+fn until(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return true;
         }
-        _ => None,
+        if started.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1245,7 +1217,14 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
     if let Effect::Instant(from) = effect {
         rest(&mut flight, from);
     }
-    was_up |= take_down(flight.seq);
+    // Done: the window's thumbnail only; a leave's slide runs on, under the guard and its watchdog.
+    was_up |= if matches!(effect, Effect::Finish) {
+        animator
+            .as_ref()
+            .is_some_and(|a| a.take_down_window(flight.seq))
+    } else {
+        take_down(flight.seq)
+    };
     stop_watchdog();
     let how = match effect {
         Effect::Finish => "done",
@@ -1259,47 +1238,68 @@ fn finish(mut flight: Flight, effect: Effect, cause: Event) {
         flight.seq,
         flight.asked.elapsed().as_millis()
     );
-    let outcome = flight.outcome();
-    record(flight.pending, outcome);
+    let key = flight.hwnd.0 as isize;
+    // A press since it was asked first: the button is read only then (the old rect if it does not answer).
+    if flight.job == Job::Enter
+        && spaces::is_full(key)
+        && fill::last_press(key).is_some_and(|at| at >= flight.asked)
+    {
+        let button = fill::maximize_button(flight.hwnd).or(flight.button);
+        left_if_clicked(flight.hwnd, flight.asked, button);
+    }
+    // Its events went to the flight: read again (`tracked` stays as it began, for `record`).
+    flight.pending.now = read(flight.hwnd, false);
+    record(flight.pending);
+    // A change the flight swallowed (a click right after the cover) gets its look next.
+    STATE.with_borrow_mut(|s| {
+        if !s.queue.iter().any(|(k, _)| *k == key) {
+            s.queue.push_back((key, Seen::now()));
+        }
+    });
 }
 
-/// A window closed before anything was done is not entered; closed mid-grow, it rolls back unseen.
+/// A window closed before anything was done is not entered; closed mid-grow, the enter fails, logged.
 fn rest(flight: &mut Flight, from: Stage) {
     let hwnd = flight.hwnd;
-    match (from, &mut flight.job) {
-        (
-            Stage::EnterAsked,
-            Job::Enter {
-                home, app, outcome, ..
-            },
-        ) => {
-            *outcome = Some(if read(hwnd, false).gone {
-                None
+    match (from, flight.job) {
+        (Stage::EnterAsked, Job::Enter) if read(hwnd, false).gone => {}
+        (Stage::EnterAsked, Job::Enter) => {
+            enter_standing(
+                hwnd,
+                "the start",
+                How::Instant,
+                flight.asked,
+                &mut flight.button,
+            );
+        }
+        (Stage::EnterMoved, Job::Enter) => {
+            enter_standing(
+                hwnd,
+                "switch",
+                How::Instant,
+                flight.asked,
+                &mut flight.button,
+            );
+        }
+        (Stage::LeaveAsked, Job::Leave) => {
+            let why = if read(hwnd, false).gone {
+                Why::Closed
             } else {
-                enter_now(hwnd, *home, app, false)
-            });
-        }
-        (
-            Stage::EnterMoved,
-            Job::Enter {
-                app, pair, outcome, ..
-            },
-        ) => {
-            *outcome = Some(match *pair {
-                Some(placed) if read(hwnd, false).gone => {
-                    roll_back(hwnd, placed, "switch: the window is gone");
-                    None
-                }
-                Some(placed) => switch_and_focus(hwnd, placed, app, false, || {}),
-                None => None,
-            });
-        }
-        (Stage::LeaveAsked, Job::Leave { pair, outcome }) => {
-            let gone = read(hwnd, false).gone;
-            *outcome = Some(leave(hwnd, pair, gone, Why::Restore, false, || {}));
+                Why::Toggle
+            };
+            let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
         // Switched: the work is done; only the overlay was left.
         _ => {}
+    }
+}
+
+/// An enter or leave with no flight: wingspan's slide with `animation = slide`, else instant.
+fn plain_how() -> How {
+    if STATE.with_borrow(|s| s.settings.animation == Animation::Slide) {
+        How::Slide
+    } else {
+        How::Instant
     }
 }
 
@@ -1363,10 +1363,50 @@ fn named(hwnd: HWND, known: &mut WindowState) {
 /// A second look before a leave: browsers restore an instant before F11 or a re-maximize.
 pub const RESTORE_SETTLE: Duration = Duration::from_millis(100);
 
-/// A tracked window seen restored is looked at again [`RESTORE_SETTLE`] later; that answer counts.
+/// File Explorer hides a moment while it restores (R22): a hidden window that still exists gets this long.
+const HIDE_SETTLE: Duration = Duration::from_millis(500);
+
+/// The longest an enter waits for a click on its maximize button to land.
+const CLICK_SETTLE: Duration = Duration::from_millis(500);
+
+/// A hidden window that still exists is looked at until it shows again or [`HIDE_SETTLE`] is over.
+fn shown_again(hwnd: HWND, now: Now, destroyed: bool) -> Now {
+    let started = Instant::now();
+    let mut now = now;
+    // SAFETY: plain query.
+    while now.gone && !destroyed && unsafe { IsWindow(hwnd) }.as_bool() {
+        if started.elapsed() >= HIDE_SETTLE {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        now = read(hwnd, false);
+    }
+    now
+}
+
+/// Destroyed or hidden, it leaves its space; shown or moved, it joins one or follows its screen.
+fn belongs(hwnd: HWND, destroyed: bool) {
+    // SAFETY: plain queries; a stale handle just answers false.
+    let (exists, visible) = unsafe {
+        let exists = !destroyed && IsWindow(hwnd).as_bool();
+        (exists, exists && IsWindowVisible(hwnd).as_bool())
+    };
+    // Empty, on no space either: its next resize brings it back.
+    if visible && !spaces::empty(hwnd) {
+        spaces::seen(hwnd);
+    } else {
+        spaces::gone(hwnd, !exists);
+    }
+}
+
+/// A full-screen window seen restored or off its monitor is looked at again [`RESTORE_SETTLE`] later.
 fn handle(hwnd: HWND, seen: Seen) {
     let destroyed = seen.destroyed;
     let key = hwnd.0 as isize;
+    if seen.follow != Causes::default() {
+        spaces::follow(hwnd, seen.follow);
+    }
+    belongs(hwnd, destroyed);
     forget_dragged(key);
     let Some(mut known) = STATE.with_borrow(|s| s.windows.get(&key).cloned()) else {
         if !destroyed && counts(hwnd) {
@@ -1381,6 +1421,7 @@ fn handle(hwnd: HWND, seen: Seen) {
                     hwnd,
                     Seen {
                         first: maximized_at,
+                        follow: Causes::default(),
                         ..seen
                     },
                 );
@@ -1396,14 +1437,15 @@ fn handle(hwnd: HWND, seen: Seen) {
     }
 
     let mut now = read_known(hwnd, destroyed, &known);
-    settle_fill(hwnd, &mut known, &now, seen.first);
+    let tracked = spaces::is_full(key);
+    settle_fill(hwnd, &mut known, &now, seen.first, tracked);
     if now.maximized && !known.was_maximized {
         seen_recently(known.exe.as_deref(), known.above);
     }
     let mut above_logged = known.above_logged;
     let opening_since = known
         .first_seen
-        .filter(|_| known.tracked.is_none())
+        .filter(|_| !tracked)
         .and_then(|first| opening_at(first, seen.first));
     if let Some(since_seen) = opening_since
         && now.maximized
@@ -1418,6 +1460,16 @@ fn handle(hwnd: HWND, seen: Seen) {
         );
     }
     let opening = opening_since.is_some();
+    if tracked && settle_full(hwnd, &now, seen.first) {
+        record(Pending {
+            key,
+            known,
+            now,
+            above_logged,
+            tracked,
+        });
+        return;
+    }
     // Before the facts: an answer notes its gesture first, then closes its ticket.
     let hit_pending = fill::hit_pending(key);
     let found = facts(hwnd, &known, &now, opening, seen.first);
@@ -1437,13 +1489,34 @@ fn handle(hwnd: HWND, seen: Seen) {
         );
         above_logged = true;
     }
-    if action == Action::Leave && !now.gone {
-        // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
-        thread::sleep(RESTORE_SETTLE);
-        now = read_known(hwnd, destroyed, &known);
+    if action == Action::Leave && now.gone {
+        now = shown_again(hwnd, now, destroyed);
         action = decide(facts(hwnd, &known, &now, opening, seen.first));
     }
-    if action == Action::Enter && !seen.waited && hit_pending && wait_for_hit(key, seen) {
+    if action == Action::Forget && fill::in_move_size(hwnd) {
+        // Dragged or resized: decided once let go (`EVENT_SYSTEM_MOVESIZEEND`).
+        action = Action::Nothing;
+    }
+    if matches!(action, Action::Leave | Action::Forget) && !now.gone {
+        // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
+        thread::sleep(RESTORE_SETTLE);
+        now = shown_again(hwnd, read_known(hwnd, destroyed, &known), destroyed);
+        action = decide(facts(hwnd, &known, &now, opening, seen.first));
+        if action == Action::Forget && fill::in_move_size(hwnd) {
+            action = Action::Nothing;
+        }
+    }
+    if action == Action::Enter
+        && !seen.waited
+        && hit_pending
+        && wait_for_hit(
+            key,
+            Seen {
+                follow: Causes::default(),
+                ..seen
+            },
+        )
+    {
         // Nothing recorded: decided again once the double-click's hit-test has had its time.
         return;
     }
@@ -1459,57 +1532,212 @@ fn handle(hwnd: HWND, seen: Seen) {
     if spends_gesture(known.was_maximized, now.maximized, now.minimized, now.gone) {
         known.gesture_spent = Some(Instant::now());
     }
-    let tracked = known.tracked;
     let mut pending = Pending {
         key,
         known,
         now,
         above_logged,
+        tracked,
     };
-    let outcome = match (action, tracked) {
-        (Action::Enter, _) if counts(hwnd) => match enter(hwnd, &pending.known, seen.first) {
-            Begun::Flying(flight) => {
+    match action {
+        Action::Enter if !tracked && counts(hwnd) && spaces::shell_down() => {
+            log!(
+                "skip hwnd={key:#x} app={} reason=shell-down",
+                desktops::app_name(hwnd)
+            );
+        }
+        Action::Enter if !tracked && counts(hwnd) && spaces::is_away() => {
+            log!(
+                "skip hwnd={key:#x} app={} reason=away",
+                desktops::app_name(hwnd)
+            );
+        }
+        Action::Enter if !tracked && counts(hwnd) && spaces::owner_beside(hwnd) => {
+            log!(
+                "skip hwnd={key:#x} app={} reason=owner",
+                desktops::app_name(hwnd)
+            );
+            // Back where it was.
+            // SAFETY: plain call, posted to the window's own thread.
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+        }
+        Action::Enter if !tracked && counts(hwnd) => {
+            if let Some(flight) = start_enter(hwnd, &pending.known, seen.first) {
                 fly(flight, hwnd, pending);
                 return;
             }
-            Begun::Over(pair) => Outcome::entered(pair),
-        },
-        (Action::Fill, tracked) => {
+            let _ = enter_standing(hwnd, "instant", plain_how(), seen.first, &mut None);
+        }
+        Action::Fill => {
             let opened = found.opening && !found.just_filled;
             let dragged = found.trigger == Trigger::Fill
                 && gesture.is_some_and(|(g, _)| g == Gesture::DragToTop);
             fill_window(hwnd, &mut pending, opened, dragged);
-            Outcome {
-                tracked,
-                entered: false,
-                postponed: false,
-            }
         }
-        (Action::Leave, Some(pair)) => {
-            let gone = pending.now.gone;
-            let why = if gone { Why::Gone } else { Why::Restore };
-            if let Some(flight) = start_leave(hwnd, &pending.known, pair, why) {
+        Action::Leave if tracked && pending.now.gone => {
+            let _ = spaces::end_full_screen(hwnd, Why::Closed, How::Slide);
+        }
+        Action::Leave if tracked => {
+            if let Some(flight) = start_leave(hwnd) {
                 fly(flight, hwnd, pending);
                 return;
             }
-            let postponed = pending.known.postponed;
-            Outcome::left(leave(hwnd, &pair, gone, why, postponed, || {}), pair)
+            let _ = spaces::end_full_screen(hwnd, Why::Toggle, plain_how());
         }
-        (Action::Forget, Some(_)) => {
-            log!("forget hwnd={key:#x}");
-            Outcome {
-                tracked: None,
-                entered: false,
-                postponed: false,
-            }
+        Action::Forget if tracked => {
+            let why = if found_moved_screen(hwnd) {
+                Why::Screen
+            } else {
+                let never = never_landed(hwnd);
+                if let Some(full) = spaces::full_view(hwnd).filter(|_| never) {
+                    let frame = anim::frame_bounds(hwnd).map(bounds);
+                    spaces::log_undone(hwnd, "enter", full.done, frame, "ended");
+                }
+                Why::Moved(spaces::after_move(hwnd, never))
+            };
+            let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
-        (Action::Nothing | Action::Enter | Action::Leave | Action::Forget, tracked) => Outcome {
-            tracked,
-            entered: false,
-            postponed: false,
-        },
+        Action::Nothing | Action::Enter | Action::Leave | Action::Forget => {}
+    }
+    if spaces::is_full(key) {
+        settle_full(hwnd, &read(hwnd, false), seen.first);
+    }
+    record(pending);
+}
+
+/// Right after an enter, a frame off its monitor, or a cover undone (not maximized, but at its maximized rect), is placed again once (true: nothing else this turn); covering, settled.
+fn settle_full(hwnd: HWND, now: &Now, happened: Instant) -> bool {
+    let Some(full) = spaces::full_view(hwnd) else {
+        return false;
     };
-    record(pending, outcome);
+    if now.gone || now.minimized || now.maximized || now.fullscreen {
+        return false;
+    }
+    let frame = anim::frame_bounds(hwnd).map(bounds);
+    let covering = frame.is_some_and(|f| covers(f, full.monitor));
+    let undone = !covering && at_maximized(hwnd, frame);
+    if full.settled && !undone {
+        return false;
+    }
+    let fresh = just_entered(hwnd, &full, happened);
+    let waiting = undone && !full.settled && full.done.elapsed() < LAND_WAIT;
+    let can_correct = fresh
+        && !waiting
+        && if undone {
+            !full.again
+        } else {
+            !full.corrected && frame.is_some_and(|f| correctable(f, full.monitor))
+        }
+        && !fill::in_move_size(hwnd)
+        && spaces::screen_of(hwnd).as_ref() == Some(&full.screen);
+    // A cover placed with guessed borders is off (a pixel, or oversize): corrected once to the exact monitor.
+    if spaces::geometry_owned(hwnd.0 as isize)
+        || frame == Some(full.monitor)
+        || (covering && !can_correct)
+    {
+        spaces::settled(hwnd);
+        return false;
+    }
+    if fresh {
+        look_later(
+            full.done
+                + if waiting && !full.again {
+                    LAND_WAIT
+                } else {
+                    LAND_END
+                },
+        );
+    }
+    if !can_correct {
+        return false;
+    }
+    fill::move_frame(hwnd, full.monitor);
+    if undone {
+        spaces::log_undone(hwnd, "enter", full.done, frame, "placed again");
+        spaces::placed_again(hwnd);
+        look_later(Instant::now() + LAND_END);
+    } else {
+        spaces::corrected(hwnd);
+    }
+    true
+}
+
+/// Its enter was done less than [`FILL_SETTLE`] ago, and no press on it came since it began.
+fn just_entered(hwnd: HWND, full: &spaces::FullView, happened: Instant) -> bool {
+    happened.saturating_duration_since(full.done) < FILL_SETTLE && !pressed_since(hwnd, full)
+}
+
+fn pressed_since(hwnd: HWND, full: &spaces::FullView) -> bool {
+    fill::last_press(hwnd.0 as isize).is_some_and(|at| at > full.entered)
+}
+
+fn at_maximized(hwnd: HWND, frame: Option<Bounds>) -> bool {
+    frame
+        .zip(fill::screen_of(hwnd))
+        .is_some_and(|(frame, (_, work))| at_maximized_rect(frame, work))
+}
+
+/// One more look at the full screens that have not landed.
+fn look_later(at: Instant) {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    let left = at.saturating_duration_since(Instant::now());
+    // Rounded up: never early.
+    let ms = u32::try_from(left.as_millis()).map_or(u32::MAX, |ms| ms + 1);
+    // SAFETY: a window of this thread; a timer with this id is replaced.
+    if unsafe { SetTimer(window, LAND_TIMER, ms, None) } == 0 {
+        log!(
+            "no timer to look at a full screen again: {}",
+            windows::core::Error::from_win32()
+        );
+    }
+}
+
+/// A window just put back at a leave: its app may be busy with the maximize that ended it.
+pub fn look_at_leave() {
+    look_later(Instant::now() + LAND_WAIT);
+}
+
+fn on_land_timer() {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    // SAFETY: a timer this thread set on its own window.
+    let _ = unsafe { KillTimer(window, LAND_TIMER) };
+    let mut early = false;
+    if !exclusive(|| early = spaces::put_back_again(LAND_WAIT)) || early {
+        look_later(Instant::now() + LAND_RETRY);
+    }
+    for h in spaces::unsettled() {
+        observe(
+            HWND(h as *mut _),
+            false,
+            None,
+            Instant::now(),
+            Causes::default(),
+        );
+    }
+}
+
+/// It never covered its monitor, or its app undid that at once, and no press moved it: back to its old place.
+fn never_landed(hwnd: HWND) -> bool {
+    spaces::full_view(hwnd).is_some_and(|full| {
+        let undone = || at_maximized(hwnd, anim::frame_bounds(hwnd).map(bounds));
+        let at_once = || just_entered(hwnd, &full, Instant::now()) && undone();
+        !pressed_since(hwnd, &full)
+            && (still_landing(full.settled || full.landed, full.done.elapsed()) || at_once())
+    })
+}
+
+fn found_moved_screen(hwnd: HWND) -> bool {
+    spaces::full_view(hwnd)
+        .is_some_and(|f| spaces::screen_of(hwnd).is_some_and(|now| now != f.screen))
+}
+
+fn bounds(r: Rect) -> Bounds {
+    Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
 }
 
 /// Recorded as it is then: maximized still while its app has not taken the Fill up yet.
@@ -1587,30 +1815,31 @@ fn fill_first_seen(
         known,
         now,
         above_logged,
+        tracked: false,
     };
     fill_window(hwnd, &mut pending, true, false);
-    record(
-        pending,
-        Outcome {
-            tracked: None,
-            entered: false,
-            postponed: false,
-        },
-    );
+    record(pending);
 }
 
-/// After the settings, so paused or excluded ones stay maximized; none is tracked yet.
+/// After the settings, so paused or excluded ones stay maximized; replayed (P14) and folded-in full screens are not filled.
 fn fill_existing() {
-    let windows: Vec<(isize, WindowState)> =
-        STATE.with_borrow(|s| s.windows.iter().map(|(&key, w)| (key, w.clone())).collect());
+    let windows: Vec<(isize, WindowState)> = STATE.with_borrow(|s| {
+        s.windows
+            .iter()
+            .filter(|&(&key, _)| {
+                !spaces::maximized_by_wingspan(HWND(key as *mut _)) && !spaces::is_full(key)
+            })
+            .map(|(&key, w)| (key, w.clone()))
+            .collect()
+    });
     let now = Instant::now();
     for (key, known) in windows {
         fill_first_seen(HWND(key as *mut _), known, now, "maximized at start", None);
     }
 }
 
-/// One correction when seen normal, then where it settled; over by [`FILL_SETTLE`], [`SETTLE_CAP`].
-fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant) {
+/// One correction when seen normal, then where it settled; over by [`FILL_SETTLE`], [`SETTLE_CAP`] or full screen.
+fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant, full: bool) {
     let (Some(target), Some(filled_at)) = (known.fill_target, known.filled_at) else {
         known.settle = Settle::Done;
         return;
@@ -1620,7 +1849,7 @@ fn settle_fill(hwnd: HWND, known: &mut WindowState, now: &Now, happened: Instant
     }
     let age = filled_at.elapsed();
     let over = happened.saturating_duration_since(filled_at) >= FILL_SETTLE || age >= SETTLE_CAP;
-    if over || now.gone || now.minimized || now.fullscreen {
+    if over || full || now.gone || now.minimized || now.fullscreen {
         known.settle = Settle::Done;
         return;
     }
@@ -1662,12 +1891,6 @@ struct Asked {
     job: Job,
 }
 
-/// Animated (under way), or over already (instant, with the window's desktops if it entered).
-enum Begun {
-    Flying(Asked),
-    Over(Option<Pair>),
-}
-
 /// It holds the turn until it is over; `pending` is recorded then.
 fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
     STATE.with_borrow_mut(|s| {
@@ -1676,87 +1899,68 @@ fn fly(begun: Asked, hwnd: HWND, pending: Pending) {
             stage: begun.stage,
             hwnd,
             asked: begun.asked,
+            up: None,
             job: begun.job,
+            button: None,
             pending,
         });
     });
 }
 
-/// Forgets a gone untracked window; an enter or a leave restarts the reorder timer.
-fn record(pending: Pending, outcome: Outcome) {
+/// Forgets a gone window that is not full screen: shown again later, it counts as seen first.
+fn record(pending: Pending) {
     let Pending {
         key,
         known,
         now,
         above_logged,
+        tracked: was_tracked,
     } = pending;
     let hwnd = HWND(key as *mut _);
-    let Outcome {
-        tracked,
-        entered,
-        postponed,
-    } = outcome;
+    let tracked = spaces::is_full(key);
     let frame = frame_now(hwnd, &now);
-    let frames = frames_after(known.frames, &now, frame, tracked.is_some());
-    let filled_now = still_filled(&known, &now, frame);
+    let frames = frames_after(known.frames, &now, frame);
+    let filled_now = still_filled(&known, &now, frame, tracked);
     arm_if_filled(hwnd, &known, filled_now, &now, frame);
-    let left = known.tracked.is_some() && tracked.is_none();
-    let (timer_set, any_tracked) = STATE.with_borrow_mut(|s| {
-        let entered_at = if entered {
-            s.enters += 1;
-            s.passes = 0;
-            s.enters
-        } else {
-            known.entered
-        };
-        if now.gone && tracked.is_none() {
-            // Shown again later, it counts as seen for the first time.
+    if !now.maximized && !now.minimized && !now.gone {
+        spaces::not_maximized(hwnd);
+    }
+    STATE.with_borrow_mut(|s| {
+        if now.gone && !tracked {
             s.windows.remove(&key);
-        } else {
-            let was_maximized = was_maximized_after(
+            return;
+        }
+        // Entered or left since the turn or flight began: the maximize seen is the one its placement undid.
+        let was_maximized = was_tracked == tracked
+            && was_maximized_after(
                 known.was_maximized,
                 now.maximized,
                 now.minimized,
                 now.fullscreen,
             );
-            s.windows.insert(
-                key,
-                WindowState {
-                    was_maximized,
-                    tracked,
-                    postponed,
-                    entered: entered_at,
-                    exe: known.exe,
-                    above: known.above,
-                    above_logged,
-                    first_seen: known.first_seen,
-                    frames,
-                    filled: known.filled,
-                    filled_at: known.filled_at,
-                    fill_target: known.fill_target,
-                    settle: known.settle,
-                    filled_now,
-                    fill_settled: known.fill_settled,
-                    gesture_spent: known.gesture_spent,
-                },
-            );
-        }
-        (s.timer_set, s.windows.values().any(|w| w.tracked.is_some()))
+        s.windows.insert(
+            key,
+            WindowState {
+                was_maximized,
+                exe: known.exe,
+                above: known.above,
+                above_logged,
+                first_seen: known.first_seen,
+                frames,
+                filled: known.filled,
+                filled_at: known.filled_at,
+                fill_target: known.fill_target,
+                settle: known.settle,
+                filled_now,
+                fill_settled: known.fill_settled,
+                gesture_spent: known.gesture_spent,
+            },
+        );
     });
-    if entered {
-        // Counted from the last enter: restarted on every one.
-        start_reorder_timer();
-        desktops::watch_after_enter();
-    } else if timer_set && !any_tracked {
-        stop_reorder_timer();
-    } else if timer_set && left {
-        // Explorer crashed on a move 3 ms after a leave removed a desktop: a whole delay again.
-        start_reorder_timer();
-    }
 }
 
 /// The filled flag after a turn ([`filled_after`]), from what the turn saw.
-fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
+fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>, full_screen: bool) -> bool {
     filled_after(FilledFacts {
         flag: known.filled_now,
         settling: known.settle != Settle::Done,
@@ -1767,6 +1971,7 @@ fn still_filled(known: &WindowState, now: &Now, frame: Option<Rect>) -> bool {
         frame: frame.map(fill::bounds),
         target: known.fill_target.map(fill::bounds),
         settled: known.fill_settled.map(fill::bounds),
+        full_screen,
     })
 }
 
@@ -1783,16 +1988,32 @@ fn listed(known: &WindowState) -> bool {
 fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: Instant) -> Facts {
     let enabled = STATE.with_borrow(|s| s.settings.enabled);
     let key = hwnd.0 as isize;
+    let full = spaces::full_view(hwnd);
+    // Placed by another module (M11's title bar): it covers, wherever it is.
+    let owned = full.is_some() && spaces::geometry_owned(key);
+    let frame = anim::frame_bounds(hwnd).map(bounds);
     Facts {
         enabled,
         // Unnamed while opening, it may be an excluded app (a Store frame before its app is in it).
         excluded: listed(known) || known.above.is_some() || (opening && known.exe.is_none()),
-        tracked: known.tracked.is_some(),
+        tracked: full.is_some(),
         gone: now.gone,
-        displaced: known
-            .tracked
-            .is_some_and(|pair| displaced(hwnd, &pair, now.gone || known.postponed)),
-        was_maximized: known.was_maximized,
+        covering: owned
+            || full
+                .as_ref()
+                .is_some_and(|f| frame.is_some_and(|frame| covers(frame, f.monitor))),
+        moved_screen: !owned
+            && full
+                .as_ref()
+                .is_some_and(|f| spaces::screen_of(hwnd).is_some_and(|screen| screen != f.screen)),
+        just_entered: full
+            .as_ref()
+            .is_some_and(|f| just_entered(hwnd, f, happened)),
+        landing: full
+            .as_ref()
+            .is_some_and(|f| !f.settled && just_entered(hwnd, f, happened)),
+        // A maximize wingspan made (show-all, the start's replay) is no maximize by hand.
+        was_maximized: known.was_maximized || spaces::maximized_by_wingspan(hwnd),
         maximized: now.maximized,
         minimized: now.minimized,
         fullscreen: now.fullscreen,
@@ -1807,165 +2028,77 @@ fn facts(hwnd: HWND, known: &WindowState, now: &Now, opening: bool, happened: In
     }
 }
 
-/// Any other animation switches instantly (the Mac-style one under its overlay).
-fn sliding() -> bool {
-    STATE.with_borrow(|s| s.settings.animation == Animation::Slide)
-}
-
-/// Rule 1; home is looked up first so the slow first desktop call never lands mid-grow.
-fn enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Begun {
+/// Rule 1 with `animation = mac`: the grow from its last restored frame to its monitor; `None`: instant.
+fn start_enter(hwnd: HWND, known: &WindowState, event_at: Instant) -> Option<Asked> {
     let key = hwnd.0 as isize;
-    let animator = animator_for_action();
-    let home = match desktops::home_of(hwnd) {
-        Ok(home) => home,
-        Err(e) => {
-            log_enter_failed(key, &e.to_string(), None);
-            return Begun::Over(None);
+    let animator = animator_for_action()?;
+    let class = anim::class_of(hwnd);
+    match motion::skip(anim::windows_animates(), &class) {
+        None => {}
+        Some(skip @ Skip::WindowsStill(_)) => {
+            log!(
+                "anim: skipped hwnd={key:#x} us={}: {}; instant",
+                log::micros(),
+                skip.reason()
+            );
+            return None;
         }
-    };
-    let animator = animator.filter(|_| {
-        let class = anim::class_of(hwnd);
-        match motion::skip(anim::windows_animates(), &class) {
-            None => true,
-            Some(skip @ Skip::WindowsStill(_)) => {
-                log!(
-                    "anim: skipped hwnd={key:#x} us={}: {}; instant",
-                    log::micros(),
-                    skip.reason()
-                );
-                false
-            }
-            Some(skip @ Skip::Stale) => {
-                log!(
-                    "anim: skipped hwnd={key:#x} us={} class={class}: {}; instant",
-                    log::micros(),
-                    skip.reason()
-                );
-                false
-            }
-        }
-    });
-    if let Some(animator) = animator {
-        let asked = enter_place(hwnd, known.frames.restored)
-            .and_then(|(from, to, monitor)| animator.enter(hwnd, from, to, monitor, event_at));
-        match asked {
-            Ok((seq, asked)) => {
-                arm_watchdog(asked);
-                log!(
-                    "anim: asked hwnd={key:#x} us={} what=enter seq={seq} watchdog=armed",
-                    log::micros()
-                );
-                return Begun::Flying(Asked {
-                    seq,
-                    stage: Stage::EnterAsked,
-                    asked,
-                    job: Job::Enter {
-                        home,
-                        app: desktops::app_name(hwnd),
-                        pair: None,
-                        outcome: None,
-                    },
-                });
-            }
-            Err(why) => log!(
-                "anim: failed hwnd={key:#x} us={}: {why}; instant",
-                log::micros()
-            ),
+        Some(skip @ Skip::Stale) => {
+            log!(
+                "anim: skipped hwnd={key:#x} us={} class={class}: {}; instant",
+                log::micros(),
+                skip.reason()
+            );
+            return None;
         }
     }
-    Begun::Over(enter_now(hwnd, home, &desktops::app_name(hwnd), sliding()))
+    let asked = enter_place(hwnd, known.frames.restored)
+        .and_then(|place| animator.enter(hwnd, place, event_at, spaces::enter_slide(hwnd)));
+    match asked {
+        Ok((seq, asked)) => {
+            arm_watchdog(asked);
+            log!(
+                "anim: asked hwnd={key:#x} us={} what=enter seq={seq} watchdog=armed",
+                log::micros()
+            );
+            Some(Asked {
+                seq,
+                stage: Stage::EnterAsked,
+                asked,
+                job: Job::Enter,
+            })
+        }
+        Err(why) => {
+            log!(
+                "anim: failed hwnd={key:#x} us={}: {why}; instant",
+                log::micros()
+            );
+            None
+        }
+    }
 }
 
-/// From the restored frame as last seen to the maximized one now, on its monitor; or why it cannot.
+/// From the restored frame as last seen to its monitor, where full screen puts it; or why it cannot.
 fn enter_place(hwnd: HWND, restored: Option<Rect>) -> Result<(Rect, Rect, Rect), String> {
     let from = restored.ok_or("no restored frame")?;
-    let to = anim::frame_bounds(hwnd).ok_or("no frame")?;
     let monitor = anim::monitor_of(hwnd).ok_or("no monitor")?;
     if !motion::usable_start(from, monitor) {
         return Err("the restored frame is mostly off its monitor".to_owned());
     }
-    Ok((from, to, monitor))
+    Ok((from, monitor, monitor))
 }
 
-/// `None` if a step failed and all was undone: the window stays put, maximized.
-fn enter_now(hwnd: HWND, home: GUID, app: &str, slide: bool) -> Option<Pair> {
-    let pair = place_window(hwnd, app, home)?;
-    switch_and_focus(hwnd, pair, app, slide, || {})
-}
-
-/// On failure, what was done is undone, the failure logged, and `None` returned.
-fn place_window(hwnd: HWND, app: &str, home: GUID) -> Option<Pair> {
-    match desktops::enter(hwnd, app, home) {
-        Ok(pair) => Some(pair),
-        Err(failed) => {
-            let undo = failed.undo.as_ref().map(ToString::to_string);
-            log_enter_failed(hwnd.0 as isize, &failed.error.to_string(), undo);
-            if let Some(stray) = failed.stray
-                && failed.undo.is_some_and(|undo| undo.shell_away())
-            {
-                keep_stray(stray);
-            }
-            None
-        }
-    }
-}
-
-/// Undone if the switch fails or the window is gone; not getting the focus is no reason to undo.
-fn switch_and_focus(
-    hwnd: HWND,
-    pair: Pair,
-    app: &str,
-    slide: bool,
-    switched: impl FnOnce(),
-) -> Option<Pair> {
-    let key = hwnd.0 as isize;
-    // The focus budget starts when Windows reports the switch (`switch_to` returns once on screen).
-    let switch = desktops::switch_to(pair.own, slide).map_err(|e| e.to_string());
-    if switch.is_ok() {
-        switched();
-    }
-    match switch.and_then(|()| focus(hwnd, Instant::now())) {
-        Ok(focused) => {
-            log!(
-                "enter hwnd={key:#x} app={app} home={:?} own={:?}{}",
-                pair.home,
-                pair.own,
-                focused.note()
-            );
-            Some(pair)
-        }
-        Err(error) => {
-            roll_back(hwnd, pair, &error);
-            None
-        }
-    }
-}
-
-/// Home goes on screen only if the own desktop was; a user on any other desktop stays there.
-fn roll_back(hwnd: HWND, pair: Pair, error: &str) {
-    // SAFETY: plain query.
-    let alive = unsafe { IsWindow(hwnd) }.as_bool();
-    let undo = desktops::leave(alive.then_some(hwnd), &pair, false, || {});
-    // Only a desktop that may still exist is worth the look.
-    if undo.shell_away && !undo.removed {
-        keep_stray(pair);
-    }
-    let failed = (!undo.failed.is_empty()).then(|| undo.failed.join("; "));
-    log_enter_failed(hwnd.0 as isize, error, failed);
-}
-
-/// `None` (instant) for a close or hide, a retried leave, a window off screen, or no animator.
-fn start_leave(hwnd: HWND, known: &WindowState, pair: Pair, why: Why) -> Option<Asked> {
-    if why != Why::Restore || known.postponed {
-        return None;
-    }
+/// `None` (instant) for a window on a hidden space, or no animator.
+fn start_leave(hwnd: HWND) -> Option<Asked> {
     let animator = animator_for_action()?;
     if anim::cloaked(hwnd) {
         return None;
     }
     let key = hwnd.0 as isize;
+    // No slide to show (its space is not the one shown): instant.
+    let slide = spaces::leave_slide(hwnd)?;
     let asked = match (anim::frame_bounds(hwnd), anim::monitor_of(hwnd)) {
-        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor),
+        (Some(at), Some(monitor)) => animator.leave(hwnd, at, monitor, Some(slide)),
         (None, _) => Err("no frame".to_owned()),
         (_, None) => Err("no monitor".to_owned()),
     };
@@ -1980,10 +2113,7 @@ fn start_leave(hwnd: HWND, known: &WindowState, pair: Pair, why: Why) -> Option<
                 seq,
                 stage: Stage::LeaveAsked,
                 asked,
-                job: Job::Leave {
-                    pair,
-                    outcome: None,
-                },
+                job: Job::Leave,
             })
         }
         Err(why) => {
@@ -1993,179 +2123,6 @@ fn start_leave(hwnd: HWND, known: &WindowState, pair: Pair, why: Why) -> Option<
             );
             None
         }
-    }
-}
-
-fn log_enter_failed(key: isize, error: &str, undo: Option<String>) {
-    match undo {
-        None => log!("enter failed hwnd={key:#x} at {error}; rolled back"),
-        Some(undo) => {
-            log!("enter failed hwnd={key:#x} at {error}; rolling back failed too: {undo}");
-        }
-    }
-}
-
-fn keep_stray(pair: Pair) {
-    STATE.with_borrow_mut(|s| s.strays.push(pair));
-    start_probe();
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Why {
-    /// Rule 2.
-    Restore,
-    /// Rule 3: closed or hidden.
-    Gone,
-    /// Rule 8: wingspan quits.
-    Quit,
-}
-
-impl Why {
-    /// For the log: `reason=…`.
-    fn word(self) -> &'static str {
-        match self {
-            Why::Restore => "restore",
-            Why::Gone => "gone",
-            Why::Quit => "quit",
-        }
-    }
-}
-
-/// Only a user on the own desktop goes home; false if postponed (Explorer away), never on a quit.
-fn leave(
-    hwnd: HWND,
-    pair: &Pair,
-    gone: bool,
-    why: Why,
-    postponed: bool,
-    on_switch: impl FnOnce(),
-) -> bool {
-    let key = hwnd.0 as isize;
-    let reason = why.word();
-    let slide = why != Why::Quit && sliding();
-    let mut focused = None;
-    // Runs once Windows reports home on screen; the focus budget starts then.
-    let switched = || {
-        on_switch();
-        if !gone {
-            focused = Some(focus(hwnd, Instant::now()));
-        }
-    };
-    let left = desktops::leave((!gone).then_some(hwnd), pair, slide, switched);
-    let mut failed = left.failed;
-    if left.shell_away && why != Why::Quit {
-        if !postponed {
-            log!(
-                "leave hwnd={key:#x} reason={reason} postponed: {}; Explorer is away, trying again later",
-                failed.join("; ")
-            );
-        }
-        start_probe();
-        return false;
-    }
-    let mut note = String::new();
-    match focused {
-        Some(Ok(focused)) => note = focused.note(),
-        Some(Err(e)) => failed.push(e),
-        None => {}
-    }
-    let visible = left.was_on_screen;
-    if failed.is_empty() {
-        log!("leave hwnd={key:#x} reason={reason} visible={visible}{note}");
-    } else {
-        log!(
-            "leave hwnd={key:#x} reason={reason} visible={visible}{note} failed: {}",
-            failed.join("; ")
-        );
-    }
-    true
-}
-
-/// Rule 6, asked every time; `own_only` for a gone window or a postponed leave (may be home).
-fn displaced(hwnd: HWND, pair: &Pair, own_only: bool) -> bool {
-    if !desktops::exists(pair.own) {
-        return true;
-    }
-    // When Windows cannot say where the window is, keep tracking it.
-    !own_only
-        && winvd::get_desktop_by_window(hwnd)
-            .and_then(|d| d.get_id())
-            .is_ok_and(|on| on != pair.own)
-}
-
-/// The pause between two focus requests.
-const FOCUS_GAP: Duration = Duration::from_millis(20);
-
-/// Retries follow an empty mouse event: Windows gives the foreground to the last input's sender.
-fn focus(hwnd: HWND, switched: Instant) -> Result<Focused, String> {
-    let mut requests = Vec::new();
-    loop {
-        // SAFETY: plain queries.
-        let (foreground, there) = unsafe {
-            (
-                GetForegroundWindow(),
-                IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool(),
-            )
-        };
-        if foreground == hwnd {
-            return Ok(Focused {
-                granted: true,
-                requests,
-            });
-        }
-        if !there {
-            return Err("focus: the window is gone".to_owned());
-        }
-        let since = switched.elapsed();
-        if !may_request_focus(requests.len() as u32, since) {
-            return Ok(Focused {
-                granted: false,
-                requests,
-            });
-        }
-        // SAFETY: plain calls; a refusal leaves the foreground as it was.
-        let granted = unsafe {
-            if !requests.is_empty() {
-                let empty = INPUT {
-                    r#type: INPUT_MOUSE,
-                    ..Default::default()
-                };
-                SendInput(&[empty], size_of::<INPUT>() as i32);
-            }
-            SetForegroundWindow(hwnd).as_bool()
-        };
-        requests.push(since);
-        if granted {
-            return Ok(Focused {
-                granted: true,
-                requests,
-            });
-        }
-        thread::sleep(FOCUS_GAP);
-    }
-}
-
-/// What [`focus`] ended with, when the window was still there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Focused {
-    granted: bool,
-    /// When wingspan asked for it, after the switch.
-    requests: Vec<Duration>,
-}
-
-impl Focused {
-    /// Log tail: empty if in front unasked, else if asking worked and when each request went out.
-    fn note(&self) -> String {
-        if self.granted && self.requests.is_empty() {
-            return String::new();
-        }
-        let outcome = if self.granted { "asked" } else { "not_granted" };
-        let at: Vec<String> = self
-            .requests
-            .iter()
-            .map(|d| d.as_millis().to_string())
-            .collect();
-        format!(" focus={outcome} requests_ms={}", at.join(","))
     }
 }
 

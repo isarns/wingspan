@@ -17,9 +17,18 @@ fn run() -> u32 {
         GetThreadDpiAwarenessContext,
     };
     use wingspan::autostart::{self, HANDOVER_ARG, LOGIN_ARG};
-    use wingspan::{fill, log, tray, update, watch};
+    use wingspan::keeper::{self, KEEPER_ARG};
+    use wingspan::{fill, keys, log, tray, update, watch};
 
+    // First: the keeper's replay runs the hooks too (P8).
+    register_hooks();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == KEEPER_ARG) {
+        return match args.get(1).and_then(|pid| pid.to_str()?.parse().ok()) {
+            Some(parent) => keeper::run(parent) as u32,
+            None => 2,
+        };
+    }
     let login = args.iter().any(|arg| arg == LOGIN_ARG);
     let handed_over = args.iter().any(|arg| arg == HANDOVER_ARG);
     let updated = update::updated_from(&args).filter(|_| handed_over);
@@ -62,6 +71,25 @@ fn run() -> u32 {
     if login {
         log!("at sign-in: the windows open now may still be opening");
     }
+    // The MTA first: the tray menu would make this thread an STA, whose shell calls run messages that re-enter `spaces`.
+    // SAFETY: plain call; the thread stays in the MTA for the life of the process.
+    if let Err(e) = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        )
+    }
+    .ok()
+    {
+        log!("com: not in the MTA: {e}");
+    }
+    // Shut down first at a sign-out: wingspan's show-all runs before the apps' windows go.
+    // SAFETY: plain call.
+    if let Err(e) =
+        unsafe { windows::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0) }
+    {
+        log!("session: shutdown order not set: {e}");
+    }
     // Before anything looks at where wingspan runs from.
     update::tidy_at_start(failed.is_some());
     // SAFETY: plain queries. Rule 5 needs real pixels: the manifest asks for per-monitor DPI.
@@ -92,7 +120,10 @@ fn run() -> u32 {
     let code = match window::run(|window| {
         autostart::set_window(window);
         fill::start(window);
+        keys::start(window);
         watch::start(window, login);
+        // Before any cloak: the first comes with a window event, after this returns.
+        keeper::start(window);
         tray::install(window);
         update::start(window);
         update::started(updated.as_deref(), failed);
@@ -107,6 +138,7 @@ fn run() -> u32 {
     };
     // However the loop ended (after a quit or the session's end it was stopped already).
     watch::stop();
+    keys::stop();
     fill::stop();
     // A first-run yes: hand over only now, after rule 8, off the event engine; an update wins.
     if autostart::hands_over_at_quit() {
@@ -122,6 +154,10 @@ fn run() -> u32 {
     log!("quit");
     code
 }
+
+/// Every module's `spaces` hooks (M9, M11 add theirs here); wingspan and the keeper both call it first.
+#[cfg(windows)]
+fn register_hooks() {}
 
 /// A test build says so first (see `update`), then the version.
 #[cfg(windows)]
@@ -234,8 +270,9 @@ mod window {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST,
-        WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        PostQuitMessage, RegisterClassW, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::w;
 
@@ -302,15 +339,18 @@ mod window {
             return LRESULT(0);
         }
         match msg {
-            // Quit (rule 8): windows home, then end the loop; if busy, `WM_CLOSE` comes again.
+            // Quit (rule 8): every window shown, then end the loop; if busy, `WM_CLOSE` comes again.
             WM_CLOSE => {
                 // An update in the worker's hands finishes first (it posts `WM_CLOSE` again then).
                 if wingspan::update::puts_off_quit() {
                     return LRESULT(0);
                 }
                 if wingspan::watch::shutdown() {
+                    let handing_over = wingspan::update::hands_over_at_quit();
+                    // Ended before a hand-over (it must not hold the old exe); kept if windows are still listed.
+                    wingspan::keeper::stop(handing_over);
                     // For an update the mutex goes first: Explorer may be slow to drop the icon.
-                    if wingspan::update::hands_over_at_quit() {
+                    if handing_over {
                         wingspan::log!(
                             "update: hand-over: letting go of the single-instance mutex"
                         );
@@ -321,8 +361,11 @@ mod window {
                 }
                 LRESULT(0)
             }
-            // Shutdown or sign-out may go ahead.
-            WM_QUERYENDSESSION => LRESULT(1),
+            // Shutdown or sign-out may go ahead, every window shown first (wingspan may still run on).
+            WM_QUERYENDSESSION => {
+                wingspan::watch::show_all("session end");
+                LRESULT(1)
+            }
             // Session end (rule 8): exit without clean-up; the next start cleans up (rule 7).
             WM_ENDSESSION if wparam.0 != 0 => {
                 wingspan::log!("session ends: exit without cleaning up");
@@ -340,7 +383,7 @@ mod window {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            // Settings reload; the reorder, the look, the animation watchdog (`watch::on_timer`).
+            // Settings reload; the look, the animation watchdog, `spaces`' timers (`watch::on_timer`).
             WM_TIMER if wparam.0 == wingspan::settings::RELOAD_TIMER => {
                 wingspan::settings::on_timer();
                 LRESULT(0)
@@ -355,9 +398,24 @@ mod window {
                 wingspan::tray::refresh_picture();
                 LRESULT(0)
             }
+            // The keeper died: started again, at most once a minute.
+            wingspan::keeper::WM_KEEPER_ENDED => {
+                wingspan::keeper::on_ended();
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == wingspan::keeper::RESPAWN_TIMER => {
+                wingspan::keeper::on_timer();
+                LRESULT(0)
+            }
             WM_TIMER => {
                 wingspan::watch::on_timer(wparam.0);
                 LRESULT(0)
+            }
+            // Screens added, removed or moved: `spaces` reads them again (ruling 15).
+            WM_DISPLAYCHANGE => {
+                wingspan::watch::display_changed();
+                // SAFETY: default handling, as for every other message.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             // The animation thread's news (see `anim::WM_ANIM`).
             wingspan::anim::WM_ANIM => {
@@ -369,9 +427,25 @@ mod window {
                 wingspan::watch::on_dragged(wparam.0, lparam.0);
                 LRESULT(0)
             }
-            // Unlock and resume: the mouse hook is set again; then the default handling.
+            // A chord the keyboard hook took.
+            wingspan::keys::WM_KEYS => {
+                use wingspan::triggers::Chord;
+                wingspan::keys::read_one();
+                match Chord::from_wparam(wparam.0) {
+                    Some(
+                        chord @ (Chord::SpaceLeft
+                        | Chord::SpaceRight
+                        | Chord::LeaveFullScreen
+                        | Chord::KeepFullScreen),
+                    ) => wingspan::watch::on_chord(chord),
+                    Some(Chord::Mission | Chord::AppWindows) | None => {}
+                }
+                LRESULT(0)
+            }
+            // Unlock and resume: both hooks are set again; then the default handling.
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
                 wingspan::fill::on_session(msg, wparam.0);
+                wingspan::keys::on_session(msg, wparam.0);
                 // SAFETY: default handling, as for every other message.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }

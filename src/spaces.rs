@@ -1,0 +1,2761 @@
+//! The `spaces` contract: each screen's own ordered list of spaces, shown and hidden with the shell's cloak.
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+use windows::core::{GUID, PCWSTR, w};
+
+pub use crate::layout::{
+    Arrival, Entry, How, Hwnd, Kind, Screen, ScreenId, Space, SpaceId, SpacesError, SpacesEvent,
+};
+
+use crate::anim;
+use crate::cloak::{Failed, Shell, is_shell_cloaked};
+use crate::decide::{
+    Bounds, FocusStep, STORE_FRAME_CLASS, after_moved_off, ask_steps, at_maximized_rect,
+    at_old_size, away_after, covers, is_console, may_request_focus, shell_gone, view_late,
+};
+use crate::desktops;
+use crate::fill;
+use crate::hooks::Registry;
+use crate::keys;
+use crate::layout::{
+    Aim, By, Causes, Change, FocusRule, Hidden, KeyDo, Layout, Member, Place, Step, Strip, Traits,
+    aim, armed, can_step, classify, holds_focus, journal_entries, journal_text, key_do,
+    migrate as fold, parse_journal, place, slide_step,
+};
+use crate::log;
+use crate::triggers::{Chord, word};
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+
+fn registry() -> MutexGuard<'static, Registry> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A copy of the registry, so the lock is free while its pointers are called.
+fn copy() -> Registry {
+    registry().clone()
+}
+
+/// Debounce of `WM_DISPLAYCHANGE` (timer ids: orchestration/ids.md, M8's range).
+const DISPLAY_TIMER: usize = 30;
+/// Hides the shell refused because a new window's view came late, tried again.
+const RETRY_TIMER: usize = 31;
+/// Uncloaks wingspan made, forgotten when their event never came.
+const EXPECTED_TIMER: usize = 32;
+/// The show-all after Explorer restarted, tried again till the new shell answers.
+const SHELL_TIMER: usize = 33;
+/// A look at the Windows desktop shortly after a cloak wingspan did not make (a desktop switch cloaks many).
+const DESKTOP_TIMER: usize = 35;
+const OWNER_TIMER: usize = 37;
+/// The shortest a timer runs: out of the change that found it.
+const OWNER_IN: Duration = Duration::from_millis(10);
+
+const DISPLAY_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Measured on the VM: a new window's view comes up to ~350 ms late (m8-gates G1).
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+const RETRY_FOR: Duration = Duration::from_secs(1);
+const EXPECTED_FOR: Duration = Duration::from_secs(1);
+/// Explorer's late answer came 10 to 60 ms after the hide (measured), later on a busy PC.
+const LATE_SHOW: Duration = Duration::from_secs(1);
+/// m8-gates G6: a fresh Explorer's cloak answers 2 to 3 s after it is back; tried each second for 30 s, then every 30 s.
+pub(crate) const SHELL_RETRY_EVERY: Duration = Duration::from_secs(1);
+pub(crate) const SHELL_RETRY_FOR: Duration = Duration::from_secs(30);
+const SHELL_RETRY_LATER: Duration = Duration::from_secs(30);
+const DESKTOP_DEBOUNCE: Duration = Duration::from_millis(100);
+/// How long the start waits for the covers of folded-in full screens to land.
+const COVER_LANDS: Duration = Duration::from_secs(1);
+/// A maximize wingspan made ([`maximized_by_wingspan`]) is no maximize by hand for this long.
+const MAXIMIZED_FOR: Duration = Duration::from_secs(2);
+/// How long show-all and the replay wait for the maximizes they posted.
+const MAXIMIZE_LANDS: Duration = Duration::from_millis(300);
+/// The pause between two focus requests.
+const FOCUS_GAP: Duration = Duration::from_millis(20);
+
+/// A window on a full-screen space of its own.
+#[derive(Debug, Clone, Copy)]
+struct Full {
+    hwnd: Hwnd,
+    /// Its old place (`rcNormalPosition`, workspace coordinates).
+    back: Bounds,
+    entered: Instant,
+    /// When the enter was done, or its cover placed again: what may still land counts from here.
+    done: Instant,
+    /// Its frame was seen covering its monitor and wingspan stopped placing it.
+    settled: bool,
+    /// Seen covering while its enter's animation still ran: nothing settles till that is over.
+    landed: bool,
+    /// Placed once more after its app undid the cover ([`placed_again`]).
+    again: bool,
+    /// The one correcting move after the cover was made.
+    corrected: bool,
+}
+
+struct State {
+    window: HWND,
+    layout: Layout,
+    shell: Option<Shell>,
+    /// Left to right.
+    screens: Vec<Screen>,
+    primary: ScreenId,
+    full: Vec<Full>,
+    /// Hidden by wingspan and not shown since: the only windows it ever uncloaks.
+    cloaked: Vec<Hwnd>,
+    /// Hides refused for a late view, with when the first was refused.
+    retry: Vec<(Hwnd, Instant)>,
+    /// Hides given up on: they stay shown on their hidden space till it is shown.
+    given_up: Vec<Hwnd>,
+    /// What the last change hid, and when.
+    just_hidden: (Vec<Hwnd>, Option<Instant>),
+    /// Uncloaks wingspan is making.
+    expected: Vec<(Hwnd, Instant)>,
+    /// Owned windows and their root owners: they go where the owner goes.
+    owners: Vec<(Hwnd, Hwnd)>,
+    /// Put back at a leave, with its old place and when: looked at once more ([`put_back_again`]).
+    left: Vec<(Hwnd, Bounds, Instant)>,
+    /// When wingspan maximized each window back ([`maximized_by_wingspan`]).
+    maximized: Vec<(Hwnd, Instant)>,
+    hides: u32,
+    /// The counts the journal had when last logged.
+    journaled: (usize, usize),
+    /// `WINGSPAN_TEST_DIE_AFTER_CLOAK`: abort right after this many hides (the crash tests).
+    die_after: Option<u32>,
+    timers: Vec<usize>,
+    /// The taskbar (`Shell_TrayWnd`) and its process when last looked at: a new one is a new Explorer.
+    taskbar: Option<(Hwnd, u32)>,
+    /// Since when the show-all after a shell restart is tried again.
+    restart: Option<Instant>,
+    /// Since when an uncloak has been refused.
+    refused: Option<Instant>,
+    /// Its 30 s are over: tried every 30 s, and maximizes enter again.
+    gave_up: bool,
+    /// wingspan's Windows desktop (ruling 8); `None` if winvd did not answer at the start (no away check).
+    desktop: Option<GUID>,
+    /// The user is on another Windows desktop.
+    away: bool,
+}
+
+/// The chords spaces arms (P17).
+const SPACES_CHORDS: &[Chord] = &[
+    Chord::SpaceLeft,
+    Chord::SpaceRight,
+    Chord::LeaveFullScreen,
+    Chord::KeepFullScreen,
+];
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// [`hold_focus`]: no change moves the foreground.
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `f` on the state while ready; never call a hook, a listener or `apply` inside.
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    STATE.with_borrow_mut(|s| s.as_mut().map(f))
+}
+
+fn raw(hwnd: HWND) -> Hwnd {
+    hwnd.0 as Hwnd
+}
+
+fn handle(h: Hwnd) -> HWND {
+    HWND(h as *mut _)
+}
+
+/// How a log line names a window.
+fn id(h: Hwnd) -> String {
+    format!("hwnd={:#x}", h as usize)
+}
+
+/// Connects to the shell and reads the screens; `Err` keeps wingspan idle (ruling 17).
+pub(crate) fn start(window: HWND) -> Result<(), String> {
+    let shell = Shell::connect()?;
+    let (screens, primary) = enumerate();
+    let ids: Vec<ScreenId> = screens.iter().map(|x| x.id.clone()).collect();
+    let primary = primary
+        .or_else(|| ids.first().cloned())
+        .ok_or("no screen")?;
+    let die_after = std::env::var("WINGSPAN_TEST_DIE_AFTER_CLOAK")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    STATE.set(Some(State {
+        window,
+        layout: Layout::new(&ids),
+        shell: Some(shell),
+        screens,
+        primary,
+        full: Vec::new(),
+        cloaked: Vec::new(),
+        retry: Vec::new(),
+        given_up: Vec::new(),
+        left: Vec::new(),
+        just_hidden: (Vec::new(), None),
+        expected: Vec::new(),
+        owners: Vec::new(),
+        maximized: Vec::new(),
+        hides: 0,
+        journaled: (0, 0),
+        die_after,
+        timers: Vec::new(),
+        taskbar: taskbar(),
+        restart: None,
+        refused: None,
+        gave_up: false,
+        desktop: None,
+        away: false,
+    }));
+    Ok(())
+}
+
+/// Forgets everything without touching a window (after `show_all`, or at the session's end).
+pub(crate) fn stop() {
+    keys::arm(SPACES_CHORDS, false);
+    if let Some((window, timers)) = with(|s| (s.window, std::mem::take(&mut s.timers))) {
+        for timer in timers {
+            // SAFETY: a timer this thread set on its own window.
+            let _ = unsafe { KillTimer(window, timer) };
+        }
+    }
+    STATE.set(None);
+}
+
+fn ready() -> Result<(), SpacesError> {
+    with(|_| ()).ok_or(SpacesError::NotReady)
+}
+
+/// Left to right (by `monitor.left`, then `top`).
+pub fn screens() -> Vec<Screen> {
+    with(|s| s.screens.clone()).unwrap_or_default()
+}
+
+/// Left to right; the first is always `Kind::Normal`.
+pub fn list(screen: &ScreenId) -> Vec<Space> {
+    with(|s| s.layout.strip(screen).map(|x| x.spaces.clone()))
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// The space the screen shows.
+pub fn shown(screen: &ScreenId) -> Option<SpaceId> {
+    with(|s| s.layout.strip(screen).map(|x| x.shown)).flatten()
+}
+
+/// The window of the full-screen space the screen shows, if it shows one.
+pub fn fullscreen_shown(screen: &ScreenId) -> Option<Hwnd> {
+    with(|s| {
+        let strip = s.layout.strip(screen)?;
+        match strip.spaces.iter().find(|x| x.id == strip.shown)?.kind {
+            Kind::FullScreen(h) => Some(h),
+            Kind::Normal => None,
+        }
+    })
+    .flatten()
+}
+
+/// The screen and space a window is on.
+pub fn space_of(hwnd: Hwnd) -> Option<(ScreenId, SpaceId)> {
+    with(|s| s.layout.space_of(hwnd)).flatten()
+}
+
+/// The screen containing the point, else the nearest.
+pub fn screen_at(x: i32, y: i32) -> Option<ScreenId> {
+    // SAFETY: plain query.
+    known(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// On another Windows desktop: nothing switches.
+pub fn is_away() -> bool {
+    with(|s| s.away).unwrap_or(false)
+}
+
+/// While on, no change moves the foreground (M10's overview, S17); show-all and quit turn it off.
+pub fn hold_focus(on: bool) {
+    if HELD.replace(on) != on {
+        log!("focus: {}", if on { "held" } else { "released" });
+    }
+}
+
+/// Focuses the top window of the space the screen shows, unless the foreground is on it already.
+pub fn focus_shown(screen: &ScreenId) {
+    let Some(space) = shown(screen) else {
+        return;
+    };
+    // SAFETY: plain query.
+    let foreground = unsafe { GetForegroundWindow() };
+    if space_of(raw(foreground)) != Some((screen.clone(), space)) {
+        let _ = focus(top_window(screen, space), Instant::now());
+    }
+}
+
+/// Shows a space on its screen; `How::Instant` moves the foreground only if its window would be hidden, `How::Slide` focuses the space's top window.
+pub fn show(screen: &ScreenId, space: SpaceId, how: How) -> Result<(), SpacesError> {
+    if is_away() {
+        return Err(SpacesError::Away);
+    }
+    let (before, change) = change(|l| l.show(screen, space))?;
+    let rule = match how {
+        How::Slide => FocusRule::Top,
+        How::Instant => FocusRule::Keep,
+    };
+    apply(before, change, rule, how).map(|_| ())
+}
+
+/// To a normal space; across screens the window is moved by the work areas' offset, clamped.
+pub fn move_window(hwnd: Hwnd, screen: &ScreenId, space: SpaceId) -> Result<(), SpacesError> {
+    let from = space_of(hwnd).ok_or(SpacesError::NoWindow)?.0;
+    let (before, change) = change(|l| l.move_window(hwnd, screen, space))?;
+    if &from != screen {
+        move_across(handle(hwnd), &from, screen);
+    }
+    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+}
+
+/// A normal space at the end of the screen's list; not shown.
+pub fn new_space(screen: &ScreenId) -> Result<SpaceId, SpacesError> {
+    let mut made = None;
+    let (before, change) = change(|l| {
+        made = Some(l.new_space(screen)?);
+        Ok(listed(screen))
+    })?;
+    apply(before, change, FocusRule::Keep, How::Instant)?;
+    made.ok_or(SpacesError::NoScreen)
+}
+
+/// A normal space that is not the first; its windows go to `to` (normal, same screen).
+pub fn remove_space(screen: &ScreenId, space: SpaceId, to: SpaceId) -> Result<(), SpacesError> {
+    let (before, change) = change(|l| l.remove_space(screen, space, to))?;
+    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+}
+
+/// The first slot stays normal.
+pub fn move_space(screen: &ScreenId, space: SpaceId, to_index: usize) -> Result<(), SpacesError> {
+    let (before, change) = change(|l| {
+        l.move_space(screen, space, to_index)?;
+        Ok(listed(screen))
+    })?;
+    apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+}
+
+/// Full screen on its own space right of the one shown, maximized or not (old place: its restore rect, else its rect); beside its owner it ends again at once (`reason=owner`), so check `owner_beside` first.
+pub fn enter_full_screen(hwnd: Hwnd, how: How) -> Result<SpaceId, SpacesError> {
+    enter(handle(hwnd), how, Instant::now())
+}
+
+/// Old place, back to the space it came from (M11's title bar button, `Win+↓`).
+pub fn leave_full_screen(hwnd: Hwnd, how: How) -> Result<(), SpacesError> {
+    end_full_screen(handle(hwnd), Why::Toggle, how).map(|_| ())
+}
+
+/// Uncloaks everything, full-screen windows maximized with their old place, one space per screen; `why`: `"quit"`, `"menu"`, `"session end"`, `"shell restart"` or `"update"`.
+pub fn show_all(why: &str) {
+    // Before the hooks and the focus given back.
+    hold_focus(false);
+    if ready().is_err() {
+        return;
+    }
+    run_before_show_all(why);
+    // SAFETY: plain query.
+    let foreground = unsafe { GetForegroundWindow() };
+    let Some((before, change, ended)) = with(|s| {
+        let before = s.layout.clone();
+        let (change, ended) = s.layout.show_all();
+        let ended: Vec<(Hwnd, Bounds)> = ended
+            .into_iter()
+            .filter_map(|h| s.full.iter().find(|f| f.hwnd == h).map(|f| (h, f.back)))
+            .collect();
+        (before, change, ended)
+    }) else {
+        return;
+    };
+    for &(h, _) in &ended {
+        run_before_leave(h);
+    }
+    let shown = match apply(before, change, FocusRule::Keep, How::Instant) {
+        Ok(applied) => applied.shown,
+        Err(e) => {
+            log!("show all: {why}: {e:?}");
+            return;
+        }
+    };
+    let now = Instant::now();
+    for &(h, back) in &ended {
+        // Shown first, then sized: a window resized while hidden repaints late (m8-gates G3).
+        match fill::maximize_back(handle(h), back) {
+            Ok(()) => log!("leave {} reason=show-all", id(h)),
+            Err(e) => log!("leave {} reason=show-all: {e}", id(h)),
+        }
+    }
+    with(|s| {
+        s.full.clear();
+        s.maximized.extend(ended.iter().map(|&(h, _)| (h, now)));
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"));
+    });
+    put_foreground_back(foreground, &ended);
+    arm_keys();
+    log!("show all: {why}: {shown} shown, {} maximized", ended.len());
+}
+
+/// Called on the main thread after the state is consistent, in subscription order.
+pub fn subscribe(listener: fn(&SpacesEvent)) {
+    registry().listeners.push(listener);
+}
+
+/// First sight of a window, before it joins a space; the first hook that answers other than `Join` wins.
+pub fn on_new_window(hook: fn(Hwnd, &ScreenId) -> Arrival) {
+    registry().new_window.push(hook);
+}
+
+/// Every leave, before wingspan puts the old place back (or keeps where Windows put it).
+pub fn before_leave(hook: fn(Hwnd)) {
+    registry().before_leave.push(hook);
+}
+
+/// First thing in every `show_all` (quit, menu, session end, shell restart), before anything is uncloaked or maximized.
+pub fn before_show_all(hook: fn(&str)) {
+    registry().before_show_all.push(hook);
+}
+
+/// After the start-up replay and the keeper (its own process) have shown the journal's windows.
+pub fn after_replay(hook: fn(&[Entry])) {
+    registry().after_replay.push(hook);
+}
+
+/// True while another module (M11's title bar) places the window: its frame then never ends full screen.
+pub fn set_geometry_owner(hook: fn(Hwnd) -> bool) {
+    registry().geometry_owner.push(hook);
+}
+
+/// Calls every listener of an event, in subscription order.
+pub(crate) fn raise(event: &SpacesEvent) {
+    copy().raise(event);
+}
+
+/// The first non-`Join` answer of the new-window hooks, else `Join`.
+pub(crate) fn arrival(hwnd: Hwnd, screen: &ScreenId) -> Arrival {
+    copy().arrival(hwnd, screen)
+}
+
+/// Calls the before-leave hooks.
+pub(crate) fn run_before_leave(hwnd: Hwnd) {
+    copy().run_before_leave(hwnd);
+}
+
+/// Calls the before-show-all hooks.
+pub(crate) fn run_before_show_all(why: &str) {
+    copy().run_before_show_all(why);
+}
+
+/// Calls the after-replay hooks.
+pub(crate) fn run_after_replay(entries: &[Entry]) {
+    copy().run_after_replay(entries);
+}
+
+/// True if any geometry-owner hook says the window is placed by another module.
+pub(crate) fn geometry_owned(hwnd: Hwnd) -> bool {
+    copy().geometry_owned(hwnd)
+}
+
+/// A change that only lists a screen as changed.
+fn listed(screen: &ScreenId) -> Change {
+    Change {
+        changed: vec![screen.clone()],
+        ..Change::default()
+    }
+}
+
+/// A layout change, with the layout before it for `apply` to roll back to.
+fn change(
+    f: impl FnOnce(&mut Layout) -> Result<Change, SpacesError>,
+) -> Result<(Layout, Change), SpacesError> {
+    with(|s| {
+        let before = s.layout.clone();
+        f(&mut s.layout).map(|change| (before, change))
+    })
+    .ok_or(SpacesError::NotReady)?
+}
+
+/// What `apply` did.
+struct Applied {
+    focused: Option<Result<Focused, String>>,
+    /// Windows uncloaked.
+    shown: usize,
+}
+
+/// Makes the cloaks match the layout: journal, uncloak, focus, cloak, journal; then the log and events.
+fn apply(
+    before: Layout,
+    change: Change,
+    rule: FocusRule,
+    how: How,
+) -> Result<Applied, SpacesError> {
+    apply_then(before, change, rule, how, |_| {}, Slid::Here)
+}
+
+/// A change's slide: one to put up here (`How::Slide`), or one put up before the change began.
+#[derive(Debug, Clone, Copy)]
+enum Slid {
+    Here,
+    Made(Option<u64>),
+}
+
+/// As `apply`, with `first` logged before the `space shown` lines; a slide runs once the cloaks are made.
+fn apply_then(
+    before: Layout,
+    change: Change,
+    rule: FocusRule,
+    how: How,
+    first: impl FnOnce(&Option<Result<Focused, String>>),
+    slid: Slid,
+) -> Result<Applied, SpacesError> {
+    let slide = match slid {
+        Slid::Made(slide) => slide,
+        Slid::Here if how == How::Slide && anim::slides() => {
+            slide_up(with(|s| planned(&before, &s.layout, &change)).flatten())
+        }
+        Slid::Here => None,
+    };
+    let plan = with(|s| {
+        s.carry_owned();
+        let plan = s.plan();
+        match s.write_journal() {
+            Ok(()) => Ok(plan),
+            // P20: a change that hides nothing still runs (quit's show-all among them).
+            Err(e) if plan.0.is_empty() => {
+                log!("spaces: journal: {e}; it hides nothing, so done anyway");
+                Ok(plan)
+            }
+            Err(e) => {
+                s.layout = before;
+                Err(e)
+            }
+        }
+    })
+    .ok_or(SpacesError::NotReady)
+    .inspect_err(|_| cancel(slide))?;
+    let (hide, show) = match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            cancel(slide);
+            log!("spaces: journal: {e}; nothing changed");
+            return Err(SpacesError::Refused(format!("journal: {e}")));
+        }
+    };
+    // Before anything is shown: a key pressed as soon as the switch is seen already counts from there.
+    arm_keys();
+    let mut hide = hide;
+    by_z_order(&mut hide);
+    let shown = show.iter().filter(|&&h| uncloak(h)).count();
+    let focused = move_focus(rule, &change, &hide);
+    if !hide.is_empty() {
+        with(|s| s.just_hidden = (hide.clone(), Some(Instant::now())));
+    }
+    for &h in &hide {
+        cloak(h);
+    }
+    if let Some(seq) = slide {
+        anim::run_slide(seq);
+    }
+    with(|s| {
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"))
+    });
+    first(&focused);
+    report(&change, how);
+    arm_keys();
+    check_owners();
+    Ok(Applied { focused, shown })
+}
+
+/// One screen's change of shown space as a slide's two spaces: windows (unplaced), black if full screen.
+struct Planned {
+    screen: ScreenId,
+    from: (Vec<Hwnd>, bool),
+    to: (Vec<Hwnd>, bool),
+    step: Step,
+}
+
+impl Planned {
+    /// `h` left out of the space that goes: resized under the overlay, it shows only where it lands.
+    fn without(mut self, h: Hwnd) -> Planned {
+        self.from.0.retain(|&x| x != h);
+        self
+    }
+}
+
+/// `None` unless exactly one screen shows another space.
+fn planned(before: &Layout, after: &Layout, change: &Change) -> Option<Planned> {
+    let [(screen, to)] = change.shown.as_slice() else {
+        return None;
+    };
+    let (was, now) = (before.strip(screen)?, after.strip(screen)?);
+    if was.shown == *to {
+        return None;
+    }
+    let side = |strip: &Strip, id: SpaceId| {
+        let x = strip.spaces.iter().find(|x| x.id == id)?;
+        Some((x.windows.clone(), x.kind != Kind::Normal))
+    };
+    Some(Planned {
+        screen: screen.clone(),
+        from: side(was, was.shown)?,
+        to: side(now, *to)?,
+        step: slide_step(was, now, was.shown, *to)?,
+    })
+}
+
+/// What `op` would do to the layout, as a slide's spaces; the layout itself is left as it is.
+fn preview(op: impl FnOnce(&mut Layout) -> Result<Change, SpacesError>) -> Option<Planned> {
+    with(|s| {
+        let mut after = s.layout.clone();
+        let change = op(&mut after).ok()?;
+        planned(&s.layout, &after, &change)
+    })
+    .flatten()
+}
+
+/// A space as a slide shows it: its windows on screen, back to front, at their rects now.
+fn layer(windows: &[Hwnd], black: bool) -> anim::Layer {
+    let mut shown: Vec<Hwnd> = windows
+        .iter()
+        .copied()
+        .filter(|&h| {
+            let w = handle(h);
+            // SAFETY: plain queries.
+            unsafe {
+                IsWindow(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool()
+            }
+        })
+        .collect();
+    by_z_order(&mut shown);
+    let windows = shown
+        .into_iter()
+        .rev()
+        .filter_map(|h| {
+            let mut r = RECT::default();
+            // SAFETY: plain query into a RECT that outlives it.
+            unsafe { GetWindowRect(handle(h), &mut r) }.ok()?;
+            let at = Bounds {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            Some((handle(h), at))
+        })
+        .collect();
+    let backdrop = if black {
+        anim::Backdrop::Black
+    } else {
+        anim::Backdrop::Desktop
+    };
+    anim::Layer { windows, backdrop }
+}
+
+fn slide_of(planned: Planned, curve: anim::Curve) -> Option<anim::Slide> {
+    let screen = with(|s| s.screen(&planned.screen).map(|x| x.monitor)).flatten()?;
+    Some(anim::Slide {
+        screen,
+        from: layer(&planned.from.0, planned.from.1),
+        to: layer(&planned.to.0, planned.to.1),
+        step: planned.step,
+        curve,
+    })
+}
+
+/// Up over its screen now (`None`: instant); the change is made beneath it, then it runs.
+fn slide_up(planned: Option<Planned>) -> Option<u64> {
+    let slide = slide_of(planned?, anim::Curve::Out)?;
+    anim::slide(slide.screen, slide.from, slide.to, slide.step, slide.curve).ok()
+}
+
+/// A slide put up for a change that was not made goes unseen.
+fn cancel(slide: Option<u64>) {
+    if let Some(seq) = slide {
+        anim::cancel_slide(seq);
+    }
+}
+
+/// `mac`'s enter: the window's space, without it, slides away over black (the grow shows it).
+pub(crate) fn enter_slide(hwnd: HWND) -> Option<anim::Slide> {
+    if !anim::slides() {
+        return None;
+    }
+    let h = raw(hwnd);
+    let screen = screen_of(hwnd);
+    let planned = preview(|l| {
+        if let Some(screen) = &screen {
+            l.list_on(h, screen);
+        }
+        l.enter_full_screen(h).map(|(_, change)| change)
+    })?;
+    slide_of(
+        Planned {
+            to: (Vec::new(), true),
+            ..planned.without(h)
+        },
+        anim::Curve::Out,
+    )
+}
+
+/// `mac`'s leave: black slides away for the window's home space, the window in it (under its freeze-frame first).
+pub(crate) fn leave_slide(hwnd: HWND) -> Option<anim::Slide> {
+    if !anim::slides() {
+        return None;
+    }
+    let planned = preview(|l| l.end_full_screen(raw(hwnd), false))?;
+    slide_of(
+        Planned {
+            from: (Vec::new(), true),
+            ..planned
+        },
+        anim::Curve::In,
+    )
+}
+
+impl State {
+    /// Owned windows join their root owner's space, wherever it went.
+    fn carry_owned(&mut self) {
+        let full = self.layout.full_screens();
+        for (owned, root) in self.owners.clone() {
+            let (now, owner) = (self.layout.space_of(owned), self.layout.space_of(root));
+            if owner.is_some() && now.is_some() && now != owner && !full.contains(&owned) {
+                self.layout.remove_window(owned);
+                self.layout.add_owned(owned, root);
+            }
+        }
+        // An app's second window is no dialog: it goes with its owner only while both are on one screen.
+        let mut beside = Vec::new();
+        for strip in self.layout.strips() {
+            for &h in strip.spaces.iter().flat_map(|x| &x.windows) {
+                let on = self.stands_on(h);
+                let mut owners: Vec<Hwnd> = owner_chain(handle(h)).collect();
+                owners.retain(|&o| self.layout.space_of(o).is_some() && self.stands_on(o) == on);
+                // The last one: an owner in between goes to that one's space too.
+                beside.extend(owners.last().map(|&o| (h, o)));
+            }
+        }
+        self.layout.join_owners(&beside);
+    }
+
+    /// The screen the window really is on, wherever it is listed.
+    fn stands_on(&self, h: Hwnd) -> Option<ScreenId> {
+        // SAFETY: plain query.
+        let monitor = unsafe { MonitorFromWindow(handle(h), MONITOR_DEFAULTTONEAREST) };
+        let device = screen_info(monitor)?.0.id;
+        self.screens
+            .iter()
+            .any(|x| x.id == device)
+            .then_some(device)
+    }
+
+    /// What to hide (on a hidden space, not hidden yet) and to show (hidden by wingspan, shown now).
+    fn plan(&mut self) -> (Vec<Hwnd>, Vec<Hwnd>) {
+        let hidden = self.layout.hidden();
+        self.given_up.retain(|h| hidden.contains(h));
+        self.retry.retain(|(h, _)| hidden.contains(h));
+        let hide = hidden
+            .iter()
+            .copied()
+            .filter(|h| !self.cloaked.contains(h) && !self.given_up.contains(h))
+            .collect();
+        let show = self
+            .cloaked
+            .iter()
+            .copied()
+            .filter(|h| !hidden.contains(h))
+            .collect();
+        (hide, show)
+    }
+
+    /// Every window hidden by wingspan or about to be, and every full screen with its old place.
+    fn entries(&self) -> Vec<Entry> {
+        let full: Vec<(Hwnd, Bounds)> = self.full.iter().map(|f| (f.hwnd, f.back)).collect();
+        journal_entries(&self.layout, &self.cloaked, &full, |h| pid_of(handle(h)))
+    }
+
+    /// Logs `journal: <n> hidden, <m> full` when the counts change.
+    fn write_journal(&mut self) -> Result<(), String> {
+        let entries = self.entries();
+        write_journal(&entries)?;
+        let hidden = entries.iter().filter(|e| e.hidden.is_some()).count();
+        let counts = (hidden, entries.iter().filter(|e| e.full.is_some()).count());
+        if counts != self.journaled {
+            self.journaled = counts;
+            log!("journal: {} hidden, {} full", counts.0, counts.1);
+        }
+        Ok(())
+    }
+
+    fn screen(&self, id: &ScreenId) -> Option<&Screen> {
+        self.screens.iter().find(|x| &x.id == id)
+    }
+
+    fn set_timer(&mut self, timer: usize, after: Duration) {
+        // SAFETY: a window of this thread; its `WM_TIMER` comes through the message loop.
+        if unsafe { SetTimer(self.window, timer, after.as_millis() as u32, None) } != 0
+            && !self.timers.contains(&timer)
+        {
+            self.timers.push(timer);
+        }
+    }
+
+    fn kill_timer(&mut self, timer: usize) {
+        if self.timers.contains(&timer) {
+            self.timers.retain(|&t| t != timer);
+            // SAFETY: a timer this thread set on its own window.
+            let _ = unsafe { KillTimer(self.window, timer) };
+        }
+    }
+}
+
+/// Connects on need, and again once if the shell went away (Explorer restarted).
+fn set_cloak(shell: &mut Option<Shell>, hwnd: HWND, hidden: bool) -> Result<(), Failed> {
+    let refused = |text: String| Failed { code: 0, text };
+    let current = match shell.take() {
+        Some(current) => current,
+        None => Shell::connect().map_err(refused)?,
+    };
+    let mut done = current.set_cloak(hwnd, hidden);
+    let current = match &done {
+        Err(e) if shell_gone(e.code) => {
+            let again = Shell::connect().map_err(refused)?;
+            done = again.set_cloak(hwnd, hidden);
+            again
+        }
+        _ => current,
+    };
+    *shell = Some(current);
+    done
+}
+
+/// The shell's cloak call with no borrow held (P9): the state's connection lent out, then put back.
+fn shell_call(h: Hwnd, hidden: bool) -> Option<Result<(), Failed>> {
+    let mut shell = with(|s| s.shell.take())?;
+    let done = set_cloak(&mut shell, handle(h), hidden);
+    let mut spare = Some(shell);
+    with(|s| {
+        if s.shell.is_none() {
+            s.shell = spare.take().flatten();
+        }
+    });
+    // A connection not kept is released here, with no borrow held.
+    drop(spare);
+    Some(done)
+}
+
+/// True if shown; a window gone meanwhile is forgotten.
+fn uncloak(h: Hwnd) -> bool {
+    // SAFETY: plain query.
+    if !unsafe { IsWindow(handle(h)) }.as_bool() {
+        with(|s| s.cloaked.retain(|&x| x != h));
+        return false;
+    }
+    match shell_call(h, false) {
+        Some(Ok(())) => {
+            with(|s| {
+                s.cloaked.retain(|&x| x != h);
+                s.expected.push((h, Instant::now()));
+                s.set_timer(EXPECTED_TIMER, EXPECTED_FOR);
+            });
+            true
+        }
+        Some(Err(e)) => {
+            with(|s| {
+                // Logged once, not at every try.
+                if !s.timers.contains(&RETRY_TIMER) {
+                    log!(
+                        "uncloak failed {}: {}; tried again if visible",
+                        id(h),
+                        e.text
+                    );
+                }
+                // Its app may never show it: after 30 s only now and then.
+                let since = *s.refused.get_or_insert_with(Instant::now);
+                let every = if s.retry.is_empty() && since.elapsed() >= SHELL_RETRY_FOR {
+                    SHELL_RETRY_LATER
+                } else {
+                    RETRY_EVERY
+                };
+                s.set_timer(RETRY_TIMER, every);
+            });
+            false
+        }
+        None => false,
+    }
+}
+
+/// Windows wingspan hid that are visible and on no hidden space: an uncloak failed (no view while its app had it hidden).
+fn left_hidden() -> Vec<Hwnd> {
+    let (_, show) = with(State::plan).unwrap_or_default();
+    // SAFETY: plain query; a stale handle just answers no.
+    let visible = |&h: &Hwnd| unsafe { IsWindowVisible(handle(h)) }.as_bool();
+    show.into_iter().filter(visible).collect()
+}
+
+/// A late view is tried again for a second; any other refusal leaves it shown, logged.
+fn cloak(h: Hwnd) {
+    // SAFETY: plain query; a window gone meanwhile leaves its space with its destroy event.
+    if !unsafe { IsWindow(handle(h)) }.as_bool() {
+        return;
+    }
+    let Some(done) = shell_call(h, true) else {
+        return;
+    };
+    let die = with(|s| match &done {
+        Ok(()) => {
+            s.cloaked.push(h);
+            s.retry.retain(|&(x, _)| x != h);
+            s.hides += 1;
+            s.die_after == Some(s.hides)
+        }
+        Err(e) if view_late(e.code) => {
+            if !s.retry.iter().any(|&(x, _)| x == h) {
+                s.retry.push((h, Instant::now()));
+            }
+            s.set_timer(RETRY_TIMER, RETRY_EVERY);
+            false
+        }
+        Err(_) => {
+            s.given_up.push(h);
+            false
+        }
+    });
+    if die == Some(true) {
+        // The crash tests: the journal must already list what this hid.
+        std::process::abort();
+    }
+    if let Err(e) = done
+        && !view_late(e.code)
+    {
+        log!("cloak failed {}: {}; left shown", id(h), e.text);
+    }
+}
+
+/// The focus as [`aim`] says, after the uncloaks and before the cloaks.
+fn move_focus(rule: FocusRule, change: &Change, hide: &[Hwnd]) -> Option<Result<Focused, String>> {
+    // SAFETY: plain queries.
+    let (foreground, root) = unsafe {
+        let foreground = GetForegroundWindow();
+        (foreground, GetAncestor(foreground, GA_ROOTOWNER))
+    };
+    let hidden = hide.contains(&raw(foreground)) || hide.contains(&raw(root));
+    let target = match rule {
+        FocusRule::Top => change.shown.first().cloned(),
+        FocusRule::Keep => space_of(raw(root)).and_then(|(screen, _)| {
+            let space = shown(&screen)?;
+            Some((screen, space))
+        }),
+        FocusRule::Window(_) => None,
+    };
+    let on_target = target.is_some() && space_of(raw(foreground)) == target;
+    match aim(rule, holds_focus(HELD.get(), is_away()), hidden, on_target)? {
+        Aim::Window(h) => Some(focus(handle(h), Instant::now())),
+        Aim::Top => {
+            let (screen, space) = target?;
+            Some(focus(top_window(&screen, space), Instant::now()))
+        }
+    }
+}
+
+/// Top first: the windows in front go first.
+fn by_z_order(windows: &mut [Hwnd]) {
+    let mut order = Vec::new();
+    // SAFETY: plain queries; the walk ends at the bottom of the z-order.
+    unsafe {
+        let mut at = GetTopWindow(None).ok();
+        while let Some(h) = at {
+            order.push(raw(h));
+            at = GetWindow(h, GW_HWNDNEXT).ok();
+        }
+    }
+    windows.sort_by_key(|h| order.iter().position(|x| x == h).unwrap_or(usize::MAX));
+}
+
+/// Its full-screen window, else its window nearest the top, else the shell's desktop.
+fn top_window(screen: &ScreenId, space: SpaceId) -> HWND {
+    let windows = list(screen)
+        .into_iter()
+        .find(|x| x.id == space)
+        .map(|x| match x.kind {
+            Kind::FullScreen(h) => vec![h],
+            Kind::Normal => x.windows,
+        })
+        .unwrap_or_default();
+    // SAFETY: plain queries; the walk ends at the bottom of the z-order.
+    unsafe {
+        let mut at = GetTopWindow(None).ok();
+        while let Some(h) = at {
+            if windows.contains(&raw(h)) && IsWindowVisible(h).as_bool() {
+                return h;
+            }
+            at = GetWindow(h, GW_HWNDNEXT).ok();
+        }
+        GetShellWindow()
+    }
+}
+
+/// `space shown` and dump lines, then the events (no state borrowed).
+fn report(change: &Change, how: How) {
+    let how = match how {
+        How::Slide => "slide",
+        How::Instant => "instant",
+    };
+    let mut screens = change.changed.clone();
+    for (screen, space) in &change.shown {
+        let full = list(screen)
+            .iter()
+            .any(|x| x.id == *space && x.kind != Kind::Normal);
+        let kind = if full { "full" } else { "normal" };
+        log!(
+            "space shown screen={} space={} kind={kind} how={how}",
+            screen.0,
+            space.0
+        );
+        if !screens.contains(screen) {
+            screens.push(screen.clone());
+        }
+    }
+    for screen in &screens {
+        log!("{}", dump(screen));
+    }
+    for (screen, space) in &change.shown {
+        raise(&SpacesEvent::SpaceShown {
+            screen: screen.clone(),
+            space: *space,
+        });
+    }
+    for screen in &change.changed {
+        raise(&SpacesEvent::SpacesChanged {
+            screen: screen.clone(),
+        });
+    }
+}
+
+/// `spaces: <dev> [<id>n, <id>f, …] shown=<id>`.
+fn dump(screen: &ScreenId) -> String {
+    let spaces: Vec<String> = list(screen)
+        .iter()
+        .map(|x| {
+            let kind = if x.kind == Kind::Normal { 'n' } else { 'f' };
+            format!("{}{kind}", x.id.0)
+        })
+        .collect();
+    let at = shown(screen).map_or(0, |x| x.0);
+    format!("spaces: {} [{}] shown={at}", screen.0, spaces.join(", "))
+}
+
+/// Why a full screen ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Maximized again: its button, a title double-click, a program.
+    Toggle,
+    /// `Win+↓` on it, which wingspan takes (P17).
+    WinDown,
+    /// Closed or hidden.
+    Closed,
+    /// No longer covers its monitor: to this frame (a move at full size), else where it is.
+    Moved(Option<Bounds>),
+    /// On another screen now.
+    Screen,
+    /// Its owner has come to its screen.
+    Owner,
+}
+
+impl Why {
+    fn word(self) -> &'static str {
+        match self {
+            Why::Toggle => "toggle",
+            Why::WinDown => "win-down",
+            Why::Closed => "closed",
+            Why::Moved(_) => "moved",
+            Why::Screen => "screen",
+            Why::Owner => "owner",
+        }
+    }
+}
+
+/// Full screen, logged `enter <id> screen=<dev> space=<n>`; `asked`: when its maximize was seen.
+pub(crate) fn enter(hwnd: HWND, how: How, asked: Instant) -> Result<SpaceId, SpacesError> {
+    let h = raw(hwnd);
+    ready()?;
+    if is_away() {
+        return Err(SpacesError::Away);
+    }
+    if is_full(h) {
+        return Err(SpacesError::FullScreenSpace);
+    }
+    if let Some(screen) = screen_of(hwnd) {
+        with(|s| s.layout.list_on(h, &screen));
+    }
+    // Up before the cover: the window grows to its monitor under it.
+    let slide = (how == How::Slide && anim::slides())
+        .then(|| {
+            let planned = preview(|l| l.enter_full_screen(h).map(|(_, change)| change));
+            slide_up(planned.map(|p| p.without(h)))
+        })
+        .flatten();
+    let covered = fill::cover_monitor(hwnd).map_err(|e| {
+        cancel(slide);
+        log!("enter failed {} at cover: {e}", id(h));
+        SpacesError::Refused(e)
+    })?;
+    let mut made = None;
+    let (before, change) = change(|l| {
+        let (space, change) = l.enter_full_screen(h)?;
+        made = Some(space);
+        Ok(change)
+    })
+    .inspect_err(|e| {
+        cancel(slide);
+        uncover(hwnd, &covered);
+        log!("enter failed {} at layout: {e:?}", id(h));
+    })?;
+    let Some(space) = made else {
+        cancel(slide);
+        return Err(SpacesError::NoSpace);
+    };
+    with(|s| {
+        s.full.push(Full {
+            hwnd: h,
+            back: covered.back,
+            entered: asked,
+            done: Instant::now(),
+            settled: false,
+            landed: false,
+            corrected: false,
+            again: false,
+        })
+    });
+    // Covered already: Windows would minimize it for a Win+Down pressed before the rest is done.
+    arm_keys();
+    let screen = change
+        .shown
+        .first()
+        .map(|x| x.0.0.clone())
+        .unwrap_or_default();
+    let rule = FocusRule::Window(raw(hwnd));
+    match apply_then(before, change, rule, how, |_| {}, Slid::Made(slide)) {
+        Ok(applied) => {
+            with(|s| {
+                if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == h) {
+                    f.done = Instant::now();
+                }
+            });
+            let waited = covered.waited.map_or_else(String::new, |(spent, landed)| {
+                let landed = if landed { "yes" } else { "no" };
+                format!(" waited_ms={} landed={landed}", spent.as_millis())
+            });
+            log!(
+                "enter {} screen={screen} space={} app={} back={}{waited}{}",
+                id(h),
+                space.0,
+                desktops::app_name(hwnd),
+                covered.back_from,
+                note(&applied.focused)
+            );
+            Ok(space)
+        }
+        Err(e) => {
+            with(|s| s.full.retain(|f| f.hwnd != h));
+            arm_keys();
+            uncover(hwnd, &covered);
+            log!("enter failed {} at switch: {e:?}; put back", id(h));
+            Err(e)
+        }
+    }
+}
+
+/// A failed enter's cover undone: maximized again if it was, else at its old place (P4).
+fn uncover(hwnd: HWND, covered: &fill::Covered) {
+    let _ = if covered.maximized {
+        fill::maximize_back(hwnd, covered.back)
+    } else {
+        fill::put_back(hwnd, covered.back)
+    };
+}
+
+/// Ends a full screen: hooks, a slide's start (`How::Slide`), geometry, then the layout; logged `leave`.
+pub(crate) fn end_full_screen(hwnd: HWND, why: Why, how: How) -> Result<(), SpacesError> {
+    let h = raw(hwnd);
+    let full = with(|s| s.full.iter().find(|f| f.hwnd == h).copied())
+        .ok_or(SpacesError::NotReady)?
+        .ok_or(SpacesError::NoSpace)?;
+    run_before_leave(h);
+    let slide = (how == How::Slide && anim::slides())
+        .then(|| {
+            let planned = preview(|l| l.end_full_screen(h, why == Why::Closed));
+            slide_up(planned.map(|p| p.without(h)))
+        })
+        .flatten();
+    let mut refused = None;
+    match why {
+        Why::Toggle | Why::WinDown | Why::Owner => {
+            refused = fill::put_back(hwnd, full.back).err();
+            // Landed before a queued look reads it: still maximized, it would enter again.
+            if refused.is_none() {
+                wait_restored(hwnd);
+                with(|s| s.left.push((h, full.back, Instant::now())));
+                crate::watch::look_at_leave();
+            }
+        }
+        Why::Moved(Some(frame)) => fill::move_frame(hwnd, frame),
+        Why::Screen => {
+            let old = fill::frame_of(hwnd, full.back);
+            let now = fill::measure(hwnd).map(|(_, frame)| frame);
+            let work = fill::screen_of(hwnd).map(|(_, work)| work);
+            if let (Some(old), Some(now), Some(work)) = (old, now, work) {
+                fill::move_frame(hwnd, at_old_size(old, now, work));
+            }
+        }
+        Why::Moved(None) | Why::Closed => {}
+    }
+    let now_on = screen_of(hwnd);
+    let (before, change) = change(|l| {
+        let mut change = l.end_full_screen(h, why == Why::Closed)?;
+        if why == Why::Screen
+            && let Some(screen) = &now_on
+            && let Some(space) = l.strip(screen).map(|x| x.shown)
+            && let Ok(moved) = l.move_window(h, screen, space)
+        {
+            change.uncloak.extend(moved.uncloak);
+            change.cloak.extend(moved.cloak);
+            for screen in moved.changed {
+                if !change.changed.contains(&screen) {
+                    change.changed.push(screen);
+                }
+            }
+        }
+        Ok(change)
+    })
+    .inspect_err(|_| cancel(slide))?;
+    with(|s| s.full.retain(|f| f.hwnd != h));
+    let rule = match why {
+        Why::Toggle | Why::WinDown => FocusRule::Window(raw(hwnd)),
+        Why::Closed => FocusRule::Top,
+        Why::Moved(_) | Why::Screen | Why::Owner => FocusRule::Keep,
+    };
+    let refused = refused.map_or_else(String::new, |e| format!(" failed: {e}"));
+    let say = |focused: &Option<Result<Focused, String>>| {
+        let note = note(focused);
+        log!("leave {} reason={}{note}{refused}", id(h), why.word());
+    };
+    match apply_then(before, change, rule, how, say, Slid::Made(slide)) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            with(|s| s.full.push(full));
+            log!("leave {} reason={} failed: {e:?}", id(h), why.word());
+            Err(e)
+        }
+    }
+}
+
+/// The full screens not seen covering their monitor yet.
+pub(crate) fn unsettled() -> Vec<Hwnd> {
+    with(|s| {
+        let open = s.full.iter().filter(|f| !f.settled);
+        open.map(|f| f.hwnd).collect()
+    })
+    .unwrap_or_default()
+}
+
+/// `undone <id> at=enter|leave ms=<since it was done> frame=<found>: <what wingspan did>`.
+pub(crate) fn log_undone(hwnd: HWND, at: &str, done: Instant, frame: Option<Bounds>, did: &str) {
+    let frame = frame.map_or_else(
+        || "?".to_owned(),
+        |f| format!("{},{},{},{}", f.left, f.top, f.right, f.bottom),
+    );
+    let ms = done.elapsed().as_millis();
+    log!(
+        "undone {} at={at} ms={ms} frame={frame}: {did}",
+        id(raw(hwnd))
+    );
+}
+
+/// Once, `after` a leave: its app finished its own maximize over the put-back (not maximized, but at that rect), with no press since. True: one left too short ago.
+pub(crate) fn put_back_again(after: Duration) -> bool {
+    let (due, early) = with(|s| {
+        let left = std::mem::take(&mut s.left).into_iter();
+        let (due, early): (Vec<_>, _) = left.partition(|x| x.2.elapsed() >= after);
+        s.left = early;
+        (due, !s.left.is_empty())
+    })
+    .unwrap_or_default();
+    for (h, back, at) in due {
+        let hwnd = handle(h);
+        let frame = fill::measure(hwnd).map(|(_, frame)| frame);
+        let screen = fill::screen_of(hwnd);
+        let undone = || {
+            // SAFETY: plain queries; a stale handle just answers no.
+            let normal = unsafe {
+                IsWindowVisible(hwnd).as_bool()
+                    && !IsZoomed(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+            };
+            normal
+                && frame.zip(screen).is_some_and(|(f, (monitor, work))| {
+                    // Maximized with the taskbar still away: the whole monitor's rect; exactly the monitor is a real full screen.
+                    at_maximized_rect(f, work) || (f != monitor && at_maximized_rect(f, monitor))
+                })
+                && fill::frame_of(hwnd, back) != frame
+        };
+        if !is_full(h)
+            && undone()
+            && fill::last_press(h).is_none_or(|pressed| pressed <= at)
+            && !fill::in_move_size(hwnd)
+        {
+            log_undone(hwnd, "leave", at, frame, "put back again");
+            let _ = fill::put_back(hwnd, back);
+        }
+    }
+    early
+}
+
+/// Where a full-screen window that stopped covering its monitor goes: its old place if it never did (`never`) or could not move, its old size after a move at full size.
+pub(crate) fn after_move(hwnd: HWND, never: bool) -> Option<Bounds> {
+    let back = with(|s| s.full.iter().find(|f| f.hwnd == raw(hwnd)).map(|f| f.back)).flatten()?;
+    let old = fill::frame_of(hwnd, back)?;
+    if never {
+        return Some(old);
+    }
+    let (_, now) = fill::measure(hwnd)?;
+    let (monitor, work) = fill::screen_of(hwnd)?;
+    // A console larger than the work area does not follow a drag: it only cuts itself to that.
+    if is_console(&anim::class_of(hwnd)) && at_maximized_rect(now, work) {
+        return Some(old);
+    }
+    after_moved_off(old, now, monitor, work)
+}
+
+/// What watch needs of a full-screen window.
+#[derive(Debug, Clone)]
+pub(crate) struct FullView {
+    pub screen: ScreenId,
+    /// Its screen's `rcMonitor`.
+    pub monitor: Bounds,
+    pub entered: Instant,
+    pub done: Instant,
+    pub settled: bool,
+    pub landed: bool,
+    pub corrected: bool,
+    pub again: bool,
+}
+
+pub(crate) fn is_full(h: Hwnd) -> bool {
+    with(|s| s.full.iter().any(|f| f.hwnd == h)).unwrap_or(false)
+}
+
+pub(crate) fn full_view(hwnd: HWND) -> Option<FullView> {
+    let h = raw(hwnd);
+    with(|s| {
+        let f = s.full.iter().find(|f| f.hwnd == h)?;
+        let (screen, _) = s.layout.space_of(h)?;
+        let monitor = s.screen(&screen)?.monitor;
+        Some(FullView {
+            screen,
+            monitor,
+            entered: f.entered,
+            done: f.done,
+            settled: f.settled,
+            landed: f.landed,
+            corrected: f.corrected,
+            again: f.again,
+        })
+    })
+    .flatten()
+}
+
+/// The correcting move after the cover was made (once per enter).
+pub(crate) fn corrected(hwnd: HWND) {
+    with(|s| {
+        if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
+            f.corrected = true;
+        }
+    });
+}
+
+/// The cover placed again after its app undid it (once per enter): it gets its time to land once more.
+pub(crate) fn placed_again(hwnd: HWND) {
+    with(|s| {
+        if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
+            f.again = true;
+            (f.settled, f.landed) = (false, false);
+            f.done = Instant::now();
+        }
+    });
+}
+
+/// Its frame covers its monitor, its enter's animation still running.
+pub(crate) fn landed(hwnd: HWND) {
+    with(|s| {
+        if let Some(f) = s.full.iter_mut().find(|f| f.hwnd == raw(hwnd)) {
+            f.landed = true;
+        }
+    });
+}
+
+/// Once per placing: the frame covers its monitor and wingspan stopped placing it.
+pub(crate) fn settled(hwnd: HWND) {
+    let h = raw(hwnd);
+    let found = with(|s| {
+        let f = s.full.iter_mut().find(|f| f.hwnd == h && !f.settled)?;
+        f.settled = true;
+        let back = f.back;
+        Some((s.layout.space_of(h)?.0, back))
+    });
+    if let Some(Some((screen, back))) = found {
+        raise(&SpacesEvent::FullScreenSettled {
+            hwnd: h,
+            screen,
+            back,
+        });
+    }
+}
+
+/// For 2 s after wingspan maximized it back: such a maximize is no maximize by hand.
+pub(crate) fn maximized_by_wingspan(hwnd: HWND) -> bool {
+    with(|s| {
+        s.maximized.retain(|(_, at)| at.elapsed() < MAXIMIZED_FOR);
+        s.maximized.iter().any(|&(x, _)| x == raw(hwnd))
+    })
+    .unwrap_or(false)
+}
+
+/// Seen restored since: a maximize now is the user's.
+pub(crate) fn not_maximized(hwnd: HWND) {
+    with(|s| s.maximized.retain(|&(x, _)| x != raw(hwnd)));
+}
+
+/// Its `EVENT_OBJECT_UNCLOAKED` came: no longer expected.
+pub(crate) fn uncloaked(hwnd: HWND) {
+    with(|s| s.expected.retain(|&(x, _)| x != raw(hwnd)));
+}
+
+/// Still so: `member`, which wingspan hid, shown by someone else, or `hwnd` in front.
+fn holds(by: By, hwnd: HWND, member: Hwnd) -> bool {
+    match by {
+        // Not `hwnd`: an owned window is hidden a moment after its owner.
+        By::Uncloak => !is_shell_cloaked(handle(member)),
+        // SAFETY: plain query.
+        By::Foreground => hwnd == unsafe { GetForegroundWindow() },
+    }
+}
+
+impl State {
+    /// The window, or its root owner, if wingspan hid it: the one whose space a follow shows.
+    fn hid(&self, hwnd: HWND) -> Option<Hwnd> {
+        if self.cloaked.contains(&raw(hwnd)) {
+            return Some(raw(hwnd));
+        }
+        // SAFETY: plain query.
+        let root = raw(unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
+        self.cloaked.contains(&root).then_some(root)
+    }
+}
+
+/// Its owner, that one's owner and so on; the root alone misses the owner of a window without `WS_POPUP`.
+fn owner_chain(hwnd: HWND) -> impl Iterator<Item = Hwnd> {
+    // SAFETY: plain query; a stale handle has no owner.
+    let up = |h: &HWND| unsafe { GetWindow(*h, GW_OWNER) }.ok();
+    // Capped: the chain may change while it is walked.
+    std::iter::successors(up(&hwnd), up)
+        .take_while(|h| !h.is_invalid())
+        .take(16)
+        .map(raw)
+}
+
+/// Those on a space.
+fn listed_owners(hwnd: HWND) -> Vec<Hwnd> {
+    owner_chain(hwnd)
+        .filter(|&h| space_of(h).is_some())
+        .collect()
+}
+
+/// An owner on its own screen: hidden with that space on the enter, and the shell hides an owned window with its owner.
+pub(crate) fn owner_beside(hwnd: HWND) -> bool {
+    let on = screen_of(hwnd);
+    let here = |h: &Hwnd| space_of(*h).map(|x| x.0) == on || screen_of(handle(*h)) == on;
+    on.is_some() && listed_owners(hwnd).iter().any(here)
+}
+
+/// The full screens to end now: an owner has come to their screen, in another space.
+fn beside_owner() -> Vec<Hwnd> {
+    let full = with(|s| s.layout.full_screens()).unwrap_or_default();
+    let mut owned = Vec::new();
+    for f in full {
+        for owner in listed_owners(handle(f)) {
+            owned.push((f, owner, screen_of(handle(owner))));
+        }
+    }
+    with(|s| s.layout.beside_owner(&owned)).unwrap_or_default()
+}
+
+/// Whatever brought an owner to its full screen's screen (a move, a screen gone, one listed late): ended soon, in its own turn.
+fn check_owners() {
+    if !is_away() && !beside_owner().is_empty() {
+        with(|s| s.set_timer(OWNER_TIMER, OWNER_IN));
+    }
+}
+
+/// Each such window at its old place, in its owner's space, that space shown if the window was.
+fn end_beside_owner() {
+    with(|s| s.kill_timer(OWNER_TIMER));
+    if is_away() {
+        return;
+    }
+    for h in beside_owner() {
+        let was_shown = space_of(h).is_some_and(|(screen, space)| shown(&screen) == Some(space));
+        if let Err(e) = end_full_screen(handle(h), Why::Owner, How::Instant) {
+            log!("leave {} reason=owner: {e:?}", id(h));
+            continue;
+        }
+        join_owner(h, was_shown);
+    }
+}
+
+/// A window whose full screen ended for its owner: into the owner's space.
+fn join_owner(h: Hwnd, show_it: bool) {
+    for owner in listed_owners(handle(h)) {
+        // Dragged onto the full screen, it could not join there.
+        if let Some((known, _)) = space_of(owner) {
+            follow_screen(handle(owner), &known);
+        }
+    }
+    let on = space_of(h).map(|x| x.0);
+    let mut spaces = listed_owners(handle(h)).into_iter().filter_map(space_of);
+    let Some((screen, space)) = spaces.find(|x| Some(&x.0) == on.as_ref()) else {
+        return;
+    };
+    let mut done = move_window(h, &screen, space);
+    if done.is_ok() && show_it {
+        done = show(&screen, space, How::Instant);
+    }
+    if let Err(e) = done {
+        log!("spaces: {} joins its owner: {e:?}", id(h));
+    }
+}
+
+/// At its event: a window wingspan hid that someone else showed or brought in front; never wingspan's own uncloak.
+pub(crate) fn wants_follow(hwnd: HWND, by: By) -> bool {
+    let h = raw(hwnd);
+    let hid = with(|s| {
+        let ours = by == By::Uncloak && s.expected.iter().any(|&(x, _)| x == h);
+        s.hid(hwnd).filter(|_| !ours)
+    });
+    if !hid.flatten().is_some_and(|member| holds(by, hwnd, member)) {
+        return false;
+    }
+    // SAFETY: plain query.
+    let in_front = hwnd == unsafe { GetForegroundWindow() };
+    let frame = anim::class_of(hwnd) == STORE_FRAME_CLASS;
+    let counts = by.counts(frame, in_front);
+    if !counts {
+        log!(
+            "follow {} by={}: an app frame behind; not followed",
+            id(h),
+            by.word()
+        );
+    }
+    counts
+}
+
+/// In its turn: shows the space of the window [`wants_follow`] found, focus on it; logged `follow`.
+pub(crate) fn follow(hwnd: HWND, told: Causes) {
+    // Looked at again: wingspan may have shown or hidden it meanwhile (no loop).
+    let Some(member) = with(|s| s.hid(hwnd)).flatten() else {
+        return;
+    };
+    let Some(by) = told.first(|by| holds(by, hwnd, member)) else {
+        return;
+    };
+    if is_away() {
+        return;
+    }
+    let target = with(|s| {
+        let expected: Vec<Hwnd> = s.expected.iter().map(|&(x, _)| x).collect();
+        crate::layout::follow(&s.layout, member, &expected)
+    });
+    let Some(Some((screen, space))) = target else {
+        return;
+    };
+    // An owned window shown with its owner tells of the owner.
+    let h = match by {
+        By::Uncloak => member,
+        By::Foreground => raw(hwnd),
+    };
+    // Ruling 4: the shell uncloaks the owner of a dialog that comes in front; the focus stays on the dialog.
+    // SAFETY: plain queries; a handle that is no window has no owner.
+    let front = unsafe { GetForegroundWindow() };
+    let dialog = unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(|owner| owner == handle(h))
+        && crate::layout::stays(space_of(raw(front)).as_ref(), &screen, space);
+    let just_hidden = with(|s| {
+        let (hidden, at) = &s.just_hidden;
+        hidden.contains(&h) && at.is_some_and(|at| at.elapsed() < LATE_SHOW)
+    });
+    let in_front = front == handle(h) || front == hwnd || dialog;
+    if by.late(just_hidden == Some(true), in_front) {
+        log!("hide again {}: a late Explorer showed it", id(h));
+        with(|s| s.cloaked.retain(|&x| x != h));
+        cloak(h);
+        return;
+    }
+    let focus = if in_front { raw(front) } else { h };
+    let say = |focused: &Option<Result<Focused, String>>| {
+        log!("follow {} by={}{}", id(h), by.word(), note(focused));
+    };
+    let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
+        apply_then(
+            before,
+            change,
+            FocusRule::Window(focus),
+            How::Slide,
+            say,
+            Slid::Here,
+        )
+    });
+    if let Err(e) = done {
+        log!("follow {} by={}: {e:?}", id(h), by.word());
+    }
+}
+
+/// The spaces chords armed for what is true now (P17); after every change and foreground event.
+pub(crate) fn arm_keys() {
+    // SAFETY: plain query.
+    let foreground = raw(unsafe { GetForegroundWindow() });
+    let Some(now) = with(|s| {
+        let full = s.full.iter().any(|f| f.hwnd == foreground);
+        armed(&s.layout, s.away, full)
+    }) else {
+        return;
+    };
+    keys::arm(&[Chord::SpaceLeft], now.left);
+    keys::arm(&[Chord::SpaceRight], now.right);
+    keys::arm(
+        &[Chord::LeaveFullScreen, Chord::KeepFullScreen],
+        now.full_screen,
+    );
+    // Read last: a switch still to be made keeps the way back the hook opened.
+    if keys::waits() || crate::watch::chord_waits() {
+        keys::arm(&[Chord::SpaceLeft, Chord::SpaceRight], true);
+    }
+}
+
+/// A spaces chord the hook took: logged `keys: <screen> left|right|leave|stay`, or `keys: pass`.
+pub(crate) fn on_chord(chord: Chord) {
+    let mut at = POINT::default();
+    // SAFETY: plain queries; `at` outlives the call.
+    let (pointer, foreground) =
+        unsafe { (GetCursorPos(&mut at).map(|()| at), GetForegroundWindow()) };
+    let under = pointer.ok().and_then(|p| screen_at(p.x, p.y));
+    let full = is_full(raw(foreground));
+    let can = with(|s| under.as_ref().map(|x| can_step(&s.layout, x)))
+        .flatten()
+        .unwrap_or_default();
+    let done = match (key_do(chord, is_away(), can, full), under) {
+        (KeyDo::Switch(step), Some(screen)) => {
+            let way = if step == Step::Left { "left" } else { "right" };
+            log!("keys: {} {way}", screen.0);
+            with(|s| s.layout.neighbour(&screen, step))
+                .flatten()
+                .ok_or(SpacesError::NoSpace)
+                .and_then(|space| show(&screen, space, How::Slide))
+        }
+        (KeyDo::Leave, _) => {
+            log!("keys: {} leave", screen_word(foreground));
+            end_full_screen(foreground, Why::WinDown, How::Slide)
+        }
+        (KeyDo::Stay, _) => {
+            log!("keys: {} stay", screen_word(foreground));
+            Ok(())
+        }
+        (KeyDo::Switch(_) | KeyDo::Pass, _) => {
+            log!("keys: pass");
+            Ok(())
+        }
+    };
+    if let Err(e) = done {
+        log!("keys: {}: {e:?}", word(chord));
+    }
+    // The hook opened the way back ([`keys`]); no switch, no way back.
+    arm_keys();
+}
+
+/// A window's screen as the log names it.
+fn screen_word(hwnd: HWND) -> String {
+    space_of(raw(hwnd)).map_or_else(|| "?".to_owned(), |(screen, _)| screen.0)
+}
+
+/// A window shown, moved or seen for the first time: it joins a space, or follows its screen; nothing while away.
+pub(crate) fn seen(hwnd: HWND) {
+    if is_away() {
+        return;
+    }
+    // Shown again by its app, its uncloak refused while it was hidden: in a shown space, or in none.
+    if left_hidden().contains(&raw(hwnd)) {
+        with(|s| {
+            s.refused = None;
+            s.set_timer(RETRY_TIMER, RETRY_EVERY);
+        });
+    }
+    match with(|s| s.layout.space_of(raw(hwnd))) {
+        Some(Some((screen, _))) => follow_screen(hwnd, &screen),
+        Some(None) => {
+            let kind = member(hwnd);
+            if kind != Member::No {
+                join(hwnd, kind, true);
+            }
+        }
+        None => {}
+    }
+}
+
+/// Destroyed or hidden, it leaves its space; a full screen is watch's to end, one wingspan cloaked waits for its destroy.
+pub(crate) fn gone(hwnd: HWND, destroyed: bool) {
+    let h = raw(hwnd);
+    let unlisted = with(|s| {
+        if s.full.iter().any(|f| f.hwnd == h) || (!destroyed && s.cloaked.contains(&h)) {
+            return false;
+        }
+        let listed = s.cloaked.contains(&h) || s.layout.hidden().contains(&h);
+        s.layout.remove_window(h);
+        s.owners.retain(|&(owned, _)| owned != h);
+        if !destroyed {
+            return listed;
+        }
+        s.cloaked.retain(|&x| x != h);
+        s.retry.retain(|&(x, _)| x != h);
+        s.given_up.retain(|&x| x != h);
+        s.expected.retain(|&(x, _)| x != h);
+        s.maximized.retain(|&(x, _)| x != h);
+        listed
+    });
+    // P29: off the journal at once; a reused pid would otherwise match it at the next replay.
+    if unlisted == Some(true) {
+        with(|s| {
+            s.write_journal()
+                .unwrap_or_else(|e| log!("spaces: journal: {e}"))
+        });
+    }
+}
+
+/// Rule 7: the windows open now and not yet known join the space shown on their screen (owned ones their owner's).
+pub(crate) fn record_existing() {
+    let members: Vec<(HWND, Member)> = top_level()
+        .into_iter()
+        .filter(|&h| space_of(raw(h)).is_none())
+        .map(|h| (h, member(h)))
+        .collect();
+    let alone = members.iter().filter(|(_, m)| *m == Member::Alone);
+    let owned = members
+        .iter()
+        .filter(|(_, m)| matches!(m, Member::Owned(..)));
+    for &(hwnd, kind) in alone.chain(owned) {
+        join(hwnd, kind, false);
+    }
+}
+
+/// Every top-level window, top first.
+pub(crate) fn top_level() -> Vec<HWND> {
+    let mut found: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` only runs during this call, while `found` lives.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut Vec<HWND> as isize)) };
+    found
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
+    // SAFETY: `found` is the `Vec` that `top_level` passed in.
+    unsafe { (*(found.0 as *mut Vec<HWND>)).push(hwnd) };
+    TRUE
+}
+
+/// What a replay did.
+pub(crate) struct Replayed {
+    /// Windows uncloaked or unminimized.
+    pub(crate) shown: usize,
+    pub(crate) maximized: Vec<Hwnd>,
+    /// Entries the shell would not uncloak yet (their maximize done, if any).
+    pub(crate) rest: Vec<Entry>,
+}
+
+/// Windows still their pid's shown, full screens maximized back (P14, P16); wingspan's state untouched (the keeper's too).
+pub(crate) fn replay(entries: &[Entry], shell: &mut Option<Shell>) -> Replayed {
+    let mut done = Replayed {
+        shown: 0,
+        maximized: Vec::new(),
+        rest: Vec::new(),
+    };
+    for e in entries {
+        let hwnd = handle(e.hwnd);
+        if pid_of(hwnd) != e.pid {
+            continue;
+        }
+        let (showed, refused) = match e.hidden {
+            Some(Hidden::Cloak) if is_shell_cloaked(hwnd) => {
+                let ok = set_cloak(shell, hwnd, false).is_ok();
+                (ok, !ok)
+            }
+            // SAFETY: plain call, posted to the window's thread.
+            Some(Hidden::Minimize) => {
+                let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+                (true, false)
+            }
+            _ => (false, false),
+        };
+        done.shown += usize::from(showed);
+        let mut full = e.full;
+        if let Some(back) = e.full
+            && fill::maximize_back(hwnd, back).is_ok()
+        {
+            done.maximized.push(e.hwnd);
+            full = None;
+        }
+        if refused {
+            done.rest.push(Entry { full, ..*e });
+        }
+    }
+    done
+}
+
+/// The journal's text now (empty if there is none) and its entries.
+pub(crate) fn journal_now() -> (String, Vec<Entry>) {
+    let text = fs::read_to_string(journal_path()).unwrap_or_default();
+    let entries = parse_journal(&text);
+    (text, entries)
+}
+
+/// The keeper's write: only while the journal still reads `was` (a wingspan started since owns it).
+pub(crate) fn rewrite_journal(was: &str, entries: &[Entry]) {
+    if journal_now().0 == was {
+        write_journal(entries).unwrap_or_else(|e| log!("keeper: journal: {e}"));
+    }
+}
+
+/// A crashed wingspan's journal, as the keeper would have shown it; then emptied.
+pub(crate) fn replay_journal() {
+    let (_, entries) = journal_now();
+    let mut shell = with(|s| s.shell.take()).flatten();
+    let done = replay(&entries, &mut shell);
+    let now = Instant::now();
+    let refused = refused(&done.rest);
+    let old = with(|s| {
+        s.maximized.extend(done.maximized.iter().map(|&h| (h, now)));
+        // Still wingspan's to show: listed, and shown by the next `apply` the shell retry runs.
+        s.cloaked.extend(&refused);
+        if !refused.is_empty() {
+            s.restart = Some(now);
+            s.gave_up = false;
+            s.set_timer(SHELL_TIMER, SHELL_RETRY_EVERY);
+        }
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"));
+        std::mem::replace(&mut s.shell, shell)
+    });
+    drop(old);
+    // Landed before the window events are hooked: rule 7 then sees them maximized (P14).
+    wait_maximized(&done.maximized);
+    if !entries.is_empty() {
+        log!("start: journal: {} shown", done.shown);
+    }
+    if !refused.is_empty() {
+        log!(
+            "start: journal: the shell refused {}; tried again each second",
+            refused.len()
+        );
+    }
+    run_after_replay(&entries);
+}
+
+/// The cloaked windows a replay could not show yet.
+fn refused(rest: &[Entry]) -> Vec<Hwnd> {
+    rest.iter()
+        .filter(|e| e.hidden == Some(Hidden::Cloak))
+        .map(|e| e.hwnd)
+        .collect()
+}
+
+/// The primary screen.
+pub(crate) fn primary() -> Option<ScreenId> {
+    with(|s| s.primary.clone())
+}
+
+/// Ruling 8: old Windows desktops become spaces, then go; the Windows desktops left (0: winvd does not answer).
+pub(crate) fn migrate() -> usize {
+    let found = desktops::old_desktops();
+    let here = desktops::current().ok();
+    with(|s| s.desktop = here);
+    let count = || desktops::api_ok().map_or(0, |n| n as usize);
+    let skipped = |e: &str| {
+        log!("migrate: skipped: {e}");
+        count()
+    };
+    let (old, at) = match found {
+        Ok(found) => found,
+        Err(e) => return skipped(&e),
+    };
+    let (Some(here), true) = (here, old.len() > 1) else {
+        return old.len();
+    };
+    let Some(ids) = with(|s| s.screens.iter().map(|x| x.id.clone()).collect::<Vec<_>>()) else {
+        return old.len();
+    };
+    let folded = fold(&old, at, &ids);
+    // Every winvd step that can skip comes before the first cloak: an error here hides nothing.
+    let elsewhere = old.iter().enumerate().filter(|&(d, _)| d != at);
+    for &(h, ..) in elsewhere.flat_map(|(_, desk)| &desk.windows) {
+        if let Err(e) = desktops::move_here(handle(h), here) {
+            return skipped(&e);
+        }
+    }
+    // Hidden at once (journal, then cloak), so a folded-in window barely shows.
+    let Some(before) = with(|s| std::mem::replace(&mut s.layout, folded.layout)) else {
+        return old.len();
+    };
+    let all = Change {
+        changed: ids,
+        ..Change::default()
+    };
+    if let Err(e) = apply(before, all, FocusRule::Keep, How::Instant) {
+        log!("migrate: skipped: {e:?}");
+        return old.len();
+    }
+    // Covered while hidden; one not maximized after all, or refused, goes to the normal space it came from (P37).
+    let mut full = Vec::new();
+    let mut fell = Vec::new();
+    for &h in &folded.full_screen {
+        // SAFETY: plain query.
+        let maximized = unsafe { IsZoomed(handle(h)) }.as_bool() && !owner_beside(handle(h));
+        match maximized.then(|| fill::cover_monitor(handle(h))) {
+            Some(Ok(covered)) => full.push(Full {
+                hwnd: h,
+                back: covered.back,
+                entered: Instant::now(),
+                done: Instant::now(),
+                settled: false,
+                landed: false,
+                corrected: false,
+                again: false,
+            }),
+            other => {
+                if let Some(Err(e)) = other {
+                    log!("migrate: {} stays normal: {e}", id(h));
+                }
+                fell.push(h);
+            }
+        }
+    }
+    with(|s| {
+        s.full.extend(&full);
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"));
+    });
+    let mut landed = Vec::new();
+    for h in fell {
+        let had = space_of(h);
+        let done = change(|l| l.end_full_screen(h, false)).and_then(|(before, change)| {
+            apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+        });
+        if let Err(e) = done {
+            log!("migrate: {}: {e:?}", id(h));
+        }
+        // Hidden with its owner anywhere else.
+        join_owner(h, false);
+        landed.push((had, space_of(h)));
+    }
+    // Landed before rule 7 reads them: a cover seen as a restore would be a leave.
+    wait_zoomed(
+        &full.iter().map(|f| f.hwnd).collect::<Vec<_>>(),
+        false,
+        COVER_LANDS,
+    );
+    // P36: past the first cloak a winvd error is only logged; the windows are here, journalled and placed.
+    let removed = desktops::remove_others(here);
+    for (d, spaces) in folded.became.iter().enumerate() {
+        let whose = if old[d].marked { "wingspan" } else { "yours" };
+        for (screen, space) in spaces {
+            let had = Some((screen.clone(), *space));
+            let (screen, space) = landed
+                .iter()
+                .find(|(was, _)| *was == had)
+                .and_then(|(_, now)| now.clone())
+                .unwrap_or((screen.clone(), *space));
+            log!(
+                "migrate: desktop {} ({whose}) -> {} space {}",
+                d + 1,
+                screen.0,
+                space.0
+            );
+        }
+    }
+    match removed {
+        Ok(n) => {
+            log!("migrate: removed {n} desktops");
+            1
+        }
+        Err(e) => {
+            log!("migrate: removed 0 desktops: {e}");
+            count()
+        }
+    }
+}
+
+/// A cloak or uncloak event wingspan did not make may be a desktop switch: looked at once they stop.
+pub(crate) fn cloak_changed(hwnd: HWND, cloaked: bool) {
+    let h = raw(hwnd);
+    with(|s| {
+        let ours = if cloaked {
+            s.cloaked.contains(&h)
+        } else {
+            s.expected.iter().any(|&(x, _)| x == h)
+        };
+        if !ours {
+            s.set_timer(DESKTOP_TIMER, DESKTOP_DEBOUNCE);
+        }
+    });
+}
+
+/// A look at the Windows desktop: true if the user just went away or came back (then [`rescan`]).
+pub(crate) fn check_desktop() -> bool {
+    let Some((ours, away)) = with(|s| (s.desktop, s.away)) else {
+        return false;
+    };
+    let now = desktops::current().ok();
+    // Unknown at the start (winvd silent): the first one seen is ours.
+    let Some(ours) = ours else {
+        with(|s| s.desktop = now);
+        return false;
+    };
+    let listed = now.is_none() || now == Some(ours) || desktops::exists(ours);
+    let (mine, away_now) = away_after(ours, away, now, listed);
+    with(|s| {
+        s.desktop = Some(mine);
+        s.away = away_now;
+    });
+    if mine != ours {
+        log!("away: wingspan's Windows desktop was removed; the one shown is its own now");
+    }
+    if away_now != away {
+        log!(
+            "{}",
+            if away_now {
+                "away: on another Windows desktop"
+            } else {
+                "away: back"
+            }
+        );
+        arm_keys();
+    }
+    mine != ours || away_now != away
+}
+
+/// Known windows now on another Windows desktop are let go (shown if wingspan hid them); back, new ones join.
+pub(crate) fn rescan() {
+    let Some((Some(ours), away)) = with(|s| (s.desktop, s.away)) else {
+        return;
+    };
+    let known: Vec<Hwnd> = with(|s| {
+        s.layout
+            .strips()
+            .iter()
+            .flat_map(|x| x.spaces.iter().flat_map(|y| y.windows.iter().copied()))
+            .collect()
+    })
+    .unwrap_or_default();
+    for h in known {
+        if desktops::is_on(handle(h), ours) == Some(false) {
+            forget(h);
+        }
+    }
+    if !away {
+        record_existing();
+    }
+}
+
+/// On another Windows desktop now: out of the layout, shown if wingspan hid it, a full screen maximized back.
+fn forget(h: Hwnd) {
+    let full = with(|s| s.full.iter().find(|f| f.hwnd == h).copied()).flatten();
+    if full.is_some() {
+        run_before_leave(h);
+    }
+    let done = change(|l| match full {
+        Some(_) => l.end_full_screen(h, true),
+        None => {
+            l.remove_window(h);
+            Ok(Change::default())
+        }
+    });
+    with(|s| {
+        s.full.retain(|f| f.hwnd != h);
+        s.owners.retain(|&(owned, _)| owned != h);
+    });
+    // The plan shows it: hidden by wingspan and on no space now.
+    if let Err(e) = done.and_then(|(before, change)| {
+        apply(before, change, FocusRule::Keep, How::Instant).map(|_| ())
+    }) {
+        log!("away: forget {}: {e:?}", id(h));
+    }
+    if let Some(f) = full {
+        let _ = fill::maximize_back(handle(h), f.back);
+        with(|s| s.maximized.push((h, Instant::now())));
+    }
+    log!("away: forgot {} (on another Windows desktop)", id(h));
+}
+
+fn taskbar() -> Option<(Hwnd, u32)> {
+    // SAFETY: plain query with a static class name.
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+    Some((raw(tray), pid_of(tray)))
+}
+
+/// `TaskbarCreated`: a new taskbar is a new Explorer, whose cloaks know nothing of wingspan's.
+pub(crate) fn on_taskbar_created() {
+    let now = taskbar();
+    // No taskbar (Explorer away; another app's broadcast): the one remembered stays.
+    let restarted = with(|s| {
+        let Some(now) = now else {
+            return false;
+        };
+        s.taskbar.replace(now).is_some_and(|was| was != now)
+    });
+    if restarted == Some(true) {
+        log!("shell: restarted; showing every window");
+        after_shell_restart();
+    }
+}
+
+/// One space per screen at once; what the new shell will not uncloak yet is tried again each second.
+fn after_shell_restart() {
+    let shell = Shell::connect().ok();
+    let dead = with(|s| {
+        s.restart = Some(Instant::now());
+        s.gave_up = false;
+        s.set_timer(SHELL_TIMER, SHELL_RETRY_EVERY);
+        std::mem::replace(&mut s.shell, shell)
+    });
+    // The old Explorer's connection is released with no borrow held.
+    drop(dead);
+    show_all("shell restart");
+    retry_shell(false);
+}
+
+/// Still cloaked by wingspan on a shown space.
+fn still_hidden(s: &State) -> usize {
+    let hidden = s.layout.hidden();
+    s.cloaked.iter().filter(|h| !hidden.contains(h)).count()
+}
+
+/// Quiet till the shell answers; then `apply` shows what wingspan still holds hidden on a shown space.
+fn retry_shell(again: bool) {
+    let Some(Some((since, connected))) = with(|s| s.restart.map(|r| (r, s.shell.is_some()))) else {
+        return;
+    };
+    let fresh = (again && !connected)
+        .then(Shell::connect)
+        .and_then(Result::ok);
+    let answers = connected || fresh.is_some();
+    if fresh.is_some() {
+        let old = with(|s| std::mem::replace(&mut s.shell, fresh));
+        drop(old);
+    }
+    if again
+        && answers
+        && let Some(before) = with(|s| s.layout.clone())
+        && let Err(e) = apply(before, Change::default(), FocusRule::Keep, How::Instant)
+    {
+        log!("shell: show again: {e:?}");
+    }
+    let Some((left, gave_up)) = with(|s| (still_hidden(s), s.gave_up)) else {
+        return;
+    };
+    if left == 0 {
+        with(|s| {
+            s.restart = None;
+            s.kill_timer(SHELL_TIMER);
+        });
+        log!(
+            "shell: cloak answers again after {:.1} s",
+            since.elapsed().as_secs_f32()
+        );
+    } else if !gave_up && since.elapsed() >= SHELL_RETRY_FOR {
+        with(|s| {
+            s.gave_up = true;
+            s.set_timer(SHELL_TIMER, SHELL_RETRY_LATER);
+        });
+        log!(
+            "shell: gave up on {left} after {} s; tried again every {} s",
+            SHELL_RETRY_FOR.as_secs(),
+            SHELL_RETRY_LATER.as_secs()
+        );
+    }
+}
+
+/// Explorer away, or its cloaks still being shown again: a maximize stays a maximize (rule 1 paused).
+pub(crate) fn shell_down() -> bool {
+    with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(false) || taskbar().is_none()
+}
+
+/// `WM_DISPLAYCHANGE`: the screens are read again 500 ms after the last one.
+pub(crate) fn display_changed() {
+    with(|s| s.set_timer(DISPLAY_TIMER, DISPLAY_DEBOUNCE));
+}
+
+/// True if the timer is one of `spaces`'.
+pub(crate) fn on_timer(timer: usize) -> bool {
+    match timer {
+        DISPLAY_TIMER => screens_changed(),
+        RETRY_TIMER => retry_hides(),
+        OWNER_TIMER => end_beside_owner(),
+        SHELL_TIMER => retry_shell(true),
+        DESKTOP_TIMER => {
+            with(|s| s.kill_timer(DESKTOP_TIMER));
+            if check_desktop() {
+                rescan();
+            }
+        }
+        EXPECTED_TIMER => {
+            with(|s| {
+                s.expected.retain(|(_, at)| at.elapsed() < EXPECTED_FOR);
+                if s.expected.is_empty() {
+                    s.kill_timer(EXPECTED_TIMER);
+                }
+            });
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Ruling 15: a new screen gets a normal space; a gone one's windows join the primary's, its full screens end in place.
+fn screens_changed() {
+    let found = with(|s| {
+        s.kill_timer(DISPLAY_TIMER);
+        let (screens, primary) = enumerate();
+        let ids: Vec<ScreenId> = screens.iter().map(|x| x.id.clone()).collect();
+        s.primary = primary.or_else(|| ids.first().cloned())?;
+        s.screens = screens;
+        let before = s.layout.clone();
+        let (change, ended) = s.layout.set_screens(&ids, &s.primary.clone());
+        s.full.retain(|f| !ended.contains(&f.hwnd));
+        Some((before, change, ended, ids.len()))
+    });
+    let Some(Some((before, change, ended, count))) = found else {
+        return;
+    };
+    for &h in &ended {
+        run_before_leave(h);
+        log!("leave {} reason=screen", id(h));
+    }
+    log!("spaces: screens changed ({count} screens)");
+    if let Err(e) = apply(before, change, FocusRule::Keep, How::Instant) {
+        log!("spaces: screens changed: {e:?}");
+    }
+}
+
+/// Failed uncloaks, then hides refused for a late view: those tried every 250 ms for a second, then left shown.
+fn retry_hides() {
+    // After a shell restart its show-all shows them.
+    let skip = is_away() || with(|s| s.restart.is_some() && !s.gave_up).unwrap_or(true);
+    let stuck = if skip { Vec::new() } else { left_hidden() };
+    let tried = stuck.len();
+    let refused = stuck.into_iter().filter(|&h| !uncloak(h)).count();
+    let freed = refused < tried;
+    let refused = refused > 0;
+    let Some(Some(due)) = with(|s| {
+        let hidden = s.layout.hidden();
+        s.retry
+            .retain(|(h, _)| hidden.contains(h) && !s.cloaked.contains(h));
+        if !refused {
+            s.refused = None;
+        }
+        if s.retry.is_empty() {
+            if !refused {
+                s.kill_timer(RETRY_TIMER);
+            }
+            return Some(Vec::new());
+        }
+        // Journal first, as in `apply`: no hide it does not list.
+        match s.write_journal() {
+            Ok(()) => Some(s.retry.clone()),
+            Err(e) => {
+                log!("spaces: journal: {e}; hides put off");
+                // Put off past their second, they are given up as if tried, so the timer stops.
+                let late: Vec<Hwnd> = s
+                    .retry
+                    .iter()
+                    .filter(|(_, since)| since.elapsed() >= RETRY_FOR)
+                    .map(|&(h, _)| h)
+                    .collect();
+                for &h in &late {
+                    log!("cloak failed {}: no journal after 1 s; left shown", id(h));
+                }
+                s.retry.retain(|(h, _)| !late.contains(h));
+                s.given_up.extend(late);
+                if s.retry.is_empty() && !refused {
+                    s.kill_timer(RETRY_TIMER);
+                }
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    if due.is_empty() && !freed {
+        return;
+    }
+    for (h, since) in due {
+        cloak(h);
+        let still = with(|s| s.retry.iter().any(|&(x, _)| x == h)).unwrap_or(false);
+        if still && since.elapsed() >= RETRY_FOR {
+            with(|s| {
+                s.retry.retain(|&(x, _)| x != h);
+                s.given_up.push(h);
+            });
+            log!("cloak failed {}: no view after 1 s; left shown", id(h));
+        }
+    }
+    with(|s| {
+        s.write_journal()
+            .unwrap_or_else(|e| log!("spaces: journal: {e}"))
+    });
+}
+
+/// How a window counts (P6, Alt+Tab's rule): its traits read here, judged by [`classify`].
+fn member(hwnd: HWND) -> Member {
+    member_of(hwnd, false)
+}
+
+/// It counts alone; `elsewhere`: on another Windows desktop, whose shell cloak hides it.
+pub(crate) fn counted(hwnd: HWND, elsewhere: bool) -> bool {
+    member_of(hwnd, elsewhere) == Member::Alone
+}
+
+/// Zero-sized: nothing to see, so on no space; never cloaked, or the shell would hide what it owns with it.
+pub(crate) fn empty(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain query; `rect` outlives it.
+    let known = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+    known && (rect.right <= rect.left || rect.bottom <= rect.top)
+}
+
+/// [`member`]; `elsewhere`, a shell cloak is the other desktop's, not a reason to leave it out.
+fn member_of(hwnd: HWND, elsewhere: bool) -> Member {
+    let ours = |h: HWND| with(|s| s.cloaked.contains(&raw(h))).unwrap_or(false);
+    let other_cloak = |h: HWND| anim::cloaked(h) && !(elsewhere && is_shell_cloaked(h));
+    // SAFETY: plain queries; a stale handle just answers no.
+    unsafe {
+        let pid = pid_of(hwnd);
+        let candidate = GetAncestor(hwnd, GA_ROOT) == hwnd
+            && IsWindowVisible(hwnd).as_bool()
+            && pid != 0
+            && pid != GetCurrentProcessId()
+            && !empty(hwnd)
+            // The desktop, and the shell's own surfaces (Start, search) hosted in top-level core windows.
+            && hwnd != GetShellWindow()
+            && anim::class_of(hwnd) != "Windows.UI.Core.CoreWindow";
+        if !candidate {
+            return Member::No;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        let root = GetAncestor(hwnd, GA_ROOTOWNER);
+        // Behind an empty root (an old Delphi app's) a window's owner is the last real one.
+        let real = |h: &Hwnd| IsWindowVisible(handle(*h)).as_bool() && !empty(handle(*h));
+        let owner = (owned && root != hwnd).then(|| match raw(root) {
+            root if empty(handle(root)) => owner_chain(hwnd).filter(real).last().unwrap_or(root),
+            root => root,
+        });
+        classify(Traits {
+            candidate,
+            cloaked_by_other: other_cloak(hwnd)
+                && !ours(hwnd)
+                && !owner.is_some_and(|o| ours(handle(o))),
+            app_window: ex & WS_EX_APPWINDOW.0 != 0,
+            no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
+            tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
+            owner,
+            owner_visible: owner.as_ref().is_some_and(real),
+        })
+    }
+}
+
+/// Joins a space: hooks first on a live first sight, then the space shown on its screen (or its owner's).
+fn join(hwnd: HWND, kind: Member, live: bool) {
+    let h = raw(hwnd);
+    let Some(screen) = screen_of(hwnd) else {
+        return;
+    };
+    let owner_known = matches!(kind, Member::Owned(root, _) if space_of(root).is_some());
+    match place(kind, owner_known) {
+        Place::Nowhere => return,
+        // P19: an owned window follows its owner, with no `arrival`.
+        Place::Owner(root) => {
+            // SAFETY: plain query.
+            if live && hwnd == unsafe { GetForegroundWindow() } {
+                show_asking(hwnd, root, &screen);
+            }
+            match change(|l| l.add_owned(h, root).ok_or(SpacesError::NoWindow)) {
+                Ok((before, change)) => {
+                    with(|s| s.owners.push((h, root)));
+                    match apply(before, change, FocusRule::Keep, How::Instant) {
+                        // In front only since: the focus was taken off it, and its own event finds it behind.
+                        Ok(done) if live && done.focused.is_some() => {
+                            show_asking(hwnd, root, &screen);
+                        }
+                        Ok(_) => {}
+                        Err(e) => log!("spaces: {} joins its owner: {e:?}", id(h)),
+                    }
+                }
+                Err(e) => log!("spaces: {} joins its owner: {e:?}", id(h)),
+            }
+            return;
+        }
+        Place::Alone => {}
+    }
+    // P19: a window found at start is not new, so it gets no `arrival`.
+    let arrival = if live {
+        arrival(h, &screen)
+    } else {
+        Arrival::Join
+    };
+    with(|s| s.layout.add_window(h, &screen));
+    let done = match arrival {
+        Arrival::Join => Ok(()),
+        Arrival::To(screen, space) => move_window(h, &screen, space),
+        Arrival::FullScreen => enter(hwnd, How::Slide, Instant::now()).map(|_| ()),
+    };
+    if let Err(e) = done {
+        log!("spaces: {} on arrival: {e:?}", id(h));
+    }
+    check_owners();
+}
+
+/// Ruling 4: a dialog that came in front shows its owner's space, not hidden with it; same screen only.
+fn show_asking(hwnd: HWND, root: Hwnd, on: &ScreenId) {
+    if holds_focus(HELD.get(), is_away()) || covers_screen(hwnd) {
+        return;
+    }
+    let Some((screen, space)) = space_of(root) else {
+        return;
+    };
+    if &screen != on || shown(&screen) == Some(space) {
+        return;
+    }
+    let h = raw(hwnd);
+    let say = |focused: &Option<Result<Focused, String>>| {
+        log!("follow {} by=dialog{}", id(h), note(focused));
+    };
+    let done = change(|l| l.show(&screen, space)).and_then(|(before, change)| {
+        let rule = FocusRule::Window(h);
+        apply_then(before, change, rule, How::Slide, say, Slid::Here)
+    });
+    if let Err(e) = done {
+        log!("follow {} by=dialog: {e:?}", id(h));
+    }
+}
+
+/// Maximized, or its frame covers its monitor.
+fn covers_screen(hwnd: HWND) -> bool {
+    // SAFETY: plain query.
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    let covered = || {
+        let ((_, frame), (monitor, _)) = (fill::measure(hwnd)?, fill::screen_of(hwnd)?);
+        Some(covers(frame, monitor))
+    };
+    zoomed || covered().unwrap_or(false)
+}
+
+/// A window (not full screen) now on another screen joins that screen's shown space.
+fn follow_screen(hwnd: HWND, known: &ScreenId) {
+    let h = raw(hwnd);
+    let Some(now) = screen_of(hwnd) else {
+        return;
+    };
+    if &now == known || is_full(h) {
+        return;
+    }
+    let Some(space) = shown(&now) else {
+        return;
+    };
+    if let Ok((before, change)) = change(|l| l.move_window(h, &now, space))
+        && let Err(e) = apply(before, change, FocusRule::Keep, How::Instant)
+    {
+        log!("spaces: {} to {}: {e:?}", id(h), now.0);
+    }
+    // Not onto a full screen: there it stays listed where it was.
+    check_owners();
+}
+
+/// By the work areas' offset, clamped into the new one; posted, never waits.
+fn move_across(hwnd: HWND, from: &ScreenId, to: &ScreenId) {
+    let works = with(|s| Some((s.screen(from)?.work, s.screen(to)?.work))).flatten();
+    let (Some((old, new)), Some((window, _))) = (works, fill::measure(hwnd)) else {
+        return;
+    };
+    let (dx, dy) = (new.left - old.left, new.top - old.top);
+    let moved = Bounds {
+        left: window.left + dx,
+        top: window.top + dy,
+        right: window.right + dx,
+        bottom: window.bottom + dy,
+    };
+    let at = at_old_size(moved, moved, new);
+    // SAFETY: plain call, posted to the window's thread.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND::default(),
+            at.left,
+            at.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
+}
+
+/// Show-all's maximizes may take the foreground: once they landed (or 300 ms) it goes back.
+fn put_foreground_back(foreground: HWND, maximized: &[(Hwnd, Bounds)]) {
+    if maximized.is_empty() {
+        return;
+    }
+    wait_maximized(&maximized.iter().map(|&(h, _)| h).collect::<Vec<_>>());
+    // SAFETY: plain queries.
+    let (now, there) = unsafe { (GetForegroundWindow(), IsWindow(foreground).as_bool()) };
+    if now != foreground && there {
+        let _ = focus(foreground, Instant::now());
+    }
+}
+
+/// Till its posted put-back has landed (or it is gone), at most [`MAXIMIZE_LANDS`].
+fn wait_restored(hwnd: HWND) {
+    let started = Instant::now();
+    // SAFETY: plain queries.
+    while unsafe { IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool() }
+        && started.elapsed() < MAXIMIZE_LANDS
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Till every maximize posted has landed (or the window is gone), at most [`MAXIMIZE_LANDS`].
+fn wait_maximized(windows: &[Hwnd]) {
+    wait_zoomed(windows, true, MAXIMIZE_LANDS);
+}
+
+/// Till every window is maximized (`zoomed`) or not, or gone, at most `limit`.
+fn wait_zoomed(windows: &[Hwnd], zoomed: bool, limit: Duration) {
+    let started = Instant::now();
+    // SAFETY: plain queries.
+    let landed = || {
+        windows.iter().all(|&h| unsafe {
+            !IsWindow(handle(h)).as_bool() || IsZoomed(handle(h)).as_bool() == zoomed
+        })
+    };
+    while !landed() && started.elapsed() < limit {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `%LOCALAPPDATA%\wingspan\cloaked.txt`; without `LOCALAPPDATA` the temp folder stands in.
+fn journal_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("wingspan")
+        .join("cloaked.txt")
+}
+
+/// Replaced whole: a temp file, then a rename over the journal; with nothing to list, removed.
+fn write_journal(entries: &[Entry]) -> Result<(), String> {
+    let path = journal_path();
+    // Its folder is the installed copy's too, which an update wants to leave holding only the exe.
+    if entries.is_empty() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        };
+    }
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    }
+    let temp = path.with_file_name("cloaked.txt.tmp");
+    fs::write(&temp, journal_text(entries)).map_err(|e| format!("{}: {e}", temp.display()))?;
+    fs::rename(&temp, &path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn pid_of(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: plain query; `pid` outlives it.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// The screen a window is on, if wingspan knows that screen.
+pub(crate) fn screen_of(hwnd: HWND) -> Option<ScreenId> {
+    // SAFETY: plain query.
+    known(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn known(monitor: HMONITOR) -> Option<ScreenId> {
+    let device = screen_info(monitor)?.0.id;
+    with(|s| s.screens.iter().any(|x| x.id == device).then_some(device)).flatten()
+}
+
+/// Every screen, left to right, and the primary.
+fn enumerate() -> (Vec<Screen>, Option<ScreenId>) {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the `Vec` passed below, alive during the call.
+        unsafe { (*(found.0 as *mut Vec<HMONITOR>)).push(monitor) };
+        TRUE
+    }
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    // SAFETY: `add` only runs during this call, while `monitors` lives.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(add),
+            LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize),
+        )
+    };
+    let mut screens: Vec<(Screen, bool)> = monitors.into_iter().filter_map(screen_info).collect();
+    screens.sort_by_key(|(x, _)| (x.monitor.left, x.monitor.top));
+    let primary = screens.iter().find(|(_, p)| *p).map(|(x, _)| x.id.clone());
+    (screens.into_iter().map(|(x, _)| x).collect(), primary)
+}
+
+/// A monitor as a screen, and whether it is the primary.
+fn screen_info(monitor: HMONITOR) -> Option<(Screen, bool)> {
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: MONITORINFOEXW begins with MONITORINFO; `cbSize` tells Windows which it is.
+    let found = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool();
+    let end = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let bounds = |r: RECT| Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    found.then(|| {
+        (
+            Screen {
+                id: ScreenId(String::from_utf16_lossy(&info.szDevice[..end])),
+                monitor: bounds(info.monitorInfo.rcMonitor),
+                work: bounds(info.monitorInfo.rcWork),
+            },
+            info.monitorInfo.dwFlags & 1 != 0,
+        )
+    })
+}
+
+/// Each ask follows an empty mouse event: Windows gives the foreground to the last input's sender.
+pub(crate) fn focus(hwnd: HWND, since: Instant) -> Result<Focused, String> {
+    let mut requests = Vec::new();
+    loop {
+        // SAFETY: plain queries; a window that hides a moment (Explorer restoring) still counts (R22).
+        let (foreground, there) = unsafe { (GetForegroundWindow(), IsWindow(hwnd).as_bool()) };
+        if foreground == hwnd {
+            return Ok(Focused {
+                granted: true,
+                requests,
+            });
+        }
+        if !there {
+            return Err("the window is gone".to_owned());
+        }
+        let elapsed = since.elapsed();
+        if !may_request_focus(requests.len() as u32, elapsed) {
+            return Ok(Focused {
+                granted: false,
+                requests,
+            });
+        }
+        let mut granted = false;
+        for step in ask_steps(requests.len() as u32) {
+            // SAFETY: plain calls; a refusal leaves the foreground as it was.
+            unsafe {
+                match step {
+                    FocusStep::Unlock => {
+                        let empty = INPUT {
+                            r#type: INPUT_MOUSE,
+                            ..Default::default()
+                        };
+                        SendInput(&[empty], size_of::<INPUT>() as i32);
+                    }
+                    FocusStep::Ask => granted = SetForegroundWindow(hwnd).as_bool(),
+                }
+            }
+        }
+        requests.push(elapsed);
+        if granted {
+            return Ok(Focused {
+                granted: true,
+                requests,
+            });
+        }
+        thread::sleep(FOCUS_GAP);
+    }
+}
+
+/// What [`focus`] ended with, when the window was still there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Focused {
+    granted: bool,
+    /// When wingspan asked for it.
+    requests: Vec<Duration>,
+}
+
+impl Focused {
+    /// Log tail: empty if in front unasked, else whether asking worked and when each request went out.
+    pub(crate) fn note(&self) -> String {
+        if self.granted && self.requests.is_empty() {
+            return String::new();
+        }
+        let outcome = if self.granted { "asked" } else { "not_granted" };
+        let at: Vec<String> = self
+            .requests
+            .iter()
+            .map(|d| d.as_millis().to_string())
+            .collect();
+        format!(" focus={outcome} requests_ms={}", at.join(","))
+    }
+}
+
+fn note(focused: &Option<Result<Focused, String>>) -> String {
+    match focused {
+        Some(Ok(f)) => f.note(),
+        Some(Err(e)) => format!(" focus_lost={}", e.replace(' ', "_")),
+        None => String::new(),
+    }
+}
