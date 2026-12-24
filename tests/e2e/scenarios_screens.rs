@@ -223,6 +223,11 @@ pub fn unplugged_screen_leaves_a_minimized_full_screen_minimized(ctx: &Ctx) -> R
     maximize_by_api(&w);
     full_screen(&w)?;
     minimized(&w)?;
+    // wingspan hands the focus on first: later than a click can come if that cuts an animation short.
+    ensure!(
+        wait_until(TIMEOUT, || !logged("minimized", &log_id(&w)).is_empty()),
+        "set-up: wingspan did not see the window minimized"
+    );
     h.activate();
     wait_for(TIMEOUT, || in_front(&h, &[])).map_err(|e| format!("set-up: {e}"))?;
     {
@@ -296,6 +301,10 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
             one_normal(&main.device)?;
             for (w, size) in [(&a, size), (&o, size_owned)] {
                 left_by(&log_id(w), "screen")?;
+                // Windows minimizes a gone screen's windows, but for one moved at that moment.
+                if w.is_minimized() {
+                    w.restore();
+                }
                 old_size_on(w, size, main.rect)?;
             }
             Ok(())

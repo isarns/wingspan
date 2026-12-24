@@ -654,6 +654,11 @@ pub fn taskbar_hides_after_a_called_off_sign_out(ctx: &Ctx) -> Result<(), String
         &main.device,
         "with a full screen after the called-off sign-out",
     )?;
+    // Its title bar goes a moment later: a reveal then would seem to resize it.
+    wait_for(TIMEOUT, || {
+        ensure!(a.frame().top < main.rect.top, "set-up: A's title bar shows");
+        Ok(())
+    })?;
     let up = reveal(&main, &a)?;
     let down = conceal(&main, &a)?;
     note(format!(
