@@ -133,9 +133,9 @@ If more than one applies, the amber badge shows first, then grey, then the green
 
 ### Animation
 
-- **Off** (the default): the switch is instant.
+- **Mac-style** (the default): the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
 - **Slide:** the old space slides out and the new one slides in, only on the screen that switches. It is wingspan's own slide, made of live pictures of the windows.
-- **Mac-style:** the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
+- **Off:** the switch is instant.
 
 Both need **Animation effects** turned on under Settings → Accessibility → Visual effects. With it off, every switch is instant, and a hidden title bar shows and hides at once. A switch is also instant when the slide's picture is not ready within a second.
 
@@ -147,7 +147,7 @@ Both need **Animation effects** turned on under Settings → Accessibility → V
 # wingspan settings. You may edit this file by hand.
 # Changes apply within a few seconds.
 enabled = true
-animation = off
+animation = mac
 start_at_login = false
 check_for_updates = true
 exclude =
@@ -156,7 +156,7 @@ exclude =
 | Key | Values | Default | Meaning |
 |---|---|---|---|
 | `enabled` | `true`, `false` | `true` | `false` pauses wingspan. |
-| `animation` | `off`, `mac`, `slide` | `off` | See [Animation](#animation). |
+| `animation` | `mac`, `slide`, `off` | `mac` | See [Animation](#animation). |
 | `start_at_login` | `true`, `false` | `false` | Start when you sign in. Changing it here turns it on or off, as the menu does. |
 | `check_for_updates` | `true`, `false` | `true` | Look for a newer version 30 seconds after start and then once a day. |
 | `exclude` | program file names, separated by commas | empty | Windows of these programs never go full screen and are never filled, for example `exclude = game.exe, obs64.exe`. Letter case does not matter. |
@@ -173,7 +173,7 @@ None of this is needed, but it makes Windows with wingspan feel closer to a Mac.
 
 - **Hide the taskbar:** not needed for full screen, where wingspan hides it already. To hide it everywhere else too: Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar**. wingspan then leaves the taskbar to Windows.
 - **Keys:** wingspan switches spaces with `Win+Ctrl+←` and `Win+Ctrl+→`. The [Keyboard Manager](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) in PowerToys can remap shortcuts, for example `Ctrl+←` and `Ctrl+→` to those, as on a Mac.
-- **Animation:** pick **Mac-style** in the tray, and keep **Animation effects** on under Settings → Accessibility → Visual effects.
+- **Animation:** keep **Mac-style** in the tray, and **Animation effects** on under Settings → Accessibility → Visual effects.
 - **Swipe down:** on a precision touchpad, Windows' swipe down is its **Show desktop**. If you swipe down to leave Mission Control, as on a Mac, set the swipe down alone to **Nothing** in the touchpad's gesture settings. That is your choice: wingspan never changes it. Leave the swipe up as it is: it opens Mission Control.
 
 ## Updates and privacy

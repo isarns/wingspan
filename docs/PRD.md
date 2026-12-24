@@ -124,7 +124,7 @@ Notes:
 
 **Three modes, chosen in settings:**
 
-- **Mac-style** (custom-drawn). The default once the owner approves it.
+- **Mac-style** (custom-drawn). The default.
 - **Slide.** wingspan's own slide of the one screen that switches (M8), made of live window thumbnails. It replaced Windows' desktop slide.
 - **Off.** Instant.
 
