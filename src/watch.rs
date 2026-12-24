@@ -1627,19 +1627,25 @@ fn handle(hwnd: HWND, seen: Seen) {
             action = Action::Nothing;
         }
     }
+    let why = if hit_pending {
+        Some(format!("fill: hit-test on hwnd={key:#x} pending"))
+    } else {
+        // Maximized before it has grown: over its whole screen it is [`own_full`]'s.
+        (!has_caption(hwnd)).then(|| format!("no title bar on maximized hwnd={key:#x}"))
+    };
     if action == Action::Enter
         && !seen.waited
-        && hit_pending
+        && let Some(why) = why
         && decide_later(
             key,
             Seen {
                 follow: Causes::default(),
                 ..seen
             },
-            &format!("fill: hit-test on hwnd={key:#x} pending"),
+            &why,
         )
     {
-        // Nothing recorded: decided again once the double-click's hit-test has had its time.
+        // Nothing recorded: decided again once the double-click's hit-test, or the maximize, has had its time.
         return;
     }
     // The un-snap of a snapped window's double-click; its maximize is the next turn's.
