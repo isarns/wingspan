@@ -416,6 +416,10 @@ mod driver {
         ("card_space_enlarges", card_space_enlarges),
         ("overview_flies_in_and_out", overview_flies_in_and_out),
         (
+            "overview_click_slides_to_the_space",
+            overview_click_slides_to_the_space,
+        ),
+        (
             "overview_moves_only_the_windows",
             overview_moves_only_the_windows,
         ),
@@ -948,10 +952,7 @@ mod driver {
             overlay_survives_a_close_message,
         ),
         ("cut_leave_shows_no_black", cut_leave_shows_no_black),
-        (
-            "cut_leave_picture_never_comes_back",
-            cut_leave_picture_never_comes_back,
-        ),
+        ("mac_animations_start_at_once", mac_animations_start_at_once),
         (
             "overlay_is_click_through_and_not_in_alt_tab",
             overlay_is_click_through_and_not_in_alt_tab,
@@ -1015,6 +1016,7 @@ mod driver {
             slide_not_for_a_minimized_full_screen,
         ),
         ("slide_covers_one_screen_only", slide_covers_one_screen_only),
+        ("two_screens_slide_at_once", two_screens_slide_at_once),
         (
             "kill_during_slide_leaves_nothing",
             kill_during_slide_leaves_nothing,
@@ -1029,10 +1031,6 @@ mod driver {
         (
             "notepad_enter_shows_no_desktop",
             notepad_enter_shows_no_desktop,
-        ),
-        (
-            "mac_leaves_keep_no_gdi_objects",
-            mac_leaves_keep_no_gdi_objects,
         ),
         (
             "last_act_during_an_enter_counts",

@@ -36,7 +36,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::chrome::{CHROME_CLASS, Chrome, Scene};
 use crate::decide::leftovers;
-use crate::expose::{Input, Mini, Motion, Part, Source, key_of, level};
+use crate::expose::{Input, Mini, Motion, Part, Source, key_of, level, shifted};
 use crate::log;
 use crate::motion::Rect;
 
@@ -388,11 +388,11 @@ impl ScreenWindows {
         self.motion.aim(Part::Bar, level(0), level(-bar), now);
     }
 
-    /// Closing: every card shown here flies to its window's `frame` and the bar rises `bar`; `here` is what the screen shows then, front to back, but `raise` in front of all.
+    /// Closing: every card shown here flies to its window's `frame` and the bar rises `bar`; `here` is what the screen shows then, front to back, but `raise` in front of all. Another space's windows come in from `side` pixels aside, and the cards go the other way.
     pub fn leave(
         &mut self,
         bar: i32,
-        here: &[isize],
+        (here, side): (&[isize], i32),
         frame: impl Fn(isize) -> Option<Rect>,
         raise: Option<isize>,
         now: u32,
@@ -402,7 +402,13 @@ impl ScreenWindows {
         self.motion.aim(Part::Bar, level(-bar), level(0), now);
         let shown = self.shown_cards();
         for &window in &shown {
-            if let Some(to) = frame(window) {
+            let to = if side != 0 && !here.contains(&window) {
+                let card = self.motion.at(Part::Card(window), now);
+                card.map(|at| shifted(at, -side))
+            } else {
+                frame(window)
+            };
+            if let Some(to) = to {
                 self.motion.aim(Part::Card(window), to, to, now);
             }
         }
@@ -411,7 +417,7 @@ impl ScreenWindows {
             self.cover(false);
             return;
         }
-        self.stack_home(here, &shown, frame, raise, now);
+        self.stack_home((here, side), &shown, frame, raise, now);
         // A hovered card's ring and title would stay behind as it flies home.
         if let Some(scene) = &self.scene {
             let bare = Scene {
@@ -423,10 +429,10 @@ impl ScreenWindows {
         }
     }
 
-    /// Every thumbnail that flies or fades home registered again, back to front as the windows stand then: those of another space, then `here`'s, `raise`'s last.
+    /// Every thumbnail that flies, slides or fades home registered again, back to front as the windows stand then: those of another space, then `here`'s, `raise`'s last.
     fn stack_home(
         &mut self,
-        here: &[isize],
+        (here, side): (&[isize], i32),
         shown: &[isize],
         frame: impl Fn(isize) -> Option<Rect>,
         raise: Option<isize>,
@@ -438,6 +444,11 @@ impl ScreenWindows {
         if let Some(at) = order.iter().position(|&w| Some(w) == raise) {
             let front = order.remove(at);
             order.push(front);
+        }
+        if side != 0 {
+            // Both spaces slide, neither fades.
+            self.here.clone_from(&order);
+            self.motion.snap(Part::Rest, level(255), now);
         }
         let top = std::mem::take(&mut self.top_thumbs);
         let (lifted, top): (Vec<Thumb>, Vec<Thumb>) =
@@ -455,7 +466,8 @@ impl ScreenWindows {
                 let thumb = Thumb::new(self.cards, part, window, None, "card");
                 self.thumbs.push(thumb);
             } else if let Some(at) = frame(window) {
-                self.stand(window, at, now);
+                self.stand(window, shifted(at, side), now);
+                self.motion.aim(Part::Card(window), at, at, now);
             }
         }
         self.apply(now, false);

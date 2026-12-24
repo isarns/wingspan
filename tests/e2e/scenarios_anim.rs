@@ -5,12 +5,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError, TRUE,
-    WIN32_ERROR, WPARAM,
+    BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GetCurrentThreadId, GetGuiResources, OpenProcess, OpenThread,
-    PROCESS_QUERY_INFORMATION, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+    GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_LEFT, VK_RIGHT};
@@ -24,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_QUIT, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 use wingspan::anim::{BACKDROP_CLASS, GUARD_SLACK, OVERLAY_CLASS, WATCHDOG};
 use wingspan::decide::{FILL_SETTLE, OPEN_GRACE};
 use wingspan::motion::{DURATION_MS, LEAVE_MS, SLIDE_MS};
@@ -38,7 +36,7 @@ use crate::scenarios_core::*;
 use crate::scenarios_gates::centre;
 use crate::scenarios_life::*;
 use crate::scenarios_rules::GRACE_MARGIN;
-use crate::scenarios_spaces::{home_and_full, in_front, keys_lines, shows};
+use crate::scenarios_spaces::{home_and_full, home_of, in_front, keys_lines, shows};
 use crate::windows::*;
 
 pub const MAC: &str = "animation = mac\n";
@@ -70,19 +68,30 @@ fn anim_about(id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The overlay of the wingspan with process id `pid`, if it has one.
-pub fn overlay_of(pid: u32) -> Option<HWND> {
+/// The windows of class `class` of the wingspan with process id `pid`, those named `title` only if not null.
+fn windows_named(pid: u32, class: PCWSTR, title: PCWSTR) -> Vec<HWND> {
+    let mut found = Vec::new();
     let mut after = HWND::default();
-    // SAFETY: plain queries with a static class name.
-    while let Ok(next) =
-        unsafe { FindWindowExW(HWND::default(), after, OVERLAY_CLASS, PCWSTR::null()) }
-    {
+    // SAFETY: plain queries with a static class name and title.
+    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), after, class, title) } {
         if window_pid(next) == pid {
-            return Some(next);
+            found.push(next);
         }
         after = next;
     }
-    None
+    found
+}
+
+/// The primary screen's overlay of the wingspan with process id `pid`, if it has one.
+pub fn overlay_of(pid: u32) -> Option<HWND> {
+    let found = windows_named(pid, OVERLAY_CLASS, w!("wingspan overlay"));
+    found.first().copied()
+}
+
+/// Every screen's overlay and every screen's backdrop.
+fn overlays_and_backdrops(pid: u32) -> (Vec<HWND>, Vec<HWND>) {
+    let all = |class| windows_named(pid, class, PCWSTR::null());
+    (all(OVERLAY_CLASS), all(BACKDROP_CLASS))
 }
 
 /// Also waits for its animation thread to be ready (enters are instant until then).
@@ -569,6 +578,13 @@ fn ran_its_course(
             "the grow's last line does not say how long the move took and what DWM composed (`move_ms=`, `composed=`, `refreshes=`): {end}"
         );
     }
+    if t.what == "leave" {
+        ensure!(
+            field(end, "reached") == Some("true")
+                && field(end, "frames").is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 1)),
+            "the window was not drawn on its way to its old place: {end}"
+        );
+    }
     let at = |line: &Option<String>| {
         line.as_ref()
             .and_then(|l| lines.iter().position(|x| x == l))
@@ -846,7 +862,7 @@ fn black(c: [u8; 3]) -> bool {
 /// When (ms), mid-screen, at the left.
 type Pixels = (u128, [u8; 3], [u8; 3]);
 
-/// The screen's own pixels during a Mac-style leave: a stretched window shows its caption where its white client was.
+/// The screen's own pixels during a Mac-style leave: the window shrinks away from the left edge as home comes in there.
 struct LeaveLook {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     seen: JoinHandle<Vec<Pixels>>,
@@ -874,7 +890,7 @@ impl LeaveLook {
         LeaveLook { stop, seen }
     }
 
-    /// Before home comes: never the caption mid-screen, never black at the left.
+    /// Home comes at the left with no black before it, and the window is still there mid-screen as it does.
     fn stop(self) -> Result<(), String> {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = self.seen.join().unwrap_or_default();
@@ -883,13 +899,8 @@ impl LeaveLook {
             "set-up: the full-screen window's client is not white: {seen:?}"
         );
         let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2];
-        let caption = |c: [u8; 3]| grey(c) && (200..250).contains(&c[0]);
-        // Home's wallpaper at the left ends it: its own windows pass mid-screen, and a slide the watchdog cuts shows black.
+        // Home's wallpaper at the left ends it: a leave the watchdog cuts shows black.
         let before_home: Vec<_> = seen.iter().take_while(|&&(_, _, b)| grey(b)).collect();
-        ensure!(
-            !before_home.iter().any(|&&(_, a, _)| caption(a)),
-            "the window was stretched over the screen as it left: {seen:?}"
-        );
         ensure!(
             !before_home.iter().any(|&&(_, _, b)| black(b)),
             "black showed before home slid in: {seen:?}"
@@ -1104,9 +1115,10 @@ fn leave_round(
     let events = events.stop();
     let look = look.map_or(Ok(()), LeaveLook::stop);
     let lines = log_lines().split_off(before);
-    // Without its still picture, or given up on before that was up (a stalled VM), it is a plain instant leave.
+    // Given up on before it was up (a stalled VM), it is a plain instant leave.
     let given_up = lines.iter().any(|l| l.contains(" stage=LeaveAsked"));
-    if !given_up && lines.iter().any(|l| field(l, "still_us").is_some()) {
+    let shown = |l: &String| l.starts_with("anim: shown ") && l.contains(" what=leave");
+    if !given_up && lines.iter().any(shown) {
         look?;
     }
     let leave = lines
@@ -1202,10 +1214,10 @@ pub fn overlay_survives_a_close_message(ctx: &Ctx) -> Result<(), String> {
 /// Leaves cut in a row by [`cut_leave_shows_no_black`]: a black frame is short, one look can miss it.
 const CUT_LEAVES: usize = 6;
 
-/// Tries for one leave cut with its picture up: a slow VM often gives up on it before that.
+/// Tries for one leave cut while it is up: a slow VM often gives up on it before that.
 const CUT_TRIES: u32 = 8;
 
-/// A leave the watchdog cuts goes from the still picture to the desktop, no black between.
+/// A leave the watchdog cuts goes from its window to the desktop, no black between.
 pub fn cut_leave_shows_no_black(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -1227,86 +1239,10 @@ pub fn cut_leave_shows_no_black(ctx: &Ctx) -> Result<(), String> {
             Ok(if cut_in_view(t) {
                 Ok(())
             } else {
-                Err(format!("leave {n} was not cut with its picture up: {t:?}"))
+                Err(format!("leave {n} was not cut while it was up: {t:?}"))
             })
         })?;
     }
-    finish(&s)
-}
-
-/// The client of the window whose leave is cut: nothing else on screen has it.
-const OLD_PICTURE: u32 = 0xFF00FF;
-
-/// How often [`cut_leave_picture_never_comes_back`] goes round.
-const OLD_PICTURE_ROUNDS: usize = 2;
-
-/// What a cut leave's still picture showed is never seen again: not in the next key slide, not in the next leave.
-pub fn cut_leave_picture_never_comes_back(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start_with(&ctx.app, Some(MAC));
-    let s = Start::now();
-    let overlay = overlay(&app)?;
-    let backdrop = backdrop_of(app.pid()).ok_or("set-up: wingspan has no backdrop")?;
-    let primary = primary_screen();
-    let b = TestWindow::open("e2e old picture B");
-    let left = on_left_screen(&b)?;
-    b.paint(0xFFC000);
-    let b_old = b.frame();
-    let h = TestWindow::open("e2e old picture home");
-    let a = TestWindow::open("e2e old picture A");
-    a.paint(OLD_PICTURE);
-    let a_old = a.frame();
-    let mut c = TestWindow::open("e2e old picture C");
-    c.paint(0x00C0C0);
-    let (device, home, space_c) = home_and_full(&h, &c)?;
-    move_to(centre(primary.rect));
-    win_ctrl(VK_LEFT);
-    wait_for(TIMEOUT, || shows(&device, home)).map_err(|e| format!("set-up: {e}"))?;
-    let (id_a, id_b) = (log_id(&a), log_id(&b));
-    // Below a maximized caption, above the windows back at their old frames.
-    let spot = |screen: RECT| POINT {
-        x: (screen.left + screen.right) / 2,
-        y: screen.top + 42,
-    };
-    let cut = || cut_leave(overlay, &a, &id_a, a_old, &c, spot(primary.rect));
-    let key_slide = || {
-        cut()?;
-        let look = OldPictureLook::start(overlay, backdrop, spot(primary.rect));
-        move_to(centre(primary.rect));
-        win_ctrl(VK_RIGHT);
-        let there = wait_for(TIMEOUT, || shows(&device, space_c));
-        let over = slides_over(app.pid());
-        let seen = look.stop();
-        there.map_err(|e| format!("Win+Ctrl+Right: {e}"))?;
-        over?;
-        win_ctrl(VK_LEFT);
-        wait_for(TIMEOUT, || shows(&device, home)).map_err(|e| format!("Win+Ctrl+Left: {e}"))?;
-        slides_over(app.pid())?;
-        seen.never_old()
-    };
-    let leave = || {
-        let mark = log_lines().len();
-        b.activate();
-        maximize_by_api(&b);
-        full_screen_beside(&b, &[&c]).map_err(|e| format!("set-up: B: {e}"))?;
-        all_over(&id_b, mark)?;
-        cut()?;
-        let mark = log_lines().len();
-        let look = OldPictureLook::start(overlay, backdrop, spot(left.rect));
-        leave_by_api(&b);
-        let there = left_full_screen(&b, b_old);
-        let over = all_over(&id_b, mark).and_then(|_| slides_over(app.pid()));
-        let seen = look.stop();
-        there.map_err(|e| format!("B's leave: {e}"))?;
-        over?;
-        seen.never_old()
-    };
-    for n in 1..=OLD_PICTURE_ROUNDS {
-        let slid = tries_beside(key_slide).map_err(|e| format!("round {n}, key slide: {e}"))?;
-        note(format!("key slide: {slid}"));
-        let left = tries_beside(leave).map_err(|e| format!("round {n}, leave: {e}"))?;
-        note(format!("leave: {left}"));
-    }
-    c.close();
     finish(&s)
 }
 
@@ -1328,7 +1264,7 @@ fn tries_beside<T>(attempt: impl Fn() -> Result<Result<T, String>, String>) -> R
     ))
 }
 
-/// Cut by the engine's watchdog with its still picture on screen: up in time, its switch made.
+/// Cut by the engine's watchdog while on screen: up in time, its switch made.
 fn cut_in_view(t: &Told) -> bool {
     t.what == "leave"
         && t.gave_up()
@@ -1336,134 +1272,6 @@ fn cut_in_view(t: &Told) -> bool {
         && t.watchdog
             .as_ref()
             .is_some_and(|l| l.contains(" stage=LeaveSwitched"))
-}
-
-/// `w` full screen, then left with the leave cut by the watchdog while its picture was up; `c` stays hidden.
-fn cut_leave(
-    overlay: HWND,
-    w: &TestWindow,
-    id: &str,
-    old: RECT,
-    c: &TestWindow,
-    spot: POINT,
-) -> Result<(), String> {
-    tries_beside(|| {
-        let mark = log_lines().len();
-        w.activate();
-        maximize_by_api(w);
-        full_screen(w).map_err(|e| format!("set-up: {e}"))?;
-        all_over(id, mark)?;
-        wait_for(TIMEOUT, || {
-            let there = colour_at(spot);
-            ensure!(like(there, OLD_PICTURE), "set-up: {there:06x} on screen");
-            Ok(())
-        })?;
-        let (since, about, held) = (log_lines().len(), id.to_owned(), overlay.0 as isize);
-        let holder = thread::spawn(move || held_till_the_watchdog(held, &about, since));
-        leave_by_api(w);
-        let left = left_full_screen_except(w, old, &[c]);
-        let held = holder
-            .join()
-            .unwrap_or_else(|_| Err("the holder panicked".to_owned()));
-        left.map_err(|e| format!("set-up: the cut leave: {e}"))?;
-        held?;
-        let all = all_over(id, since)?;
-        wait_for(TIMEOUT, || {
-            ensure!(!is_window_visible(overlay), "the overlay is still up");
-            let there = colour_at(spot);
-            ensure!(!like(there, OLD_PICTURE), "set-up: {there:06x} still there");
-            Ok(())
-        })?;
-        Ok(match &all[..] {
-            [t] if cut_in_view(t) => Ok(()),
-            all => Err(format!(
-                "the leave was not cut with its picture up: {all:?}"
-            )),
-        })
-    })
-}
-
-/// Each channel within a few levels.
-fn like(a: u32, b: u32) -> bool {
-    (0..3).all(|i| ((a >> (8 * i)) & 0xFF).abs_diff((b >> (8 * i)) & 0xFF) <= 8)
-}
-
-/// Stops made by [`OldPictureLook`]: what the backdrop shows is decided in its first calls, well within these.
-const OLD_PICTURE_STOPS: usize = 12;
-
-/// One spot of the screen, looked at for [`OLD_PICTURE`]: the overlay's thread is stopped as the backdrop comes up, and again in small steps, so no state it makes there is too short to read.
-struct OldPictureLook {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    seen: JoinHandle<OldPictureSeen>,
-}
-
-/// The colours at the stops in order, how long the thread ran between two at most, and the looks after them.
-#[derive(Debug, Default)]
-struct OldPictureSeen {
-    stops: Vec<u32>,
-    ran: Duration,
-    looks: Vec<u32>,
-}
-
-impl OldPictureLook {
-    fn start(overlay: HWND, backdrop: HWND, spot: POINT) -> OldPictureLook {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let stopping = std::sync::Arc::clone(&stop);
-        let (overlay, backdrop) = (overlay.0 as isize, backdrop.0 as isize);
-        let seen = thread::spawn(move || {
-            let mut seen = OldPictureSeen::default();
-            let mut let_go: Option<Instant> = None;
-            while !stopping.load(Ordering::Relaxed) {
-                if !is_window_visible(HWND(backdrop as *mut _)) {
-                    thread::yield_now();
-                } else if seen.stops.len() < OLD_PICTURE_STOPS {
-                    let Ok(held) = HeldThread::hold(HWND(overlay as *mut _)) else {
-                        break;
-                    };
-                    seen.ran = seen
-                        .ran
-                        .max(let_go.map_or(Duration::ZERO, |at| at.elapsed()));
-                    // SAFETY: plain call; waits for the next composed frame, so its last calls are on screen.
-                    let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
-                    seen.stops.push(colour_at(spot));
-                    drop(held);
-                    let_go = Some(Instant::now());
-                } else {
-                    seen.looks.push(colour_at(spot));
-                }
-            }
-            seen
-        });
-        OldPictureLook { stop, seen }
-    }
-
-    fn stop(self) -> OldPictureSeen {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.seen.join().unwrap_or_default()
-    }
-}
-
-impl OldPictureSeen {
-    /// `Ok(Err(..))`: the backdrop never came up (a stalled VM: an instant switch).
-    fn never_old(&self) -> Result<Result<String, String>, String> {
-        let all = || self.stops.iter().chain(&self.looks);
-        ensure!(
-            !all().any(|&c| like(c, OLD_PICTURE)),
-            "the old picture came back: {self:06x?}"
-        );
-        if self.stops.is_empty() {
-            return Ok(Err("the backdrop was never seen up".to_owned()));
-        }
-        let mut colours: Vec<u32> = all().copied().collect();
-        colours.dedup();
-        Ok(Ok(format!(
-            "{} stops, the thread ran {} us at most between two, {} looks after; colours {colours:06x?}",
-            self.stops.len(),
-            self.ran.as_micros(),
-            self.looks.len()
-        )))
-    }
 }
 
 /// The overlay's thread paused from its leave's "up" till the engine's watchdog took it down.
@@ -1483,7 +1291,7 @@ fn held_till_the_watchdog(overlay: isize, id: &str, since: usize) -> Result<(), 
     Ok(())
 }
 
-/// Windows shrinks the window itself before wingspan acts, so there is no shrink to check.
+/// It ends as the instant leave does, its window drawn all the way to its old place.
 pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();
@@ -1511,6 +1319,63 @@ pub fn animated_leave_matches_instant(ctx: &Ctx) -> Result<(), String> {
         mac.end
     );
     note(ran);
+    finish(&s)
+}
+
+/// A grow is seen however late its overlay comes, and a leave shrinks from its first frame on: neither starts at its end.
+pub fn mac_animations_start_at_once(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(MAC));
+    let s = Start::now();
+    let overlay = overlay(&app)?;
+    let _h = TestWindow::open("e2e at once home");
+    let w = TestWindow::open("e2e at once");
+    let id = log_id(&w);
+    let restored = w.frame();
+    let story = set_up_tries(&s, || {
+        slides_over(app.pid())?;
+        let enter = enter_round(&w, &s, &id, restored, true)?;
+        let t = enter.only("enter")?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        let up = t.shown.clone().unwrap_or_default();
+        let start: f64 = field(&up, "start")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0);
+        let since: u32 = field(&up, "since_ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u32::MAX);
+        if since > DURATION_MS / 2 {
+            return Ok(Err(format!("the overlay came too late: {up}")));
+        }
+        let near_its_end = start >= 0.95;
+        ensure!(!near_its_end, "the grow started near its end: {up}");
+        slides_over(app.pid())?;
+        let leave = leave_round(&w, &s, &id, restored, true)?;
+        let t = leave.only("leave")?;
+        if t.gave_up() {
+            return Ok(Err(gave_up_miss(t)));
+        }
+        ran_its_course(t, &leave.lines, "normal", &leave.events, overlay, w.hwnd())?;
+        let end = t.end.clone().unwrap_or_default();
+        // Home and the window move together: the slide's time is the overlay's, not one after it.
+        let up_ms = t.up_ms().unwrap_or(u64::MAX);
+        let slide = leave
+            .lines
+            .iter()
+            .find(|l| l.starts_with("anim: slide done "));
+        let run: u64 = slide
+            .and_then(|l| field(l, "run_ms"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        ensure!(
+            up_ms.saturating_sub(run) < 100,
+            "home came only {} ms after the overlay: {end}; {slide:?}",
+            up_ms.saturating_sub(run)
+        );
+        Ok(Ok(format!("{up}; {end}")))
+    })?;
+    note(story);
     finish(&s)
 }
 
@@ -2657,7 +2522,7 @@ pub fn watchdog_is_armed_every_time(ctx: &Ctx) -> Result<(), String> {
 /// How far past a second from the ask a late animation is held.
 const PAST_THE_SECOND: Duration = Duration::from_millis(50);
 
-/// A late leave's picture comes up no sooner than this after the ask: its second from "up" ends well past the ask's.
+/// A late leave comes up no sooner than this after the ask: its second from "up" ends well past the ask's.
 const LATE_UP: Duration = Duration::from_millis(300);
 
 /// Held past a second from the ask, but not from "up", as a slow compositor holds it: it still runs to its end.
@@ -2716,7 +2581,7 @@ fn held_past_the_second(
         let held = HeldThread::hold(overlay)?;
         watch_till(asked + LATE_UP, || true);
         drop(held);
-        Duration::ZERO
+        Duration::from_millis(u64::from(LEAVE_MS))
     };
     let switched = said_since(&format!("{what} {id} "), since);
     let held = HeldThread::hold(overlay)?;
@@ -2905,6 +2770,7 @@ struct Hang {
 /// Either thread hung: the other clears the screen in time, the window ends where it belongs, the next animation is whole.
 pub fn hung_animation_comes_down_by_itself(ctx: &Ctx) -> Result<(), String> {
     let enters = WATCHDOG + Duration::from_millis(u64::from(DURATION_MS));
+    let leaves = WATCHDOG + Duration::from_millis(u64::from(LEAVE_MS));
     let hang = |what, from, engine, from_up| Hang {
         what,
         from,
@@ -2915,8 +2781,8 @@ pub fn hung_animation_comes_down_by_itself(ctx: &Ctx) -> Result<(), String> {
         hang("enter", "anim: asked", false, None),
         hang("enter", "enter", false, Some(enters)),
         hang("enter", "anim: asked", true, Some(enters)),
-        hang("leave", "leave", false, Some(WATCHDOG)),
-        hang("leave", "anim: asked", true, Some(WATCHDOG)),
+        hang("leave", "leave", false, Some(leaves)),
+        hang("leave", "anim: asked", true, Some(leaves)),
     ];
     let app = App::start_with(&ctx.app, Some(MAC));
     let s = Start::now();
@@ -3018,10 +2884,6 @@ fn comes_down(
     if t.done() {
         return Ok(Err(format!("the {what} was over before the hang")));
     }
-    ensure!(
-        hang.engine || what == "enter" || white(before),
-        "the leave's picture was not on screen as the thread hung: {before:?}: {t:?}"
-    );
     ensure!(
         clear,
         "still on screen while the thread hung: {seen:?} at the left, home {home:?}: {t:?}"
@@ -3985,19 +3847,10 @@ fn undo(w: &TestWindow) -> Result<(), String> {
 
 pub const SLIDE: &str = "animation = slide\n";
 
-/// The backdrop of the wingspan with process id `pid`, if it has one.
+/// The primary screen's backdrop of the wingspan with process id `pid`, if it has one.
 fn backdrop_of(pid: u32) -> Option<HWND> {
-    let mut after = HWND::default();
-    // SAFETY: plain queries with a static class name.
-    while let Ok(next) =
-        unsafe { FindWindowExW(HWND::default(), after, BACKDROP_CLASS, PCWSTR::null()) }
-    {
-        if window_pid(next) == pid {
-            return Some(next);
-        }
-        after = next;
-    }
-    None
+    let found = windows_named(pid, BACKDROP_CLASS, w!("wingspan backdrop"));
+    found.first().copied()
 }
 
 fn window_rect(window: HWND) -> RECT {
@@ -4011,10 +3864,10 @@ fn intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-/// What the overlay and the backdrop did, looked at every millisecond on a thread of its own.
+/// What the overlays and the backdrops did, looked at every millisecond on a thread of its own.
 #[derive(Debug, Default, Clone)]
 struct SlideSeen {
-    /// The overlay's rect each time it was seen up, each rect once.
+    /// An overlay's rect each time one was seen up, each rect once.
     overlay_rects: Vec<RECT>,
     backdrop_rects: Vec<RECT>,
     /// How many times it came up, and the longest it stayed up (first to last seen).
@@ -4037,10 +3890,9 @@ impl SlideWatch {
         use std::sync::atomic::{AtomicBool, Ordering};
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stopping = std::sync::Arc::clone(&stop);
-        let (overlay, backdrop) = (
-            overlay_of(pid).map(|h| h.0 as isize),
-            backdrop_of(pid).map(|h| h.0 as isize),
-        );
+        let numbers = |all: Vec<HWND>| all.into_iter().map(|h| h.0 as isize).collect::<Vec<_>>();
+        let (overlays, backdrops) = overlays_and_backdrops(pid);
+        let (overlays, backdrops) = (numbers(overlays), numbers(backdrops));
         let seen = thread::spawn(move || {
             let started = Instant::now();
             let mut seen = SlideSeen::default();
@@ -4052,36 +3904,34 @@ impl SlideWatch {
             };
             while !stopping.load(Ordering::Relaxed) {
                 let at = started.elapsed();
-                let overlay_up = overlay.is_some_and(|h| visible(HWND(h as *mut _)));
-                let backdrop_up = backdrop.is_some_and(|h| visible(HWND(h as *mut _)));
+                let up = |all: &[isize]| -> Vec<RECT> {
+                    let all = all.iter().map(|&h| HWND(h as *mut _));
+                    all.filter(|&h| visible(h)).map(window_rect).collect()
+                };
+                let (overlay_rects, backdrop_rects) = (up(&overlays), up(&backdrops));
+                let overlay_up = !overlay_rects.is_empty();
                 if overlay_up {
-                    let rect =
-                        overlay.map_or_else(RECT::default, |h| window_rect(HWND(h as *mut _)));
-                    keep(&mut seen.overlay_rects, rect);
                     let up_at = *since.get_or_insert_with(|| {
                         seen.ups += 1;
                         at
                     });
                     seen.longest = seen.longest.max(at - up_at);
-                    if let Some(other) = other
-                        && intersects(rect, other)
-                    {
-                        seen.over_other
-                            .push(format!("overlay {rect:?} {} ms in", at.as_millis()));
+                    seen.backdrop_with_overlay |= !backdrop_rects.is_empty();
+                }
+                for (name, rects) in [("overlay", &overlay_rects), ("backdrop", &backdrop_rects)] {
+                    for &rect in rects {
+                        if other.is_some_and(|other| intersects(rect, other)) {
+                            seen.over_other
+                                .push(format!("{name} {rect:?} {} ms in", at.as_millis()));
+                        }
                     }
                 }
-                if backdrop_up {
-                    let rect =
-                        backdrop.map_or_else(RECT::default, |h| window_rect(HWND(h as *mut _)));
-                    keep(&mut seen.backdrop_rects, rect);
-                    seen.backdrop_with_overlay |= overlay_up;
-                    if let Some(other) = other
-                        && intersects(rect, other)
-                    {
-                        seen.over_other
-                            .push(format!("backdrop {rect:?} {} ms in", at.as_millis()));
-                    }
-                }
+                overlay_rects
+                    .into_iter()
+                    .for_each(|r| keep(&mut seen.overlay_rects, r));
+                backdrop_rects
+                    .into_iter()
+                    .for_each(|r| keep(&mut seen.backdrop_rects, r));
                 if !overlay_up {
                     since = None;
                 }
@@ -4113,16 +3963,14 @@ impl Drop for SlideWatch {
     }
 }
 
-/// Neither the overlay nor the backdrop is up (a slide still running ends by itself).
+/// No screen's overlay or backdrop is up (a slide still running ends by itself).
 fn slides_over(pid: u32) -> Result<(), String> {
     wait_for(TIMEOUT, || {
+        let (overlays, backdrops) = overlays_and_backdrops(pid);
+        ensure!(!overlays.into_iter().any(visible), "an overlay is still up");
         ensure!(
-            !overlay_of(pid).is_some_and(visible),
-            "the overlay is still up"
-        );
-        ensure!(
-            !backdrop_of(pid).is_some_and(visible),
-            "the backdrop is still up"
+            !backdrops.into_iter().any(visible),
+            "a backdrop is still up"
         );
         Ok(())
     })
@@ -4374,6 +4222,69 @@ pub fn slide_covers_one_screen_only(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// A slide on the left screen while the primary's runs: both run to their end, neither cuts the other.
+pub fn two_screens_slide_at_once(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start_with(&ctx.app, Some(SLIDE));
+    let s = Start::now();
+    overlay(&app)?;
+    let primary = primary_screen();
+    let lh = TestWindow::open("e2e two slides left home");
+    let left = on_left_screen(&lh)?;
+    let mut l = TestWindow::open("e2e two slides L");
+    on_left_screen(&l)?;
+    let h = TestWindow::open("e2e two slides home");
+    let mut a = TestWindow::open("e2e two slides A");
+    let (device, home, space_a) = home_and_full(&h, &a)?;
+    l.activate();
+    maximize_by_api(&l);
+    let space_l = full_screen_beside(&l, &[&h]).map_err(|e| format!("set-up: L: {e}"))?;
+    let left_home = home_of(&left.device)?;
+    // Each screen's switch asked for as soon as the other's is taken.
+    let both = |key, way: &str| -> Result<Vec<String>, String> {
+        slides_over(app.pid())?;
+        let mark = log_lines().len();
+        for screen in [&primary, &left] {
+            let before = keys_lines(&screen.device, way);
+            move_to(centre(screen.rect));
+            win_ctrl(key);
+            ensure!(
+                look_until(TIMEOUT, || keys_lines(&screen.device, way) == before + 1),
+                "no new `keys: {} {way}` line",
+                screen.device
+            );
+        }
+        slides_ran_since(mark, 2)?;
+        slides_over(app.pid())?;
+        Ok(log_lines().split_off(mark))
+    };
+    let story = tries_beside(|| {
+        let lines = both(VK_LEFT, "left").map_err(|e| format!("Win+Ctrl+Left: {e}"))?;
+        wait_for(TIMEOUT, || {
+            shows(&device, home)?;
+            shows(&left.device, left_home)
+        })?;
+        both(VK_RIGHT, "right").map_err(|e| format!("Win+Ctrl+Right: {e}"))?;
+        wait_for(TIMEOUT, || {
+            shows(&device, space_a)?;
+            shows(&left.device, space_l)
+        })?;
+        let ups = |l: &String| l.starts_with("anim: slide layers=");
+        let second = lines.iter().rposition(ups);
+        let first_end = lines
+            .iter()
+            .position(|l| l.starts_with("anim: slide done "));
+        Ok(if second < first_end {
+            Ok(format!("the second came up while the first ran: {lines:?}"))
+        } else {
+            Err("the first slide was over before the second came up".to_owned())
+        })
+    })?;
+    note(story);
+    l.close();
+    a.close();
+    finish(&s)
+}
+
 /// Killed 100 ms into a slide: the slide's windows go with the process, the keeper shows the rest.
 pub fn kill_during_slide_leaves_nothing(ctx: &Ctx) -> Result<(), String> {
     let s = Start::now();
@@ -4531,66 +4442,7 @@ pub fn mac_enter_slides_home_away(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// The still picture under a leave keeps no GDI object, on either screen (the left one at negative coordinates).
-pub fn mac_leaves_keep_no_gdi_objects(ctx: &Ctx) -> Result<(), String> {
-    let app = App::start_with(&ctx.app, Some(MAC));
-    let s = Start::now();
-    overlay(&app)?;
-    let w = TestWindow::open("e2e mac leaves");
-    let id = log_id(&w);
-    let mut counts = vec![gdi_objects(app.pid())?];
-    let mut cut = 0;
-    for left in [false, true] {
-        if left {
-            let left = on_left_screen(&w)?;
-            w.place(left.rect.left + 200, left.rect.top + 160, 600, 400);
-        }
-        let restored = w.frame();
-        let mut stills = 0;
-        while stills < 10 {
-            let round = leave_round(&w, &s, &id, restored, true)
-                .map_err(|e| format!("left={left} still {stills}: {e}"))?;
-            counts.push(gdi_objects(app.pid())?);
-            if let Some(still) = round.lines.iter().find_map(|l| field(l, "still_us")) {
-                note(format!("left={left} still {stills}: still_us={still}"));
-                stills += 1;
-                continue;
-            }
-            // A stalled VM: the watchdog ended the leave before its picture. It must keep nothing either.
-            cut += 1;
-            ensure!(
-                cut <= 10 && round.lines.iter().any(|l| l.contains("watchdog hwnd=")),
-                "left={left}: no still picture: {:?}",
-                round.lines
-            );
-        }
-    }
-    note(format!("cut by the watchdog: {cut}"));
-    note(format!("GDI objects: {counts:?}"));
-    // The first leave on each screen may make what is kept.
-    ensure!(
-        counts[counts.len() - 1] <= counts[2] + 2,
-        "GDI objects grew over 20 still pictures: {counts:?}"
-    );
-    finish(&s)
-}
-
-fn gdi_objects(pid: u32) -> Result<u32, String> {
-    // SAFETY: a query handle of ours, closed here.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid)
-            .map_err(|e| format!("open wingspan: {e}"))?;
-        SetLastError(WIN32_ERROR(0));
-        let count = GetGuiResources(process, GR_GDIOBJECTS);
-        let error = GetLastError();
-        let _ = CloseHandle(process);
-        // None before the first picture is a true count.
-        ensure!(count > 0 || error.0 == 0, "no GDI count: {error:?}");
-        Ok(count)
-    }
-}
-
-/// `animation = mac`: the leave's freeze-frame hands over to the home space sliding back in, run to its end.
+/// `animation = mac`: the window shrinks to its old place while the home space slides back in, both run to their end.
 pub fn mac_leave_slides_home_back(ctx: &Ctx) -> Result<(), String> {
     let app = App::start_with(&ctx.app, Some("animation = off\n"));
     let s = Start::now();

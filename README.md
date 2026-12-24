@@ -79,7 +79,7 @@ If wingspan crashes or is killed, a second small wingspan process, the keeper, s
 
 `Win+Tab`, `Win+Ctrl+↑`, a swipe up on the touchpad and the taskbar's Task View button open Mission Control on every screen. The button, and a swipe up that Windows acts on, show Windows' Task View for a moment first; wingspan closes it and opens its own. `Win+Ctrl+↓` opens App Exposé, the front app's windows. To get every swipe as on a Mac, see [Mac-like setup](#mac-like-setup).
 
-- **Cards:** the windows on the space each screen shows, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of spaces. A normal space is called **Desktop** there, and a full-screen one has its app's name.
+- **Cards:** the windows on the space each screen shows, live. Minimized windows are left out (App Exposé shows the front app's). Click a card to go to its window. Move the pointer along the top of a screen to open its bar of spaces. A normal space is called **Desktop** there, and a full-screen one has its app's name. Click a space to go there: the screen slides to it, unless **Animation** is **Off**.
 - **Drag a card** to a desktop in the bar, to **+** for a new one, or to the other screen. On the same screen, a window that belongs to another window takes it along. A window larger than that screen is cut to fit it, as on a Mac.
 - **×** on a desktop removes it. A full-screen space has an exit button instead, which takes its window out of full screen.
 - **Quick Look:** `Space` on a card enlarges it.
@@ -133,7 +133,7 @@ If more than one applies, the amber badge shows first, then grey, then the green
 
 ### Animation
 
-- **Mac-style** (the default): the window grows until it covers the screen, while the space it came from slides away. When it leaves, a still picture of the screen covers the change, then that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
+- **Mac-style** (the default): the window grows until it covers the screen, while the space it came from slides away. When it leaves, the window shrinks back to its old place while that space slides back in. Switching by key, picking a hidden window, `Win+↓` and closing a full-screen window use the slide. The grow is skipped (full screen is instant) whenever one of Windows' own animations is off: **Animation effects** (Settings → Accessibility → Visual effects) or **Animate windows when minimizing and maximizing** (Performance Options; press `Win+R` and run `SystemPropertiesPerformance`).
 - **Slide:** the old space slides out and the new one slides in, only on the screen that switches. It is wingspan's own slide, made of live pictures of the windows.
 - **Off:** the switch is instant.
 
@@ -211,7 +211,7 @@ minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wi
 - When Explorer restarts, every window is shown and the spaces start over: one per screen. This can take a few seconds.
 - `taskkill /f /im wingspan.exe` ends the keeper as well, so nothing shows the hidden windows then. Start wingspan again to get them all back, or click one in the taskbar.
 - A window dragged to the side edge of the screen does not go to the next space, and one pushed past the top does not open Mission Control, as they do on a Mac. Hold it and press `Win+Ctrl+←/→`, or open Mission Control first and drag its card.
-- Only one slide runs at a time. If a second screen switches meanwhile, the first slide jumps to its end.
+- With **Mac-style**, a switch on one screen waits while a window on another screen is still growing to full screen.
 - On a full-screen space the taskbar pops in at once; a Mac slides the Dock in.
 - With **Automatically hide the taskbar** on, wingspan leaves the taskbar to Windows, which slides it in as it always does instead of the pop-in.
 - After Start or a jump list opened from the taskbar on a full-screen space closes, the taskbar stays up until you click back into the full-screen window, because the taskbar still has the focus.
