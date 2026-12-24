@@ -846,6 +846,8 @@ pub fn taskbar_reveal_undone_when_fullscreen_goes(ctx: &Ctx) -> Result<(), Strin
     left_full_screen(&a, old).map_err(|e| format!("a leave during the reveal: {e}"))?;
     move_to(middle_of(main.rect));
     wait_shown(&main.device, "after the leave")?;
+    // On top again a moment after it shows.
+    wait_until(TIMEOUT, || bar_back(&main.device));
     holds(OBSERVE, || {
         ensure!(
             bar_back(&main.device),
