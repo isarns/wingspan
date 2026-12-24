@@ -277,6 +277,11 @@ pub fn is_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool
     window == monitor && !has_caption
 }
 
+/// Seen fullscreen before, it still is: Chromium gives up its bottom pixel row while another window there has the focus.
+pub fn still_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> bool {
+    within_a_pixel(window, monitor) && !has_caption
+}
+
 /// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor.
 pub fn seen_fullscreen(
     fullscreen: bool,
@@ -4036,6 +4041,17 @@ mod tests {
         }
         assert!(is_shell_cover("Bubbles.SCR") && is_shell_cover("SnippingTool.exe"));
         assert!(!is_shell_cover("chrome.exe") && !is_shell_cover(""));
+    }
+
+    #[test]
+    fn chromes_full_screen_a_pixel_short_behind_another_window_still_counts() {
+        let monitor = rect(0, 0, 2560, 1440);
+        let short = rect(0, 0, 2560, 1439);
+        assert!(!is_fullscreen(short, monitor, false), "never enters so");
+        assert!(still_fullscreen(short, monitor, false));
+        assert!(still_fullscreen(monitor, monitor, false));
+        assert!(!still_fullscreen(short, monitor, true), "filled, F11 off");
+        assert!(!still_fullscreen(rect(0, 0, 2560, 1392), monitor, false));
     }
 
     #[test]
