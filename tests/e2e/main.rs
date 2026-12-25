@@ -158,6 +158,10 @@ mod driver {
             "fill_borderless_filled_window_toggles_back",
             fill_borderless_filled_window_toggles_back,
         ),
+        (
+            "fill_borderless_filled_window_goes_back_at_once",
+            fill_borderless_filled_window_goes_back_at_once,
+        ),
         ("fill_slow_app", fill_slow_app),
         ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
         ("fill_late_hit_test", fill_late_hit_test),
@@ -732,8 +736,20 @@ mod driver {
             captionless_app_without_a_taskbar_enters_and_leaves,
         ),
         (
+            "captionless_app_beside_a_taskbar_enters_and_leaves",
+            captionless_app_beside_a_taskbar_enters_and_leaves,
+        ),
+        (
             "full_screen_while_opening_is_not_filled",
             full_screen_while_opening_is_not_filled,
+        ),
+        (
+            "full_screen_while_opening_without_a_taskbar_is_not_filled",
+            full_screen_while_opening_without_a_taskbar_is_not_filled,
+        ),
+        (
+            "full_screen_from_an_opening_fill_gets_a_space_later",
+            full_screen_from_an_opening_fill_gets_a_space_later,
         ),
         (
             "borderless_window_opened_full_screen_gets_a_space",

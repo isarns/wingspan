@@ -4066,6 +4066,9 @@ fn slid_on(seen: &SlideSeen, screen: RECT, ups: u32, curve_ms: u32) -> Result<St
 /// The longest a slide may stand still where the processor draws the screen, as in the test VMs: about every second frame is late there, by up to 91 ms in 298 slides. With a GPU, 0 or 1 of about 100 is.
 const WORST_GAP_US: u64 = 150_000;
 
+/// The same for all its frames together: 42 ms in the middle of 891 slides there, 74 ms or less in 99 of 100.
+const MEAN_GAP_MS: u64 = 100;
+
 /// A slide's last line may round its time down by under a frame.
 const RUN_MARGIN_MS: u64 = 17;
 
@@ -4106,13 +4109,16 @@ fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
             frames > 1 && run_ms + RUN_MARGIN_MS >= u64::from(length),
             "slide seq={seq} ran {frames} frames over {run_ms} ms, want 2 or more over {length} ms: {end}"
         );
-        let (Some(drawn), Some(late), Some(off)) = (number("drawn"), number("late"), number("off"))
-        else {
+        let (Some(drawn), Some(late), Some(worst_us), Some(off)) = (
+            number("drawn"),
+            number("late"),
+            number("worst_us"),
+            number("off"),
+        ) else {
             return Err(format!(
                 "slide seq={seq} does not say how it was drawn: {end}"
             ));
         };
-        let worst_us = number("worst_us").unwrap_or(0);
         if has_gpu {
             ensure!(
                 late * 10 <= drawn,
@@ -4123,6 +4129,10 @@ fn slides_ran(lines: &[String], want: usize) -> Result<String, String> {
                 worst_us <= WORST_GAP_US,
                 "slide seq={seq}: stood still for {} ms: {end}",
                 worst_us / 1000
+            );
+            ensure!(
+                run_ms <= drawn * MEAN_GAP_MS,
+                "slide seq={seq}: only {drawn} frames in {run_ms} ms: {end}"
             );
         }
         ensure!(

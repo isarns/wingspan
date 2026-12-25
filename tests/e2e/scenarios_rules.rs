@@ -431,21 +431,31 @@ pub fn full_screen_by_maximizing_without_a_taskbar_gets_a_space(ctx: &Ctx) -> Re
     finish(&s)
 }
 
-/// An app that never had a title bar of Windows', where the taskbar hides itself: its maximize button takes it full screen and back, as any other's.
+/// An app that never had a title bar of Windows', where the taskbar hides itself: its maximize button takes it full screen and back, as any other's. With no sizing frame either, maximized it is exactly its screen.
 pub fn captionless_app_without_a_taskbar_enters_and_leaves(ctx: &Ctx) -> Result<(), String> {
     let _hiding = AutoHide::primary()?;
+    captionless_there_and_back(ctx, &["--custom-frame", "--captionless"])?;
+    captionless_there_and_back(ctx, &["--borderless"]).map_err(|e| format!("no frame: {e}"))
+}
+
+/// The same beside a taskbar, where on wingspan's cover it looks full screen by itself until its maximize has moved it.
+pub fn captionless_app_beside_a_taskbar_enters_and_leaves(ctx: &Ctx) -> Result<(), String> {
+    captionless_there_and_back(ctx, &["--custom-frame", "--captionless"])
+}
+
+fn captionless_there_and_back(ctx: &Ctx, flags: &[&str]) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let w = TestWindow::open_helper(
         "e2e captionless",
         &Helper {
-            flags: &["--custom-frame", "--captionless"],
+            flags,
             ..Helper::default()
         },
     );
     let old = w.frame();
     thread::sleep(OPEN_WAIT);
-    for round in 1..=3 {
+    for round in 1..=5 {
         maximize_by_api(&w);
         full_screen(&w).map_err(|e| format!("round {round}: {e}"))?;
         leave_by_api(&w);
@@ -456,6 +466,56 @@ pub fn captionless_app_without_a_taskbar_enters_and_leaves(ctx: &Ctx) -> Result<
 
 /// F11 as soon as the window is up (a player told to start full screen): its own full screen, not a maximize to be filled.
 pub fn full_screen_while_opening_is_not_filled(ctx: &Ctx) -> Result<(), String> {
+    full_screen_at_once(ctx)
+}
+
+/// The same where the taskbar hides itself: only the title bar it gave up tells it from a maximize.
+pub fn full_screen_while_opening_without_a_taskbar_is_not_filled(ctx: &Ctx) -> Result<(), String> {
+    let _hiding = AutoHide::primary()?;
+    full_screen_at_once(ctx)
+}
+
+/// Filled as it opens and full screen in that same second, where the taskbar hides itself: that one may pass for the app taking over its frame, the next gets its space.
+pub fn full_screen_from_an_opening_fill_gets_a_space_later(ctx: &Ctx) -> Result<(), String> {
+    let _hiding = AutoHide::primary()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let w = TestWindow::open_helper(
+        "e2e filled fullscreen at once",
+        &Helper {
+            flags: &["--show-maximized", "--fullscreen-sized"],
+            ..Helper::default()
+        },
+    );
+    let opened = Instant::now();
+    wait_for(TIMEOUT, || {
+        ensure!(
+            !w.is_maximized() && near(w.frame(), w.work_area()),
+            "not filled yet"
+        );
+        Ok(())
+    })?;
+    let at = w.frame();
+    w.press_f11();
+    let after = opened.elapsed();
+    ensure!(
+        after < OPEN_GRACE,
+        "set-up: F11 came {} ms after it opened, too late to test anything",
+        after.as_millis()
+    );
+    thread::sleep(OPEN_WAIT);
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space_gone(&w, &h, at)).map_err(|e| format!("at once: {e}"))?;
+    thread::sleep(OPEN_WAIT);
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("later: {e}"))?;
+    w.press_f11();
+    wait_for(TIMEOUT, || own_space_gone(&w, &h, at)).map_err(|e| format!("later, ended: {e}"))?;
+    finish(&s)
+}
+
+fn full_screen_at_once(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
     let s = Start::now();
     let h = TestWindow::open("e2e home");

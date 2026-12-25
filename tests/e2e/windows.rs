@@ -84,6 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::{OPEN_GRACE, REVEAL_DWELL, SLIDE};
+use wingspan::desktops::exe_file_name;
 
 use crate::checks::*;
 use crate::driver::note;
@@ -94,6 +95,15 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     // SAFETY: plain query; `pid` outlives the call.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
+}
+
+/// Neither wingspan's nor a test's: both run from files the driver was given.
+fn foreign(hwnd: HWND) -> bool {
+    exe_file_name(hwnd).is_some_and(|exe| {
+        !["wingspan.exe", "e2e.exe"]
+            .iter()
+            .any(|own| exe.eq_ignore_ascii_case(own))
+    })
 }
 
 pub fn class_name(hwnd: HWND) -> String {
@@ -1651,10 +1661,7 @@ impl TestWindow {
             let _ = unsafe { ClientToScreen(self.hwnd, &mut point) };
             point
         };
-        let uncovered = |point: &POINT| {
-            // SAFETY: plain queries.
-            unsafe { GetAncestor(WindowFromPoint(*point), GA_ROOT) == self.hwnd }
-        };
+        let uncovered = |point: &POINT| window_at(*point) == self.hwnd;
         for _ in 0..3 {
             // The Start menu or its search can hold the foreground (VM) and eat the click: Esc it.
             if start_menu_open() {
@@ -1686,8 +1693,14 @@ impl TestWindow {
             let mut point = None;
             wait_until(TIMEOUT, || {
                 point = spots.into_iter().map(on_screen).find(uncovered);
-                if point.is_none() {
-                    // On a desktop in use a window in front covers it: raised as by its taskbar button.
+                // On a desktop in use another program's window covers it: raised as by its taskbar button. Under one of wingspan's or a test's it is the scenario's to explain.
+                let cover = window_at(on_screen(spots[0]));
+                if point.is_none() && foreign(cover) {
+                    note(format!(
+                        "click {:?}: raised from under a window of class {}",
+                        self.title,
+                        class_name(cover)
+                    ));
                     send_empty_input();
                     // SAFETY: plain call; a refusal leaves the foreground as it was.
                     let _ = unsafe { SetForegroundWindow(self.hwnd) };
@@ -1708,8 +1721,7 @@ impl TestWindow {
                 return;
             }
         }
-        // SAFETY: plain query.
-        let covering = unsafe { GetAncestor(WindowFromPoint(on_screen(spots[0])), GA_ROOT) };
+        let covering = window_at(on_screen(spots[0]));
         panic!(
             "click {:?} ({:#x}): not the foreground window after 3 clicks (foreground: {}, over its middle: {:#x} {:?})",
             self.title,

@@ -652,6 +652,42 @@ pub fn fill_borderless_filled_window_toggles_back(ctx: &Ctx) -> Result<(), Strin
     finish(&s)
 }
 
+/// Filled beside a taskbar, a caption-less window is as big as its maximize makes it: the double-click that puts it back does not wait for it to grow.
+pub fn fill_borderless_filled_window_goes_back_at_once(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = open_custom_frame(
+        "e2e fill caption-less at once",
+        &["--custom-frame", "--captionless"],
+    )?;
+    let (before, work) = (w.frame(), w.work_area());
+    ensure!(
+        !w.has_caption() && work != w.monitor(),
+        "set-up: caption {}, work area {}",
+        w.has_caption(),
+        rect_text(work)
+    );
+    thread::sleep(OPEN_WAIT);
+    let waits = || {
+        let start = format!("maximized {} still growing", log_id(&w));
+        log_lines().iter().filter(|l| l.starts_with(&start)).count()
+    };
+    for round in 1..=3 {
+        w.double_click_title();
+        filled(&s, &w, work).map_err(|e| format!("round {round}: {e}"))?;
+        // From its old size it may be seen before it has grown, and is waited for.
+        let waited = waits();
+        w.double_click_title();
+        unfilled(&s, &w, before, 1).map_err(|e| format!("round {round}, back: {e}"))?;
+        ensure!(
+            waits() == waited,
+            "round {round}: waited for it to grow: {:?}",
+            log_lines()
+        );
+    }
+    finish(&s)
+}
+
 /// A busy app that maximizes 1.5 s after the double-click: still the double-click's, a Fill.
 pub fn fill_slow_app(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -1658,19 +1694,7 @@ pub fn leave_by_button_returns_home(ctx: &Ctx) -> Result<(), String> {
     )?;
     w.click_maximize_button();
     left_full_screen(&w, old)?;
-    // Clicked, it is by hand: no second look, which takes `RESTORE_SETTLE`.
-    let id = log_id(&w);
-    let maximized = log_time(&format!("caption uncover {id} reason=maximized"));
-    let took = maximized
-        .zip(log_time(&format!("leave {id} ")))
-        .map(|(from, to)| Duration::from_millis(to.saturating_sub(from)))
-        .ok_or("no `caption uncover … reason=maximized` and `leave` lines")?;
-    ensure!(
-        took < RESTORE_SETTLE,
-        "left {} ms after the click",
-        took.as_millis()
-    );
-    note(format!("left {} ms after the click", took.as_millis()));
+    left_at_once(&w)?;
     ensure!(!is_cloaked(h.hwnd()), "the home window is still cloaked");
     strip_is(
         &screen.device,
@@ -1682,14 +1706,37 @@ pub fn leave_by_button_returns_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Clicked, a leave is by hand: no second look, which takes `RESTORE_SETTLE`.
+fn left_at_once(w: &TestWindow) -> Result<(), String> {
+    let id = log_id(w);
+    let maximized = log_time(&format!("caption uncover {id} reason=maximized"));
+    let took = maximized
+        .zip(log_time(&format!("leave {id} ")))
+        .map(|(from, to)| Duration::from_millis(to.saturating_sub(from)))
+        .ok_or("no `caption uncover … reason=maximized` and `leave` lines")?;
+    ensure!(
+        took < RESTORE_SETTLE,
+        "left {} ms after the click",
+        took.as_millis()
+    );
+    note(format!("left {} ms after the click", took.as_millis()));
+    Ok(())
+}
+
 /// A double-click on a full-screen window's title is a maximize: it leaves, as the button does.
 pub fn leave_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    round_trip(
-        ctx,
-        "e2e leave double click",
-        maximize_by_api,
-        TestWindow::double_click_title,
-    )
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let w = TestWindow::open("e2e leave double click");
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    w.double_click_title();
+    left_full_screen(&w, old)?;
+    left_at_once(&w)?;
+    ensure!(!is_cloaked(h.hwnd()), "the home window is still cloaked");
+    finish(&s)
 }
 
 pub fn close_returns_home(ctx: &Ctx) -> Result<(), String> {
