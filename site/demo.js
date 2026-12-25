@@ -74,7 +74,7 @@ const seen = new IntersectionObserver(
 );
 for (const video of document.querySelectorAll('video')) {
   const b = document.createElement('button');
-  const name = video.parentElement.querySelector('h3').textContent;
+  const name = video.closest('article').querySelector('h3').textContent;
   const label = () => {
     b.textContent = video.paused ? 'Play' : 'Pause';
     b.ariaLabel = `${b.textContent} the clip: ${name}`;

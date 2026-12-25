@@ -1121,3 +1121,22 @@ article pre code {
     transition: none;
   }
 }
+
+/* The side-by-side schematic keeps its whole frame; the tile clips above are cropped to one height. */
+.compare .tile-compare {
+  margin-top: 1.25rem;
+}
+
+.tile-compare .compare-clip {
+  position: relative;
+}
+
+.tile-compare video {
+  height: auto;
+  object-fit: contain;
+}
+
+.tile-compare .play {
+  top: auto;
+  bottom: 0.75rem;
+}

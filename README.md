@@ -65,6 +65,13 @@ Rest the pointer on the bottom edge and it is there.
 
 ## How it compares
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="site/media/macos-vs-wingspan-poster.png">
+  <img src="docs/media/macos-vs-wingspan.webp" width="800" alt="An illustrated side-by-side schematic. On the left, macOS: the green button sends Code to a full-screen Space of its own, Ctrl and arrow switches back, and Mission Control shows the spaces. On the right, Windows 11 with wingspan does the same with the maximize button, Win+Ctrl and arrow, and Win+Tab.">
+</picture>
+
+macOS on the left, Windows 11 with wingspan on the right: the green button and the maximize button, switching spaces, and Mission Control. An illustrated schematic of the workflow, not a screen recording.
+
 | | Full screen on its own space | Switches each screen alone | Overview | Runs on |
 |---|---|---|---|---|
 | **Windows 11 by itself** | No: maximize stays on the same desktop | No, all screens together | Task View | |

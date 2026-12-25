@@ -2,7 +2,7 @@
 
 What changed for people who use wingspan, newest first. Versions follow [Semantic Versioning](https://semver.org). Every release, with its files, is on the [releases page](https://github.com/isarns/wingspan/releases).
 
-## Unreleased
+## 0.1.0 (2026-12-25)
 
 - wingspan asks before it turns your Windows virtual desktops into spaces. **Quit** leaves them as they are.
 - The settings panel has **Show all windows**, **Settings** and **Docs**, and its pause switch is called **Enabled**, as in the menu.
