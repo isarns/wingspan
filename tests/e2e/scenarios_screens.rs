@@ -348,9 +348,14 @@ pub fn unplugged_screen_hands_its_windows_over(ctx: &Ctx) -> Result<(), String> 
     .map_err(|e| format!("plugged in again: {e}"))?;
     for (w, size) in [(&o, size_owned), (&a, size)] {
         w.activate_hidden();
-        full_screen(w).map_err(|e| format!("back: {e}"))?;
+        full_screen(w).map_err(|e| format!("back: {e}; in front: {}", foreground_text()))?;
         leave_by_api(w);
-        wait_for(TIMEOUT, || old_size_on(w, size, left.rect)).map_err(|e| format!("left: {e}"))?;
+        // Till its leave is done: that still asks for the focus, over the next one's.
+        wait_for(TIMEOUT, || {
+            left_by(&log_id(w), "toggle")?;
+            old_size_on(w, size, left.rect)
+        })
+        .map_err(|e| format!("left: {e}"))?;
     }
     o.close();
     finish(&s)

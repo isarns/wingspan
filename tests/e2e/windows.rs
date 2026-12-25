@@ -2164,6 +2164,8 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
+    /// `--max-work-area`: maximized, it leaves the taskbar its room, as apps that draw their own title bar see to themselves.
+    pub max_work_area: bool,
     /// `--menu`: a classic menu bar, "File" holding "Close"; a right-click opens a context menu.
     pub menu: bool,
     /// `--own-caption`: draws its own title bar in the client area, as Chromium does.
@@ -2323,6 +2325,9 @@ const UNDONE_AT_PROP: PCWSTR = w!("e2e-undone-at");
 const UNDO_AFTER_MS: u32 = 200;
 /// `--max-size`, in this helper process (0: not given).
 static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
+
+/// `--max-work-area`, in this helper process.
+static MAX_WORK_AREA: AtomicBool = AtomicBool::new(false);
 
 /// `--own-caption`, in this helper process.
 static OWN_CAPTION: AtomicBool = AtomicBool::new(false);
@@ -2859,6 +2864,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     BUSY_IN.store(flags.busy_in.map_or(0, |b| b as i32), Ordering::Relaxed);
     UNDO_COVER.store(flags.undo_cover, Ordering::Relaxed);
     MAX_SIZE.store(flags.max_size.unwrap_or(0), Ordering::Relaxed);
+    MAX_WORK_AREA.store(flags.max_work_area, Ordering::Relaxed);
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     POPUP.store(flags.popup, Ordering::Relaxed);
     EMPTY.store(flags.empty, Ordering::Relaxed);
@@ -3610,6 +3616,29 @@ extern "system" fn test_window_proc(
         let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
         info.ptMaxSize = POINT { x: max, y: max };
         info.ptMaxTrackSize = info.ptMaxSize;
+        return LRESULT(0);
+    }
+    if msg == WM_GETMINMAXINFO && MAX_WORK_AREA.load(Ordering::Relaxed) {
+        let mut on = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a query about this thread's own window, `on` outlives it; its lParam is the MINMAXINFO to fill in, ours to change.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut on).as_bool() {
+                let (work, whole, info) =
+                    (on.rcWork, on.rcMonitor, &mut *(lparam.0 as *mut MINMAXINFO));
+                info.ptMaxPosition = POINT {
+                    x: work.left - whole.left,
+                    y: work.top - whole.top,
+                };
+                info.ptMaxSize = POINT {
+                    x: work.right - work.left,
+                    y: work.bottom - work.top,
+                };
+            }
+        }
         return LRESULT(0);
     }
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR) {

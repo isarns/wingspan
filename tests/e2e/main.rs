@@ -1753,6 +1753,7 @@ mod driver {
                         .parse()
                         .map_err(|_| format!("--undo-cover needs a number, not {times:?}"))?;
                 }
+                "--max-work-area" => options.helper.max_work_area = true,
                 "--max-size" => {
                     let px = value(&mut args, "--max-size", "pixels")?;
                     let px = px

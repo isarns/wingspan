@@ -658,7 +658,7 @@ pub fn fill_borderless_filled_window_goes_back_at_once(ctx: &Ctx) -> Result<(), 
     let s = Start::now();
     let w = open_custom_frame(
         "e2e fill caption-less at once",
-        &["--custom-frame", "--captionless"],
+        &["--custom-frame", "--captionless", "--max-work-area"],
     )?;
     let (before, work) = (w.frame(), w.work_area());
     ensure!(

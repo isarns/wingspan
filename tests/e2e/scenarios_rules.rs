@@ -486,10 +486,10 @@ pub fn full_screen_from_an_opening_fill_gets_a_space_later(ctx: &Ctx) -> Result<
         "e2e filled fullscreen at once",
         &Helper {
             flags: &["--show-maximized", "--fullscreen-sized"],
+            no_wait: true,
             ..Helper::default()
         },
     );
-    let opened = Instant::now();
     wait_for(TIMEOUT, || {
         ensure!(
             !w.is_maximized() && near(w.frame(), w.work_area()),
@@ -498,22 +498,37 @@ pub fn full_screen_from_an_opening_fill_gets_a_space_later(ctx: &Ctx) -> Result<
         Ok(())
     })?;
     let at = w.frame();
-    w.press_f11();
-    let after = opened.elapsed();
-    ensure!(
-        after < OPEN_GRACE,
-        "set-up: F11 came {} ms after it opened, too late to test anything",
-        after.as_millis()
-    );
+    // Its Fill has settled by then.
+    thread::sleep((OPEN_GRACE * 3 / 5).saturating_sub(w.appeared().elapsed()));
+    f11_while_opening(&w)?;
     thread::sleep(OPEN_WAIT);
     w.press_f11();
-    wait_for(TIMEOUT, || own_space_gone(&w, &h, at)).map_err(|e| format!("at once: {e}"))?;
+    wait_for(TIMEOUT, || {
+        ensure!(
+            w.frame() == at,
+            "at once: not back at {at:?}: {:?}",
+            w.frame()
+        );
+        Ok(())
+    })?;
     thread::sleep(OPEN_WAIT);
     w.press_f11();
     wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("later: {e}"))?;
     w.press_f11();
     wait_for(TIMEOUT, || own_space_gone(&w, &h, at)).map_err(|e| format!("later, ended: {e}"))?;
     finish(&s)
+}
+
+/// F11 in the first second, when wingspan takes a maximize for the app's own.
+fn f11_while_opening(w: &TestWindow) -> Result<(), String> {
+    w.press_f11();
+    let after = w.appeared().elapsed();
+    ensure!(
+        after < OPEN_GRACE,
+        "set-up: F11 came {} ms after it opened, too late to test anything",
+        after.as_millis()
+    );
+    Ok(())
 }
 
 fn full_screen_at_once(ctx: &Ctx) -> Result<(), String> {
@@ -527,10 +542,11 @@ fn full_screen_at_once(ctx: &Ctx) -> Result<(), String> {
             &format!("e2e fullscreen at once {round}"),
             &Helper {
                 flags: &["--fullscreen-toggle"],
+                no_wait: true,
                 ..Helper::default()
             },
         );
-        w.press_f11();
+        f11_while_opening(&w)?;
         wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("round {round}: {e}"))?;
         let filled = lines_about("fill", &log_id(&w));
         ensure!(filled.is_empty(), "round {round}: filled: {filled:?}");
