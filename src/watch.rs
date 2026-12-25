@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
+use crate::ask;
 use crate::decide::{
     Above, Action, Bounds, Covering, FILL_SETTLE, Facts, FilledFacts, GROW_WAIT, Gesture, HIT_WAIT,
     Looks, OWN_SETTLE, OwnFacts, OwnStep, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
@@ -143,6 +144,8 @@ enum Phase {
     /// The shell cloak did not answer (or hooking failed): stock Windows until a probe finds it.
     #[default]
     Idle,
+    /// The question about old desktops is open ([`on_fold_answer`]): stock Windows until it is answered.
+    Asking,
     Ready,
     /// Quit, or the session is ending: nothing more is done.
     Stopped,
@@ -176,6 +179,8 @@ struct State {
     taskbar_at: Option<Instant>,
     /// Started at sign-in (`--login`): existing windows may still be opening ([`record_existing`]).
     at_login: bool,
+    /// The user agreed that old desktops become spaces ([`crate::decide::fold_step`]).
+    agreed: bool,
     /// Apps seen in front or maximized, most recent first (see [`recent_apps`]).
     recent: Vec<String>,
     /// The animation thread, started when `animation = mac` was first in force ([`set_settings`]).
@@ -328,6 +333,10 @@ pub fn start(window: HWND, at_login: bool) {
         s.at_login = at_login;
     });
     explorer::guard_this_thread();
+    begin_or_idle();
+}
+
+fn begin_or_idle() {
     exclusive(|| {
         if let Some(why) = begin().err() {
             // Once: the looks that find it still so say nothing.
@@ -339,12 +348,39 @@ pub fn start(window: HWND, at_login: bool) {
     });
 }
 
-/// Ruling 17: ready once the shell cloak answers; winvd only folds old desktops in and tells when away (ruling 8).
+/// The answer to [`ask::ask_to_fold`]: the start goes on, or wingspan quits with nothing touched.
+pub fn on_fold_answer(yes: bool) {
+    let window = STATE.with_borrow(|s| s.timer_window);
+    if STATE.with_borrow(|s| s.phase != Phase::Asking) {
+        return;
+    }
+    log!("desktops: {}", if yes { "continue" } else { "quit" });
+    if yes {
+        STATE.with_borrow_mut(|s| {
+            s.phase = Phase::Idle;
+            s.agreed = true;
+        });
+        begin_or_idle();
+        return;
+    }
+    // SAFETY: posting to our own window; its `WM_CLOSE` quits as the tray's Quit does.
+    if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+        log!("desktops: cannot quit: {e}");
+    }
+}
+
+/// Ruling 17: ready once the shell cloak answers; winvd only folds old desktops in and tells when away (ruling 8). `Ok` too while the user is asked about them ([`Phase::Asking`]).
 fn begin() -> Result<(), String> {
     let window = STATE.with_borrow(|s| s.timer_window);
     spaces::start(window).map_err(|e| format!("shell cloak unavailable: {e}"))?;
     spaces::replay_journal();
-    let count = spaces::migrate().inspect_err(|_| spaces::stop())?;
+    let agreed = STATE.with_borrow(|s| s.agreed);
+    let Some(count) = spaces::migrate(agreed).inspect_err(|_| spaces::stop())? else {
+        spaces::stop();
+        STATE.with_borrow_mut(|s| s.phase = Phase::Asking);
+        ask::ask_to_fold(window);
+        return Ok(());
+    };
     spaces::record_existing();
     record_existing(STATE.with_borrow(|s| s.at_login));
     if let Err(e) = hook() {
@@ -836,7 +872,7 @@ fn on_probe_timer() {
             Ok(()) => stop_probe(),
             Err(_) => start_probe(probe_every()),
         },
-        Phase::Ready | Phase::Stopped => stop_probe(),
+        Phase::Asking | Phase::Ready | Phase::Stopped => stop_probe(),
     });
 }
 
@@ -1085,7 +1121,7 @@ pub fn taskbar_created() {
             start_probe(PROBE_SOON);
             on_probe_timer();
         }
-        Phase::Stopped => {}
+        Phase::Asking | Phase::Stopped => {}
     }
 }
 

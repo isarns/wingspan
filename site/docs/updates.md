@@ -41,6 +41,16 @@ certutil -hashfile wingspan.exe SHA256
 minisign -V -H -P RWRXrcjtEkUWP+HO4is2wDMK5ucsXqZVbu7SjSC6T5tzlHUqLocsVViZ -m wingspan.exe -x wingspan.exe.minisig
 ```
 
+## Verify build provenance
+
+The signature says the project made the file. The attestation says how: GitHub records that [`.github/workflows/release.yml`](https://github.com/isarns/wingspan/blob/main/.github/workflows/release.yml) in this repository built it, and from which commit. Check it with the [GitHub CLI](https://cli.github.com), after `gh auth login`:
+
+```sh
+gh attestation verify wingspan.exe --repo isarns/wingspan --signer-workflow isarns/wingspan/.github/workflows/release.yml
+```
+
+GitHub makes these only for public repositories, so the pre-releases up to `v0.1.0-rc.9`, made while this one was private, have none. For those, check the signature above.
+
 ## If something goes wrong
 
 - **The power goes off in the middle of an update:** you may find `wingspan.old.exe` next to `wingspan.exe`. You need not do anything: the next start deletes it. If `wingspan.exe` is missing, start `wingspan.old.exe` once; it renames itself back.

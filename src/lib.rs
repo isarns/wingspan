@@ -2,6 +2,7 @@
 pub mod anim;
 pub mod arrange;
 pub mod arrival;
+pub mod ask;
 pub mod autostart;
 #[cfg(windows)]
 pub mod chrome;

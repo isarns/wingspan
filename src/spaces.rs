@@ -35,10 +35,10 @@ pub use crate::layout::{
 use crate::anim;
 use crate::cloak::{Failed, Shell, is_shell_cloaked};
 use crate::decide::{
-    Bounds, FocusStep, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
-    at_maximized_rect, at_old_size, away_after, carried, covers, doubt_since, frame_to_window,
-    is_console, may_request_focus, minimized_by_change, no_answer, shell_gone, view_late,
-    within_a_pixel,
+    Bounds, FocusStep, Fold, LateCloaks, STORE_FRAME_CLASS, after_moved_off, ask_steps,
+    at_maximized_rect, at_old_size, away_after, carried, covers, doubt_since, fold_step,
+    frame_to_window, is_console, may_request_focus, minimized_by_change, no_answer, shell_gone,
+    view_late, within_a_pixel,
 };
 use crate::desktops;
 use crate::explorer;
@@ -2404,8 +2404,8 @@ pub(crate) fn primary() -> Option<ScreenId> {
     with(|s| s.primary.clone())
 }
 
-/// Ruling 8: old Windows desktops become spaces, then go; returns those left (0: winvd does not answer), `Err` if Explorer stopped answering: nothing hidden yet, but some windows may be on this desktop already.
-pub(crate) fn migrate() -> Result<usize, String> {
+/// Ruling 8: once the user `agreed`, old Windows desktops become spaces, then go; returns those left (0: winvd does not answer), `None` if the user must be asked first (nothing touched), `Err` if Explorer stopped answering: nothing hidden yet, but some windows may be on this desktop already.
+pub(crate) fn migrate(agreed: bool) -> Result<Option<usize>, String> {
     let found = desktops::old_desktops();
     let here = desktops::current().ok();
     with(|s| s.desktop = here);
@@ -2415,7 +2415,7 @@ pub(crate) fn migrate() -> Result<usize, String> {
             return Err(e.to_owned());
         }
         log!("migrate: skipped: {e}");
-        Ok(count())
+        Ok(Some(count()))
     };
     let (old, at) = match found {
         Ok(found) => found,
@@ -2424,11 +2424,13 @@ pub(crate) fn migrate() -> Result<usize, String> {
     if here.is_none() && explorer::silent() {
         return Err("current desktop: Explorer does not answer".to_owned());
     }
-    let (Some(here), true) = (here, old.len() > 1) else {
-        return Ok(old.len());
+    let here = match (here, fold_step(old.len(), agreed)) {
+        (Some(_), Fold::Ask) => return Ok(None),
+        (Some(here), Fold::Go) => here,
+        _ => return Ok(Some(old.len())),
     };
     let Some(ids) = with(|s| s.screens.iter().map(|x| x.id.clone()).collect::<Vec<_>>()) else {
-        return Ok(old.len());
+        return Ok(Some(old.len()));
     };
     let folded = fold(&old, at, &ids);
     // Every winvd step that can skip comes before the first cloak: an error here hides nothing.
@@ -2440,7 +2442,7 @@ pub(crate) fn migrate() -> Result<usize, String> {
     }
     // Hidden at once (journal, then cloak), so a folded-in window barely shows.
     let Some(before) = with(|s| std::mem::replace(&mut s.layout, folded.layout)) else {
-        return Ok(old.len());
+        return Ok(Some(old.len()));
     };
     let all = Change {
         changed: ids,
@@ -2448,7 +2450,7 @@ pub(crate) fn migrate() -> Result<usize, String> {
     };
     if let Err(e) = apply(before, all, FocusRule::Keep, How::Instant) {
         log!("migrate: skipped: {e:?}");
-        return Ok(old.len());
+        return Ok(Some(old.len()));
     }
     // Covered while hidden; one not maximized after all, or refused, goes to the normal space it came from (P37).
     let mut full = Vec::new();
@@ -2520,11 +2522,11 @@ pub(crate) fn migrate() -> Result<usize, String> {
     match removed {
         Ok(n) => {
             log!("migrate: removed {n} desktops");
-            Ok(1)
+            Ok(Some(1))
         }
         Err(e) => {
             log!("migrate: removed 0 desktops: {e}");
-            Ok(count())
+            Ok(Some(count()))
         }
     }
 }

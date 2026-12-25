@@ -17,8 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
+use wingspan::ask::TITLE;
 use wingspan::autostart::{
-    self, QUESTION, QUESTION_TITLE, RUN_KEY, RUN_NAME, run_value, run_value_path, same_path,
+    self, QUESTION, RUN_KEY, RUN_NAME, run_value, run_value_path, same_path,
 };
 use wingspan::settings::{RELOAD_EVERY, Settings};
 use wingspan::tray::{CMD_CHECK_UPDATES_AUTO, CMD_START_AT_LOGIN};
@@ -122,9 +123,9 @@ fn runs_from(pid: u32, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// First-run questions on screen (`#32770` titled `wingspan`) of the processes `pid` accepts.
+/// Questions on screen (`#32770` titled `wingspan`) of the processes `pid` accepts.
 fn questions(mut pid: impl FnMut(u32) -> bool) -> Vec<HWND> {
-    let title = HSTRING::from(QUESTION_TITLE);
+    let title = HSTRING::from(TITLE);
     let mut found = Vec::new();
     let mut after = HWND::default();
     // SAFETY: plain queries with a static class name and a title.
@@ -138,8 +139,8 @@ fn questions(mut pid: impl FnMut(u32) -> bool) -> Vec<HWND> {
     found
 }
 
-/// The first-run question of process `pid`, if it shows.
-fn question_of(pid: u32) -> Option<HWND> {
+/// The question of process `pid`, if it shows.
+pub fn question_of(pid: u32) -> Option<HWND> {
     questions(|p| p == pid).first().copied()
 }
 
@@ -164,15 +165,15 @@ fn no_question(app: &App) -> Result<(), String> {
     })
 }
 
-fn window_text(window: HWND) -> String {
-    let mut buffer = [0u16; 512];
+pub fn window_text(window: HWND) -> String {
+    let mut buffer = [0u16; 1024];
     // SAFETY: the buffer's length goes with it.
     let len = unsafe { GetWindowTextW(window, &mut buffer) };
     String::from_utf16_lossy(&buffer[..len.max(0) as usize])
 }
 
 /// What the question says: the text of its static controls with text.
-fn question_text(dialog: HWND) -> String {
+pub fn question_text(dialog: HWND) -> String {
     let mut texts = Vec::new();
     let mut after = HWND::default();
     // SAFETY: plain queries over the dialog's children.
@@ -187,7 +188,7 @@ fn question_text(dialog: HWND) -> String {
 }
 
 /// The question's button `id` (`IDYES`, `IDNO`), if it has one.
-fn button(dialog: HWND, id: i32) -> Option<HWND> {
+pub fn button(dialog: HWND, id: i32) -> Option<HWND> {
     // SAFETY: plain query.
     unsafe { GetDlgItem(dialog, id) }.ok()
 }
@@ -204,7 +205,7 @@ fn question_is_plain(dialog: HWND) -> Result<(), String> {
         Ok(())
     })?;
     let title = window_text(dialog);
-    ensure!(title == QUESTION_TITLE, "the question is titled {title:?}");
+    ensure!(title == TITLE, "the question is titled {title:?}");
     let said = question_text(dialog);
     ensure!(
         said == QUESTION,
@@ -248,16 +249,20 @@ fn put_back_on_top(dialog: HWND) -> Result<(), String> {
         );
         Ok(())
     })?;
-    logs("first run: the question was not topmost; now it is")
+    logs("question: it was not topmost; now it is")
 }
 
-/// Clicks `Yes` or `No` as a user does; a question needing a second click fails (a finding).
+/// Clicks `Yes` or `No` as a user does.
 fn answer(dialog: HWND, yes: bool) -> Result<(), String> {
-    let (id, name) = if yes {
-        (IDYES.0, "Yes")
+    if yes {
+        click_button(dialog, IDYES.0, "Yes")
     } else {
-        (IDNO.0, "No")
-    };
+        click_button(dialog, IDNO.0, "No")
+    }
+}
+
+/// Clicks the button `id` as a user does; a question needing a second click fails (a finding).
+pub fn click_button(dialog: HWND, id: i32, name: &str) -> Result<(), String> {
     let pressed = button(dialog, id).ok_or_else(|| format!("no {name} button"))?;
     ensure!(
         wait_until(TIMEOUT, || {

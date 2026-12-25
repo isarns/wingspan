@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SendMessageW, WM_APP, WM_ENDSESSION, WM_QUERYENDSESSION,
+    IDCANCEL, IDOK, PostMessageW, SendMessageW, WM_APP, WM_COMMAND, WM_ENDSESSION,
+    WM_QUERYENDSESSION,
 };
 use windows::core::GUID;
+use wingspan::ask::{CONTINUE, FOLD_QUESTION, QUIT};
 use wingspan::cloak::Shell;
 use wingspan::decide::{FILL_SETTLE, own_desktop_name};
 use wingspan::explorer;
@@ -20,11 +22,12 @@ use wingspan::settings::Animation;
 use crate::checks::*;
 use crate::driver::*;
 use crate::input::{move_to, win_ctrl};
+use crate::scenarios_autostart::{button, click_button, question_of, question_text, window_text};
 use crate::scenarios_core::*;
 use crate::scenarios_gates::{centre, with_a_limit};
 use crate::scenarios_rules::*;
 use crate::scenarios_screens::minimized;
-use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, open_menu};
+use crate::scenarios_tray::{ICON_BACK, close_menu, icon_back, logs, open_menu};
 use crate::windows::*;
 
 /// How soon after `WM_CLOSE` wingspan must be gone, rule 8 included.
@@ -346,6 +349,94 @@ fn before_ready(line: &str) -> Result<(), String> {
     ensure!(
         at.is_some() && at < ready,
         "want {line:?} before `ready:`: {lines:?}"
+    );
+    Ok(())
+}
+
+/// wingspan `pid`'s question about old desktops, if it shows with its own words on the buttons.
+fn fold_question_of(pid: u32) -> Option<HWND> {
+    question_of(pid).filter(|&dialog| {
+        [(IDOK, CONTINUE), (IDCANCEL, QUIT)]
+            .iter()
+            .all(|&(id, name)| button(dialog, id.0).map(window_text).as_deref() == Some(name))
+    })
+}
+
+/// Presses Continue, by message: the scenarios with old desktops are about what comes after.
+pub fn continue_if_asked(pid: u32) {
+    if let Some(dialog) = fold_question_of(pid) {
+        // SAFETY: a message with no pointers; a stale handle just fails.
+        let _ = unsafe { PostMessageW(dialog, WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(0)) };
+    }
+}
+
+/// A window on a desktop named by the user, and wingspan started: its question, with nothing touched meanwhile.
+fn asked_about_a_named_desktop(ctx: &Ctx) -> Result<(App, TestWindow, GUID, HWND), String> {
+    let s = Start::now();
+    let w = TestWindow::open("e2e asked first");
+    let yours = new_named_desktop("Work")?;
+    move_to_desktop(&w, yours)?;
+    fresh_folders(Some(&default_settings()));
+    let app = App::launch_here(&ctx.app, &[]);
+    let dialog = wait_for(READY_TIMEOUT, || {
+        fold_question_of(app.pid()).ok_or_else(|| "no question about the desktops".to_owned())
+    })?;
+    shoot("question");
+    let said = question_text(dialog);
+    ensure!(said == FOLD_QUESTION, "the question says {said:?}");
+    holds(Duration::from_secs(3), || {
+        ensure!(
+            desktops() == [s.desktop, yours] && desktop_of(w.hwnd()) == Some(yours),
+            "a desktop or its window went before the answer"
+        );
+        let lines = log_lines();
+        ensure!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with("ready:") || l.starts_with("migrate:")),
+            "it went on before the answer: {lines:?}"
+        );
+        Ok(())
+    })?;
+    Ok((app, w, yours, dialog))
+}
+
+/// Quit: wingspan ends by itself; the desktop, its name and its window are as they were.
+pub fn startup_asks_and_quit_keeps_desktops(ctx: &Ctx) -> Result<(), String> {
+    let (mut app, w, yours, dialog) = asked_about_a_named_desktop(ctx)?;
+    click_button(dialog, IDCANCEL.0, QUIT)?;
+    app.ends_within(quit_within())
+        .ok_or("wingspan still runs after Quit")?;
+    logs("desktops: quit")?;
+    ensure!(desktops().contains(&yours), "the desktop is gone");
+    let name = winvd::get_desktop(yours).get_name();
+    ensure!(name.as_deref() == Ok("Work"), "it is named {name:?}");
+    ensure!(
+        desktop_of(w.hwnd()) == Some(yours),
+        "the window left its desktop"
+    );
+    let lines = log_lines();
+    ensure!(
+        lines.last().map(String::as_str) == Some("quit")
+            && !lines.iter().any(|l| l.starts_with("migrate:")),
+        "want no `migrate:` line, and `quit` last: {lines:?}"
+    );
+    Ok(())
+}
+
+/// Continue, clicked as a user does: the desktop becomes a space, its window kept.
+pub fn startup_asks_and_continue_folds(ctx: &Ctx) -> Result<(), String> {
+    let (mut app, w, _, dialog) = asked_about_a_named_desktop(ctx)?;
+    click_button(dialog, IDOK.0, CONTINUE)?;
+    app.ready();
+    logs("desktops: continue")?;
+    before_ready("migrate: removed 1 desktops")?;
+    one_desktop()?;
+    ensure!(hidden_by_shell(w.hwnd()), "the window is not on a space");
+    app.quit();
+    ensure!(
+        wait_until(TIMEOUT, || !hidden_by_shell(w.hwnd())),
+        "the window is still hidden after Quit"
     );
     Ok(())
 }

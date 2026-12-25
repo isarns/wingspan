@@ -15,10 +15,17 @@ pub const CMD_QUIT: u16 = 108;
 pub const CMD_CHECK_NOW: u16 = 109;
 /// `Update to vX.Y.Z…`: does something only while a version is offered.
 pub const CMD_UPDATE: u16 = 110;
-/// `Show all windows` (the right-click menu only).
 pub const CMD_SHOW_ALL: u16 = 111;
+/// Opens [`DOCS`] (the flyout only).
+pub const CMD_OPEN_DOCS: u16 = 112;
 /// Plus n: toggles the n-th (from 0) `Excluded apps` app (see `settings::excluded_menu`).
 pub const CMD_EXCLUDE_FIRST: u16 = 200;
+
+/// The website's docs.
+pub const DOCS: &str = "https://isarns.github.io/wingspan/docs/";
+
+/// The pause switch, by the same name in the flyout and the menu.
+pub const ENABLED: &str = "Enabled";
 
 /// What the tooltip says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +137,10 @@ pub enum Target {
     Excluded,
     StartAtLogin,
     CheckForUpdates,
+    ShowAll,
+    /// The settings file.
+    Settings,
+    Docs,
     CheckNow,
     OpenLog,
     Quit,
@@ -144,8 +155,15 @@ pub struct Spot {
 const WIDTH: f32 = 300.0;
 /// The header band at the top: logo, name, version and the Update button.
 pub const HEADER: f32 = 58.0;
-/// The footer band at the bottom, under a 1 px line: Check now, Open log, Quit.
-pub const FOOTER: f32 = 40.0;
+/// The footer band at the bottom, under a 1 px line: two rows of three buttons ([`FOOTER_ROWS`]).
+pub const FOOTER: f32 = 72.0;
+const FOOTER_ROWS: [[Target; 3]; 2] = [
+    [Target::ShowAll, Target::Settings, Target::Docs],
+    [Target::CheckNow, Target::OpenLog, Target::Quit],
+];
+/// Left edge and width; the first has room for **Show all windows**.
+const FOOTER_COLUMNS: [(f32, f32); 3] = [(8.0, 112.0), (124.0, 80.0), (208.0, 84.0)];
+const FOOTER_BUTTON: f32 = 28.0;
 const INSET: f32 = 12.0;
 const GAP: f32 = 6.0;
 const ROW: f32 = 40.0;
@@ -166,6 +184,19 @@ const UPDATE_RIGHT: f32 = WIDTH - 16.0;
 /// The Update button's text.
 pub fn update_label(version: &str) -> String {
     format!("Update to {version}")
+}
+
+/// What a footer button says; `None` for every other part.
+pub fn footer_label(target: Target) -> Option<&'static str> {
+    match target {
+        Target::ShowAll => Some("Show all windows"),
+        Target::Settings => Some("Settings"),
+        Target::Docs => Some("Docs"),
+        Target::CheckNow => Some("Check now"),
+        Target::OpenLog => Some("Open log"),
+        Target::Quit => Some("Quit"),
+        _ => None,
+    }
 }
 
 /// The Excluded apps row's caption.
@@ -233,7 +264,7 @@ fn body_top(panel: &Panel) -> f32 {
 
 /// The whole panel and its targets, top to bottom; the Update button first when offered.
 pub fn layout(panel: &Panel) -> (Area, Vec<Spot>) {
-    let mut spots = Vec::with_capacity(11);
+    let mut spots = Vec::with_capacity(14);
     let mut add = |target, area| spots.push(Spot { target, area });
     if let Some((version, _)) = &panel.offer {
         // Text width estimated at 5.5 px a character of 11 px Segoe UI, plus padding.
@@ -278,20 +309,13 @@ pub fn layout(panel: &Panel) -> (Area, Vec<Spot>) {
         y += h + GAP;
     }
     let footer = y - GAP + 10.0;
-    for (target, x, w) in [
-        (Target::CheckNow, 8.0, 76.0),
-        (Target::OpenLog, 116.0, 68.0),
-        (Target::Quit, 248.0, 44.0),
-    ] {
-        add(
-            target,
-            Area {
-                x,
-                y: footer + 6.0,
-                w,
-                h: FOOTER - 12.0,
-            },
-        );
+    let mut y = footer + 6.0;
+    for buttons in FOOTER_ROWS {
+        for (target, (x, w)) in buttons.into_iter().zip(FOOTER_COLUMNS) {
+            let h = FOOTER_BUTTON;
+            add(target, Area { x, y, w, h });
+        }
+        y += FOOTER_BUTTON + 4.0;
     }
     let whole = Area {
         x: 0.0,
@@ -330,10 +354,8 @@ pub fn stops(panel: &Panel) -> Vec<Target> {
             Target::Excluded,
             Target::StartAtLogin,
             Target::CheckForUpdates,
-            Target::CheckNow,
-            Target::OpenLog,
-            Target::Quit,
         ])
+        .chain(FOOTER_ROWS.into_iter().flatten())
         .collect()
 }
 
@@ -363,6 +385,9 @@ pub fn action(panel: &Panel, target: Target) -> Action {
         Target::CheckForUpdates => Action::Stay(CMD_CHECK_UPDATES_AUTO),
         Target::Update if matches!(panel.offer, Some((_, false))) => Action::Close(CMD_UPDATE),
         Target::Update => Action::Nothing,
+        Target::ShowAll => Action::Close(CMD_SHOW_ALL),
+        Target::Settings => Action::Close(CMD_EDIT_EXCLUDED),
+        Target::Docs => Action::Close(CMD_OPEN_DOCS),
         Target::CheckNow => Action::Close(CMD_CHECK_NOW),
         Target::OpenLog => Action::Close(CMD_OPEN_LOG),
         Target::Quit => Action::Close(CMD_QUIT),
@@ -525,6 +550,9 @@ mod tests {
                 Excluded,
                 StartAtLogin,
                 CheckForUpdates,
+                ShowAll,
+                Settings,
+                Docs,
                 CheckNow,
                 OpenLog,
                 Quit
@@ -680,6 +708,9 @@ mod tests {
             Excluded,
             StartAtLogin,
             CheckForUpdates,
+            ShowAll,
+            Settings,
+            Docs,
             CheckNow,
             OpenLog,
             Quit,
@@ -787,10 +818,50 @@ mod tests {
             assert!(!overlap(card, header) && !overlap(card, footer));
             for s in &spots {
                 assert_eq!(s.target == Update, inside(header, s.area), "{s:?}");
-                let foot = matches!(s.target, CheckNow | OpenLog | Quit);
+                let foot = footer_label(s.target).is_some();
                 assert_eq!(foot, inside(footer, s.area), "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn footer_buttons_are_a_grid_with_room_for_their_labels() {
+        let (whole, spots) = layout(&panel());
+        let foot: Vec<_> = spots
+            .iter()
+            .filter_map(|s| footer_label(s.target).map(|label| (label, s.area)))
+            .collect();
+        assert_eq!(
+            foot.iter().map(|&(label, _)| label).collect::<Vec<_>>(),
+            [
+                "Show all windows",
+                "Settings",
+                "Docs",
+                "Check now",
+                "Open log",
+                "Quit"
+            ]
+        );
+        for &(label, a) in &foot {
+            // 12 px Segoe UI: 6 px a character on average, and 6 px on each side.
+            let needs = 6.0 * label.chars().count() as f32 + 12.0;
+            assert!(a.w >= needs, "{label}: {} px, needs {needs}", a.w);
+        }
+        let (top, bottom) = foot.split_at(3);
+        for ((_, a), (_, b)) in top.iter().zip(bottom) {
+            assert_eq!((a.x, a.w, a.h), (b.x, b.w, b.h), "a column");
+            assert!(b.y >= a.y + a.h);
+        }
+        for row in [top, bottom] {
+            assert!(row.iter().all(|(_, a)| a.y == row[0].1.y), "a row");
+        }
+        let (first, last) = (foot[0].1, foot[5].1);
+        assert_eq!(first.x, whole.w - (last.x + last.w), "even margins");
+        assert_eq!(
+            first.y - (whole.h - FOOTER),
+            whole.h - (last.y + last.h),
+            "even above and below"
+        );
     }
 
     #[test]
@@ -884,6 +955,9 @@ mod tests {
             action(&p, CheckForUpdates),
             Action::Stay(CMD_CHECK_UPDATES_AUTO)
         );
+        assert_eq!(action(&p, ShowAll), Action::Close(CMD_SHOW_ALL));
+        assert_eq!(action(&p, Settings), Action::Close(CMD_EDIT_EXCLUDED));
+        assert_eq!(action(&p, Docs), Action::Close(CMD_OPEN_DOCS));
         assert_eq!(action(&p, CheckNow), Action::Close(CMD_CHECK_NOW));
         assert_eq!(action(&p, OpenLog), Action::Close(CMD_OPEN_LOG));
         assert_eq!(action(&p, Quit), Action::Close(CMD_QUIT));

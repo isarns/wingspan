@@ -43,6 +43,7 @@
           <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download</a>
           <a class="button secondary" href="docs/install.html">How to install</a>
         </p>
+        <p class="trust">Free &amp; open source (MIT) · Windows&nbsp;11 24H2+ · 1.9&nbsp;MB Rust · No telemetry · <a href="https://github.com/isarns/wingspan">View on GitHub</a></p>
       </div>
 
       <figure class="try">
@@ -63,7 +64,7 @@
         </div>
         <figcaption>
           <span class="spaces" hidden></span>
-          <span class="hint">A small copy of how it behaves. The real thing is below.</span>
+          <span class="hint">Interactive preview — click the green button. Real Windows&nbsp;11 clips below.</span>
           <span class="said" role="status"></span>
         </figcaption>
       </figure>
@@ -72,6 +73,11 @@
     <section class="wide" aria-labelledby="features">
       <h2 id="features">More than the green button</h2>
       <div class="tiles">
+        <article class="tile tile-screens">
+          <img src="media/two-screens.webp" width="1600" height="600" alt="Two screens side by side. On the left, File Explorer on the desktop with its taskbar. On the right, Notepad full screen without one.">
+          <h3>Each screen on its own</h3>
+          <p>Every screen has its own spaces. Go full screen or switch on one, and the others stay exactly as they are.</p>
+        </article>
         <article class="tile tile-mission">
           <video src="media/mission-control.mp4" poster="media/mission-control.webp" width="1024" height="640" muted loop playsinline preload="none"></video>
           <h3>Mission Control</h3>
@@ -82,22 +88,28 @@
           <h3>One motion, in and out</h3>
           <p>The window grows into its space and shrinks back to where it was, at its old size.</p>
         </article>
-        <article class="tile tile-screens">
-          <img src="media/two-screens.webp" width="1600" height="600" loading="lazy" alt="Two screens side by side. On the left, File Explorer on the desktop with its taskbar. On the right, Notepad full screen without one.">
-          <h3>Each screen on its own</h3>
-          <p>Go full screen on one screen, and the other stays exactly as it is.</p>
-        </article>
         <article class="tile tile-taskbar">
           <video src="media/taskbar.mp4" poster="media/taskbar.webp" width="1000" height="760" muted loop playsinline preload="none"></video>
-          <h3>Nothing but your window</h3>
-          <p>The taskbar and the title bar get out of the way. Rest the pointer at the edge and they are back.</p>
+          <h3>The taskbar gets out of the way</h3>
+          <p>It hides in full screen. Rest the pointer on the bottom edge and it is back. Standard Windows title bars hide too. Apps that draw their own (Chrome, Edge, VS Code, File Explorer, Notepad) keep theirs, as Chrome and VS Code do on a Mac.</p>
         </article>
         <article class="tile tile-panel">
-          <div class="desk"><img src="media/tray-flyout.png" width="300" height="388" loading="lazy" alt="The wingspan panel, with switches for On, Start at login and Check for updates, the animation, and the excluded apps."></div>
+          <div class="desk"><img src="media/tray-flyout.png" width="300" height="420" alt="The wingspan panel, with switches for Enabled, Start at login and Check for updates, the animation, and the excluded apps."></div>
           <h3>Settings you can leave alone</h3>
           <p>It works from the first start. The tray icon has a pause switch, the choice of animation and a list of apps to leave out.</p>
         </article>
       </div>
+    </section>
+
+    <section class="wide compare" aria-labelledby="compare">
+      <h2 id="compare">macOS and Windows 11 with wingspan, side by side</h2>
+      <article class="tile tile-compare">
+        <div class="compare-clip">
+          <video src="media/macos-vs-wingspan.mp4" poster="media/macos-vs-wingspan-poster.png" width="1280" height="720" muted loop playsinline preload="none" aria-label="Illustrated side-by-side schematic: macOS on the left, Windows 11 with wingspan on the right."></video>
+        </div>
+        <h3>The same moves, on both</h3>
+        <p>The green button and the maximize button, switching spaces, and Mission Control. An illustrated schematic of the workflow, not a screen recording. The clips above are the real app on Windows&nbsp;11.</p>
+      </article>
     </section>
 
     <section class="wide twins" aria-labelledby="keys">
@@ -130,9 +142,11 @@
       <h2 id="install">Up and running in a minute</h2>
       <ol>
         <li><strong>Download</strong> <code>wingspan.exe</code> from the <a href="https://github.com/isarns/wingspan/releases/latest">latest release</a>. You need Windows&nbsp;11 24H2 or later.</li>
-        <li><strong>Double-click it.</strong> The file has no Windows code-signing certificate, so SmartScreen may say <q>Windows protected your PC</q>. Click <b>More info</b>, then <b>Run anyway</b>. With Smart App Control on, Windows blocks it.</li>
+        <li><strong>Double-click it.</strong> The file has no Windows code-signing certificate, so SmartScreen may say <q>Windows protected your PC</q>. Click <b>More info</b>, then <b>Run anyway</b>.</li>
         <li><strong>Maximize a window.</strong> The tray icon, behind the <b>^</b> arrow on the taskbar, holds the few settings there are.</li>
       </ol>
+      <p class="callout"><strong>Smart App Control on?</strong> Then Windows blocks wingspan, and has no way to allow a single app. <a href="docs/install.html#what-windows-says-the-first-time">Check yours before you download</a>.</p>
+      <p class="callout"><strong>Virtual desktops?</strong> wingspan <a href="docs/install.html#if-you-use-windows-virtual-desktops">replaces them for good</a>. Your windows stay open.</p>
     </section>
 
     <section class="wide faq" aria-labelledby="faq">

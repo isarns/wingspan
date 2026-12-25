@@ -43,6 +43,7 @@ function go(space) {
 for (const w of windows) {
   w.querySelector('button').onclick = () => {
     const name = w.dataset.window;
+    screen.classList.add('tried'); // the cue on the green button has done its job
     if (full.includes(w)) {
       full = full.filter((f) => f !== w);
       shown = 0;
@@ -73,7 +74,7 @@ const seen = new IntersectionObserver(
 );
 for (const video of document.querySelectorAll('video')) {
   const b = document.createElement('button');
-  const name = video.parentElement.querySelector('h3').textContent;
+  const name = video.closest('article').querySelector('h3').textContent;
   const label = () => {
     b.textContent = video.paused ? 'Play' : 'Pause';
     b.ariaLabel = `${b.textContent} the clip: ${name}`;

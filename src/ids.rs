@@ -21,6 +21,7 @@ pub const fn distinct(ids: &[usize]) -> bool {
 const _: () = assert!(distinct(&[
     crate::anim::WM_ANIM as usize,
     crate::arrival::WM_ARRIVAL as usize,
+    crate::ask::WM_FOLD as usize,
     crate::autostart::WM_AUTOSTART_DONE as usize,
     crate::autostart::WM_FIRST_RUN as usize,
     crate::fill::WM_FILL_DRAG as usize,

@@ -1,7 +1,7 @@
 //! The tray icon and its menu (PRD section 6); a left click opens `flyout`. A failed call is logged and skipped.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::ffi::OsString;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -52,8 +52,8 @@ pub const ICON_ID: u32 = 1;
 
 pub use crate::look::{
     CMD_ANIM_MAC, CMD_ANIM_OFF, CMD_ANIM_SLIDE, CMD_CHECK_NOW, CMD_CHECK_UPDATES_AUTO,
-    CMD_EDIT_EXCLUDED, CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_LOG, CMD_QUIT, CMD_SHOW_ALL,
-    CMD_START_AT_LOGIN, CMD_UPDATE,
+    CMD_EDIT_EXCLUDED, CMD_ENABLED, CMD_EXCLUDE_FIRST, CMD_OPEN_DOCS, CMD_OPEN_LOG, CMD_QUIT,
+    CMD_SHOW_ALL, CMD_START_AT_LOGIN, CMD_UPDATE,
 };
 
 /// How long a quit waits for the icon's thread: Explorer may be slow to drop the icon.
@@ -670,7 +670,7 @@ fn build_menu(
         // SAFETY: a plain call; the text outlives it.
         unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(label())) }?;
         separator(menu)?;
-        item(menu, CMD_ENABLED, "Enabled", settings.enabled)?;
+        item(menu, CMD_ENABLED, look::ENABLED, settings.enabled)?;
         let animation = submenu(menu, w!("Animation"))?;
         item(animation, CMD_ANIM_MAC, "Mac-style", false)?;
         item(animation, CMD_ANIM_SLIDE, "Slide", false)?;
@@ -805,6 +805,7 @@ pub(crate) fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bo
         }
         CMD_EDIT_EXCLUDED => open(settings::ensure_file()),
         CMD_OPEN_LOG => open(log::path()),
+        CMD_OPEN_DOCS => open(look::DOCS),
         CMD_SHOW_ALL => {
             log!("menu: show all windows");
             watch::show_all("menu");
@@ -845,12 +846,13 @@ pub(crate) fn run(window: HWND, id: u16, shown: Option<&[(String, bool)]>) -> bo
     true
 }
 
-/// On a thread of its own: the shell may be slow and wants an STA, which wingspan's thread is not.
-fn open(path: PathBuf) {
+/// A file or a web page. On a thread of its own: the shell may be slow and wants an STA, which wingspan's thread is not.
+fn open(what: impl Into<OsString>) {
+    let what = what.into();
     let opened = std::thread::Builder::new()
         .name("open".to_owned())
         .spawn(move || {
-            let file = HSTRING::from(path.as_os_str());
+            let file = HSTRING::from(what.as_os_str());
             // SAFETY: plain calls on this thread; `file` outlives them.
             let (code, error) = unsafe {
                 let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -871,15 +873,15 @@ fn open(path: PathBuf) {
             };
             // Anything above 32 is success.
             if code > 32 {
-                log!("menu: opened {}", path.display());
+                log!("menu: opened {}", what.display());
             } else {
                 log!(
                     "menu: cannot open {}: ShellExecute {code}: {error}",
-                    path.display()
+                    what.display()
                 );
             }
         });
     if let Err(e) = opened {
-        log!("menu: cannot open a file: no thread: {e}");
+        log!("menu: cannot open it: no thread: {e}");
     }
 }

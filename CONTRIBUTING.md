@@ -2,9 +2,11 @@
 
 Bug reports, ideas and pull requests are welcome.
 
-- **A bug:** [open an issue](https://github.com/isarns/wingspan/issues/new/choose) with your Windows build (`winver`), your wingspan version and the lines of the log around the moment it went wrong. The log holds file paths with your Windows user name in them: read it before you post it.
-- **An idea:** say what a Mac does in that spot. wingspan copies the Mac, so that settles most questions.
+- **A bug:** [report it](https://github.com/isarns/wingspan/issues/new?template=bug_report.yml) with your Windows build (`winver`), your wingspan version and the lines of the log around the moment it went wrong. The log holds file paths with your Windows user name in them: read it before you post it.
+- **An idea:** [suggest it](https://github.com/isarns/wingspan/issues/new?template=feature_request.yml) and say what a Mac does in that spot. wingspan copies the Mac, so that settles most questions.
 - **A security problem:** see [SECURITY.md](SECURITY.md), not a public issue.
+
+Everyone here follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Build it
 
@@ -32,7 +34,7 @@ The git hooks ([pre-commit](https://pre-commit.com)) check whitespace, YAML and 
 1. Run `task hooks` once, and `task verify` before you push.
 2. Title it as a [Conventional Commit](https://www.conventionalcommits.org), such as `fix(spaces): …` or `docs: …`.
 3. If the change can be seen, add a screenshot or a short clip.
-4. If wingspan behaves differently afterwards, change the [docs](site/docs) in the same pull request.
+4. If wingspan behaves differently afterwards, change the [docs](site/docs) in the same pull request, and add a line under **Unreleased** in the [changelog](CHANGELOG.md).
 
 [`docs/PRD.md`](docs/PRD.md) says what wingspan should do and why.
 

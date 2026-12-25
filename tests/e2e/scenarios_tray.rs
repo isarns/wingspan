@@ -1229,7 +1229,7 @@ pub fn flyout_opens_and_esc_closes(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
-/// No update is offered: focus starts on the On switch.
+/// No update is offered: focus starts on the Enabled switch.
 pub fn flyout_keys_reach_commands(ctx: &Ctx) -> Result<(), String> {
     let start = with(|x| x.animation = Animation::Off);
     let app = App::start_with(&ctx.app, Some(&wingspan::settings::render(&start)));
@@ -1383,7 +1383,7 @@ pub fn flyout_keys_reach_updates_and_log(ctx: &Ctx) -> Result<(), String> {
     close_editors("wingspan.log");
     wait_for(TIMEOUT, || icon_rect(app.window()?))?;
     let flyout = open_flyout(&app)?;
-    // On, the picker, Excluded apps, Start at login: Check for updates is the fifth stop, as the first key only shows the focus.
+    // Enabled, the picker, Excluded apps, Start at login: Check for updates is the fifth stop, as the first key only shows the focus.
     for _ in 0..5 {
         chord(&[VK_TAB]);
     }
@@ -1400,15 +1400,50 @@ pub fn flyout_keys_reach_updates_and_log(ctx: &Ctx) -> Result<(), String> {
             ..start
         },
     )?;
-    // Check now, then Open log.
-    chord(&[VK_TAB]);
-    chord(&[VK_TAB]);
+    // Show all windows, Settings, Docs, Check now, then Open log.
+    for _ in 0..5 {
+        chord(&[VK_TAB]);
+    }
     chord(&[VK_RETURN]);
     flyout_closes(&app, "Open log")?;
     let editor = editor_shows("wingspan.log")?;
     let log = app_log().ok_or("no log")?;
     logs(&format!("menu: opened {}", log.display()))?;
     note(format!("wingspan.log in {editor}"));
+    app.quit();
+    finish(&s)
+}
+
+/// Show all windows brings a hidden window back; Settings opens the file. Both close the flyout.
+pub fn flyout_shows_all_and_opens_settings(ctx: &Ctx) -> Result<(), String> {
+    let app = App::start(&ctx.app);
+    let s = Start::now();
+    let home = TestWindow::open("e2e flyout home");
+    let w = TestWindow::open("e2e flyout show all");
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    ensure!(
+        hidden_by_shell(home.hwnd()),
+        "set-up: the home window is not hidden"
+    );
+    wait_for(TIMEOUT, || icon_rect(app.window()?))?;
+    let flyout = open_flyout(&app)?;
+    click_at(flyout_point(flyout, Target::ShowAll)?);
+    flyout_closes(&app, "Show all windows")?;
+    logs("menu: show all windows")?;
+    wait_for(TIMEOUT, || {
+        ensure!(!is_cloaked(home.hwnd()), "the home window is still hidden");
+        ensure!(!is_cloaked(w.hwnd()), "the full-screen window is hidden");
+        Ok(())
+    })?;
+    close_editors("settings.ini");
+    let flyout = open_flyout(&app)?;
+    shoot("panel");
+    click_at(flyout_point(flyout, Target::Settings)?);
+    flyout_closes(&app, "Settings")?;
+    let editor = editor_shows("settings.ini")?;
+    logs(&format!("menu: opened {}", app.settings_file().display()))?;
+    note(format!("settings.ini in {editor}"));
     app.quit();
     finish(&s)
 }

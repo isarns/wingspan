@@ -6,15 +6,18 @@ You need none of these: wingspan works the moment it runs. When you do want to c
 
 Click the wingspan icon.
 
-<img src="../media/tray-flyout.png" width="300" height="388" alt="The wingspan settings panel, with On, Animation, Excluded apps, Start at login, Check for updates, then Check now, Open log and Quit.">
+<img src="../media/tray-flyout.png" width="300" height="420" alt="The wingspan settings panel, with Enabled, Animation, Excluded apps, Start at login, Check for updates, then Show all windows, Settings, Docs, Check now, Open log and Quit.">
 
-- **On** pauses and resumes wingspan.
+- **Enabled** pauses and resumes wingspan.
 - **Animation** picks **Mac-style**, **Slide** or **Off**. See [Animation](#animation).
 - **Excluded apps** shows how many apps are excluded; click it for the list.
 - **Start at login** and **Check for updates** are switches.
 - **Update to X.Y.Z** shows next to the version when a newer one is out.
+- **Show all windows** shows every hidden window, as in [the menu](#the-tray-menu).
+- **Settings** opens the [settings file](#the-settings-file), and **Docs** opens these pages in your browser.
+- **Check now** looks for an update, **Open log** opens the log, and **Quit** shows every window and exits.
 
-Changes apply at once and the panel stays open. **Check now**, **Open log** and **Quit** close it. `Esc` or a click elsewhere closes it too.
+Changes apply at once and the panel stays open. The buttons close it. `Esc` or a click elsewhere closes it too.
 
 By keyboard: the first key shows which part has the focus. After that, `Tab` moves between the parts, `Space` or `Enter` acts, and `←` and `→` change the animation when it has the focus. With High Contrast on, a click opens the menu instead.
 

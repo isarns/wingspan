@@ -33,7 +33,7 @@ On a Mac, the green button gives a window its own space. On Windows, maximize ju
 - **Full screen on its own space.** The window grows into a new space, right next to the one you were on. Leave or close it and you are back where you were.
 - **Spaces for each screen.** Switch one screen, and the others stay as they are.
 - **Mission Control.** The open windows on every screen at once, with the spaces along the top. Drag a window to another space, or to a new one.
-- **Nothing in the way.** The taskbar and the title bar hide in full screen, and come back when you rest the pointer at the edge.
+- **The taskbar gets out of the way.** It hides in full screen and comes back when you rest the pointer on the bottom edge. Standard Windows title bars hide too; apps that draw their own (Chrome, Edge, VS Code, File Explorer, Notepad) keep theirs, as Chrome and VS Code do on a Mac.
 - **Fill.** Double-click the title bar and the window fills the screen without leaving its space.
 - **Videos and F11 too.** Whatever goes full screen by itself gets a space, and gives it back when it ends.
 - **No window gets lost.** Quit, crash or an Explorer restart: every hidden window is shown again.
@@ -63,14 +63,45 @@ Rest the pointer on the bottom edge and it is there.
   <img src="docs/media/taskbar.webp" width="720" alt="Notepad in full screen. The pointer rests on the bottom edge and the taskbar comes up.">
 </picture>
 
+## How it compares
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="site/media/macos-vs-wingspan-poster.png">
+  <img src="docs/media/macos-vs-wingspan.webp" width="800" alt="An illustrated side-by-side schematic. On the left, macOS: the green button sends Code to a full-screen Space of its own, Ctrl and arrow switches back, and Mission Control shows the spaces. On the right, Windows 11 with wingspan does the same with the maximize button, Win+Ctrl and arrow, and Win+Tab.">
+</picture>
+
+macOS on the left, Windows 11 with wingspan on the right: the green button and the maximize button, switching spaces, and Mission Control. An illustrated schematic of the workflow, not a screen recording.
+
+| | Full screen on its own space | Switches each screen alone | Overview | Runs on |
+|---|---|---|---|---|
+| **Windows 11 by itself** | No: maximize stays on the same desktop | No, all screens together | Task View | |
+| [**MaximizeToVirtualDesktop**](https://github.com/shanselman/MaximizeToVirtualDesktop) (OSS, MIT) | A hotkey, or `Shift` and a click on maximize | No, it uses Windows' desktops | Task View | Any Windows 11 |
+| [**IndepenDesk**](https://github.com/harungecit/IndepenDesk) (OSS, MIT) / [**ScreenSpaces**](https://futurecode.com.tr/en/urunler/screenspaces-multi-monitor/) (closed source) | No (workspace switching only) | Yes | Their own | Windows 10 and 11 |
+| **wingspan** (OSS, MIT) | The plain maximize button | Yes | Mission Control | Windows 11 24H2 or later |
+
+From each project's own page, December 2026. Something wrong or out of date? [Open an issue](https://github.com/isarns/wingspan/issues/new/choose).
+
 ## Install
+
+> [!WARNING]
+> **Do you use Windows' virtual desktops?** wingspan replaces them with its own spaces. If you have more than one when it starts, it asks before it touches them. **Continue** keeps every window open but removes the extra desktops and their names, and they do not come back when you quit. **Quit** changes nothing. [More](site/docs/install.md#if-you-use-windows-virtual-desktops)
 
 1. Download `wingspan.exe` from the [latest release](https://github.com/isarns/wingspan/releases/latest). You need Windows 11 24H2 or later.
 2. Double-click it.
 3. Maximize a window.
 
 > [!NOTE]
-> The exe has no Windows code-signing certificate, so SmartScreen may say **Windows protected your PC**. Click **More info**, then **Run anyway**. With Smart App Control on, Windows blocks it. [What you may see, and how to check the file](site/docs/install.md#what-windows-says-the-first-time).
+> The exe has no Windows code-signing certificate, so SmartScreen may say **Windows protected your PC**. Click **More info**, then **Run anyway**. With Smart App Control on, Windows blocks it. [What you may see](site/docs/install.md#what-windows-says-the-first-time).
+
+### Check where the file came from
+
+The [release workflow](.github/workflows/release.yml) builds every release on GitHub from a commit on `main` and signs it with the project's key. Releases made since the repository went public also carry a build attestation. With the [GitHub CLI](https://cli.github.com), logged in:
+
+```sh
+gh attestation verify wingspan.exe --repo isarns/wingspan --signer-workflow isarns/wingspan/.github/workflows/release.yml
+```
+
+It passes only for a file that workflow built. It does not silence SmartScreen, which goes by Windows certificates. The pre-releases up to `v0.1.0-rc.9` have no attestation; check those by [signature](site/docs/updates.md#check-a-download-yourself).
 
 ## Shortcuts
 
@@ -90,9 +121,19 @@ Rest the pointer on the bottom edge and it is there.
 
 You need none, but they are there: click the tray icon to pause wingspan, pick the animation, exclude an app, or start it when you sign in.
 
-<img src="site/media/tray-flyout.png" width="300" height="388" alt="The wingspan settings panel, with On, Animation, Excluded apps, Start at login and Check for updates.">
+<img src="site/media/tray-flyout.png" width="300" height="420" alt="The wingspan settings panel, with Enabled, Animation, Excluded apps, Start at login and Check for updates.">
 
 Everything is also in one small text file. See [Settings](site/docs/settings.md).
+
+## Known limits
+
+- **A Windows update can break it,** a few times a year, until a wingspan update follows. Your windows stay as they are.
+- **Animations need Windows' own.** **Slide** and **Mac-style** work only with **Animation effects** on (Settings → Accessibility → Visual effects).
+- **Programs running as administrator are left alone.** They never go full screen, and while one is in front `Win+Ctrl+←/→` does not reach wingspan.
+- **When Explorer restarts, the spaces start over:** every window is shown, with one space per screen.
+- **`taskkill /f /im wingspan.exe` also ends the keeper,** the process that shows hidden windows after a crash. Start wingspan again to get them back.
+
+[All known limits](site/docs/limits.md)
 
 ## FAQ
 
