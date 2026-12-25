@@ -1,0 +1,49 @@
+name: Something is wrong
+description: A window went to the wrong place, an app misbehaves, wingspan stopped working
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Say which app it was. A screenshot or a short clip helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be seen again?
+      placeholder: |
+        1. Open Notepad
+        2. Press the maximize button
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: wingspan version
+      description: At the top of the tray panel.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows build
+      description: Press Win+R and run winver.
+      placeholder: 25H2, build 26200.1234
+    validations:
+      required: true
+  - type: input
+    id: screens
+    attributes:
+      label: Screens
+      description: How many, and their scaling, if it may matter.
+      placeholder: Two, 100 % and 150 %
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The lines around the moment it went wrong, from Open log in the tray. It holds file paths with your Windows user name in them, so read it first.
+      render: text

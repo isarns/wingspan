@@ -6,10 +6,16 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
       - '.github/workflows/pages.yml'
   pull_request:
     paths:
       - 'site/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -42,6 +48,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # marked, pinned by site/package-lock.json, is all it installs; the job can only read.
+      - name: Build the site into target/site
+        working-directory: site
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run build
+
       - name: Install the Nu Html Checker
         run: |
           cd "$RUNNER_TEMP"
@@ -56,24 +69,24 @@ jobs:
         run: |
           port=8000
           base="http://127.0.0.1:$port"
-          mapfile -t pages < <(cd site && find . -type f -name '*.html' | sed 's|^\./||' | sort)
-          mapfile -t assets < <(find site -type f \( -name '*.css' -o -name '*.svg' \) | sort)
-          (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in site/"; exit 1; }
+          mapfile -t pages < <(cd target/site && find . -type f -name '*.html' | sed 's|^\./||' | sort)
+          mapfile -t assets < <(find target/site -type f \( -name '*.css' -o -name '*.svg' \) | sort)
+          (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in target/site/"; exit 1; }
           urls=()
           for page in "${pages[@]}"; do
             urls+=("$base/$page")
           done
 
-          python3 -m http.server --bind 127.0.0.1 --directory site "$port" > "$RUNNER_TEMP/http.log" 2>&1 &
+          python3 -m http.server --bind 127.0.0.1 --directory target/site "$port" > "$RUNNER_TEMP/http.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2> /dev/null || true' EXIT
-          serves_site() { curl -fs --max-time 2 "$base/${pages[0]}" | cmp -s - "site/${pages[0]}"; }
+          serves_site() { curl -fs --max-time 2 "$base/${pages[0]}" | cmp -s - "target/site/${pages[0]}"; }
           for _ in {1..50}; do
             serves_site && break
             sleep 0.2
           done
           if ! serves_site; then
-            echo "::error::could not serve site/ on $base for the HTML check"
+            echo "::error::could not serve target/site/ on $base for the HTML check"
             cat "$RUNNER_TEMP/http.log"
             exit 1
           fi
@@ -101,14 +114,14 @@ jobs:
           ./lychee --version
 
       # --offline: GitHub's pages for this repository do not answer while it is private.
-      - name: Check the links within the page
+      - name: Check the links within the site and the Markdown files
         if: ${{ !cancelled() && steps.lychee.outcome == 'success' }}
         run: |
-          mapfile -t pages < <(find site -type f -name '*.html' | sort)
-          (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in site/"; exit 1; }
-          "$RUNNER_TEMP/lychee" --offline --include-fragments --no-progress "${pages[@]}"
+          mapfile -t pages < <(find target/site -type f -name '*.html' | sort)
+          (( ${#pages[@]} > 0 )) || { echo "::error::no HTML files in target/site/"; exit 1; }
+          "$RUNNER_TEMP/lychee" --offline --include-fragments --no-progress "${pages[@]}" ./*.md site/docs/*.md
 
-      # site/ holds only the page and what it loads, so its total is the most a reader downloads.
+      # The whole site's total, so no single page can weigh more.
       - name: Check the page weight
         if: ${{ !cancelled() }}
         run: |
@@ -124,18 +137,18 @@ jobs:
               echo "::error file=$f::$f is $size bytes; each file must be under $file_limit"
               status=1
             fi
-          done < <(find site -type f -print0 | sort -z)
+          done < <(find target/site -type f -print0 | sort -z)
           printf '%9d  total\n' "$total"
           if (( total >= page_limit )); then
-            echo "::error::site/ is $total bytes; the page and everything it loads must be under $page_limit"
+            echo "::error::target/site/ is $total bytes; the site must be under $page_limit"
             status=1
           fi
           exit "$status"
 
-      - name: Upload site/ as the Pages artifact
+      - name: Upload target/site/ as the Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: site/
+          path: target/site/
 
   deploy:
     name: Deploy
@@ -157,6 +170,6 @@ jobs:
       - name: Check Pages is set to deploy from GitHub Actions
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
-      - name: Deploy the page
+      - name: Deploy the site
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

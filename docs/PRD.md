@@ -225,7 +225,7 @@ Rejected, with reasons: an AutoHotkey script (needs AutoHotkey or two files, ant
 
 - A `Taskfile.yml` (go-task, schema `version: '3'`) is a **local convenience**: every developer action is a task. It does not have to run the same things as CI.
 - Follow Task's current best practices and use its newest stable features. Read taskfile.dev and the latest release notes before changing it. At minimum: a `desc` on every public task, `task` with no arguments lists them, `sources` and `generates` so repeat runs skip finished work, `preconditions` with helpful messages for missing tools, `platforms` on OS-specific tasks, and `requires` or `internal` helpers wherever a task needs them.
-- Tasks today: `fmt`, `fmt:check`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `release:check` (check a published release the way wingspan checks an update), `verify` (every local check before pushing), `hooks` and `site` (serve `site/` for a local preview).
+- Tasks today: `fmt`, `fmt:check`, `lint`, `test`, `check` (type-check the Windows target), `build`, `lint:actions`, `release:check` (check a published release the way wingspan checks an update), `verify` (every local check before pushing), `hooks` and `site` (build the website and serve it for a local preview).
 
 **GitHub Actions**
 
@@ -276,7 +276,7 @@ Each one ends with the owner's sign-off. Do not start the next without it.
 - **M5. Releases and updates.** Section 7, and a `v*` tag publishing the signed exe, SHA-256 and attestation as a GitHub Release.
 - **M6. README and GitHub Pages.** The last milestone before the first public version.
   - **README:** what it is with a demo recording, install, how it behaves, settings, Mac-like setup tips, what the update check contacts, known limits, building from source, credits, licence.
-  - **Site:** one static page, no site generator: demo recording, download button to the latest release, setup tips, limits. Deployed by a Pages workflow that passes the same lint gates.
+  - **Site:** a landing page (a small copy of the green button to try, clips, download button to the latest release, shortcuts, questions) and the docs. The docs are Markdown in `site/docs/`, readable on GitHub too; `site/build.mjs` turns them into pages with one pinned package, `marked`. Deployed by a Pages workflow that passes the same lint gates.
   - GitHub Pages on a private repo needs a paid GitHub plan. If that is not available, build and check the site in CI while private, and turn deployment on when the repo goes public.
 
 Then, on the owner's word: the repo goes public and the first public version is tagged.
