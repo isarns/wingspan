@@ -924,6 +924,10 @@ mod driver {
             "flyout_keys_reach_updates_and_log",
             flyout_keys_reach_updates_and_log,
         ),
+        (
+            "flyout_shows_all_and_opens_settings",
+            flyout_shows_all_and_opens_settings,
+        ),
         ("flyout_click_toggles", flyout_click_toggles),
         ("flyout_real_double_click", flyout_real_double_click),
         ("flyout_quit_runs_rule_8", flyout_quit_runs_rule_8),

@@ -844,7 +844,11 @@ fn rows(pen: &Pen, g: &Graphics, s: &Scene) {
         let (label, caption, end) = match spot.target {
             Target::Enabled => {
                 let caption = "Maximize button: its own space";
-                ("On", Some(caption), End::Switch(Some(s.panel.enabled)))
+                (
+                    look::ENABLED,
+                    Some(caption),
+                    End::Switch(Some(s.panel.enabled)),
+                )
             }
             Target::Excluded => ("Excluded apps", Some(excluded.as_str()), End::Chevron),
             Target::StartAtLogin => ("Start at login", None, End::Switch(login)),
@@ -959,11 +963,8 @@ fn footer(pen: &Pen, g: &Graphics, s: &Scene) {
     let rule = area(0.0, s.whole.h - look::FOOTER, s.whole.w, pen.line);
     pen.fill(rule, 0.0, p.border, 1.0);
     for spot in &s.spots {
-        let name = match spot.target {
-            Target::CheckNow => "Check now",
-            Target::OpenLog => "Open log",
-            Target::Quit => "Quit",
-            _ => continue,
+        let Some(name) = look::footer_label(spot.target) else {
+            continue;
         };
         if s.hover == Some(spot.target) {
             pen.fill(spot.area, 4.0, p.text, TINT);
@@ -976,7 +977,8 @@ fn footer(pen: &Pen, g: &Graphics, s: &Scene) {
 fn ring_of(s: &Scene, focus: Target) -> Option<(Area, f32)> {
     let (target, radius) = match focus {
         Target::Animation(_) => (Target::Animation(s.panel.animation), 5.0),
-        Target::Update | Target::CheckNow | Target::OpenLog | Target::Quit => (focus, 4.0),
+        Target::Update => (focus, 4.0),
+        _ if look::footer_label(focus).is_some() => (focus, 4.0),
         _ => (focus, 6.0),
     };
     spot(s, target).map(|area| (area, radius))
