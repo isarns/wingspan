@@ -21,6 +21,7 @@ use crate::driver::*;
 use crate::input::*;
 use crate::scenarios_core::*;
 use crate::scenarios_drag::sized_when_let_go;
+use crate::scenarios_rules::{own_space, own_space_gone};
 use crate::windows::*;
 
 /// How to start a real app and know its top-level window.
@@ -471,6 +472,27 @@ fn full_screen_and_back(ctx: &Ctx, app: &RealApp) -> Result<(), String> {
 
 pub fn fill_chrome_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
     fills_by_title_double_click(ctx, &CHROME, true)
+}
+
+/// Chrome filled where the taskbar hides by itself, then F11: a space of its own while it lasts, and filled again after.
+pub fn filled_chrome_full_screen_gets_a_space(ctx: &Ctx) -> Result<(), String> {
+    let _hiding = AutoHide::primary()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let (w, _closes) = open(&CHROME)?;
+    let fills = logged("fill", &log_id(&w)).len();
+    double_click_at(spot_noted(&CHROME, &w, "normal")?);
+    filled_again(&s, &w, fills)?;
+    let at = w.frame();
+    for round in 1..=2 {
+        w.press_f11();
+        wait_for(TIMEOUT, || own_space(&w, &h)).map_err(|e| format!("round {round}: {e}"))?;
+        w.press_f11();
+        wait_for(TIMEOUT, || own_space_gone(&w, &h, at))
+            .map_err(|e| format!("round {round}, ended: {e}"))?;
+    }
+    finish(&s)
 }
 
 /// File Explorer dragged by its tab row to the top fills; a double-click puts it back where the drag began.

@@ -15,6 +15,7 @@ use wingspan::decide::{
     own_desktop_name,
 };
 use wingspan::settings::Animation;
+use wingspan::watch::RESTORE_SETTLE;
 
 use crate::checks::*;
 use crate::driver::*;
@@ -651,6 +652,40 @@ pub fn fill_borderless_filled_window_toggles_back(ctx: &Ctx) -> Result<(), Strin
     finish(&s)
 }
 
+/// Filled beside a taskbar, a caption-less window is as big as its maximize makes it: the double-click that puts it back does not wait for it to grow.
+pub fn fill_borderless_filled_window_goes_back_at_once(ctx: &Ctx) -> Result<(), String> {
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let w = open_custom_frame(
+        "e2e fill caption-less at once",
+        &["--custom-frame", "--captionless", "--max-work-area"],
+    )?;
+    let (before, work) = (w.frame(), w.work_area());
+    ensure!(
+        !w.has_caption() && work != w.monitor(),
+        "set-up: caption {}, work area {}",
+        w.has_caption(),
+        rect_text(work)
+    );
+    thread::sleep(OPEN_WAIT);
+    let waits = || {
+        let start = format!("maximized {} still growing", log_id(&w));
+        log_lines().iter().filter(|l| l.starts_with(&start)).count()
+    };
+    w.double_click_title();
+    filled(&s, &w, work)?;
+    // From its old size it may be seen before it has grown, and is waited for.
+    let waited = waits();
+    w.double_click_title();
+    unfilled(&s, &w, before, 1).map_err(|e| format!("back: {e}"))?;
+    ensure!(
+        waits() == waited,
+        "waited for it to grow: {:?}",
+        log_lines()
+    );
+    finish(&s)
+}
+
 /// A busy app that maximizes 1.5 s after the double-click: still the double-click's, a Fill.
 pub fn fill_slow_app(ctx: &Ctx) -> Result<(), String> {
     let _app = App::start(&ctx.app);
@@ -1237,6 +1272,18 @@ pub fn opens_maximized_then_borderless(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// The same where the taskbar hides itself: filled over the whole screen with no title bar left, it is no full screen either.
+pub fn opens_maximized_then_borderless_without_a_taskbar(ctx: &Ctx) -> Result<(), String> {
+    let _hiding = AutoHide::primary()?;
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    for ms in BORDERLESS_AFTER_MS {
+        opened_then_borderless(&s, ms)
+            .map_err(|e| format!("caption dropped after {ms} ms: {e}"))?;
+    }
+    finish(&s)
+}
+
 /// One `--borderless-after-ms` window: filled, never entered, and in view from its first frame on.
 fn opened_then_borderless(s: &Start, ms: u64) -> Result<(), String> {
     let title = format!("e2e opens maximized then borderless {ms}");
@@ -1261,7 +1308,14 @@ fn opened_then_borderless(s: &Start, ms: u64) -> Result<(), String> {
         Ok(said)
     })
     .map_err(|e| format!("set-up: {e}"))?;
-    let ended = filled(s, &w, work);
+    // Seen full screen by itself, it would get a space after `OWN_SETTLE`.
+    let ended = filled(s, &w, work).and_then(|()| {
+        holds(OBSERVE, || {
+            let enters = enter_lines(&log_id(&w));
+            ensure!(enters.is_empty(), "it got a space: {enters:?}");
+            Ok(())
+        })
+    });
     let looks = watch.stop();
     let seen: Vec<String> = looks.iter().map(ToString::to_string).collect();
     ended.map_err(|e| format!("{e}{}; frames seen: {seen:?}", fill_story(&w, work)))?;
@@ -1638,6 +1692,7 @@ pub fn leave_by_button_returns_home(ctx: &Ctx) -> Result<(), String> {
     )?;
     w.click_maximize_button();
     left_full_screen(&w, old)?;
+    left_at_once(&w)?;
     ensure!(!is_cloaked(h.hwnd()), "the home window is still cloaked");
     strip_is(
         &screen.device,
@@ -1649,14 +1704,37 @@ pub fn leave_by_button_returns_home(ctx: &Ctx) -> Result<(), String> {
     finish(&s)
 }
 
+/// Clicked, a leave is by hand: no second look, which takes `RESTORE_SETTLE`.
+fn left_at_once(w: &TestWindow) -> Result<(), String> {
+    let id = log_id(w);
+    let maximized = log_time(&format!("caption uncover {id} reason=maximized"));
+    let took = maximized
+        .zip(log_time(&format!("leave {id} ")))
+        .map(|(from, to)| Duration::from_millis(to.saturating_sub(from)))
+        .ok_or("no `caption uncover … reason=maximized` and `leave` lines")?;
+    ensure!(
+        took < RESTORE_SETTLE,
+        "left {} ms after the click",
+        took.as_millis()
+    );
+    note(format!("left {} ms after the click", took.as_millis()));
+    Ok(())
+}
+
 /// A double-click on a full-screen window's title is a maximize: it leaves, as the button does.
 pub fn leave_by_title_double_click(ctx: &Ctx) -> Result<(), String> {
-    round_trip(
-        ctx,
-        "e2e leave double click",
-        maximize_by_api,
-        TestWindow::double_click_title,
-    )
+    let _app = App::start(&ctx.app);
+    let s = Start::now();
+    let h = TestWindow::open("e2e home");
+    let w = TestWindow::open("e2e leave double click");
+    let old = w.frame();
+    maximize_by_api(&w);
+    full_screen(&w)?;
+    w.double_click_title();
+    left_full_screen(&w, old)?;
+    left_at_once(&w)?;
+    ensure!(!is_cloaked(h.hwnd()), "the home window is still cloaked");
+    finish(&s)
 }
 
 pub fn close_returns_home(ctx: &Ctx) -> Result<(), String> {

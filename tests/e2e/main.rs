@@ -1,4 +1,5 @@
 //! E2e driver (`USAGE`): scenarios wait on outcomes, check with `ensure!` and end with `finish`.
+//! Do not start it hidden (`Start-Process -WindowStyle Hidden`): Windows then hides its first test window too.
 
 /// Fails the scenario with a formatted reason unless `cond` holds.
 #[cfg(windows)]
@@ -157,6 +158,10 @@ mod driver {
             "fill_borderless_filled_window_toggles_back",
             fill_borderless_filled_window_toggles_back,
         ),
+        (
+            "fill_borderless_filled_window_goes_back_at_once",
+            fill_borderless_filled_window_goes_back_at_once,
+        ),
         ("fill_slow_app", fill_slow_app),
         ("fill_too_slow_is_full_screen", fill_too_slow_is_full_screen),
         ("fill_late_hit_test", fill_late_hit_test),
@@ -213,6 +218,10 @@ mod driver {
         (
             "fill_chrome_by_title_double_click",
             fill_chrome_by_title_double_click,
+        ),
+        (
+            "filled_chrome_full_screen_gets_a_space",
+            filled_chrome_full_screen_gets_a_space,
         ),
         (
             "fill_drag_away_gives_back_its_size",
@@ -711,6 +720,38 @@ mod driver {
             own_full_screen_gets_a_space_while_it_lasts,
         ),
         (
+            "filled_window_full_screen_by_itself_gets_a_space",
+            filled_window_full_screen_by_itself_gets_a_space,
+        ),
+        (
+            "filled_window_full_screen_by_maximizing_gets_a_space",
+            filled_window_full_screen_by_maximizing_gets_a_space,
+        ),
+        (
+            "full_screen_by_maximizing_without_a_taskbar_gets_a_space",
+            full_screen_by_maximizing_without_a_taskbar_gets_a_space,
+        ),
+        (
+            "captionless_app_without_a_taskbar_enters_and_leaves",
+            captionless_app_without_a_taskbar_enters_and_leaves,
+        ),
+        (
+            "captionless_app_beside_a_taskbar_enters_and_leaves",
+            captionless_app_beside_a_taskbar_enters_and_leaves,
+        ),
+        (
+            "full_screen_while_opening_is_not_filled",
+            full_screen_while_opening_is_not_filled,
+        ),
+        (
+            "full_screen_while_opening_without_a_taskbar_is_not_filled",
+            full_screen_while_opening_without_a_taskbar_is_not_filled,
+        ),
+        (
+            "full_screen_from_an_opening_fill_gets_a_space_later",
+            full_screen_from_an_opening_fill_gets_a_space_later,
+        ),
+        (
             "borderless_window_opened_full_screen_gets_a_space",
             borderless_window_opened_full_screen_gets_a_space,
         ),
@@ -726,6 +767,10 @@ mod driver {
         (
             "opens_maximized_then_borderless",
             opens_maximized_then_borderless,
+        ),
+        (
+            "opens_maximized_then_borderless_without_a_taskbar",
+            opens_maximized_then_borderless_without_a_taskbar,
         ),
         ("maximized_at_start_is_filled", maximized_at_start_is_filled),
         (
@@ -1020,6 +1065,10 @@ mod driver {
         (
             "kill_during_slide_leaves_nothing",
             kill_during_slide_leaves_nothing,
+        ),
+        (
+            "own_full_screen_ended_mid_slide",
+            own_full_screen_ended_mid_slide,
         ),
         (
             "slide_setting_slides_one_screen",
@@ -1574,6 +1623,10 @@ mod driver {
                     options.helper.frame = Some(parse_frame(&text)?);
                 }
                 "--fullscreen-toggle" => options.helper.fullscreen_toggle = true,
+                "--fullscreen-sized" => {
+                    options.helper.fullscreen_toggle = true;
+                    options.helper.fullscreen_sized = true;
+                }
                 "--self-activate" => options.helper.self_activate = true,
                 "--self-close-after-ms" => {
                     let ms = value(&mut args, "--self-close-after-ms", "milliseconds")?;
@@ -1700,6 +1753,7 @@ mod driver {
                         .parse()
                         .map_err(|_| format!("--undo-cover needs a number, not {times:?}"))?;
                 }
+                "--max-work-area" => options.helper.max_work_area = true,
                 "--max-size" => {
                     let px = value(&mut args, "--max-size", "pixels")?;
                     let px = px
