@@ -117,17 +117,18 @@ pub fn decide(facts: Facts) -> Action {
     }
 }
 
-/// Kept or set while fullscreen: a captionless background maximize must not later pass as by hand.
+/// Kept or set while fullscreen: a captionless background maximize must not later pass as by hand. Not `on_cover`, wingspan's, where an app that never had a title bar looks so until its maximize moves it.
 pub fn was_maximized_after(
     before: bool,
     maximized: bool,
     minimized: bool,
     fullscreen: bool,
+    on_cover: bool,
 ) -> bool {
     if minimized {
         before
     } else if fullscreen {
-        before || maximized
+        before || (maximized && !on_cover)
     } else {
         maximized
     }
@@ -282,18 +283,38 @@ pub fn still_fullscreen(window: Bounds, monitor: Bounds, has_caption: bool) -> b
     within_a_pixel(window, monitor) && !has_caption
 }
 
-/// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor.
+/// Fullscreen by its look, unless wingspan filled it there (R20): a Fill on a taskbar-less monitor. `captioned`, it has given its title bar up since: its app's own full screen.
 pub fn seen_fullscreen(
     fullscreen: bool,
     flag: bool,
+    captioned: bool,
     frame: Option<Bounds>,
     target: Option<Bounds>,
     settled: Option<Bounds>,
 ) -> bool {
     let filled_there =
         frame.is_some() && target.is_some_and(|target| filled_still(flag, frame, target, settled));
-    fullscreen && !filled_there
+    fullscreen && (captioned || !filled_there)
 }
+
+/// Maximized where no taskbar takes room, a window without a title bar looks full screen: it is if it gave up the one it had (`captioned`), else that is how its app's maximize looks.
+pub fn plain_maximize(maximized: bool, no_taskbar: bool, captioned: bool) -> bool {
+    maximized && no_taskbar && !captioned
+}
+
+/// Whether a window had a title bar of Windows', kept from `before`: one dropped where wingspan filled it while `opening` is its app taking over its frame, not a full screen.
+pub fn captioned_after(
+    before: bool,
+    has_caption: bool,
+    opening: bool,
+    filled: bool,
+    maximized: bool,
+) -> bool {
+    has_caption || (before && !(opening && filled && !maximized))
+}
+
+/// Windows says maximized a moment before the window has grown: without a title bar, only its size then tells a full screen from a maximize. Waited for this long, as an app may be slow or refuse the size.
+pub const GROW_WAIT: Duration = Duration::from_millis(150);
 
 /// How long a window covers its screen by itself before it gets a space: one that does for a moment gets none.
 pub const OWN_SETTLE: Duration = Duration::from_millis(500);
@@ -3917,8 +3938,8 @@ mod tests {
     #[test]
     fn was_maximized_follows_the_window_while_it_is_plain() {
         for before in [false, true] {
-            assert!(was_maximized_after(before, true, false, false));
-            assert!(!was_maximized_after(before, false, false, false));
+            assert!(was_maximized_after(before, true, false, false, false));
+            assert!(!was_maximized_after(before, false, false, false, false));
         }
     }
 
@@ -3928,7 +3949,7 @@ mod tests {
             for maximized in [false, true] {
                 for fullscreen in [false, true] {
                     assert_eq!(
-                        was_maximized_after(before, maximized, true, fullscreen),
+                        was_maximized_after(before, maximized, true, fullscreen, false),
                         before,
                         "{before} {maximized} {fullscreen}"
                     );
@@ -3940,10 +3961,10 @@ mod tests {
     #[test]
     fn was_maximized_is_kept_or_set_while_fullscreen() {
         // Fullscreen, no longer maximized (a browser after F11): still the maximized window it was.
-        assert!(was_maximized_after(true, false, false, true));
-        assert!(!was_maximized_after(false, false, false, true));
-        assert!(was_maximized_after(false, true, false, true));
-        assert!(was_maximized_after(true, true, false, true));
+        assert!(was_maximized_after(true, false, false, true, false));
+        assert!(!was_maximized_after(false, false, false, true, false));
+        assert!(was_maximized_after(false, true, false, true, false));
+        assert!(was_maximized_after(true, true, false, true, false));
     }
 
     const MONITOR: Bounds = Bounds {
@@ -4217,22 +4238,75 @@ mod tests {
     }
 
     #[test]
+    fn without_a_taskbar_a_given_up_title_bar_tells_full_screen_from_a_maximize() {
+        // (maximized, no taskbar, it had a title bar)
+        assert!(plain_maximize(true, true, false)); // it never had one: its maximize button
+        assert!(!plain_maximize(true, true, true)); // given up: F11
+        assert!(!plain_maximize(true, false, false)); // a taskbar: its size tells
+        assert!(!plain_maximize(false, true, false)); // sized over the screen: full screen
+    }
+
+    #[test]
+    fn a_title_bar_dropped_from_a_fill_while_opening_was_never_one() {
+        // (before, now, opening, filled, maximized)
+        assert!(captioned_after(false, true, true, true, false)); // back again: F11 is over
+        assert!(captioned_after(true, false, false, true, false)); // F11, a video
+        assert!(!captioned_after(true, false, true, true, false)); // its app draws its own from now on
+        assert!(captioned_after(true, false, true, false, true)); // told to start full screen, by maximizing
+        assert!(captioned_after(true, false, true, false, false)); // seen just before that maximize
+        assert!(captioned_after(true, false, true, true, true)); // the same from its Fill
+        assert!(!captioned_after(false, false, false, false, false));
+    }
+
+    #[test]
+    fn full_screen_by_maximizing_while_opening_is_not_filled_without_a_taskbar() {
+        let captioned = captioned_after(true, false, true, false, true);
+        let facts = Facts {
+            fullscreen: !plain_maximize(true, true, captioned),
+            opening: true,
+            ..MAXIMIZE
+        };
+        assert_eq!(decide(facts), Action::Nothing);
+    }
+
+    #[test]
+    fn a_captionless_app_leaves_beside_a_taskbar_even_if_seen_before_it_moved() {
+        // Maximized by Windows' word, still exactly on wingspan's cover: it looks full screen.
+        let at_cover = Facts {
+            fullscreen: true,
+            maximized: true,
+            ..TRACKED
+        };
+        assert_eq!(decide(at_cover), Action::Nothing);
+        let was_maximized = was_maximized_after(false, true, false, true, true);
+        let moved = Facts {
+            was_maximized,
+            maximized: true,
+            ..TRACKED
+        };
+        assert_eq!(decide(moved), Action::Leave);
+    }
+
+    #[test]
     fn a_window_filled_to_a_taskbar_less_monitor_is_not_fullscreen() {
         let m = Some(MONITOR);
         let off = Some(Bounds { left: 2, ..MONITOR });
-        // (fullscreen by its look, flag, frame, target, settled)
-        assert!(!seen_fullscreen(false, true, m, m, None));
-        assert!(seen_fullscreen(true, false, m, m, None)); // never filled: its look counts
-        assert!(!seen_fullscreen(true, true, m, m, None)); // where its Fill put it
+        // (fullscreen by its look, flag, a caption as it was filled, frame, target, settled)
+        assert!(!seen_fullscreen(false, true, false, m, m, None));
+        assert!(seen_fullscreen(true, false, false, m, m, None)); // never filled: its look counts
+        assert!(!seen_fullscreen(true, true, false, m, m, None)); // where its Fill put it
         let a_pixel_off = Some(Bounds {
             right: 1023,
             ..MONITOR
         });
-        assert!(!seen_fullscreen(true, true, m, a_pixel_off, None));
-        assert!(!seen_fullscreen(true, true, m, off, m)); // where its Fill settled
-        assert!(seen_fullscreen(true, true, m, off, None)); // elsewhere: the app's own
-        assert!(seen_fullscreen(true, true, None, m, None)); // DWM silent: cannot tell
-        assert!(seen_fullscreen(true, true, m, None, None)); // no Fill to be filled by
+        assert!(!seen_fullscreen(true, true, false, m, a_pixel_off, None));
+        assert!(!seen_fullscreen(true, true, false, m, off, m)); // where its Fill settled
+        assert!(seen_fullscreen(true, true, false, m, off, None)); // elsewhere: the app's own
+        assert!(seen_fullscreen(true, true, false, None, m, None)); // DWM silent: cannot tell
+        assert!(seen_fullscreen(true, true, false, m, None, None)); // no Fill to be filled by
+        // It had a title bar as it was filled and has none now: its app's video or F11, on the same rectangle.
+        assert!(seen_fullscreen(true, true, true, m, m, None));
+        assert!(!seen_fullscreen(false, true, true, m, m, None)); // still has it: filled
     }
 
     #[test]

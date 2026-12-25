@@ -435,6 +435,19 @@ pub fn unsnapped(hwnd: HWND, spent: Option<Instant>) -> Unsnapped {
     )
 }
 
+/// Its double-click found it snapped and Windows maximized it at once (build 26300), so its un-snapped frame was never seen; asked once.
+pub fn maximized_from_snap(hwnd: HWND) -> bool {
+    let mut snapped = SNAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = snapped.take_if(|on| on.0 == hwnd.0 as isize).is_some();
+    if found {
+        log!(
+            "fill: hwnd={:#x} maximized from its snap; its place is the one from before",
+            hwnd.0 as isize
+        );
+    }
+    found
+}
+
 /// The maximize that Windows leaves to the next double-click, posted; its gesture makes it a Fill.
 pub fn maximize_unsnapped(hwnd: HWND) {
     *SNAPPED.lock().unwrap_or_else(PoisonError::into_inner) = None;

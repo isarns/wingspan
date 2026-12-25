@@ -646,6 +646,23 @@ pub fn cancel_slide(seq: u64) {
     }
 }
 
+/// A switch's slide still running on `screen` goes at once: the space it brings in is not the one shown any more.
+pub fn end_slide_on(screen: Rect) {
+    let Some(animator) = served() else {
+        return;
+    };
+    let running = animator.workers.borrow().iter().find_map(|w| {
+        let (seq, _) = w.due.get()?;
+        // An enter's or a leave's own slide is `slid`: the switch under it is its own.
+        let switch = seq == w.seq.get() && seq != w.slid.get();
+        let slot = w.slot();
+        (switch && slot.up && slot.screen == Some(screen)).then_some(seq)
+    });
+    if let Some(seq) = running {
+        animator.take_down(seq);
+    }
+}
+
 /// The engine's watchdog of the slides: down if their animation thread has not taken them down itself.
 extern "system" fn slide_watchdog(window: HWND, _: u32, timer: usize, _: u32) {
     // SAFETY: the timer this procedure belongs to, on wingspan's window.

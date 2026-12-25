@@ -13,8 +13,9 @@ use windows::Win32::Foundation::{
     TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
-    DwmGetWindowAttribute,
+    DWM_CLOAKED_SHELL, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, COLOR_HIGHLIGHT, COLOR_WINDOW,
@@ -83,6 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, VARIANT, w};
 use wingspan::decide::{OPEN_GRACE, REVEAL_DWELL, SLIDE};
+use wingspan::desktops::exe_file_name;
 
 use crate::checks::*;
 use crate::driver::note;
@@ -93,6 +95,15 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     // SAFETY: plain query; `pid` outlives the call.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
+}
+
+/// Neither wingspan's nor a test's: both run from files the driver was given.
+fn foreign(hwnd: HWND) -> bool {
+    exe_file_name(hwnd).is_some_and(|exe| {
+        !["wingspan.exe", "e2e.exe"]
+            .iter()
+            .any(|own| exe.eq_ignore_ascii_case(own))
+    })
 }
 
 pub fn class_name(hwnd: HWND) -> String {
@@ -1650,10 +1661,7 @@ impl TestWindow {
             let _ = unsafe { ClientToScreen(self.hwnd, &mut point) };
             point
         };
-        let uncovered = |point: &POINT| {
-            // SAFETY: plain queries.
-            unsafe { GetAncestor(WindowFromPoint(*point), GA_ROOT) == self.hwnd }
-        };
+        let uncovered = |point: &POINT| window_at(*point) == self.hwnd;
         for _ in 0..3 {
             // The Start menu or its search can hold the foreground (VM) and eat the click: Esc it.
             if start_menu_open() {
@@ -1685,6 +1693,18 @@ impl TestWindow {
             let mut point = None;
             wait_until(TIMEOUT, || {
                 point = spots.into_iter().map(on_screen).find(uncovered);
+                // On a desktop in use another program's window covers it: raised as by its taskbar button. Under one of wingspan's or a test's it is the scenario's to explain.
+                let cover = window_at(on_screen(spots[0]));
+                if point.is_none() && foreign(cover) {
+                    note(format!(
+                        "click {:?}: raised from under a window of class {}",
+                        self.title,
+                        class_name(cover)
+                    ));
+                    send_empty_input();
+                    // SAFETY: plain call; a refusal leaves the foreground as it was.
+                    let _ = unsafe { SetForegroundWindow(self.hwnd) };
+                }
                 point.is_some()
             });
             let Some(point) = point else {
@@ -1701,8 +1721,7 @@ impl TestWindow {
                 return;
             }
         }
-        // SAFETY: plain query.
-        let covering = unsafe { GetAncestor(WindowFromPoint(on_screen(spots[0])), GA_ROOT) };
+        let covering = window_at(on_screen(spots[0]));
         panic!(
             "click {:?} ({:#x}): not the foreground window after 3 clicks (foreground: {}, over its middle: {:#x} {:?})",
             self.title,
@@ -1724,6 +1743,23 @@ impl TestWindow {
             )
             .unwrap_or_else(|e| panic!("paint {:?}: {e}", self.title));
             let _ = InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
+    /// Its title bar and border white, as its client is: a PC may be set to colour them, black too.
+    pub fn whiten_frame(&self) {
+        let white = COLORREF(0x00FF_FFFF);
+        for what in [DWMWA_CAPTION_COLOR, DWMWA_BORDER_COLOR] {
+            // SAFETY: an attribute of a window of this test; `white` outlives the call.
+            unsafe {
+                DwmSetWindowAttribute(
+                    self.hwnd,
+                    what,
+                    (&raw const white).cast(),
+                    size_of::<COLORREF>() as u32,
+                )
+            }
+            .unwrap_or_else(|e| panic!("whiten the frame of {:?}: {e}", self.title));
         }
     }
 
@@ -2088,6 +2124,8 @@ pub struct HelperFlags {
     pub maximize_after: Option<Duration>,
     /// `--fullscreen-toggle`: F11 toggles the window's fullscreen (see [`toggle_fullscreen`], [`behind`]).
     pub fullscreen_toggle: bool,
+    /// `--fullscreen-sized`: the same, and never maximized for it, as a browser does.
+    pub fullscreen_sized: bool,
     /// `--self-activate`: an elevated helper the driver cannot send input to; self-focus, close.
     pub self_activate: bool,
     /// `--remaximize-ms <n>`: maximizes again, once, if restored within `n` ms of a maximize.
@@ -2126,6 +2164,8 @@ pub struct HelperFlags {
     pub undo_cover: i32,
     /// `--max-size <px>`: never wider or higher than that.
     pub max_size: Option<i32>,
+    /// `--max-work-area`: maximized, it leaves the taskbar its room, as apps that draw their own title bar see to themselves.
+    pub max_work_area: bool,
     /// `--menu`: a classic menu bar, "File" holding "Close"; a right-click opens a context menu.
     pub menu: bool,
     /// `--own-caption`: draws its own title bar in the client area, as Chromium does.
@@ -2140,7 +2180,7 @@ pub struct HelperFlags {
     pub hang_after: Option<Duration>,
     /// `--frame <x>,<y>,<w>,<h>`: the visible frame (DWM's extended frame bounds) is that rectangle.
     pub frame: Option<RECT>,
-    /// `--borderless`: `WS_POPUP`, no caption and no frame; with `--frame`, its window rect.
+    /// `--borderless`: `WS_POPUP`, no caption and no frame; with `--frame`, its window rect; with `--captionless`, a maximize box.
     pub borderless: bool,
     /// `--kind dialog|tool|popup`: not a main window (see [`Kind`]).
     pub kind: Option<Kind>,
@@ -2286,6 +2326,9 @@ const UNDO_AFTER_MS: u32 = 200;
 /// `--max-size`, in this helper process (0: not given).
 static MAX_SIZE: AtomicI32 = AtomicI32::new(0);
 
+/// `--max-work-area`, in this helper process.
+static MAX_WORK_AREA: AtomicBool = AtomicBool::new(false);
+
 /// `--own-caption`, in this helper process.
 static OWN_CAPTION: AtomicBool = AtomicBool::new(false);
 /// `--menu`, in this helper process: a right-click also opens a context menu.
@@ -2368,6 +2411,9 @@ const MOVED_UNTIL_PROP: PCWSTR = w!("e2e-moved-until-us");
 const NUDGE_EVERY: Duration = Duration::from_millis(100);
 /// `--fullscreen-toggle`, in this helper process.
 static FULLSCREEN_TOGGLE: AtomicBool = AtomicBool::new(false);
+
+/// `--fullscreen-sized`, in this helper process.
+static FULLSCREEN_SIZED: AtomicBool = AtomicBool::new(false);
 /// Where a `--borderless-after-ms` helper says when it dropped its caption ([`say_since`]).
 const BORDERLESS_AFTER_PROP: PCWSTR = w!("e2e-borderless-after-us");
 /// `--no-activate`, in this helper process: it never asks for the foreground.
@@ -2805,6 +2851,7 @@ fn busy_in(hwnd: HWND) {
 /// `--window <title> [flags]`: hosts one test window until it is closed.
 pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     FULLSCREEN_TOGGLE.store(flags.fullscreen_toggle, Ordering::Relaxed);
+    FULLSCREEN_SIZED.store(flags.fullscreen_sized, Ordering::Relaxed);
     OWN_CAPTION.store(flags.own_caption, Ordering::Relaxed);
     MENU.store(flags.menu, Ordering::Relaxed);
     KEEP_ON_SCREEN.store(flags.keep_on_screen, Ordering::Relaxed);
@@ -2817,6 +2864,7 @@ pub fn host_window(title: &str, flags: &HelperFlags) -> i32 {
     BUSY_IN.store(flags.busy_in.map_or(0, |b| b as i32), Ordering::Relaxed);
     UNDO_COVER.store(flags.undo_cover, Ordering::Relaxed);
     MAX_SIZE.store(flags.max_size.unwrap_or(0), Ordering::Relaxed);
+    MAX_WORK_AREA.store(flags.max_work_area, Ordering::Relaxed);
     CUSTOM_FRAME.store(flags.custom_frame, Ordering::Relaxed);
     POPUP.store(flags.popup, Ordering::Relaxed);
     EMPTY.store(flags.empty, Ordering::Relaxed);
@@ -3206,8 +3254,9 @@ fn behind(hwnd: HWND, inactive: bool) {
     }
 }
 
-/// Maximized: restored, frameless, monitor-sized (only rule 5 keeps it); restored: maximized popup.
+/// Maximized: restored, frameless, monitor-sized (only rule 5 keeps it); restored: maximized popup, or sized too.
 fn toggle_fullscreen(hwnd: HWND) {
+    let sized = FULLSCREEN_SIZED.load(Ordering::Relaxed);
     let saved = BEFORE_FULLSCREEN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -3238,7 +3287,7 @@ fn toggle_fullscreen(hwnd: HWND) {
                 *BEFORE_FULLSCREEN
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some((style, rect, zoomed));
-                if zoomed {
+                if zoomed || sized {
                     let full = style as u32 & !(WS_CAPTION.0 | WS_THICKFRAME.0);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, full as isize);
                     let m = info.rcMonitor;
@@ -3259,7 +3308,7 @@ fn toggle_fullscreen(hwnd: HWND) {
                 }
             }
             Some((style, rect, zoomed)) => {
-                if zoomed {
+                if zoomed || sized {
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
                     let _ = SetWindowPos(
                         hwnd,
@@ -3270,7 +3319,9 @@ fn toggle_fullscreen(hwnd: HWND) {
                         rect.bottom - rect.top,
                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
                     );
-                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    if zoomed {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
                 } else {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
@@ -3328,6 +3379,8 @@ fn create_helper_window(
         Some(Kind::Dialog) => (WS_OVERLAPPEDWINDOW, WS_EX_DLGMODALFRAME),
         Some(Kind::Tool) => (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
         Some(Kind::Popup) => (WS_POPUP, plain),
+        // With `--captionless`, an app's main window, which can be maximized.
+        None if flags.borderless && flags.captionless => (WS_POPUP | WS_MAXIMIZEBOX, plain),
         None if flags.borderless => (WS_POPUP, plain),
         None => match flags.scroll_bars {
             Some(side) => (
@@ -3563,6 +3616,29 @@ extern "system" fn test_window_proc(
         let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
         info.ptMaxSize = POINT { x: max, y: max };
         info.ptMaxTrackSize = info.ptMaxSize;
+        return LRESULT(0);
+    }
+    if msg == WM_GETMINMAXINFO && MAX_WORK_AREA.load(Ordering::Relaxed) {
+        let mut on = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a query about this thread's own window, `on` outlives it; its lParam is the MINMAXINFO to fill in, ours to change.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut on).as_bool() {
+                let (work, whole, info) =
+                    (on.rcWork, on.rcMonitor, &mut *(lparam.0 as *mut MINMAXINFO));
+                info.ptMaxPosition = POINT {
+                    x: work.left - whole.left,
+                    y: work.top - whole.top,
+                };
+                info.ptMaxSize = POINT {
+                    x: work.right - work.left,
+                    y: work.bottom - work.top,
+                };
+            }
+        }
         return LRESULT(0);
     }
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR) {

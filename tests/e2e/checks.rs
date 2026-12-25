@@ -141,6 +141,16 @@ pub fn log_text() -> String {
         .unwrap_or_default()
 }
 
+/// When (ms) the last line starting with `start` was logged.
+pub fn log_time(start: &str) -> Option<u64> {
+    let text = log_text();
+    let mut lines = text.lines().rev().map(str::trim_start);
+    lines.find_map(|line| {
+        let (at, message) = line.split_once(' ')?;
+        message.starts_with(start).then(|| at.parse().ok())?
+    })
+}
+
 /// The app's log, one message per line, timestamps removed.
 pub fn log_lines() -> Vec<String> {
     log_text()
@@ -706,7 +716,7 @@ pub fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Lines whose first word is `verb` and second the window logged as `id` (no `enter failed`).
-fn lines_about(verb: &str, id: &str) -> Vec<String> {
+pub fn lines_about(verb: &str, id: &str) -> Vec<String> {
     log_lines()
         .into_iter()
         .filter(|l| {

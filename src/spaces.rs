@@ -704,6 +704,12 @@ fn apply_then(
     }
     if let Some(seq) = slide {
         anim::run_slide(seq);
+    } else {
+        for (screen, _) in &change.shown {
+            if let Some(monitor) = with(|s| s.screen(screen).map(|x| x.monitor)).flatten() {
+                anim::end_slide_on(anim::rect_of(monitor));
+            }
+        }
     }
     with(|s| {
         s.write_journal()

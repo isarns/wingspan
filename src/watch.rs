@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
@@ -28,12 +29,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::anim::{self, Animator, WATCHDOG};
 use crate::arrival;
 use crate::decide::{
-    Above, Action, Bounds, Covering, FILL_SETTLE, Facts, FilledFacts, Gesture, HIT_WAIT, Looks,
-    OWN_SETTLE, OwnFacts, OwnStep, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
-    at_maximized_rect, correctable, covers, decide, earliest, filled_after, is_fullscreen,
-    is_shell_cover, just_filled, maximize_unheard, maximized_late, opening_at, own_step,
-    pack_frame, seen_fullscreen, settle_step, spends_gesture, stale_gesture, still_fullscreen,
-    still_landing, takes_space, ticks_ago, trigger_for, unpack_frame, was_maximized_after,
+    Above, Action, Bounds, Covering, FILL_SETTLE, Facts, FilledFacts, GROW_WAIT, Gesture, HIT_WAIT,
+    Looks, OWN_SETTLE, OwnFacts, OwnStep, SETTLE_CAP, Settle, Trigger, Unsnapped, arm_with,
+    at_maximized_rect, captioned_after, correctable, covers, decide, earliest, filled_after,
+    is_fullscreen, is_shell_cover, just_filled, maximize_unheard, maximized_late, opening_at,
+    own_step, pack_frame, plain_maximize, seen_fullscreen, settle_step, spends_gesture,
+    stale_gesture, still_fullscreen, still_landing, takes_space, ticks_ago, trigger_for,
+    unpack_frame, was_maximized_after,
 };
 use crate::desktops;
 use crate::explorer;
@@ -67,6 +69,8 @@ struct WindowState {
     filled_at: Option<Instant>,
     /// The frame its last Fill asked for; kept (stale) once the flag clears: "filled" is `filled_now`.
     fill_target: Option<Rect>,
+    /// It has had a title bar of Windows' ([`captioned_after`]).
+    captioned: bool,
     /// How far its last Fill has settled ([`settle_fill`]).
     settle: Settle,
     /// wingspan filled it and has not seen it elsewhere since (M7.1-R6): a Fill puts it back.
@@ -96,6 +100,7 @@ impl WindowState {
             filled: None,
             filled_at: None,
             fill_target: None,
+            captioned: has_caption(hwnd),
             settle: Settle::Done,
             filled_now: false,
             fill_settled: None,
@@ -113,10 +118,13 @@ pub struct Frames {
     pub place: Option<Bounds>,
 }
 
-/// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, or DWM does not say.
+/// Its frame now as DWM draws it; `None` if gone, minimized, fullscreen, maximized only since `now`, or DWM does not say.
 fn frame_now(hwnd: HWND, now: &Now) -> Option<Rect> {
     let shown = !now.gone && !now.minimized && !now.fullscreen;
-    shown.then(|| anim::frame_bounds(hwnd)).flatten()
+    let frame = shown.then(|| anim::frame_bounds(hwnd)).flatten();
+    // Asked after the frame: Windows takes a maximized window's borders off it before it has grown.
+    // SAFETY: plain query; a stale handle just answers no.
+    frame.filter(|_| now.maximized || !unsafe { IsZoomed(hwnd) }.as_bool())
 }
 
 /// Where DWM does not say, the frame seen before stays; `frame`: [`frame_now`], `place` read before it.
@@ -1420,17 +1428,18 @@ fn read(hwnd: HWND, destroyed: bool) -> Now {
     }
 }
 
-/// [`read`]; where wingspan filled it, a window is filled, not fullscreen ([`seen_fullscreen`]).
+/// [`read`]; where wingspan filled it, a window is filled, not fullscreen ([`seen_fullscreen`]), and one that only looks so is maximized ([`plain_maximize`]).
 fn read_known(hwnd: HWND, destroyed: bool, known: &WindowState) -> Now {
     let mut now = read(hwnd, destroyed);
     if now.fullscreen {
         now.fullscreen = seen_fullscreen(
             true,
             known.filled_now,
+            known.captioned,
             anim::frame_bounds(hwnd).map(fill::bounds),
             known.fill_target.map(fill::bounds),
             known.fill_settled.map(fill::bounds),
-        );
+        ) && !plain_maximize(now.maximized, no_taskbar(hwnd), known.captioned);
     }
     now
 }
@@ -1490,7 +1499,20 @@ fn handle(hwnd: HWND, seen: Seen) {
     }
     belongs(hwnd, destroyed);
     forget_dragged(key);
-    let known = STATE.with_borrow(|s| s.windows.get(&key).cloned());
+    let mut known = STATE.with_borrow(|s| s.windows.get(&key).cloned());
+    let bare = !destroyed && !has_caption(hwnd);
+    if let Some(known) = &mut known {
+        let opening = known
+            .first_seen
+            .is_some_and(|first| opening_at(first, seen.first).is_some());
+        // SAFETY: plain query; a stale handle just answers no.
+        let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        known.captioned =
+            captioned_after(known.captioned, !bare, opening, known.filled_now, maximized);
+    }
+    // Read before its state: seen grown, that is the state of a grown window.
+    let gave_up = known.as_ref().is_some_and(|k| k.captioned);
+    let growing = bare && seen.first.elapsed() < GROW_WAIT && !grown(hwnd, gave_up);
     if own_full(hwnd, known.as_ref(), destroyed) {
         return;
     }
@@ -1501,22 +1523,27 @@ fn handle(hwnd: HWND, seen: Seen) {
             let entering = arrival::entering(hwnd);
             let put_off = STATE.with_borrow(|s| s.waiting.iter().any(|(k, ..)| *k == key));
             // Held up, Windows delivers its events one by one: decided once the waiting ones are in.
-            if !seen.waited
-                && (put_off
-                    || !entering
-                        && maximize_unheard(
-                            maximized,
-                            seen.first,
-                            seen.moved_first,
-                            Instant::now(),
-                        ))
+            if (maximized && growing
+                || !seen.waited
+                    && (put_off
+                        || !entering
+                            && maximize_unheard(
+                                maximized,
+                                seen.first,
+                                seen.moved_first,
+                                Instant::now(),
+                            )))
                 && decide_later(
                     key,
                     Seen {
                         follow: Causes::default(),
                         ..seen
                     },
-                    &format!("opened hwnd={key:#x} while held up"),
+                    &if growing {
+                        format!("opened hwnd={key:#x} still growing")
+                    } else {
+                        format!("opened hwnd={key:#x} while held up")
+                    },
                 )
             {
                 return;
@@ -1611,7 +1638,8 @@ fn handle(hwnd: HWND, seen: Seen) {
         // Dragged or resized: decided once let go (`EVENT_SYSTEM_MOVESIZEEND`); moved with its screen: once that is read again.
         action = Action::Nothing;
     }
-    if matches!(action, Action::Leave | Action::Forget) && !now.gone {
+    let by_hand = action == Action::Leave && now.maximized && !bare && title_pressed(hwnd);
+    if matches!(action, Action::Leave | Action::Forget) && !now.gone && !by_hand {
         // Blocks the message loop for RESTORE_SETTLE; a timer would avoid that if it ever matters.
         thread::sleep(RESTORE_SETTLE);
         now = shown_again(hwnd, read_known(hwnd, destroyed, &known), destroyed);
@@ -1620,19 +1648,27 @@ fn handle(hwnd: HWND, seen: Seen) {
             action = Action::Nothing;
         }
     }
-    if action == Action::Enter
-        && !seen.waited
-        && hit_pending
+    let why = match action {
+        // Over its whole screen it will be [`own_full`]'s; so said the state read above, if it had grown by then.
+        Action::Enter | Action::Fill if growing => {
+            Some(format!("maximized hwnd={key:#x} still growing"))
+        }
+        Action::Enter if hit_pending && !seen.waited => {
+            Some(format!("fill: hit-test on hwnd={key:#x} pending"))
+        }
+        _ => None,
+    };
+    if let Some(why) = why
         && decide_later(
             key,
             Seen {
                 follow: Causes::default(),
                 ..seen
             },
-            &format!("fill: hit-test on hwnd={key:#x} pending"),
+            &why,
         )
     {
-        // Nothing recorded: decided again once the double-click's hit-test has had its time.
+        // Nothing recorded: decided again once the window has grown, or the double-click's hit-test has had its time.
         return;
     }
     // The un-snap of a snapped window's double-click; its maximize is the next turn's.
@@ -1730,13 +1766,16 @@ fn handle(hwnd: HWND, seen: Seen) {
             let _ = spaces::end_full_screen(hwnd, why, How::Instant);
         }
         Action::Nothing if tracked && pending.now.minimized => spaces::minimized(hwnd),
-        Action::Nothing if unsnapped == Unsnapped::Maximize => fill::maximize_unsnapped(hwnd),
         Action::Nothing | Action::Enter | Action::Leave | Action::Forget => {}
     }
     if spaces::is_full(key) {
         settle_full(hwnd, &read(hwnd, false), seen.first);
     }
     record(pending);
+    if unsnapped == Unsnapped::Maximize {
+        // Once its place is recorded: the one its next double-click brings back.
+        fill::maximize_unsnapped(hwnd);
+    }
 }
 
 /// The windows covering their screen by themselves whose try at a space is still to come.
@@ -1762,7 +1801,12 @@ fn own_full(hwnd: HWND, known: Option<&WindowState>, destroyed: bool) -> bool {
             listed: spaces::space_of(key).is_some(),
             gone: now.gone,
             minimized: now.minimized,
-            covers: covers && !(now.maximized && no_taskbar(hwnd)),
+            covers: covers
+                && !plain_maximize(
+                    now.maximized,
+                    no_taskbar(hwnd),
+                    known.is_some_and(|k| k.captioned),
+                ),
             moved_screen: if tracked {
                 found_moved_screen(hwnd)
             } else {
@@ -1890,6 +1934,36 @@ fn covering(hwnd: HWND, turned: bool) -> Covering {
         button: !owned || has(WS_EX_APPWINDOW),
         shell: is_shell_cover(&exe) || pid(hwnd) == pid(desktop),
     }
+}
+
+/// As big as a maximized window is at least; one that `gave_up` its title bar may be that already, filled, and is on its way to the whole screen.
+fn grown(hwnd: HWND, gave_up: bool) -> bool {
+    fill::measure(hwnd)
+        .zip(fill::screen_of(hwnd))
+        .is_none_or(|((rect, _), (monitor, work))| {
+            covers(rect, if gave_up { monitor } else { work })
+        })
+}
+
+/// A press this long ago at most is the one that maximized the window.
+const TITLE_PRESS: Duration = Duration::from_secs(1);
+
+/// The height at 96 dpi of a full-screen window's title bar, an app's own too: Chromium's tabs are 41 px.
+const TITLE_BAND: i32 = 48;
+
+/// Pressed just now where a full-screen window has its title bar: its maximize that follows is by hand.
+fn title_pressed(hwnd: HWND) -> bool {
+    // SAFETY: plain query; a stale handle answers 0.
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
+    let band = fill::screen_of(hwnd).map(|(monitor, _)| RECT {
+        left: monitor.left,
+        top: monitor.top,
+        right: monitor.right,
+        bottom: monitor.top + TITLE_BAND * dpi / 96,
+    });
+    Instant::now()
+        .checked_sub(TITLE_PRESS)
+        .is_some_and(|since| fill::pressed_on(hwnd.0 as isize, since, band))
 }
 
 /// Its screen's work area is the whole screen: a maximized window covers it like any other.
@@ -2056,14 +2130,14 @@ fn bounds(r: Rect) -> Bounds {
 fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
     let key = hwnd.0 as isize;
     let known = &mut pending.known;
-    // Opened or dragged: a later Fill puts back the place Windows holds, not a frame seen meanwhile.
+    // Opened, dragged or snapped: a later Fill puts back the place Windows holds, not a frame seen meanwhile.
     let before = if opened { None } else { known.frames.restored };
     match fill::apply(
         hwnd,
         before,
         known.frames.place,
         known.filled,
-        opened || dragged,
+        opened || dragged || fill::maximized_from_snap(hwnd),
         known.filled_now,
     ) {
         Ok(fill::Applied {
@@ -2075,6 +2149,7 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
             known.fill_target = settle;
+            known.captioned = has_caption(hwnd);
             known.settle = if settle.is_some() {
                 Settle::Landing
             } else {
@@ -2254,6 +2329,7 @@ fn record(pending: Pending) {
                 now.maximized,
                 now.minimized,
                 now.fullscreen,
+                tracked && !known.captioned,
             );
         s.windows.insert(
             key,
@@ -2267,6 +2343,7 @@ fn record(pending: Pending) {
                 filled: known.filled,
                 filled_at: known.filled_at,
                 fill_target: known.fill_target,
+                captioned: known.captioned,
                 settle: known.settle,
                 filled_now,
                 fill_settled: known.fill_settled,
@@ -2480,7 +2557,7 @@ fn looks(hwnd: HWND, rule: fn(Bounds, Bounds, bool) -> bool) -> bool {
         ..Default::default()
     };
     // SAFETY: plain queries; `rect` and `monitor` outlive the calls.
-    let style = unsafe {
+    unsafe {
         let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
         if handle.is_invalid()
             || GetWindowRect(hwnd, &mut rect).is_err()
@@ -2488,16 +2565,20 @@ fn looks(hwnd: HWND, rule: fn(Bounds, Bounds, bool) -> bool) -> bool {
         {
             return false;
         }
-        GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
-    };
+    }
     let bounds = |r: RECT| Bounds {
         left: r.left,
         top: r.top,
         right: r.right,
         bottom: r.bottom,
     };
-    let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
-    rule(bounds(rect), bounds(monitor.rcMonitor), has_caption)
+    rule(bounds(rect), bounds(monitor.rcMonitor), has_caption(hwnd))
+}
+
+fn has_caption(hwnd: HWND) -> bool {
+    // SAFETY: plain query; a stale handle reads as no caption.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 == WS_CAPTION.0
 }
 
 /// For a minimized window: whether it will come back maximized.
