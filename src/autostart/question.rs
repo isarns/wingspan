@@ -1,7 +1,5 @@
 //! The first-run question (PRD section 6), on its own thread; the answer is saved at once.
 
-pub const QUESTION_TITLE: &str = "wingspan";
-
 pub const QUESTION: &str =
     "Start wingspan when you sign in?\nYou can change this later from the tray icon.";
 
@@ -11,22 +9,16 @@ pub use self::windows_glue::*;
 #[cfg(windows)]
 mod windows_glue {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, WPARAM};
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, IDYES, IsWindowVisible,
-        KillTimer, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_YESNO, MessageBoxW, PostMessageW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, WM_APP, WM_CLOSE,
-        WS_EX_TOPMOST,
+        IDYES, MB_YESNO, PostMessageW, WM_APP, WM_CLOSE,
     };
-    use windows::core::HSTRING;
 
     use super::super::change::{self, Request};
     use super::super::{installed_path, registered, should_hand_over, text};
-    use super::{QUESTION, QUESTION_TITLE};
-    use crate::{log, settings};
+    use super::QUESTION;
+    use crate::{ask, log, settings};
 
     /// The first-run answer, posted by the asking thread: `wParam` 1 for yes, 0 for no.
     pub const WM_FIRST_RUN: u32 = WM_APP + 2;
@@ -46,76 +38,20 @@ mod windows_glue {
         let asked = std::thread::Builder::new()
             .name("first-run".to_owned())
             .spawn(move || {
-                // SAFETY: a thread timer; the box's modal loop runs `on_tick` on this thread.
-                let timer = unsafe { SetTimer(HWND::default(), 0, 50, Some(on_tick)) };
-                // Not MB_TOPMOST: it does nothing without the right to the foreground (measured).
-                // SAFETY: plain calls; the strings outlive them; an ownerless box on this thread.
-                let answer = unsafe {
-                    MessageBoxW(
-                        HWND::default(),
-                        &HSTRING::from(QUESTION),
-                        &HSTRING::from(QUESTION_TITLE),
-                        MB_YESNO | MB_SETFOREGROUND | MB_SYSTEMMODAL,
-                    )
-                };
-                // SAFETY: the timer set above, stopped once.
-                let _ = unsafe { KillTimer(HWND::default(), timer) };
+                let answer = ask::show(QUESTION, MB_YESNO, &[]);
                 if answer.0 == 0 {
-                    log!(
-                        "first run: the question cannot be shown: {}; it comes again at the next start",
-                        windows::core::Error::from_win32()
-                    );
+                    log!("first run: the question comes again at the next start");
                     return;
                 }
                 let yes = usize::from(answer == IDYES);
                 // SAFETY: posting to wingspan's window; no pointers; harmless if it is gone.
                 let _ = unsafe {
-                    PostMessageW(
-                        HWND(target as *mut _),
-                        WM_FIRST_RUN,
-                        WPARAM(yes),
-                        LPARAM(0),
-                    )
+                    PostMessageW(HWND(target as *mut _), WM_FIRST_RUN, WPARAM(yes), LPARAM(0))
                 };
             });
         if let Err(e) = asked {
             log!("first run: cannot ask: no thread: {e}; it comes again at the next start");
         }
-    }
-
-    /// Something may take the question off the top while it is open: put back here.
-    unsafe extern "system" fn on_tick(_: HWND, _: u32, _: usize, _: u32) {
-        // SAFETY: plain call; `topmost` runs on this thread.
-        let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(topmost), LPARAM(0)) };
-    }
-
-    /// The log says once that the box was not topmost by itself.
-    static TOLD: AtomicBool = AtomicBool::new(false);
-
-    /// The asking thread has only the box.
-    unsafe extern "system" fn topmost(window: HWND, _: LPARAM) -> BOOL {
-        // SAFETY: plain queries and a z-order change of this thread's own window.
-        unsafe {
-            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-            if IsWindowVisible(window).as_bool() && style & WS_EX_TOPMOST.0 == 0 {
-                let set = SetWindowPos(
-                    window,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                if !TOLD.swap(true, Ordering::Relaxed) {
-                    match set {
-                        Ok(()) => log!("first run: the question was not topmost; now it is"),
-                        Err(e) => log!("first run: the question is not topmost and cannot be: {e}"),
-                    }
-                }
-            }
-        }
-        TRUE
     }
 
     /// Start at login on (yes) or off if a `Run` value exists (no); the file is written at once.

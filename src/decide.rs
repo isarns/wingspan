@@ -1273,6 +1273,26 @@ pub fn is_own_desktop_name(name: &str) -> bool {
     name.ends_with(MARKER)
 }
 
+/// What the start does about Windows desktops besides the one on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    /// There is no other, or winvd does not say.
+    Nothing,
+    /// Asks first: they and their names do not come back.
+    Ask,
+    /// The user agreed: they become spaces, then go.
+    Go,
+}
+
+/// `agreed`: in this run. However it was started: at sign-in, or by an update or a hand-over, whose copy may be the first to see them.
+pub fn fold_step(desktops: usize, agreed: bool) -> Fold {
+    match desktops {
+        0 | 1 => Fold::Nothing,
+        _ if agreed => Fold::Go,
+        _ => Fold::Ask,
+    }
+}
+
 /// wingspan's desktop and whether away from it, after a look; `current` `None`: winvd silent, nothing changes.
 pub fn away_after<T: PartialEq + Copy>(
     ours: T,
@@ -4597,6 +4617,22 @@ mod tests {
     fn plain_names_are_not_ours() {
         for name in ["", "Notepad", "Desktop 2", "wingspan"] {
             assert!(!is_own_desktop_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn one_desktop_or_none_seen_is_never_asked_about() {
+        for agreed in [false, true] {
+            assert_eq!(fold_step(0, agreed), Fold::Nothing, "winvd silent");
+            assert_eq!(fold_step(1, agreed), Fold::Nothing);
+        }
+    }
+
+    #[test]
+    fn more_desktops_are_folded_only_after_a_yes() {
+        for desktops in [2, 3, 20] {
+            assert_eq!(fold_step(desktops, false), Fold::Ask, "{desktops}");
+            assert_eq!(fold_step(desktops, true), Fold::Go, "{desktops}");
         }
     }
 

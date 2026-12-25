@@ -10,7 +10,7 @@ mod question;
 pub use self::change::{OneAtATime, Turn, failed_text, reason_first};
 #[cfg(windows)]
 pub use self::change::{WM_AUTOSTART_DONE, changing, follow_file, set_window, toggle};
-pub use self::question::{QUESTION, QUESTION_TITLE};
+pub use self::question::QUESTION;
 #[cfg(windows)]
 pub use self::question::{WM_FIRST_RUN, ask_if_first_run, hands_over_at_quit};
 

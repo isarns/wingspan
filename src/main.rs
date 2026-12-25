@@ -465,6 +465,11 @@ mod window {
                 wingspan::titlebar::on_zone(wparam, lparam);
                 LRESULT(0)
             }
+            // The question about old Windows desktops was answered.
+            wingspan::ask::WM_FOLD => {
+                wingspan::watch::on_fold_answer(wparam.0 == 1);
+                LRESULT(0)
+            }
             wingspan::update::WM_UPDATE => {
                 wingspan::update::on_news();
                 wingspan::tray::refresh_picture();

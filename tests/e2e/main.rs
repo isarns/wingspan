@@ -811,6 +811,14 @@ mod driver {
             settings_torn_write_is_survived,
         ),
         (
+            "startup_asks_and_quit_keeps_desktops",
+            startup_asks_and_quit_keeps_desktops,
+        ),
+        (
+            "startup_asks_and_continue_folds",
+            startup_asks_and_continue_folds,
+        ),
+        (
             "startup_migrates_marked_desktops",
             startup_migrates_marked_desktops,
         ),
@@ -2959,9 +2967,10 @@ mod driver {
             log_lines()
         }
 
-        /// Waits for `ready:` or `idle:`; panics if it ended or logged neither in time.
+        /// Waits for `ready:` or `idle:`; panics if it ended or logged neither in time. Asked about old desktops, it continues.
         fn settled(&mut self) -> Vec<String> {
             let settled = wait_until(READY_TIMEOUT, || {
+                crate::scenarios_life::continue_if_asked(self.pid());
                 !self.is_running()
                     || log_lines()
                         .iter()
