@@ -8,7 +8,7 @@ Better to know these before you hit them.
 - **The exe is not code-signed for Windows.** SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it. See [Install](install.md#what-windows-says-the-first-time).
 - **Programs running as administrator are left alone.** Their windows never go full screen and are never filled, and the taskbar is not hidden for them. A new window of theirs opens on top of a full-screen window. While one is in front, Windows keeps its keys from wingspan: `Win+Ctrl+←/→` does not switch spaces, and `Win+Tab` is Windows' (Task View is still replaced).
 
-- **It replaces Windows' virtual desktops.** Each start turns them into spaces and removes them; quitting does not bring them back. See [Install](install.md#if-you-use-windows-virtual-desktops).
+- **It replaces Windows' virtual desktops.** It asks at the start, then turns them into spaces and removes them; quitting does not bring them back. See [Install](install.md#if-you-use-windows-virtual-desktops).
 - **Animations need Windows' own.** With **Animation effects** off (Settings → Accessibility → Visual effects), every switch is instant.
 - **There is no ARM64 build.** The x64 exe runs on ARM64 Windows through emulation. See the [FAQ](faq.md#does-it-work-on-arm64-windows).
 

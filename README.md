@@ -77,7 +77,7 @@ From each project's own page, December 2026. Something wrong or out of date? [Op
 ## Install
 
 > [!WARNING]
-> **Do you use Windows' virtual desktops?** When wingspan starts, it turns them into its own spaces and removes the extra desktops. Your windows are kept, none is closed, but the desktops and their names do not come back when you quit. [More](site/docs/install.md#if-you-use-windows-virtual-desktops)
+> **Do you use Windows' virtual desktops?** wingspan replaces them with its own spaces. If you have more than one when it starts, it asks before it touches them. **Continue** keeps every window open but removes the extra desktops and their names, and they do not come back when you quit. **Quit** changes nothing. [More](site/docs/install.md#if-you-use-windows-virtual-desktops)
 
 1. Download `wingspan.exe` from the [latest release](https://github.com/isarns/wingspan/releases/latest). You need Windows 11 24H2 or later.
 2. Double-click it.
@@ -114,7 +114,7 @@ It passes only for a file that workflow built. It does not silence SmartScreen, 
 
 You need none, but they are there: click the tray icon to pause wingspan, pick the animation, exclude an app, or start it when you sign in.
 
-<img src="site/media/tray-flyout.png" width="300" height="388" alt="The wingspan settings panel, with On, Animation, Excluded apps, Start at login and Check for updates.">
+<img src="site/media/tray-flyout.png" width="300" height="420" alt="The wingspan settings panel, with Enabled, Animation, Excluded apps, Start at login and Check for updates.">
 
 Everything is also in one small text file. See [Settings](site/docs/settings.md).
 

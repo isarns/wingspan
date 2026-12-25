@@ -33,10 +33,10 @@ You can also drag its card in [Mission Control](mission-control.md#move-windows-
 - **A crash** is covered by a second small wingspan process, the keeper, which shows the windows instead. That is why Task Manager lists two `wingspan.exe`.
 - **Before it hides a window**, wingspan writes that down in `%LOCALAPPDATA%\wingspan\cloaked.txt`, so the next start can show it too.
 - **When Explorer restarts**, wingspan shows every window and carries on with one space per screen.
-- **Show all windows** in the tray menu does it at any time.
+- **Show all windows** in the tray panel or menu does it at any time.
 
 ## Windows' own virtual desktops
 
-wingspan does everything on one Windows desktop, so Windows' Task View shows one. When wingspan starts, it turns any other Windows desktops into spaces, with their windows, and removes them.
+wingspan does everything on one Windows desktop, so Windows' Task View shows one. If there are others when wingspan starts, it asks first. **Continue** turns them into spaces, with their windows, and removes them. **Quit** closes wingspan and leaves them alone. See [Install](install.md#if-you-use-windows-virtual-desktops).
 
-If you make a new one later (`Win+Ctrl+D`) and go there, wingspan stands aside until you come back: the maximize button works as in plain Windows, and `Win+Ctrl+←/→` switch Windows desktops.
+If you make a new one later (`Win+Ctrl+D`) and go there, wingspan stands aside until you come back: the maximize button works as in plain Windows, and `Win+Ctrl+←/→` switch Windows desktops. The next start asks about it.

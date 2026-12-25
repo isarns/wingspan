@@ -4,7 +4,7 @@ Start with the tray icon and the log. **Open log** in the tray menu opens it; it
 
 ## A window is missing
 
-Pick **Show all windows** in the tray menu. If wingspan is not running, start it: it shows every window an earlier run left hidden.
+Click the tray icon, then **Show all windows**. If wingspan is not running, start it: it shows every window an earlier run left hidden.
 
 ## It stopped working after a Windows update
 

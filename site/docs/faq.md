@@ -51,7 +51,7 @@ No telemetry. Once a day it asks GitHub whether a newer version is out, and you 
 
 ## Can I lose a window?
 
-No window is closed when it is hidden, and there are several ways back. **Quit** shows every window. If wingspan crashes, a second small process shows them. **Show all windows** in the tray menu does it at any time. See [Your windows are never lost](spaces.md#your-windows-are-never-lost).
+No window is closed when it is hidden, and there are several ways back. **Quit** shows every window. If wingspan crashes, a second small process shows them. **Show all windows** in the tray panel or menu does it at any time. See [Your windows are never lost](spaces.md#your-windows-are-never-lost).
 
 ## Why are there two wingspan.exe in Task Manager?
 
@@ -67,7 +67,7 @@ Click the tray icon, then **Excluded apps**, and tick the app. Its windows maxim
 
 ## Can I pause it?
 
-Yes. Turn off **On** in the tray panel. Maximize and `Win+Tab` then work as in plain Windows.
+Yes. Turn off **Enabled** in the tray panel or the tray menu. Maximize and `Win+Tab` then work as in plain Windows.
 
 ## Does it work with games and videos?
 
@@ -89,7 +89,7 @@ Yes, after you set Windows' own swipe to **Nothing**. See [Touchpad swipes](mac-
 
 ## Can I still use Windows' virtual desktops?
 
-Not next to wingspan. Each time it starts, it turns them into spaces and removes them. Your windows are kept, but the desktops do not come back when you quit: see [Install](install.md#if-you-use-windows-virtual-desktops). If you make a new one with `Win+Ctrl+D` and go there, wingspan stands aside until you come back.
+Not next to wingspan. When it starts and finds more than one, it asks. **Continue** turns them into spaces and removes them: your windows are kept, but the desktops do not come back when you quit. **Quit** leaves them as they are: see [Install](install.md#if-you-use-windows-virtual-desktops). If you make a new one with `Win+Ctrl+D` and go there, wingspan stands aside until you come back.
 
 ## Does it do Split View or tiling?
 

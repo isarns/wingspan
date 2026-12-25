@@ -10,23 +10,26 @@ The exe is built for x64. For Windows on ARM, see the [FAQ](faq.md#does-it-work-
 
 ## If you use Windows' virtual desktops
 
-**Read this before the first start.** Each time wingspan starts, it turns every other Windows desktop into spaces and removes that desktop.
+wingspan replaces them with its own spaces, separate on each screen. If you have more than one Windows desktop when it starts, it asks before it touches them:
 
-- **Your windows are kept.** None is closed. Those from another desktop are on another space: press `Win+Ctrl+←/→`, or open Mission Control with `Win+Tab`.
-- **The desktops are not put back.** **Quit** shows every window on the one desktop that is left. The names you gave the others are gone.
+- **Continue** turns the other desktops into spaces and removes them.
+  - **Your windows are kept.** None is closed. Those from another desktop are on another space: press `Win+Ctrl+←/→`, or open Mission Control with `Win+Tab`.
+  - **The desktops are not put back.** When you quit wingspan, every window is on the one desktop that is left. The names you gave the others are gone.
+- **Quit** closes wingspan. Your desktops, their names and their windows stay as they are.
 
-If your desktops matter to you, note what is on each one first.
+Until you answer, wingspan does nothing and maximize works as in plain Windows. It asks at every start that finds more than one desktop, also at sign-in and after an update. With one desktop there is no question.
 
 ## Install
 
 1. Download `wingspan.exe` from the [latest release](https://github.com/isarns/wingspan/releases/latest).
 2. Double-click it. Windows may warn you first: see [below](#what-windows-says-the-first-time).
-3. wingspan asks once: **Start wingspan when you sign in?**
+3. If you have more than one Windows desktop, wingspan [asks about them](#if-you-use-windows-virtual-desktops) first.
+4. wingspan asks once: **Start wingspan when you sign in?**
    - **Yes:** it copies itself to `%LOCALAPPDATA%\wingspan\wingspan.exe`, adds a value `wingspan` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, and runs from that copy from then on. You can delete the download.
    - **No:** it runs from where it is. Start it yourself next time.
-4. Maximize a window to try it.
+5. Maximize a window to try it.
 
-Either answer writes the settings file, so the question does not come again. **Start at login** in the [tray](settings.md) changes it later. If Windows refuses the change, a notification gives the reason.
+Either answer to the sign-in question writes the settings file, so the question does not come again. **Start at login** in the [tray](settings.md) changes it later. If Windows refuses the change, a notification gives the reason.
 
 ## What Windows says the first time
 

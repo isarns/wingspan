@@ -4,6 +4,8 @@ What changed for people who use wingspan, newest first. Versions follow [Semanti
 
 ## Unreleased
 
+- wingspan asks before it turns your Windows virtual desktops into spaces. **Quit** leaves them as they are.
+- The settings panel has **Show all windows**, **Settings** and **Docs**, and its pause switch is called **Enabled**, as in the menu.
 - New website, docs, and issue and pull request templates.
 
 ## 0.1.0-rc.9 (2026-12-25)
