@@ -1,6 +1,6 @@
 # Mission Control
 
-See every window at once, on every screen, with each screen's spaces in a bar along its top. It takes the place of Windows' Task View, which you get back while wingspan is paused.
+See your open windows at once, on every screen, with each screen's spaces in a bar along its top. It takes the place of Windows' Task View, which you get back while wingspan is paused.
 
 ## Open and close it
 
