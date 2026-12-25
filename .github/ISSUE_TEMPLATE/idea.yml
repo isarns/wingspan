@@ -1,0 +1,15 @@
+name: An idea
+description: Something wingspan should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should wingspan do?
+    validations:
+      required: true
+  - type: textarea
+    id: mac
+    attributes:
+      label: What does a Mac do there?
+      description: wingspan copies the Mac, so this settles most questions. Leave it empty if you don't know.

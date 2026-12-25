@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{title}} | wingspan</title>
+  <meta name="description" content="{{description}}">
+  <meta property="og:title" content="{{title}} | wingspan">
+  <meta property="og:description" content="{{description}}">
+  <meta property="og:type" content="article">
+  <meta property="og:image" content="https://isarns.github.io/wingspan/media/social.png">
+  <link rel="canonical" href="https://isarns.github.io/wingspan/docs/{{url}}">
+  <link rel="icon" href="../media/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body class="docs">
+  <a class="skip" href="#content">Skip to the text</a>
+  <header class="bar">
+    <a class="brand" href="../"><img src="../media/icon-20.svg" width="20" height="20" alt="">wingspan</a>
+    <nav aria-label="Site">
+      <a href="./">Docs</a>
+      <a href="faq.html">FAQ</a>
+      <a class="github" href="https://github.com/isarns/wingspan">GitHub</a>
+      <a class="button small" href="https://github.com/isarns/wingspan/releases/latest">Download</a>
+    </nav>
+  </header>
+
+  <div class="shelf">
+    <details class="menu">
+      <summary>All pages</summary>
+      <nav aria-label="All pages">
+{{sidebar}}
+      </nav>
+    </details>
+    <nav class="side" aria-label="Docs">
+{{sidebar}}
+    </nav>
+    <main id="content">
+      <article>
+{{content}}
+      </article>
+      <nav class="steps" aria-label="Previous and next page">{{steps}}</nav>
+      <p class="fine"><a href="{{source}}">Improve this page on GitHub</a></p>
+    </main>
+    <aside class="toc">
+{{toc}}
+    </aside>
+  </div>
+</body>
+</html>

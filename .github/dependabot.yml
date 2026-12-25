@@ -42,6 +42,19 @@ updates:
       prefix: "ci"
       include: "scope"
 
+  # marked, which builds the docs pages.
+  - package-ecosystem: "npm"
+    directory: "/site"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    commit-message:
+      prefix: "build"
+      include: "scope"
+
   - package-ecosystem: "rust-toolchain"
     directory: "/"
     schedule:
