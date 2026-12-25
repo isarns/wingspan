@@ -435,7 +435,8 @@ pub fn full_screen_by_maximizing_without_a_taskbar_gets_a_space(ctx: &Ctx) -> Re
 pub fn captionless_app_without_a_taskbar_enters_and_leaves(ctx: &Ctx) -> Result<(), String> {
     let _hiding = AutoHide::primary()?;
     captionless_there_and_back(ctx, &["--custom-frame", "--captionless"])?;
-    captionless_there_and_back(ctx, &["--borderless"]).map_err(|e| format!("no frame: {e}"))
+    captionless_there_and_back(ctx, &["--borderless", "--captionless"])
+        .map_err(|e| format!("no frame: {e}"))
 }
 
 /// The same beside a taskbar, where on wingspan's cover it looks full screen by itself until its maximize has moved it.

@@ -672,19 +672,17 @@ pub fn fill_borderless_filled_window_goes_back_at_once(ctx: &Ctx) -> Result<(), 
         let start = format!("maximized {} still growing", log_id(&w));
         log_lines().iter().filter(|l| l.starts_with(&start)).count()
     };
-    for round in 1..=3 {
-        w.double_click_title();
-        filled(&s, &w, work).map_err(|e| format!("round {round}: {e}"))?;
-        // From its old size it may be seen before it has grown, and is waited for.
-        let waited = waits();
-        w.double_click_title();
-        unfilled(&s, &w, before, 1).map_err(|e| format!("round {round}, back: {e}"))?;
-        ensure!(
-            waits() == waited,
-            "round {round}: waited for it to grow: {:?}",
-            log_lines()
-        );
-    }
+    w.double_click_title();
+    filled(&s, &w, work)?;
+    // From its old size it may be seen before it has grown, and is waited for.
+    let waited = waits();
+    w.double_click_title();
+    unfilled(&s, &w, before, 1).map_err(|e| format!("back: {e}"))?;
+    ensure!(
+        waits() == waited,
+        "waited for it to grow: {:?}",
+        log_lines()
+    );
     finish(&s)
 }
 

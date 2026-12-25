@@ -2178,7 +2178,7 @@ pub struct HelperFlags {
     pub hang_after: Option<Duration>,
     /// `--frame <x>,<y>,<w>,<h>`: the visible frame (DWM's extended frame bounds) is that rectangle.
     pub frame: Option<RECT>,
-    /// `--borderless`: `WS_POPUP`, no caption and no frame; with `--frame`, its window rect.
+    /// `--borderless`: `WS_POPUP`, no caption and no frame; with `--frame`, its window rect; with `--captionless`, a maximize box.
     pub borderless: bool,
     /// `--kind dialog|tool|popup`: not a main window (see [`Kind`]).
     pub kind: Option<Kind>,
@@ -3373,6 +3373,8 @@ fn create_helper_window(
         Some(Kind::Dialog) => (WS_OVERLAPPEDWINDOW, WS_EX_DLGMODALFRAME),
         Some(Kind::Tool) => (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
         Some(Kind::Popup) => (WS_POPUP, plain),
+        // With `--captionless`, an app's main window, which can be maximized.
+        None if flags.borderless && flags.captionless => (WS_POPUP | WS_MAXIMIZEBOX, plain),
         None if flags.borderless => (WS_POPUP, plain),
         None => match flags.scroll_bars {
             Some(side) => (
