@@ -2,103 +2,197 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <!-- The page loads its own stylesheet, images and video and nothing else. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <!-- The page loads its own files and nothing else. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#EAF1FB" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#18222F" media="(prefers-color-scheme: dark)">
   <title>wingspan: the Mac's green button for Windows 11</title>
-  <meta name="description" content="Maximize a window on Windows 11 and it goes full screen on a space of its own, like the green button on a Mac. Each screen switches on its own.">
+  <meta name="description" content="Maximize a window on Windows 11 and it goes full screen on a space of its own, like the green button on a Mac. With Mission Control, and spaces for each screen. Free and open source.">
+  <meta property="og:title" content="The Mac's green button, for Windows 11">
+  <meta property="og:description" content="Maximize a window and it goes full screen on a space of its own. Press again and it comes back. Free and open source.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://isarns.github.io/wingspan/">
+  <meta property="og:image" content="https://isarns.github.io/wingspan/media/social.png">
+  <meta property="og:image:alt" content="The wingspan logo with the words: The Mac's green button, for Windows 11.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="canonical" href="https://isarns.github.io/wingspan/">
   <link rel="icon" href="media/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
 </head>
 <body>
+  <a class="skip" href="#content">Skip to the text</a>
   <header class="bar">
-    <span class="brand"><img src="media/icon-20.svg" width="20" height="20" alt="">wingspan</span>
-    <nav>
-      <a href="#behaves">How it works</a>
-      <a href="#install">Install</a>
-      <a href="https://github.com/isarns/wingspan">GitHub</a>
+    <a class="brand" href="./"><img src="media/icon-20.svg" width="20" height="20" alt="">wingspan</a>
+    <nav aria-label="Site">
+      <a href="docs/">Docs</a>
+      <a href="docs/faq.html">FAQ</a>
+      <a class="github" href="https://github.com/isarns/wingspan">GitHub</a>
+      <a class="button small" href="https://github.com/isarns/wingspan/releases/latest">Download</a>
     </nav>
   </header>
 
-  <main>
+  <main id="content">
     <div class="hero">
-      <img class="logo" src="media/icon.svg" width="56" height="56" alt="">
-      <h1><span>The Mac's green&nbsp;button,</span> <span>for Windows&nbsp;11</span></h1>
-      <p class="pitch">Maximize a window on Windows&nbsp;11 and it goes full screen on a space of its own, right next to the one you were on, like the green button on a Mac. Press the button again and it comes back; close it and you come back. Each screen has its own spaces and switches on its own.</p>
-      <p class="actions">
-        <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download wingspan</a>
-        <a class="button secondary" href="https://github.com/isarns/wingspan/releases">All releases</a>
-      </p>
-      <p class="fine">Windows&nbsp;11 24H2 or later. One exe, no installer, no administrator rights.</p>
+      <div class="pitch">
+        <h1>The Mac's green button, for Windows&nbsp;11</h1>
+        <p>Maximize a window and it goes full screen on a space of its own. Press again and it comes back.</p>
+        <p class="actions">
+          <a class="button" href="https://github.com/isarns/wingspan/releases/latest">Download</a>
+          <a class="button secondary" href="docs/install.html">How to install</a>
+        </p>
+      </div>
+
+      <figure class="try">
+        <img class="still" src="media/demo-still.png" width="960" height="600" alt="Notepad and File Explorer on a Windows 11 desktop.">
+        <div class="screen" hidden>
+          <div class="desktop"></div>
+          <section class="window" data-window="Notes" aria-label="Notes">
+            <div class="caption"><span>Notes</span><i class="min"></i><button type="button" aria-label="Maximize Notes"><i class="max"></i></button><i class="close"></i></div>
+            <p class="small"><b>Press the green button.</b> This window gets a space of its own, and the desktop slides away.</p>
+            <p class="big">A space of its own. The desktop is one step to the left, just as you left it. Press the button again to go back.</p>
+          </section>
+          <section class="window" data-window="Letters" aria-label="Letters">
+            <div class="caption"><span>Letters</span><i class="min"></i><button type="button" aria-label="Maximize Letters"><i class="max"></i></button><i class="close"></i></div>
+            <p class="small"><b>Then this one.</b> It gets its own space too.</p>
+            <p class="big">Two full-screen windows, two spaces. Switch between them with the buttons below.</p>
+          </section>
+          <div class="taskbar"></div>
+        </div>
+        <figcaption>
+          <span class="spaces" hidden></span>
+          <span class="hint">A small copy of how it behaves. The real thing is below.</span>
+          <span class="said" role="status"></span>
+        </figcaption>
+      </figure>
     </div>
 
-    <!-- No autoplay: everyone sees the still first; the browser's own controls play the video. -->
-    <figure class="demo">
-      <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="600" controls loop muted playsinline preload="none">
-        <p>This browser cannot play the video. <a href="media/demo-still.png">Here is a still from it</a>.</p>
-      </video>
-      <figcaption>Notepad is maximized and goes to a space of its own. Then it is back at its old size, next to File Explorer.</figcaption>
-    </figure>
-
-    <section aria-labelledby="behaves">
-      <h2 id="behaves">How it behaves</h2>
-      <ul>
-        <li><strong>Full screen</strong> (the maximize button, <kbd class="keys"><kbd>Win</kbd>+<kbd>↑</kbd></kbd>): the window covers its screen on a new space, right of the one you were on, and that screen goes there. The other screens stay as they are.</li>
-        <li><strong>Switch:</strong> <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd> switch the screen under the pointer. Pick a hidden window in the taskbar or <kbd class="keys"><kbd>Alt</kbd>+<kbd>Tab</kbd></kbd> and its screen goes to it.</li>
-        <li><strong>Mission Control</strong> (<kbd class="keys"><kbd>Win</kbd>+<kbd>Tab</kbd></kbd>, <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>↑</kbd></kbd>, a swipe up on the touchpad, or the taskbar's Task View button): the windows on the space every screen shows, with each screen's spaces in a bar along its top. <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>↓</kbd></kbd> shows the front app's windows. Mission Control takes the place of Windows' Task View. While wingspan is paused, <kbd class="keys"><kbd>Win</kbd>+<kbd>Tab</kbd></kbd>, the swipe and the button open Task View again.</li>
-        <li><strong>Fill</strong> (a double-click on the title bar, or a drag to the top of the screen): the window fills the screen and stays on its space, like a double-click on a Mac. Double-click it again for its old size. A window that opens maximized opens filled.</li>
-        <li><strong>Title bar in full screen:</strong> it is hidden. Push the pointer to the top edge to show it; move away to hide it. Chrome, Edge, VS Code, File Explorer and other apps that draw their own title bar keep it on screen.</li>
-        <li><strong>Taskbar in full screen:</strong> it goes behind the window, on that screen only. Rest the pointer at the bottom edge to show it; move away to hide it.</li>
-        <li><strong>Leave full screen</strong> (the maximize button again, a double-click on the title bar, or <kbd class="keys"><kbd>Win</kbd>+<kbd>↓</kbd></kbd>): the window goes back to the space it came from, at its old size, and its own space is removed.</li>
-        <li><strong>Close, or hide to the tray:</strong> its space is removed. If you were looking at it, you go back to where the window came from.</li>
-        <li><strong>Minimize:</strong> the screen shows the space the window came from. The window keeps its space: restore it, or go there by key, and it is back.</li>
-        <li><strong>Fullscreen</strong> (a video, <kbd>F11</kbd>, a borderless game, a slide show): the window gets a space of its own too, and goes back when it ends. One that is full screen already keeps its space.</li>
-        <li><strong>Never full screen or filled:</strong> windows of programs running as administrator, and apps you exclude.</li>
-      </ul>
-      <p>Click the tray icon for its settings: the animation (Mac-style, Slide or Off), the apps to exclude, start at login and the update check. Right-click it, or use the keyboard, for a menu with the same settings. <strong>Quit</strong> shows every hidden window, and so does wingspan's keeper process if wingspan crashes. <strong>Show all windows</strong> in the menu does it at any time.</p>
+    <section class="wide" aria-labelledby="features">
+      <h2 id="features">More than the green button</h2>
+      <div class="tiles">
+        <article class="tile tile-mission">
+          <video src="media/mission-control.mp4" poster="media/mission-control.webp" width="1024" height="640" muted loop playsinline preload="none"></video>
+          <h3>Mission Control</h3>
+          <p><kbd class="keys"><kbd>Win</kbd>+<kbd>Tab</kbd></kbd> shows the open windows on every screen, with the spaces along the top. Drag a window to another space, or to <b>+</b> for a new one.</p>
+        </article>
+        <article class="tile tile-full">
+          <video src="media/demo.mp4" poster="media/demo-still.png" width="960" height="600" muted loop playsinline preload="none"></video>
+          <h3>One motion, in and out</h3>
+          <p>The window grows into its space and shrinks back to where it was, at its old size.</p>
+        </article>
+        <article class="tile tile-screens">
+          <img src="media/two-screens.webp" width="1600" height="600" loading="lazy" alt="Two screens side by side. On the left, File Explorer on the desktop with its taskbar. On the right, Notepad full screen without one.">
+          <h3>Each screen on its own</h3>
+          <p>Go full screen on one screen, and the other stays exactly as it is.</p>
+        </article>
+        <article class="tile tile-taskbar">
+          <video src="media/taskbar.mp4" poster="media/taskbar.webp" width="1000" height="760" muted loop playsinline preload="none"></video>
+          <h3>Nothing but your window</h3>
+          <p>The taskbar and the title bar get out of the way. Rest the pointer at the edge and they are back.</p>
+        </article>
+        <article class="tile tile-panel">
+          <div class="desk"><img src="media/tray-flyout.png" width="300" height="388" loading="lazy" alt="The wingspan panel, with switches for On, Start at login and Check for updates, the animation, and the excluded apps."></div>
+          <h3>Settings you can leave alone</h3>
+          <p>It works from the first start. The tray icon has a pause switch, the choice of animation and a list of apps to leave out.</p>
+        </article>
+      </div>
     </section>
 
-    <section aria-labelledby="install">
-      <h2 id="install">Install</h2>
+    <section class="wide twins" aria-labelledby="keys">
+      <h2 id="keys">You already know how to use it</h2>
+      <table>
+        <thead><tr><th scope="col">On your Mac</th><th scope="col">On Windows, with wingspan</th></tr></thead>
+        <tbody>
+          <tr><td>The green button</td><td>The maximize button, or <kbd class="keys"><kbd>Win</kbd>+<kbd>↑</kbd></kbd></td></tr>
+          <tr><td>Double-click the title bar to fill the screen</td><td>The same</td></tr>
+          <tr><td><kbd class="keys"><kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>→</kbd></kbd></td><td><kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd></td></tr>
+          <tr><td>Mission Control, <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>↑</kbd></kbd></td><td><kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>↑</kbd></kbd> or <kbd class="keys"><kbd>Win</kbd>+<kbd>Tab</kbd></kbd></td></tr>
+          <tr><td>App Exposé, <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>↓</kbd></kbd></td><td><kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>↓</kbd></kbd></td></tr>
+          <tr><td>Swipe with three or four fingers</td><td>The same, after <a href="docs/mac-setup.html#touchpad-swipes">one Windows setting</a></td></tr>
+        </tbody>
+      </table>
+      <p><a href="docs/shortcuts.html">All shortcuts</a></p>
+    </section>
+
+    <section class="wide band" aria-labelledby="careful">
+      <h2 id="careful">Small, and careful with your windows</h2>
+      <dl class="facts">
+        <div><dt>No window gets lost</dt><dd>Quit, and every hidden window is back. If wingspan crashes, a second small process brings them back.</dd></div>
+        <div><dt>One file, 1.9 MB</dt><dd>No installer, no administrator rights, nothing to set up. Written in Rust.</dd></div>
+        <div><dt>No telemetry</dt><dd>It asks GitHub once a day whether a newer version is out. You can turn that off.</dd></div>
+        <div><dt>Updates only when you click</dt><dd>Each one is checked against the project's signing key before it is installed.</dd></div>
+      </dl>
+    </section>
+
+    <section class="wide install" aria-labelledby="install">
+      <h2 id="install">Up and running in a minute</h2>
       <ol>
-        <li>Download <code>wingspan.exe</code> from the <a href="https://github.com/isarns/wingspan/releases/latest">latest release</a> and double-click it.</li>
-        <li>The exe is not code-signed for Windows. If SmartScreen says <strong>Windows protected your PC</strong>, click <strong>More info</strong>, then <strong>Run anyway</strong>. While Smart App Control is on, Windows blocks wingspan.</li>
-        <li>wingspan asks once whether to start when you sign in. Its icon starts among the hidden icons, behind the <strong>^</strong> arrow at the right end of the taskbar. Click the icon for its settings, or right-click it for the menu.</li>
-        <li>Maximize a window to try it.</li>
+        <li><strong>Download</strong> <code>wingspan.exe</code> from the <a href="https://github.com/isarns/wingspan/releases/latest">latest release</a>. You need Windows&nbsp;11 24H2 or later.</li>
+        <li><strong>Double-click it.</strong> The file has no Windows code-signing certificate, so SmartScreen may say <q>Windows protected your PC</q>. Click <b>More info</b>, then <b>Run anyway</b>. With Smart App Control on, Windows blocks it.</li>
+        <li><strong>Maximize a window.</strong> The tray icon, behind the <b>^</b> arrow on the taskbar, holds the few settings there are.</li>
       </ol>
-      <p>wingspan looks for a newer version on GitHub shortly after it starts and then once a day. It installs one only when you click, after checking its signature. You can turn the check off in the menu.</p>
-      <p>The <a href="https://github.com/isarns/wingspan#install">README</a> has every step, the settings file and how to remove wingspan.</p>
     </section>
 
-    <section aria-labelledby="setup">
-      <h2 id="setup">Mac-like setup</h2>
-      <p>None of this is needed, but it makes Windows with wingspan feel closer to a Mac.</p>
-      <ul>
-        <li><strong>Hide the taskbar:</strong> not needed for full screen, where wingspan hides it already. To hide it everywhere else too: Settings → Personalization → Taskbar → Taskbar behaviors → <strong>Automatically hide the taskbar</strong>. wingspan then leaves the taskbar to Windows.</li>
-        <li><strong>Keys:</strong> wingspan switches spaces with <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>→</kbd></kbd>. The <a href="https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager">Keyboard Manager</a> in PowerToys can remap shortcuts, for example <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>←</kbd></kbd> and <kbd class="keys"><kbd>Ctrl</kbd>+<kbd>→</kbd></kbd> to those, as on a Mac.</li>
-        <li><strong>Animation:</strong> keep <strong>Mac-style</strong> in the tray, and <strong>Animation effects</strong> on under Settings → Accessibility → Visual effects. With it off, every switch is instant.</li>
-      </ul>
-    </section>
-
-    <section aria-labelledby="limits">
-      <h2 id="limits">Limits</h2>
-      <ul>
-        <li>Touchpad swipes left and right switch spaces only once Windows' own swipe is set to <strong>Nothing</strong> in its touchpad settings.</li>
-        <li>wingspan uses an undocumented part of Windows. When Microsoft changes it (a few times a year, with Windows updates), wingspan stops working until you install a wingspan update that follows the change.</li>
-        <li>The exe is not code-signed for Windows, so SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it.</li>
-        <li>Windows of programs running as administrator never go full screen and are never filled.</li>
-        <li>When Explorer restarts, every window is shown and the spaces start over, one per screen.</li>
-        <li>While a full-screen window's title bar shows, its content sits lower by the height of the title bar. A Mac covers the content instead. That screen's taskbar shows meanwhile, too.</li>
-      </ul>
+    <section class="wide faq" aria-labelledby="faq">
+      <div>
+        <h2 id="faq">Questions</h2>
+        <p><a href="docs/faq.html">All questions</a></p>
+      </div>
+      <div>
+      <details>
+        <summary>Is it safe to run?</summary>
+        <p>SmartScreen warns because the file has no code-signing certificate, not because it found something in it. The source is open, every release is signed with the project's own key, and you can <a href="docs/updates.html#check-a-download-yourself">check your download</a>.</p>
+      </details>
+      <details>
+        <summary>How do I maximize without a new space?</summary>
+        <p>Double-click the title bar, or drag the window to the top of the screen. It fills the screen and stays where it is.</p>
+      </details>
+      <details>
+        <summary>Can I keep it away from one app?</summary>
+        <p>Yes. Click the tray icon, then <b>Excluded apps</b>, and tick the app. It maximizes as in plain Windows.</p>
+      </details>
+      <details>
+        <summary>What about videos and games?</summary>
+        <p>A full-screen video, <kbd>F11</kbd> or a borderless game gets a space of its own, and goes back when it ends. wingspan never changes its size.</p>
+      </details>
+      <details>
+        <summary>Will a Windows update break it?</summary>
+        <p>Sometimes. wingspan uses a part of Windows that Microsoft does not document and changes a few times a year. It then goes idle, your windows stay as they are, and a wingspan update brings it back. The other <a href="docs/limits.html">known limits</a> are written down too.</p>
+      </details>
+      <details>
+        <summary>Does it work on Windows 10?</summary>
+        <p>No. It needs Windows 11 24H2 (build 26100.2605) or later.</p>
+      </details>
+      </div>
     </section>
   </main>
 
   <footer>
-    <p><a href="https://github.com/isarns/wingspan">Source code and documentation</a> on GitHub. <a href="https://github.com/isarns/wingspan/blob/main/LICENSE">MIT licence</a>.</p>
-    <p>wingspan turns old Windows desktops into spaces through <a href="https://github.com/Ciantic/VirtualDesktopAccessor"><code>winvd</code> / VirtualDesktopAccessor</a> by Jari Pennanen.</p>
+    <nav aria-label="Footer">
+      <div>
+        <p>wingspan</p>
+        <a href="https://github.com/isarns/wingspan/releases">Releases</a>
+        <a href="https://github.com/isarns/wingspan">Source code</a>
+        <a href="https://github.com/isarns/wingspan/blob/main/LICENSE">MIT license</a>
+      </div>
+      <div>
+        <p>Docs</p>
+        <a href="docs/install.html">Install</a>
+        <a href="docs/shortcuts.html">Shortcuts</a>
+        <a href="docs/mac-setup.html">Mac-like setup</a>
+        <a href="docs/settings.html">Settings</a>
+      </div>
+      <div>
+        <p>Help</p>
+        <a href="docs/faq.html">FAQ</a>
+        <a href="docs/troubleshooting.html">Troubleshooting</a>
+        <a href="docs/limits.html">Known limits</a>
+        <a href="https://github.com/isarns/wingspan/issues">Report a problem</a>
+      </div>
+    </nav>
+    <p class="fine">wingspan is an independent project, not made or endorsed by Apple or Microsoft. Mac, macOS and Mission Control are trademarks of Apple Inc. Windows is a trademark of the Microsoft group of companies.</p>
   </footer>
 </body>
 </html>

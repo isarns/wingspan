@@ -20,7 +20,10 @@
   --secondary-edge: #D6D6D6;
   --focus: var(--text);
   --shadow-demo: 0 12px 40px rgba(15, 108, 189, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08);
-  --shadow-figure: 0 1px 3px rgba(0, 0, 0, 0.08);
+  --window: #FBFBFB;
+  --green: #1A7F37;
+  --green-hover: #116329;
+  --go: 0.5s cubic-bezier(0.3, 0, 0.1, 1);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -39,7 +42,7 @@
     --secondary-hover: #2B333D;
     --secondary-edge: #3E4752;
     --shadow-demo: 0 12px 40px rgba(76, 162, 240, 0.14), 0 2px 6px rgba(0, 0, 0, 0.5);
-    --shadow-figure: 0 1px 3px rgba(0, 0, 0, 0.5);
+    --window: #262D36;
   }
 }
 
@@ -59,7 +62,7 @@
 body {
   margin: 0;
   background: var(--bg) var(--wash) no-repeat;
-  background-size: 100% 60rem;
+  background-size: 100% 50rem;
   color: var(--text);
   font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-size: 1.0625rem;
@@ -122,15 +125,64 @@ strong {
   font-weight: 600;
 }
 
-/* Header bar: as wide as the demo, so the logo lines up with its left edge. */
+[hidden] {
+  display: none !important;
+}
+
+.skip {
+  position: absolute;
+  left: -100rem;
+}
+
+.skip:focus {
+  left: 1rem;
+  top: 1rem;
+}
+
+/* Corners: 4 px on what you press, 8 px on what holds a picture, as in Windows 11. */
+
+.button {
+  display: inline-block;
+  padding: 0.6rem 1.4rem;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--button);
+  color: var(--on-button);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.button:hover {
+  background: var(--button-hover);
+}
+
+.button:active {
+  transform: translateY(1px);
+}
+
+.button.secondary {
+  border-color: var(--secondary-edge);
+  background: var(--secondary);
+  color: var(--text);
+}
+
+.button.secondary:hover {
+  background: var(--secondary-hover);
+}
+
+.button.small {
+  padding: 0.3rem 0.9rem;
+}
+
+/* Header */
 
 .bar {
   display: flex;
-  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 0.5rem 1.5rem;
-  max-width: 62.5rem;
+  gap: 1rem;
+  max-width: 65rem;
   margin: 0 auto;
   padding: 1rem 1.25rem;
   font-size: 0.9375rem;
@@ -140,217 +192,882 @@ strong {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  color: var(--text);
   font-weight: 600;
+  text-decoration: none;
 }
 
 .bar nav {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0 1.25rem;
+  align-items: center;
+  gap: 1.5rem;
 }
 
-.bar nav a {
-  padding: 0.25rem 0;
+.bar nav a:not(.button) {
   color: var(--text);
   text-decoration: none;
 }
 
-.bar nav a:hover {
+.bar nav a:not(.button):hover {
   text-decoration: underline;
 }
 
-/* Top of the page */
+/* Landing page */
 
-.hero {
-  max-width: 44rem;
-  margin: 0 auto;
-  padding: 3rem 0 3.5rem;
-  text-align: center;
-}
-
-.logo {
-  margin: 0 auto 1.25rem;
-}
-
-h1 {
-  margin: 0;
-  font-size: 3rem;
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.02em;
-}
-
-/* Each half wraps on its own, so the headline breaks after the comma. */
-h1 span {
-  display: inline-block;
-}
-
-.pitch {
-  margin: 1.25rem 0 0;
-  color: var(--muted);
-  font-size: 1.25rem;
-  line-height: 1.5;
-}
-
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.5rem;
-  margin: 2rem 0 0;
-}
-
-.button {
-  display: inline-block;
-  padding: 0.5rem 1.25rem;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  background: var(--button);
-  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.15);
-  color: var(--on-button);
-  font-size: 0.9375rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.button:hover {
-  background: var(--button-hover);
-}
-
-.button.secondary {
-  border-color: var(--secondary-edge);
-  background: var(--secondary);
-  box-shadow: none;
-  color: var(--text);
-  font-weight: 400;
-}
-
-.button.secondary:hover {
-  background: var(--secondary-hover);
-}
-
-.fine {
-  margin: 1rem 0 0;
-  color: var(--muted);
-  font-size: 0.95rem;
-}
-
-/* The demo, and the sections below it */
-
-/* The demo is as wide as its recording (960 px); the text as wide as the top of the page. */
 main {
-  max-width: 62.5rem;
+  max-width: 65rem;
   margin: 0 auto;
   padding: 0 1.25rem;
 }
 
-.demo {
-  margin: 0;
-}
-
-.demo video {
-  border-radius: 8px;
-  background: var(--surface);
-  box-shadow: var(--shadow-demo);
-}
-
-.demo figcaption {
-  margin-top: 1.25rem;
-  text-align: center;
-}
-
-figure img {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: var(--shadow-figure);
-}
-
 section {
-  max-width: 41.5rem;
-  margin: 3.5rem auto 0;
+  max-width: 44rem;
+  margin: 6rem 0 0;
+}
+
+section.wide {
+  max-width: none;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(2.25rem, 5.2vw, 3.375rem);
+  font-weight: 700;
+  letter-spacing: -0.025em;
 }
 
 h2 {
-  margin: 0 0 1rem;
-  font-size: 1.5rem;
+  margin-bottom: 1.5rem;
+  font-size: clamp(1.625rem, 3.2vw, 2.125rem);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  scroll-margin-top: 1.5rem;
+}
+
+h3 {
+  font-size: 1.1875rem;
   font-weight: 600;
-  line-height: 1.25;
   scroll-margin-top: 1.5rem;
 }
 
 p {
   margin: 0 0 1rem;
-}
-
-p,
-figcaption {
   text-wrap: pretty;
 }
 
-h1,
-h2,
-.pitch,
 .fine {
-  text-wrap: balance;
+  color: var(--muted);
+  font-size: 0.875rem;
 }
 
-ul,
-ol {
-  margin: 0 0 1rem;
+.pitch {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: end;
+  gap: 1rem 3rem;
+  padding: 1.5rem 0 1.75rem;
+}
+
+.pitch h1 {
+  grid-column: 1 / -1;
+}
+
+.pitch p {
+  max-width: 33rem;
+  margin: 0;
+  color: var(--muted);
+  font-size: 1.25rem;
+  line-height: 1.45;
+}
+
+.pitch .actions {
+  display: flex;
+  gap: 0.6rem;
+  font-size: 1rem;
+}
+
+/* The small copy of wingspan. demo.js sets --shown on the screen, and --space on each window. */
+
+figure {
+  margin: 0;
+}
+
+.still,
+.screen {
+  width: 100%;
+  aspect-ratio: 2 / 1;
+  border-radius: 8px;
+  box-shadow: var(--shadow-demo);
+}
+
+.still {
+  object-fit: cover;
+  object-position: top;
+}
+
+.screen {
+  --shown: 0;
+  position: relative;
+  overflow: hidden;
+  background: #061829;
+}
+
+.desktop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: linear-gradient(150deg, #D4E6F8, #8DBCEB 60%, #5C9BD8);
+  transform: translateX(calc(var(--shown) * -100%));
+  transition: transform var(--go);
+}
+
+/* The logo's front and middle panes, large. */
+.desktop::before,
+.desktop::after {
+  content: "";
+  position: absolute;
+  border-radius: 3rem;
+}
+
+.desktop::before {
+  left: 22%;
+  top: 38%;
+  width: 52%;
+  height: 80%;
+  background: #5C9BD8;
+}
+
+.desktop::after {
+  left: 48%;
+  top: 14%;
+  width: 62%;
+  height: 82%;
+  background: linear-gradient(135deg, #4CA2F0, #0A4A85);
+}
+
+.taskbar {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 99;
+  height: 7%;
+  background: color-mix(in srgb, var(--window) 88%, transparent);
+  transition: transform var(--go);
+}
+
+.covered .taskbar {
+  transform: translateY(100%);
+}
+
+.window {
+  position: absolute;
+  left: calc(var(--x) + (var(--space, 0) - var(--shown)) * 100%);
+  top: var(--y);
+  width: var(--w);
+  height: var(--h);
+  max-width: none;
+  margin: 0;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--window);
+  box-shadow: 0 0 0 1px rgba(6, 24, 41, 0.12), 0 0.6rem 1.9rem rgba(6, 24, 41, 0.3);
+  transition: left var(--go), top var(--go), width var(--go), height var(--go), border-radius var(--go);
+}
+
+.window[data-window="Letters"] {
+  --x: 52%;
+  --y: 36%;
+  --w: 42%;
+  --h: 46%;
+}
+
+.window[data-window="Notes"] {
+  --x: 7%;
+  --y: 12%;
+  --w: 44.5%;
+  --h: 50%;
+  z-index: 1;
+}
+
+.window.full {
+  --x: 0%;
+  --y: 0%;
+  --w: 100%;
+  --h: 100%;
+  border-radius: 0;
+}
+
+.window p {
+  max-width: 24rem;
+  margin: 1.1rem 1.25rem;
+  color: var(--muted);
+  font-size: clamp(0.875rem, 1.7vw, 1.1875rem);
+  line-height: 1.45;
+}
+
+.window b {
+  display: block;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.window .big,
+.window.full .small {
+  display: none;
+}
+
+.window.full .big {
+  display: block;
+  max-width: 21em;
+  margin: clamp(2rem, 7vw, 5.5rem) clamp(1.25rem, 6vw, 5rem);
+  color: var(--text);
+  font-size: clamp(1.125rem, 3vw, 2.125rem);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+/* Windows' three buttons. The one that matters here is green, as on a Mac. */
+.caption {
+  display: flex;
+  align-items: center;
+  height: 2.5rem;
+  padding: 0 1.1rem 0 1.25rem;
+  font-size: 0.875rem;
+}
+
+.caption span {
+  margin-right: auto;
+}
+
+.caption button {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 1.75rem;
+  margin: 0 0.6rem;
+  border: 0;
+  border-radius: 4px;
+  background: var(--green);
+  cursor: pointer;
+}
+
+.caption button:hover {
+  background: var(--green-hover);
+}
+
+.caption .min {
+  width: 0.7rem;
+  margin-right: 0.35rem;
+  border-top: 1px solid var(--muted);
+}
+
+.caption .max {
+  width: 0.7rem;
+  height: 0.7rem;
+  border: 1.5px solid #FFFFFF;
+  border-radius: 2px;
+}
+
+/* A cross from two one-pixel lines. */
+.caption .close {
+  width: 0.8rem;
+  height: 0.8rem;
+  margin-left: 0.35rem;
+  background:
+    linear-gradient(45deg, transparent 47%, var(--muted) 47% 53%, transparent 53%),
+    linear-gradient(-45deg, transparent 47%, var(--muted) 47% 53%, transparent 53%);
+}
+
+/* Put back: two panes, as Windows draws it. */
+.full .caption .max {
+  width: 0.6rem;
+  height: 0.6rem;
+  box-shadow: 3px -3px 0 -1.5px var(--green), 3px -3px 0 0 #FFFFFF;
+}
+
+.full .caption button:hover .max {
+  box-shadow: 3px -3px 0 -1.5px var(--green-hover), 3px -3px 0 0 #FFFFFF;
+}
+
+.try figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  min-height: 2.25rem;
+  margin-top: 0.9rem;
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.spaces {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.spaces button,
+.play {
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--secondary-edge);
+  border-radius: 4px;
+  background: var(--secondary);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.spaces button:hover,
+.play:hover {
+  background: var(--secondary-hover);
+}
+
+.spaces button[aria-pressed="true"] {
+  border-color: var(--button);
+  background: var(--button);
+  color: var(--on-button);
+}
+
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* Features */
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 1.25rem;
+}
+
+.tile {
+  position: relative;
+  grid-column: span 5;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.tile-mission,
+.tile-panel {
+  grid-column: span 7;
+}
+
+.tile-screens {
+  grid-column: 1 / -1;
+}
+
+.tile video,
+.tile img {
+  display: block;
+  margin: 0;
+  width: 100%;
+  height: 21rem;
+  object-fit: cover;
+  object-position: top;
+}
+
+.tile .desk {
+  display: grid;
+  place-items: center;
+  height: 21rem;
+  background: linear-gradient(135deg, #4CA2F0, #0A4A85);
+}
+
+.tile .desk img {
+  width: auto;
+  height: 19rem;
+  border-radius: 8px;
+  box-shadow: 0 0.6rem 1.9rem rgba(6, 24, 41, 0.4);
+}
+
+.tile-screens img {
+  height: auto;
+}
+
+.tile-taskbar video {
+  object-position: bottom;
+}
+
+.tile h3,
+.tile p {
+  margin: 0;
+  padding: 0 1.25rem;
+}
+
+.tile h3 {
+  padding-top: 1.1rem;
+}
+
+.tile p {
+  padding-top: 0.35rem;
+  padding-bottom: 1.3rem;
+  color: var(--muted);
+}
+
+.play {
+  position: absolute;
+  top: calc(21rem - 2.75rem);
+  right: 0.75rem;
+  font-size: 0.8125rem;
+}
+
+/* Tables */
+
+table {
+  width: 100%;
+  margin: 0 0 1.25rem;
+  border-collapse: collapse;
+}
+
+th {
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-align: left;
+}
+
+th,
+td {
+  padding: 0.55rem 1rem 0.55rem 0;
+  vertical-align: top;
+}
+
+tbody tr {
+  border-top: 1px solid var(--line);
+}
+
+.twins td {
+  width: 50%;
+}
+
+/* What it is careful with */
+
+.facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2.25rem 4rem;
+  margin: 0;
+}
+
+.facts dt {
+  font-size: 1.1875rem;
+  font-weight: 600;
+}
+
+.facts dd {
+  max-width: 28rem;
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+}
+
+.band {
+  padding: 2.75rem 2.5rem 3rem;
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.install ol {
+  display: grid;
+  grid-template-columns: 4fr 5fr 4fr;
+  gap: 1.1rem 3.25rem;
+  margin: 0;
   padding-left: 1.4rem;
 }
 
-li {
-  margin-bottom: 0.6rem;
+.install li::marker {
+  color: var(--link);
+  font-weight: 700;
 }
 
-li::marker {
-  color: var(--muted);
+/* Questions */
+
+.faq {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 1rem 3rem;
 }
 
-figure {
-  margin: 1.75rem 0 0;
-}
-
-figcaption {
-  margin-top: 0.6rem;
-  color: var(--muted);
-  font-size: 0.95rem;
-}
-
-/* As wide as the text above it, with the same side margins on a phone. */
-footer {
-  width: calc(100% - 2.5rem);
-  max-width: 41.5rem;
-  margin: 4rem auto 0;
-  padding: 1.5rem 0 3rem;
+details {
   border-top: 1px solid var(--line);
+}
+
+summary {
+  padding: 0.85rem 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+details p {
+  max-width: 38rem;
   color: var(--muted);
-  font-size: 0.95rem;
 }
 
-footer p:last-child {
-  margin-bottom: 0;
+details:last-child {
+  border-bottom: 1px solid var(--line);
 }
 
-@media (max-width: 30rem) {
+footer {
+  max-width: 65rem;
+  margin: 7rem auto 0;
+  padding: 2rem 1.25rem 3rem;
+  font-size: 0.9375rem;
+}
+
+footer nav {
+  display: grid;
+  grid-template-columns: repeat(3, auto);
+  justify-content: start;
+  gap: 2rem 6rem;
+  margin-bottom: 2rem;
+}
+
+footer nav p {
+  margin: 0 0 0.4rem;
+  font-weight: 600;
+}
+
+footer nav a {
+  display: block;
+  padding: 0.15rem 0;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+footer nav a:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+footer .fine {
+  max-width: 44rem;
+}
+
+/* Docs */
+
+.docs {
+  background: var(--bg);
+}
+
+.docs .bar {
+  max-width: 78rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.shelf {
+  display: grid;
+  grid-template-columns: 13rem minmax(0, 44rem) 12rem;
+  gap: 3.5rem;
+  max-width: 78rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 5rem;
+}
+
+.shelf main {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.side,
+.toc {
+  position: sticky;
+  top: 2rem;
+  align-self: start;
+  max-height: calc(100dvh - 4rem);
+  overflow-y: auto;
+  font-size: 0.9375rem;
+}
+
+.shelf nav ul,
+.toc ul {
+  margin: 0 0 1.25rem;
+  padding: 0;
+  list-style: none;
+}
+
+.shelf nav li p,
+.shelf nav > p,
+.toc p {
+  margin: 0 0 0.35rem;
+  font-weight: 600;
+}
+
+.shelf nav li a,
+.toc a {
+  display: block;
+  padding: 0.22rem 0;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.shelf nav li a:hover,
+.toc a:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.shelf nav a[aria-current] {
+  color: var(--link);
+  font-weight: 600;
+}
+
+.toc {
+  font-size: 0.875rem;
+}
+
+.menu {
+  display: none;
+}
+
+article h1 {
+  margin-bottom: 1rem;
+  font-size: clamp(2rem, 4.5vw, 2.625rem);
+}
+
+article h1 + p {
+  color: var(--muted);
+  font-size: 1.1875rem;
+}
+
+article h2 {
+  margin: 2.75rem 0 0.9rem;
+  font-size: 1.5rem;
+}
+
+article ul,
+article ol {
+  margin: 0 0 1.1rem;
+  padding-left: 1.4rem;
+}
+
+article li {
+  margin-bottom: 0.45rem;
+}
+
+article li > ul {
+  margin: 0.45rem 0 0;
+}
+
+article img {
+  margin: 0 0 1.25rem;
+  border-radius: 8px;
+}
+
+article td img {
+  margin: 0.15rem 0 0;
+  border-radius: 0;
+}
+
+article code {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+article pre {
+  margin: 0 0 1.25rem;
+  padding: 1rem 1.25rem;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: var(--surface);
+  line-height: 1.5;
+}
+
+article pre code {
+  padding: 0;
+  background: none;
+  overflow-wrap: normal;
+}
+
+.steps {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 3.5rem 0 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.steps a {
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.steps a[rel="next"] {
+  margin-left: auto;
+  text-align: right;
+}
+
+.steps span {
+  display: block;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 400;
+}
+
+@media (max-width: 72rem) {
+  .shelf {
+    grid-template-columns: 13rem minmax(0, 1fr);
+  }
+
+  .toc {
+    display: none;
+  }
+}
+
+@media (max-width: 48rem) {
+  section {
+    margin-top: 4rem;
+  }
+
   .bar nav {
-    gap: 0 1rem;
+    gap: 1.1rem;
   }
 
-  .hero {
-    padding-top: 2rem;
-  }
-
-  h1 {
-    font-size: 2.25rem;
+  .bar .github {
+    display: none;
   }
 
   .pitch {
+    grid-template-columns: 1fr;
+    padding-top: 1.25rem;
+  }
+
+  .pitch p {
     font-size: 1.125rem;
   }
 
-  section {
-    margin-top: 2.75rem;
+  .screen {
+    aspect-ratio: 4 / 3.4;
+  }
+
+  .window[data-window="Notes"] {
+    --x: 5%;
+    --y: 7%;
+    --w: 68%;
+    --h: 48%;
+  }
+
+  .window[data-window="Letters"] {
+    --x: 26%;
+    --y: 44%;
+    --w: 68%;
+    --h: 42%;
+  }
+
+  .window.full {
+    --x: 0% !important;
+    --y: 0% !important;
+    --w: 100% !important;
+    --h: 100% !important;
+  }
+
+  .window p {
+    margin: 0.3rem 0.9rem;
+  }
+
+  .caption {
+    padding: 0 0.7rem 0 0.9rem;
+  }
+
+  .tiles,
+  .facts,
+  .install ol,
+  .faq {
+    grid-template-columns: 1fr;
+  }
+
+  .band {
+    padding: 1.75rem 1.25rem 2rem;
+  }
+
+  .tile {
+    grid-column: auto;
+  }
+
+  .tile video,
+  .tile img {
+    height: 15rem;
+  }
+
+  .tile-screens img {
+    height: auto;
+  }
+
+  .play {
+    top: calc(15rem - 2.75rem);
+  }
+
+  .facts {
+    gap: 1.75rem;
+  }
+
+  footer nav {
+    grid-template-columns: 1fr 1fr;
+    gap: 2rem;
+  }
+
+  .shelf {
+    display: block;
+    padding-top: 1rem;
+  }
+
+  .side {
+    display: none;
+  }
+
+  .menu {
+    display: block;
+    margin-bottom: 1.75rem;
+    border-bottom: 1px solid var(--line);
+  }
+
+  article table,
+  article tbody,
+  article tr,
+  article td {
+    display: block;
+  }
+
+  article td:first-child {
+    font-weight: 600;
+  }
+
+  article thead {
+    display: none;
+  }
+
+  article td {
+    padding: 0.15rem 0;
+  }
+
+  article tr {
+    padding: 0.6rem 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .desktop,
+  .taskbar,
+  .window {
+    transition: none;
   }
 }
