@@ -1047,6 +1047,10 @@ article pre code {
     display: block;
   }
 
+  article td:first-child {
+    font-weight: 600;
+  }
+
   article thead {
     display: none;
   }
