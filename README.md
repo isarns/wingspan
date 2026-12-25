@@ -32,7 +32,7 @@ On a Mac, the green button gives a window its own space. On Windows, maximize ju
 
 - **Full screen on its own space.** The window grows into a new space, right next to the one you were on. Leave or close it and you are back where you were.
 - **Spaces for each screen.** Switch one screen, and the others stay as they are.
-- **Mission Control.** Every window on every screen, with the spaces along the top. Drag a window to another space, or to a new one.
+- **Mission Control.** The open windows on every screen at once, with the spaces along the top. Drag a window to another space, or to a new one.
 - **Nothing in the way.** The taskbar and the title bar hide in full screen, and come back when you rest the pointer at the edge.
 - **Fill.** Double-click the title bar and the window fills the screen without leaving its space.
 - **Videos and F11 too.** Whatever goes full screen by itself gets a space, and gives it back when it ends.

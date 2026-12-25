@@ -12,7 +12,7 @@ wingspan makes the maximize button on Windows 11 work like the green button on a
 
 - [Full screen and Fill](full-screen.md): the maximize button, the double-click, videos, new windows.
 - [Spaces and screens](spaces.md): switching, more than one screen, and why no window gets lost.
-- [Mission Control](mission-control.md): every window on every screen, and App Exposé.
+- [Mission Control](mission-control.md): the open windows on every screen, and App Exposé.
 - [Settings](settings.md): the tray, the animation, excluded apps and the settings file.
 
 ## Help
