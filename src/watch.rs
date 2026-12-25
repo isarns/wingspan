@@ -71,8 +71,6 @@ struct WindowState {
     fill_target: Option<Rect>,
     /// It has had a title bar of Windows' ([`captioned_after`]).
     captioned: bool,
-    /// It had one as wingspan last filled it ([`seen_fullscreen`]).
-    fill_captioned: bool,
     /// How far its last Fill has settled ([`settle_fill`]).
     settle: Settle,
     /// wingspan filled it and has not seen it elsewhere since (M7.1-R6): a Fill puts it back.
@@ -103,7 +101,6 @@ impl WindowState {
             filled_at: None,
             fill_target: None,
             captioned: has_caption(hwnd),
-            fill_captioned: false,
             settle: Settle::Done,
             filled_now: false,
             fill_settled: None,
@@ -1438,7 +1435,7 @@ fn read_known(hwnd: HWND, destroyed: bool, known: &WindowState) -> Now {
         now.fullscreen = seen_fullscreen(
             true,
             known.filled_now,
-            known.fill_captioned,
+            known.captioned,
             anim::frame_bounds(hwnd).map(fill::bounds),
             known.fill_target.map(fill::bounds),
             known.fill_settled.map(fill::bounds),
@@ -1508,13 +1505,14 @@ fn handle(hwnd: HWND, seen: Seen) {
         let opening = known
             .first_seen
             .is_some_and(|first| opening_at(first, seen.first).is_some());
-        known.captioned = captioned_after(known.captioned, !bare, opening);
-        known.fill_captioned = known.fill_captioned && (!bare || !opening);
+        // SAFETY: plain query; a stale handle just answers no.
+        let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        known.captioned =
+            captioned_after(known.captioned, !bare, opening, known.filled_now, maximized);
     }
     // Read before its state: seen grown, that is the state of a grown window.
-    let was = known.as_ref().and_then(|k| k.frames.restored);
-    let filled = known.as_ref().is_some_and(|k| k.filled_now);
-    let growing = bare && seen.first.elapsed() < GROW_WAIT && !grown(hwnd, filled, was);
+    let gave_up = known.as_ref().is_some_and(|k| k.captioned);
+    let growing = bare && seen.first.elapsed() < GROW_WAIT && !grown(hwnd, gave_up);
     if own_full(hwnd, known.as_ref(), destroyed) {
         return;
     }
@@ -1938,13 +1936,12 @@ fn covering(hwnd: HWND, turned: bool) -> Covering {
     }
 }
 
-/// As big as a maximized window is at least; a `filled` one was that before, as was one last seen so (`was`): an app's own full screen ends the flag.
-fn grown(hwnd: HWND, filled: bool, was: Option<Rect>) -> bool {
+/// As big as a maximized window is at least; one that `gave_up` its title bar may be that already, filled, and is on its way to the whole screen.
+fn grown(hwnd: HWND, gave_up: bool) -> bool {
     fill::measure(hwnd)
         .zip(fill::screen_of(hwnd))
         .is_none_or(|((rect, _), (monitor, work))| {
-            let before = filled || was.is_some_and(|was| covers(bounds(was), work));
-            covers(rect, if before { monitor } else { work })
+            covers(rect, if gave_up { monitor } else { work })
         })
 }
 
@@ -2152,7 +2149,7 @@ fn fill_window(hwnd: HWND, pending: &mut Pending, opened: bool, dragged: bool) {
             known.filled = remember;
             known.filled_at = Some(Instant::now());
             known.fill_target = settle;
-            known.fill_captioned = has_caption(hwnd);
+            known.captioned = has_caption(hwnd);
             known.settle = if settle.is_some() {
                 Settle::Landing
             } else {
@@ -2332,6 +2329,7 @@ fn record(pending: Pending) {
                 now.maximized,
                 now.minimized,
                 now.fullscreen,
+                tracked && !known.captioned,
             );
         s.windows.insert(
             key,
@@ -2346,7 +2344,6 @@ fn record(pending: Pending) {
                 filled_at: known.filled_at,
                 fill_target: known.fill_target,
                 captioned: known.captioned,
-                fill_captioned: known.fill_captioned,
                 settle: known.settle,
                 filled_now,
                 fill_settled: known.fill_settled,
