@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting
+    url: https://github.com/isarns/wingspan/blob/main/site/docs/troubleshooting.md
+    about: A missing window, no animation, a Windows update that broke it. The answer may be here.
+  - name: Known limits
+    url: https://github.com/isarns/wingspan/blob/main/site/docs/limits.md
+    about: What wingspan cannot do, and why.
