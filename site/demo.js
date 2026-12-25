@@ -43,6 +43,7 @@ function go(space) {
 for (const w of windows) {
   w.querySelector('button').onclick = () => {
     const name = w.dataset.window;
+    screen.classList.add('tried'); // the cue on the green button has done its job
     if (full.includes(w)) {
       full = full.filter((f) => f !== w);
       shown = 0;

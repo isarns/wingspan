@@ -8,6 +8,10 @@ Better to know these before you hit them.
 - **The exe is not code-signed for Windows.** SmartScreen may warn on first run, and Smart App Control, when it is on, blocks it. See [Install](install.md#what-windows-says-the-first-time).
 - **Programs running as administrator are left alone.** Their windows never go full screen and are never filled, and the taskbar is not hidden for them. A new window of theirs opens on top of a full-screen window. While one is in front, Windows keeps its keys from wingspan: `Win+Ctrl+←/→` does not switch spaces, and `Win+Tab` is Windows' (Task View is still replaced).
 
+- **It replaces Windows' virtual desktops.** Each start turns them into spaces and removes them; quitting does not bring them back. See [Install](install.md#if-you-use-windows-virtual-desktops).
+- **Animations need Windows' own.** With **Animation effects** off (Settings → Accessibility → Visual effects), every switch is instant.
+- **There is no ARM64 build.** The x64 exe runs on ARM64 Windows through emulation. See the [FAQ](faq.md#does-it-work-on-arm64-windows).
+
 ## Different from a Mac
 
 - A touchpad swipe that Windows acts on itself (its default) goes between apps or Windows desktops until you set it to **Nothing**. See [Mac-like setup](mac-setup.md#touchpad-swipes).
@@ -25,6 +29,9 @@ Better to know these before you hit them.
 - Windows hides a window whenever the window it belongs to is hidden. So on the same screen that one stays open behind the full-screen window, and if it is on another screen, the full-screen window disappears while its owner's space there is not shown.
 - An app can make itself full screen by maximizing. wingspan knows it by the title bar the app takes off first. Taken off more than about 0.15 seconds later, it counts as a click on the maximize button. And where the taskbar hides itself, an app that takes its title bar off for good counts as full screen by itself once it is maximized.
 - A window tool that fills the whole work area by keyboard does not end full screen at first: wingspan covers the screen again, up to three times per full screen (`caption again hwnd=…` in the log). The fourth time it shows the title bar and stops (`reason=fights`), and the next fill ends full screen. Within about a second after full screen starts or ends, a fill can also be overridden once (`undone hwnd=…`). Leave full screen first, then use the tool.
+- **Snap Layouts:** a snapped window stays on its space, side by side with the others. Snapping a full-screen window ends its full screen, as any resize does.
+- **PowerToys FancyZones** has not been tested with wingspan. To wingspan, a window put in a zone is one that was moved and resized, so a full-screen window leaves full screen, except for a zone as big as the work area (the point above). FancyZones' **Override Windows Snap** also uses `Win` and the arrow keys; if `Win+↑` goes to it, the window does not go full screen.
+- **Anti-cheat software** has not been tested. **Excluded apps** leaves a game's windows alone, but wingspan's keyboard and mouse hooks stay until you **Quit**. See the [FAQ](faq.md#is-it-safe-with-anti-cheat-vanguard-eac-battleye).
 - If Windows refuses to hide a window, it stays visible (`cloak failed` in the log). If Explorer only gives no answer, wingspan tries again.
 
 ## The taskbar and notifications

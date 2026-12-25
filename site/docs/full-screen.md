@@ -7,7 +7,7 @@ The maximize button takes a window full screen on a space of its own. A double-c
 Press the maximize button, press `Win+↑`, or pick **Maximize** in the menu you get by right-clicking the title bar.
 
 - The window gets a new space, right of the one its screen shows, and that screen goes there. The other screens do not change.
-- It covers the whole screen. Its title bar is hidden, and that screen's taskbar goes behind it.
+- It covers the whole screen. That screen's taskbar goes behind it, and a standard Windows title bar is hidden ([some apps keep theirs](#the-title-bar)).
 - [Mission Control](mission-control.md) shows the new space with the app's name.
 - Several windows can be full screen at once, each on its own space. Leave them in any order.
 
@@ -30,7 +30,7 @@ Rest the pointer at the top edge of the screen for about 0.3 seconds and the tit
 - Each screen's top edge shows only the full-screen window on that screen.
 - With **Animation** set to **Off** it appears and goes at once.
 
-Chrome, Edge, VS Code, File Explorer and other apps that draw their own title bar keep it on screen, and the top edge does nothing to them. If wingspan quits or crashes, the title bar comes back.
+Chrome, Edge, VS Code, File Explorer, Notepad and other apps that draw their own title bar keep it on screen, and the top edge does nothing to them. If wingspan quits or crashes, the title bar comes back.
 
 ## The taskbar
 

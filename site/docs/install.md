@@ -6,6 +6,17 @@ Download one file, double-click it, and maximize a window. No installer, no admi
 
 Windows 11 24H2 (build 26100.2605) or later. wingspan is tested on 25H2. To see your build, press `Win+R` and run `winver`.
 
+The exe is built for x64. For Windows on ARM, see the [FAQ](faq.md#does-it-work-on-arm64-windows).
+
+## If you use Windows' virtual desktops
+
+**Read this before the first start.** Each time wingspan starts, it turns every other Windows desktop into spaces and removes that desktop.
+
+- **Your windows are kept.** None is closed. Those from another desktop are on another space: press `Win+Ctrl+←/→`, or open Mission Control with `Win+Tab`.
+- **The desktops are not put back.** **Quit** shows every window on the one desktop that is left. The names you gave the others are gone.
+
+If your desktops matter to you, note what is on each one first.
+
 ## Install
 
 1. Download `wingspan.exe` from the [latest release](https://github.com/isarns/wingspan/releases/latest).

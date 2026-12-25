@@ -45,12 +45,22 @@ A window running as administrator is probably in front: Windows keeps its keys f
 
 ## A Fill did not do what you expected
 
+The log says what wingspan did with the window.
+
+<details>
+<summary>What the log lines mean</summary>
+
 - `fill hwnd=… app=… to=…` says wingspan filled a window and where it put it. `fill failed hwnd=…` says it could not, and the window stays as it was.
 - **A filled window did not get its old size back when dragged:** `fill: dragged away hwnd=… to=left,top,right,bottom` says it did, and where it put the window. No line means wingspan did not see a title-bar drag, or the window was snapped or changed its size on the way (as on a screen with another scaling), or it had no size to give back, or its remembered size is the work area's, within a pixel.
 
+</details>
+
 ## A double-click goes full screen instead of filling
 
-The same goes for a drag to the top. wingspan could not tell it from the maximize button. The log says why:
+The same goes for a drag to the top. wingspan could not tell it from the maximize button. The log says why.
+
+<details>
+<summary>What the log lines mean</summary>
 
 - `fill: hook unavailable` or `fill: hook stopped`: wingspan could not watch the mouse, and both go full screen until wingspan starts again.
 - `fill: hook lost; set again`: Windows had stopped passing the mouse to wingspan, as it does to a program that answers too slowly. wingspan noticed when the pointer moved and fills again from then on. `fill: hook set again after unlock` and `after resume` are the same repair after the session is unlocked or the PC wakes.
@@ -58,6 +68,8 @@ The same goes for a drag to the top. wingspan could not tell it from the maximiz
 - `fill: gesture on hwnd=… stale ms=…`: the window maximized more than 3 seconds after the double-click or the drag, as a very busy app may, so wingspan took it for the maximize button.
 - `fill: hit-test on hwnd=… pending`, `answered after … ms` or `unanswered after … ms`: wingspan asks a window whether the pointer is on its title bar and does not wait for the answer. `pending` means a maximize came first, so wingspan decides again about 30 ms later. `answered after` means the app took over a second, so the click was ignored; `unanswered after` means it never answered. The line ends `no Fill` (a double-click) or `no drag-away` (a press on a filled window).
 - `fill: no timer to wait for a hit-test`: Windows gave no timer for that wait, which is rare.
+
+</details>
 
 A double-click on a window that is already maximized (one wingspan left alone, say) restores it, as in Windows; it does not fill.
 

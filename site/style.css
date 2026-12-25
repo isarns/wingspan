@@ -293,6 +293,12 @@ p {
   font-size: 1rem;
 }
 
+.pitch .trust {
+  grid-column: 1 / -1;
+  max-width: none;
+  font-size: 0.9375rem;
+}
+
 /* The small copy of wingspan. demo.js sets --shown on the screen, and --space on each window. */
 
 figure {
@@ -460,6 +466,25 @@ figure {
 
 .caption button:hover {
   background: var(--green-hover);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--green) 30%, transparent);
+}
+
+/* Until the first click, a ring says where to press; it stops by itself in under 5 seconds. */
+@media (prefers-reduced-motion: no-preference) {
+  .screen:not(.tried) .window[data-window="Notes"] .caption button:not(:hover) {
+    animation: cue 1.5s ease-out 0.3s 3;
+  }
+}
+
+@keyframes cue {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 55%, transparent);
+  }
+
+  70%,
+  to {
+    box-shadow: 0 0 0 0.7rem transparent;
+  }
 }
 
 .caption .min {
@@ -694,6 +719,19 @@ tbody tr {
 .install li::marker {
   color: var(--link);
   font-weight: 700;
+}
+
+.callout {
+  max-width: 44rem;
+  margin: 2rem 0 0;
+  padding: 0.9rem 1.25rem;
+  border-left: 3px solid var(--link);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.callout + .callout {
+  margin-top: 0.75rem;
 }
 
 /* Questions */
@@ -938,12 +976,17 @@ article pre code {
     margin-top: 4rem;
   }
 
-  .bar nav {
-    gap: 1.1rem;
+  .bar {
+    gap: 0.6rem;
+    padding: 1rem;
   }
 
-  .bar .github {
-    display: none;
+  .bar nav {
+    gap: clamp(0.5rem, 3vw, 1.1rem);
+  }
+
+  .bar .button {
+    padding: 0.3rem 0.6rem;
   }
 
   .pitch {
@@ -1061,6 +1104,13 @@ article pre code {
 
   article tr {
     padding: 0.6rem 0;
+  }
+}
+
+/* The narrowest phones have no room for all four links. */
+@media (max-width: 22rem) {
+  .bar nav a[href$="faq.html"] {
+    display: none;
   }
 }
 
